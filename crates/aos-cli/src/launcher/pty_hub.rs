@@ -624,6 +624,12 @@ impl PtyHub {
                 _ = exit_rx.changed() => {
                     let exited_code = *exit_rx.borrow();
                     if let Some(code) = exited_code {
+                        while let Ok(bytes) = out_rx.try_recv() {
+                            let out_line = serde_json::to_string(&LocalPtyServerMsg::Out {
+                                data_b64: B64.encode(bytes),
+                            })? + "\n";
+                            let _ = writer_tx.send(out_line).await;
+                        }
                         let line = serde_json::to_string(&LocalPtyServerMsg::Exited { code })? + "\n";
                         let _ = writer_tx.send(line).await;
                         break;
@@ -744,7 +750,7 @@ mod tests {
             }
 
             let cmd_line = serde_json::to_string(&LocalPtyClientMsg::Input {
-                data_b64: B64.encode(b"echo UNIX_SOCK_OK\nexit\n"),
+                data_b64: B64.encode(b"echo UNIX_SOCK_OK\n"),
             })
             .unwrap()
                 + "\n";
@@ -771,6 +777,12 @@ mod tests {
                 }
             }
             assert!(saw_unix_ok, "unix socket client did not receive echoed output");
+            let exit_line = serde_json::to_string(&LocalPtyClientMsg::Input {
+                data_b64: B64.encode(b"exit\n"),
+            })
+            .unwrap()
+                + "\n";
+            let _ = tx.write_all(exit_line.as_bytes()).await;
         } else {
             hub.send_input(b"exit\n".to_vec()).await.unwrap();
         }

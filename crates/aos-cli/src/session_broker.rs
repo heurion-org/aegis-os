@@ -3636,19 +3636,22 @@ print("BROKER_PROBE_DONE")
             );
             let stream = tokio::net::TcpStream::connect(&authority).await.unwrap();
             exchange(stream, &req_head, &body).await.unwrap()
+        } else if let Some(addr) = ep.strip_prefix("tcp://") {
+            let req_head = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nX-Aegis-Token: {}\r\nX-Aegis-Mcp-Envelope: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                broker.agent_token,
+                body.len()
+            );
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            exchange(stream, &req_head, &body).await.unwrap()
         } else {
             let req_head = format!(
                 "POST {path} HTTP/1.1\r\nHost: aegis-session-broker\r\nX-Aegis-Token: {}\r\nX-Aegis-Mcp-Envelope: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 broker.agent_token,
                 body.len()
             );
-            if let Some(addr) = ep.strip_prefix("tcp://") {
-                let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-                exchange(stream, &req_head, &body).await.unwrap()
-            } else {
-                let stream = tokio::net::UnixStream::connect(&ep).await.unwrap();
-                exchange(stream, &req_head, &body).await.unwrap()
-            }
+            let stream = tokio::net::UnixStream::connect(&ep).await.unwrap();
+            exchange(stream, &req_head, &body).await.unwrap()
         };
         assert_eq!(env_resp["__aegis_mcp_envelope"], true, "{env_resp}");
         assert_eq!(env_resp["notifications"][0]["method"], "notifications/progress");

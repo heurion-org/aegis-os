@@ -884,6 +884,7 @@ impl AegisEgressGateway {
         client_stream: &mut TcpStream,
         method: &str,
         broker_path: &str,
+        host_header: &str,
         headers: &HashMap<String, String>,
         req_body: &[u8],
     ) -> anyhow::Result<()>
@@ -896,8 +897,14 @@ impl AegisEgressGateway {
         ) {
             bail!("unsupported HTTP method '{method}' for local MCP broker");
         }
+        if host_header
+            .chars()
+            .any(|c| matches!(c, '\r' | '\n' | '\0'))
+        {
+            bail!("invalid host header for local MCP broker");
+        }
         let mut head = format!(
-            "{method} {broker_path} HTTP/1.1\r\nHost: aegis-session-broker\r\nConnection: close\r\n"
+            "{method} {broker_path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
         );
         for (k, v) in headers {
             let low = k.to_ascii_lowercase();
@@ -2151,6 +2158,7 @@ impl AegisEgressGateway {
                                         &mut stream,
                                         &method,
                                         &broker_path,
+                                        tcp_addr,
                                         &headers,
                                         &req_body,
                                     )
@@ -2174,6 +2182,7 @@ impl AegisEgressGateway {
                                             &mut stream,
                                             &method,
                                             &broker_path,
+                                            "aegis-session-broker",
                                             &headers,
                                             &req_body,
                                         )
@@ -4366,5 +4375,82 @@ Connection: close\r\n\r\n";
         assert!(!redacted.contains("dXNlcjpzZWNyZXQ="), "{redacted}");
         assert!(!redacted.contains("mySecretTok99"), "{redacted}");
         assert!(!redacted.contains("PGP PRIVATE KEY BLOCK"), "{redacted}");
+    }
+
+    #[tokio::test]
+    async fn tcp_local_mcp_broker_relay_sets_loopback_host_header() {
+        let mut broker_listener = None;
+        for cand in phase3_loopback_bind_candidates() {
+            if let Ok(l) = tokio::net::TcpListener::bind(&cand).await {
+                broker_listener = Some(l);
+                break;
+            }
+        }
+        let broker_listener = broker_listener.expect("bind mock tcp broker");
+        let broker_addr = broker_listener.local_addr().unwrap();
+
+        let broker_task = tokio::spawn(async move {
+            let (mut sock, _) = broker_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading relayed request headers");
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            head
+        });
+
+        let gw = Arc::new(AegisEgressGateway::new());
+        gw.set_local_mcp_broker_endpoint(Some(format!("tcp://{broker_addr}")))
+            .await;
+
+        let mut bound = None;
+        for cand in phase3_loopback_bind_candidates() {
+            if let Ok(res) = gw.clone().start_local_proxy_abortable(&cand, None).await {
+                bound = Some(res);
+                break;
+            }
+        }
+        let (proxy_addr, handle) = bound.expect("bind local egress proxy");
+
+        let req_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let req = format!(
+            "POST /__aegis/mcp/_kernel HTTP/1.1\r\nHost: {proxy_addr}\r\nX-Aegis-Org: acme\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_body.len(),
+            req_body
+        );
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        client.read_to_end(&mut raw_resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&raw_resp);
+        assert!(resp_str.contains("HTTP/1.1 200 OK"), "{resp_str}");
+        assert!(resp_str.contains("\"ok\":true"), "{resp_str}");
+
+        let relayed_head = broker_task.await.unwrap();
+        assert!(
+            relayed_head.starts_with("POST /v1/mcp HTTP/1.1\r\n"),
+            "{relayed_head}"
+        );
+        let host_line = relayed_head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+            .expect("Host header must be forwarded to TCP broker");
+        let host_val = host_line.split_once(':').unwrap().1.trim();
+        assert_eq!(host_val, broker_addr.to_string(), "{relayed_head}");
+
+        handle.abort();
     }
 }

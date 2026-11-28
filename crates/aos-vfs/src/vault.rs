@@ -501,6 +501,7 @@ impl DefaultOsKekProvider {
         )
     }
 
+    #[cfg(any(target_os = "macos", test))]
     fn resolve_keychain_lookup_result<F>(
         lookup_res: anyhow::Result<Option<Zeroizing<[u8; 32]>>>,
         store_fn: F,
