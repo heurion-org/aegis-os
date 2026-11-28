@@ -1532,6 +1532,50 @@ for line in sys.stdin:
         if Path::new("/usr/bin/sandbox-exec").is_file() {
             assert_eq!(plan.sandbox_mode, "macos_seatbelt");
             assert!(plan.args[1].contains(&format!("{}/.ssh", host_home.display())));
+
+            // Only verify /tmp temp-arg rules when temp_dir is outside `host_home` (standard macOS env).
+            let work_sub = tmp.path().join("work-sub");
+            std::fs::create_dir_all(&work_sub).unwrap();
+            let script_py = work_sub.join("server.py");
+            std::fs::write(&script_py, "print('ok')\n").unwrap();
+            let out_log = work_sub.join("out.log");
+            let tmp_plan = build_stdio_sandbox_plan_with_mode(
+                "python3",
+                &[
+                    script_py.display().to_string(),
+                    out_log.display().to_string(),
+                ],
+                None,
+                &iso_home,
+                Some(&host_home),
+                true,
+            );
+            let sb1 = &tmp_plan.args[1];
+            let allow_sub = format!("(allow file-read* file-write* (subpath \"{}\"))", work_sub.display());
+            let ssh_deny = format!("(deny file-read* file-write* (subpath \"{}/.ssh\"))", host_home.display());
+            let allow_pos = sb1.find(&allow_sub).expect("expected Seatbelt subpath allow for safe temp parent");
+            let deny_pos = sb1.find(&ssh_deny).expect("expected host_home deny");
+            assert!(allow_pos < deny_pos, "temp allow must precede host_home/redline denies");
+
+            std::fs::write(&out_log, "line1\n").unwrap();
+            let tmp_plan_2 = build_stdio_sandbox_plan_with_mode(
+                "python3",
+                &[
+                    script_py.display().to_string(),
+                    out_log.display().to_string(),
+                ],
+                None,
+                &iso_home,
+                Some(&host_home),
+                true,
+            );
+            let sb2 = &tmp_plan_2.args[1];
+            let lit_script = format!("(allow file-read* file-write* (literal \"{}\"))", script_py.display());
+            let lit_log = format!("(allow file-read* file-write* (literal \"{}\"))", out_log.display());
+            let s_pos = sb2.find(&lit_script).expect("expected literal allow for existing script");
+            let l_pos = sb2.find(&lit_log).expect("expected literal allow for existing out.log");
+            let deny_pos_2 = sb2.find(&ssh_deny).expect("expected host_home deny");
+            assert!(s_pos < deny_pos_2 && l_pos < deny_pos_2);
         }
 
         let off_plan = build_stdio_sandbox_plan_with_mode(

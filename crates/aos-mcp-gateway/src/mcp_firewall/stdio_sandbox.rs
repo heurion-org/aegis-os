@@ -304,6 +304,94 @@ pub fn build_stdio_sandbox_plan_with_mode(
     )
 }
 
+fn collect_safe_arg_tmp_paths(
+    args: &[String],
+    host_home: Option<&Path>,
+    extra_ro_dirs: &[PathBuf],
+) -> std::collections::BTreeSet<PathBuf> {
+    let mut raw_roots = vec![PathBuf::from("/tmp")];
+    #[cfg(target_os = "macos")]
+    {
+        raw_roots.push(PathBuf::from("/private/tmp"));
+        let env_tmp = std::env::temp_dir();
+        if env_tmp.is_absolute() {
+            raw_roots.push(env_tmp);
+        }
+    }
+    let mut canon_roots: Vec<PathBuf> = Vec::new();
+    for r in &raw_roots {
+        if let Ok(c) = std::fs::canonicalize(r) {
+            if !canon_roots.contains(&c) {
+                canon_roots.push(c);
+            }
+        } else if !canon_roots.contains(r) {
+            canon_roots.push(r.clone());
+        }
+    }
+
+    let is_under_raw_root = |p: &Path| {
+        raw_roots.iter().any(|r| p != r.as_path() && p.starts_with(r))
+            || canon_roots.iter().any(|r| p != r.as_path() && p.starts_with(r))
+    };
+    let is_extra_ro = |p: &Path| {
+        extra_ro_dirs
+            .iter()
+            .any(|ro| p == ro.as_path() || p.starts_with(ro))
+    };
+    let is_safe_tmp_target = |raw: &Path, resolved: &Path| -> bool {
+        let raw_str = raw.to_string_lossy();
+        let res_str = resolved.to_string_lossy();
+        canon_roots
+            .iter()
+            .any(|r| resolved != r.as_path() && resolved.starts_with(r))
+            && !is_extra_ro(raw)
+            && !is_extra_ro(resolved)
+            && !aos_core::security::is_dotenv_secret_path(&raw_str)
+            && !aos_core::security::is_dotenv_secret_path(&res_str)
+            && !aos_core::security::is_git_internal_path(&raw_str)
+            && !aos_core::security::is_git_internal_path(&res_str)
+            && host_home.is_none_or(|hh| {
+                raw != hh
+                    && !raw.starts_with(hh)
+                    && !is_unsafe_home_subpath(hh, raw)
+                    && resolved != hh
+                    && !resolved.starts_with(hh)
+                    && !is_unsafe_home_subpath(hh, resolved)
+            })
+    };
+
+    let mut rw_tmp_paths = std::collections::BTreeSet::<PathBuf>::new();
+    for a in args {
+        let ap = Path::new(a);
+        if ap.is_absolute()
+            && is_under_raw_root(ap)
+            && !ap
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            if ap.exists() {
+                if let Ok(canon_ap) = std::fs::canonicalize(ap) {
+                    if is_safe_tmp_target(ap, &canon_ap) {
+                        rw_tmp_paths.insert(ap.to_path_buf());
+                    }
+                }
+            } else if let Some(parent) = ap.parent() {
+                if is_under_raw_root(parent) && parent.is_dir() {
+                    if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                        let resolved_ap = resolve_path_preserving_nonexistent(ap);
+                        if is_safe_tmp_target(parent, &canon_parent)
+                            && is_safe_tmp_target(ap, &resolved_ap)
+                        {
+                            rw_tmp_paths.insert(parent.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rw_tmp_paths
+}
+
 /// Full OS-confined `stdio` MCP command plan builder supporting network namespace isolation,
 /// Linux `egress-shim` bridge or macOS Seatbelt loopback proxy allowlisting, and read-only `.mcpb`
 /// bundle mounts.
@@ -348,59 +436,7 @@ pub fn build_stdio_sandbox_plan_full(
                     .iter()
                     .any(|ro| p == ro.as_path() || p.starts_with(ro))
             };
-            let is_safe_tmp_target = |raw: &Path, resolved: &Path| -> bool {
-                let raw_str = raw.to_string_lossy();
-                let res_str = resolved.to_string_lossy();
-                resolved != Path::new("/tmp")
-                    && resolved.starts_with("/tmp")
-                    && !is_extra_ro(raw)
-                    && !is_extra_ro(resolved)
-                    && !aos_core::security::is_dotenv_secret_path(&raw_str)
-                    && !aos_core::security::is_dotenv_secret_path(&res_str)
-                    && !aos_core::security::is_git_internal_path(&raw_str)
-                    && !aos_core::security::is_git_internal_path(&res_str)
-                    && host_home.is_none_or(|hh| {
-                        raw != hh
-                            && !raw.starts_with(hh)
-                            && !is_unsafe_home_subpath(hh, raw)
-                            && resolved != hh
-                            && !resolved.starts_with(hh)
-                            && !is_unsafe_home_subpath(hh, resolved)
-                    })
-            };
-            let mut rw_tmp_paths = std::collections::BTreeSet::<PathBuf>::new();
-            for a in args {
-                let ap = Path::new(a);
-                if ap.is_absolute()
-                    && ap.starts_with("/tmp")
-                    && ap != Path::new("/tmp")
-                    && !ap
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    if ap.exists() {
-                        if let Ok(canon_ap) = std::fs::canonicalize(ap) {
-                            if is_safe_tmp_target(ap, &canon_ap) {
-                                rw_tmp_paths.insert(ap.to_path_buf());
-                            }
-                        }
-                    } else if let Some(parent) = ap.parent() {
-                        if parent != Path::new("/tmp")
-                            && parent.starts_with("/tmp")
-                            && parent.is_dir()
-                        {
-                            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-                                let resolved_ap = resolve_path_preserving_nonexistent(ap);
-                                if is_safe_tmp_target(parent, &canon_parent)
-                                    && is_safe_tmp_target(ap, &resolved_ap)
-                                {
-                                    rw_tmp_paths.insert(parent.to_path_buf());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let rw_tmp_paths = collect_safe_arg_tmp_paths(args, host_home, &opts.extra_ro_dirs);
             for path in &rw_tmp_paths {
                 let covered_by_parent_dir = rw_tmp_paths
                     .iter()
@@ -684,6 +720,39 @@ pub fn build_stdio_sandbox_plan_full(
                     if cc_str != c_str {
                         let cc_q = sb_q(&cc_str);
                         sb.push_str(&format!("(allow file-read* (subpath \"{cc_q}\"))\n"));
+                    }
+                }
+            }
+
+            let rw_tmp_paths = collect_safe_arg_tmp_paths(args, host_home, &opts.extra_ro_dirs);
+            for path in &rw_tmp_paths {
+                let covered_by_parent_dir = rw_tmp_paths
+                    .iter()
+                    .any(|anc| anc != path && anc.is_dir() && path.starts_with(anc));
+                if covered_by_parent_dir {
+                    continue;
+                }
+                let matcher = if path.is_dir() { "subpath" } else { "literal" };
+                let p_str = path.display().to_string();
+                let p_q = sb_q(&p_str);
+                sb.push_str(&format!(
+                    "(allow file-read* file-write* ({matcher} \"{p_q}\"))\n"
+                ));
+                let emitted_priv = (p_str.starts_with("/var/") || p_str.starts_with("/tmp/"))
+                    .then(|| format!("/private{p_str}"));
+                if let Some(ref priv_p) = emitted_priv {
+                    let priv_q = sb_q(priv_p);
+                    sb.push_str(&format!(
+                        "(allow file-read* file-write* ({matcher} \"{priv_q}\"))\n"
+                    ));
+                }
+                if let Ok(canon_p) = std::fs::canonicalize(path) {
+                    let cs = canon_p.display().to_string();
+                    if cs != p_str && emitted_priv.as_deref() != Some(cs.as_str()) {
+                        let cq = sb_q(&cs);
+                        sb.push_str(&format!(
+                            "(allow file-read* file-write* ({matcher} \"{cq}\"))\n"
+                        ));
                     }
                 }
             }
