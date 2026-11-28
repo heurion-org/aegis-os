@@ -23,8 +23,11 @@
 
 use anyhow::{bail, Context};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 
 /// Environment variable carrying the bridge token into the in-sandbox shim.
 pub const BRIDGE_TOKEN_ENV: &str = "AOS_BRIDGE_TOKEN";
@@ -34,6 +37,10 @@ pub const PREVIEW_TOKEN_ENV: &str = "AOS_PREVIEW_TOKEN";
 pub const TOKEN_LEN: usize = 32;
 /// Conservative limit for `sockaddr_un.sun_path` (108 on Linux, 104 on macOS).
 pub const MAX_SOCKET_PATH: usize = 100;
+/// Timeout for authenticating incoming bridge connections.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent accepted connections per bridge listener.
+const MAX_CONCURRENT_BRIDGE_CONNS: usize = 256;
 
 /// Handles transient `accept()` errors so temporary kernel/resource failures
 /// (e.g. `ECONNABORTED`, `EINTR`, `EMFILE`) do not permanently kill a listener loop.
@@ -85,12 +92,32 @@ fn token_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Reads a `TOKEN_LEN`-byte handshake token from `stream` within `timeout` and verifies it in
+/// constant time against `expected`.
+async fn read_and_verify_token(stream: &mut UnixStream, expected: &str, timeout: Duration) -> bool {
+    let mut presented = [0u8; TOKEN_LEN];
+    matches!(
+        tokio::time::timeout(timeout, stream.read_exact(&mut presented)).await,
+        Ok(Ok(_)) if token_eq(&presented, expected.as_bytes())
+    )
+}
+
 /// Host side: listens on `sock` and relays every authenticated connection to the TCP proxy at
 /// `proxy_addr`. Abort the returned handle (and remove `sock`) when the sandbox exits.
 pub fn spawn_host_bridge(
     sock: &Path,
     proxy_addr: String,
     token: String,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    spawn_host_bridge_with_limits(sock, proxy_addr, token, HANDSHAKE_TIMEOUT, MAX_CONCURRENT_BRIDGE_CONNS)
+}
+
+fn spawn_host_bridge_with_limits(
+    sock: &Path,
+    proxy_addr: String,
+    token: String,
+    handshake_timeout: Duration,
+    max_conns: usize,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     if sock.as_os_str().len() > MAX_SOCKET_PATH {
         bail!(
@@ -107,11 +134,16 @@ pub fn spawn_host_bridge(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600));
     }
+    let sem = Arc::new(Semaphore::new(max_conns.max(1)));
     Ok(tokio::spawn(async move {
         loop {
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                break;
+            };
             let (mut conn, _) = match listener.accept().await {
                 Ok(v) => v,
                 Err(err) => {
+                    drop(permit);
                     if should_continue_after_accept_error(&err).await {
                         continue;
                     }
@@ -121,10 +153,8 @@ pub fn spawn_host_bridge(
             let proxy_addr = proxy_addr.clone();
             let token = token.clone();
             tokio::spawn(async move {
-                let mut presented = [0u8; TOKEN_LEN];
-                if conn.read_exact(&mut presented).await.is_err()
-                    || !token_eq(&presented, token.as_bytes())
-                {
+                let _permit = permit;
+                if !read_and_verify_token(&mut conn, &token, handshake_timeout).await {
                     return;
                 }
                 if let Ok(mut upstream) = TcpStream::connect(&proxy_addr).await {
@@ -201,11 +231,16 @@ pub fn spawn_host_preview_bridge(
     let bound_port = std_listener.local_addr()?.port();
     std_listener.set_nonblocking(true)?;
     let listener = TcpListener::from_std(std_listener)?;
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_BRIDGE_CONNS));
     let handle = tokio::spawn(async move {
         loop {
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                break;
+            };
             let (mut tcp, _) = match listener.accept().await {
                 Ok(v) => v,
                 Err(err) => {
+                    drop(permit);
                     if should_continue_after_accept_error(&err).await {
                         continue;
                     }
@@ -215,9 +250,18 @@ pub fn spawn_host_preview_bridge(
             let sock = unix_sock.clone();
             let token = token.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 // `sock` lives in a directory the sandbox can write: never follow it by path.
-                if let Ok(mut unix) = connect_sandbox_socket_nofollow(&sock).await {
-                    if unix.write_all(token.as_bytes()).await.is_ok() {
+                let connected = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    connect_sandbox_socket_nofollow(&sock),
+                )
+                .await;
+                if let Ok(Ok(mut unix)) = connected {
+                    if tokio::time::timeout(HANDSHAKE_TIMEOUT, unix.write_all(token.as_bytes()))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                    {
                         let _ = copy_bidirectional(&mut tcp, &mut unix).await;
                     }
                 }
@@ -234,6 +278,22 @@ pub(crate) fn spawn_inward_preview_relay(
     port: u16,
     preview_sock: &Path,
     token: String,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    spawn_inward_preview_relay_with_limits(
+        port,
+        preview_sock,
+        token,
+        HANDSHAKE_TIMEOUT,
+        MAX_CONCURRENT_BRIDGE_CONNS,
+    )
+}
+
+fn spawn_inward_preview_relay_with_limits(
+    port: u16,
+    preview_sock: &Path,
+    token: String,
+    handshake_timeout: Duration,
+    max_conns: usize,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     if preview_sock.as_os_str().len() > MAX_SOCKET_PATH {
         bail!(
@@ -253,11 +313,16 @@ pub(crate) fn spawn_inward_preview_relay(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(preview_sock, std::fs::Permissions::from_mode(0o600));
     }
+    let sem = Arc::new(Semaphore::new(max_conns.max(1)));
     Ok(tokio::spawn(async move {
         loop {
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                break;
+            };
             let (mut unix, _) = match listener.accept().await {
                 Ok(v) => v,
                 Err(err) => {
+                    drop(permit);
                     if should_continue_after_accept_error(&err).await {
                         continue;
                     }
@@ -266,10 +331,8 @@ pub(crate) fn spawn_inward_preview_relay(
             };
             let expected = token.clone();
             tokio::spawn(async move {
-                let mut presented = [0u8; TOKEN_LEN];
-                if unix.read_exact(&mut presented).await.is_err()
-                    || !token_eq(&presented, expected.as_bytes())
-                {
+                let _permit = permit;
+                if !read_and_verify_token(&mut unix, &expected, handshake_timeout).await {
                     return;
                 }
                 if let Ok(mut tcp) = TcpStream::connect(("127.0.0.1", port)).await {
@@ -289,14 +352,33 @@ pub async fn run_shim_with_previews(
     previews: &[(u16, std::path::PathBuf)],
     cmd: &[String],
 ) -> anyhow::Result<i32> {
+    let bridge_token = if listen.is_some() && sock.is_some() {
+        Some(
+            std::env::var(BRIDGE_TOKEN_ENV)
+                .with_context(|| format!("egress-shim: {BRIDGE_TOKEN_ENV} is not set"))?,
+        )
+    } else {
+        None
+    };
+    let preview_token = if !previews.is_empty() {
+        Some(
+            std::env::var(PREVIEW_TOKEN_ENV)
+                .with_context(|| format!("egress-shim: {PREVIEW_TOKEN_ENV} is not set"))?,
+        )
+    } else {
+        None
+    };
+    // Remove tokens from our own process environment immediately so `/proc/<ppid>/environ` or any
+    // child inspection cannot observe them.
+    std::env::remove_var(BRIDGE_TOKEN_ENV);
+    std::env::remove_var(PREVIEW_TOKEN_ENV);
+
     let Some((program, args)) = cmd.split_first() else {
         bail!("egress-shim: no command given");
     };
     let mut relays: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-    if let (Some(listen), Some(sock)) = (listen, sock) {
-        let token = std::env::var(BRIDGE_TOKEN_ENV)
-            .with_context(|| format!("egress-shim: {BRIDGE_TOKEN_ENV} is not set"))?;
+    if let (Some(listen), Some(sock), Some(token)) = (listen, sock, bridge_token) {
         if token.len() != TOKEN_LEN {
             bail!("egress-shim: malformed bridge token");
         }
@@ -305,12 +387,17 @@ pub async fn run_shim_with_previews(
             .await
             .with_context(|| format!("egress-shim: binding {listen}"))?;
         let sock = sock.to_path_buf();
-        let relay_token = token.clone();
+        let relay_token = token;
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_BRIDGE_CONNS));
         relays.push(tokio::spawn(async move {
             loop {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
                 let (mut tcp, _) = match listener.accept().await {
                     Ok(v) => v,
                     Err(err) => {
+                        drop(permit);
                         if should_continue_after_accept_error(&err).await {
                             continue;
                         }
@@ -320,6 +407,7 @@ pub async fn run_shim_with_previews(
                 let sock = sock.clone();
                 let token = relay_token.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Ok(mut unix) = UnixStream::connect(&sock).await {
                         if unix.write_all(token.as_bytes()).await.is_ok() {
                             let _ = copy_bidirectional(&mut tcp, &mut unix).await;
@@ -330,9 +418,7 @@ pub async fn run_shim_with_previews(
         }));
     }
 
-    if !previews.is_empty() {
-        let preview_token = std::env::var(PREVIEW_TOKEN_ENV)
-            .with_context(|| format!("egress-shim: {PREVIEW_TOKEN_ENV} is not set"))?;
+    if let Some(preview_token) = preview_token {
         if preview_token.len() != TOKEN_LEN {
             bail!("egress-shim: malformed preview token");
         }
@@ -343,6 +429,12 @@ pub async fn run_shim_with_previews(
                 preview_token.clone(),
             )?);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // Prevent the untrusted child from reading `/proc/<ppid>/environ` or `/proc/<ppid>/mem`.
+        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
     }
 
     let status = tokio::process::Command::new(program)
@@ -473,5 +565,89 @@ mod tests {
         let mut sink = Vec::new();
         let n = bad.read_to_end(&mut sink).await.unwrap_or(0);
         assert_eq!(n, 0, "unauthenticated unix connection must not reach sandbox app");
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_times_out_and_frees_capacity() {
+        // Verify handshake timeout directly over UnixStream::pair (works even inside Seatbelt).
+        let (mut srv_side, mut cli_side) = UnixStream::pair().unwrap();
+        cli_side.write_all(b"partial").await.unwrap();
+        assert!(
+            !read_and_verify_token(&mut srv_side, &new_token(), Duration::from_millis(60)).await
+        );
+        drop(cli_side);
+
+        if std::env::var_os("AOS_SANDBOX_ID").is_some() {
+            return;
+        }
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("t.sock");
+        let token = new_token();
+        let _bridge = spawn_host_bridge_with_limits(
+            &sock,
+            upstream_addr,
+            token.clone(),
+            Duration::from_millis(80),
+            1,
+        )
+        .unwrap();
+
+        // Slowloris peer connects, sends only 1 byte, and stalls. With max_conns=1 it would
+        // wedge all future clients forever unless the handshake timeout drops it.
+        let mut stalled = UnixStream::connect(&sock).await.unwrap();
+        stalled.write_all(b"x").await.unwrap();
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), stalled.read_to_end(&mut buf))
+            .await
+            .expect("stalled connection should be closed by handshake timeout")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+
+        // Once the stalled peer times out, the single semaphore permit is released.
+        let mut good = UnixStream::connect(&sock).await.unwrap();
+        good.write_all(token.as_bytes()).await.unwrap();
+        good.write_all(b"ok").await.unwrap();
+        let mut out = [0u8; 2];
+        good.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"ok");
+    }
+
+    #[tokio::test]
+    async fn run_shim_with_previews_strips_tokens_from_process_and_child_env() {
+        let token = new_token();
+        std::env::set_var(BRIDGE_TOKEN_ENV, &token);
+        std::env::set_var(PREVIEW_TOKEN_ENV, &token);
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("b.s");
+        let code = run_shim_with_previews(
+            Some("127.0.0.1:0"),
+            Some(&sock),
+            &[],
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "test -z \"${{{BRIDGE_TOKEN_ENV}:-}}\" && test -z \"${{{PREVIEW_TOKEN_ENV}:-}}\""
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(std::env::var_os(BRIDGE_TOKEN_ENV).is_none());
+        assert!(std::env::var_os(PREVIEW_TOKEN_ENV).is_none());
     }
 }

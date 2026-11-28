@@ -137,12 +137,17 @@ const TIMEOUT_TAIL_BYTES: usize = 4096;
 
 #[cfg(unix)]
 fn signal_process_group(pgid: u32, sig: libc::c_int) {
-    if pgid > 0 {
-        // Signal both the process group (-pgid) and the leader PID (in case bwrap --new-session moved children).
-        unsafe {
-            libc::kill(-(pgid as libc::pid_t), sig);
-            libc::kill(pgid as libc::pid_t, sig);
-        }
+    let Ok(pid) = i32::try_from(pgid) else {
+        return;
+    };
+    if pid <= 0 {
+        return;
+    }
+    let pid = pid as libc::pid_t;
+    // Signal both the process group (-pgid) and the leader PID (in case bwrap --new-session moved children).
+    unsafe {
+        libc::kill(-pid, sig);
+        libc::kill(pid, sig);
     }
 }
 
@@ -451,12 +456,36 @@ pub fn allocate_loopback_ports(count: usize, exclude: &[u16]) -> Vec<u16> {
     ports
 }
 
+struct DynamicPortLease {
+    ports: Vec<u16>,
+    registry: Arc<Mutex<std::collections::BTreeMap<u16, usize>>>,
+}
+
+impl Drop for DynamicPortLease {
+    fn drop(&mut self) {
+        if self.ports.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.registry.lock() {
+            for port in &self.ports {
+                if let Some(count) = guard.get_mut(port) {
+                    if *count <= 1 {
+                        guard.remove(port);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct NativeOsSandboxInstance {
     instance_id: String,
     config: SandboxConfig,
     paused: AtomicBool,
     active_pgids: Arc<Mutex<std::collections::HashSet<u32>>>,
-    dynamic_loopback_ports: Mutex<Vec<u16>>,
+    dynamic_loopback_ports: Arc<Mutex<std::collections::BTreeMap<u16, usize>>>,
 }
 
 impl NativeOsSandboxInstance {
@@ -466,7 +495,7 @@ impl NativeOsSandboxInstance {
             config,
             paused: AtomicBool::new(false),
             active_pgids: Arc::new(Mutex::new(std::collections::HashSet::new())),
-            dynamic_loopback_ports: Mutex::new(Vec::new()),
+            dynamic_loopback_ports: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         }
     }
 
@@ -543,8 +572,8 @@ impl NativeOsSandboxInstance {
             }
         }
         if let Ok(guard) = self.dynamic_loopback_ports.lock() {
-            for &p in guard.iter() {
-                if p != 0 {
+            for (&p, &count) in guard.iter() {
+                if p != 0 && count > 0 {
                     set.insert(p);
                 }
             }
@@ -555,6 +584,70 @@ impl NativeOsSandboxInstance {
             }
         }
         set.into_iter().collect()
+    }
+
+    fn acquire_dynamic_port_lease(&self, requested_ports: usize) -> Option<DynamicPortLease> {
+        let want = requested_ports.min(8);
+        if want == 0 {
+            return None;
+        }
+        let mut exclude = self.effective_loopback_ports(&[]);
+        if let Some(proxy_port) = self
+            .config
+            .egress_proxy_addr
+            .as_deref()
+            .and_then(Self::parse_egress_proxy_port)
+        {
+            exclude.push(proxy_port);
+        }
+        let fresh = allocate_loopback_ports(want, &exclude);
+        if fresh.is_empty() {
+            return None;
+        }
+        let mut leased = Vec::new();
+        if let Ok(mut guard) = self.dynamic_loopback_ports.lock() {
+            for p in fresh {
+                if guard.len() >= MAX_DYNAMIC_LOOPBACK_PORTS && !guard.contains_key(&p) {
+                    break;
+                }
+                *guard.entry(p).or_insert(0) += 1;
+                leased.push(p);
+            }
+        }
+        if leased.is_empty() {
+            None
+        } else {
+            Some(DynamicPortLease {
+                ports: leased,
+                registry: self.dynamic_loopback_ports.clone(),
+            })
+        }
+    }
+
+    /// Strictly parses `http(s)://host:port[/...]` or `host:port`, returning `None` on
+    /// portless, out-of-range, or malformed URLs (never falling back to a wildcard port).
+    fn parse_egress_proxy_port(proxy_str: &str) -> Option<u16> {
+        let trimmed = proxy_str.trim();
+        let after_scheme = trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("https://"))
+            .unwrap_or(trimmed);
+        let authority = after_scheme.split(['/', '?', '#']).next()?;
+        if authority.is_empty() || authority.contains('@') {
+            return None;
+        }
+        let port_str = if let Some(rest) = authority.strip_prefix('[') {
+            let (_, after_bracket) = rest.split_once("]:")?;
+            after_bracket
+        } else {
+            let (host, port) = authority.rsplit_once(':')?;
+            if host.is_empty() || host.contains(':') {
+                return None;
+            }
+            port
+        };
+        let port: u16 = port_str.parse().ok()?;
+        (port != 0).then_some(port)
     }
 
     fn canonical_or_orig(p: &Path) -> String {
@@ -602,12 +695,9 @@ impl NativeOsSandboxInstance {
         let net_rules = if net_enforced {
             let mut outbound_targets = Vec::new();
             if let Some(ref proxy_str) = self.config.egress_proxy_addr {
-                let port_pattern = proxy_str
-                    .rsplit_once(':')
-                    .map(|(_, port)| port.trim_end_matches('/'))
-                    .filter(|p| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty())
-                    .unwrap_or("*");
-                outbound_targets.push(format!(r#"(remote ip "localhost:{port_pattern}")"#));
+                if let Some(port) = Self::parse_egress_proxy_port(proxy_str) {
+                    outbound_targets.push(format!(r#"(remote ip "localhost:{port}")"#));
+                }
             }
             for port in &loopback_ports {
                 outbound_targets.push(format!(r#"(remote ip "localhost:{port}")"#));
@@ -685,6 +775,17 @@ impl NativeOsSandboxInstance {
                     Self::sbpl_path(root)
                 ));
             }
+            let mut env_write_allows = String::new();
+            for root in [
+                &self.config.workspace_dir,
+                &self.config.agent_home_dir,
+                &self.config.org_agent_pub_dir,
+            ] {
+                env_write_allows.push_str(&format!(
+                    "\n(allow file-write* (require-all (subpath \"{}\") (regex #\".*/\\.env\\.(example|sample|template|dist|schema)$\")))",
+                    Self::sbpl_path(root)
+                ));
+            }
             format!(
                 r##"
 (deny process-exec (literal "/usr/bin/security"))
@@ -715,7 +816,10 @@ impl NativeOsSandboxInstance {
     (regex #".*/var/run/docker\.sock$")
     (regex #".*/(\.orbstack|\.colima|\.lima)(/.*)?$")
     (literal "/etc/shadow")
-){env_allows}"##
+)
+(deny file-write*
+    (regex #".*/\.env(\.[^/]+)?$")
+){env_allows}{env_write_allows}"##
             )
         } else {
             String::new()
@@ -833,7 +937,31 @@ impl NativeOsSandboxInstance {
         ".config/aegis-os",
     ];
     /// Credential files hidden from Linux sandboxes (relative to each home directory).
-    const CRED_FILES: &'static [&'static str] = &[".npmrc", ".pypirc", ".netrc", ".git-credentials"];
+    const CRED_FILES: &'static [&'static str] = &[
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".git-credentials",
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".env.development",
+        ".env.staging",
+        ".env.test",
+    ];
+
+    fn is_masked_dotenv_filename(name: &str) -> bool {
+        if name == ".env" {
+            return true;
+        }
+        if let Some(suffix) = name.strip_prefix(".env.") {
+            return !matches!(
+                suffix,
+                "example" | "sample" | "template" | "dist" | "schema"
+            );
+        }
+        false
+    }
 
     /// Credential locations to hide from a Linux sandbox, as `(path, is_file)` for every candidate
     /// home: the invoking user's `$HOME`, `/root`, every `/home/*`, and any colon-separated roots in
@@ -876,6 +1004,21 @@ impl NativeOsSandboxInstance {
                     out.push((p.to_string_lossy().into_owned(), true));
                 }
             }
+            if let Ok(entries) = std::fs::read_dir(home) {
+                let mut extra_envs = Vec::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if Self::is_masked_dotenv_filename(&name_str) {
+                        let p = entry.path();
+                        if p.is_file() && seen.insert(p.clone()) {
+                            extra_envs.push((p.to_string_lossy().into_owned(), true));
+                        }
+                    }
+                }
+                extra_envs.sort();
+                out.extend(extra_envs);
+            }
         }
         out
     }
@@ -883,6 +1026,10 @@ impl NativeOsSandboxInstance {
     /// Starts the host half of the egress bridge when a proxy is bound and this binary can act as
     /// the in-sandbox shim (`aegis-os egress-shim`). Returns `None` otherwise, in which case the
     /// sandbox stays in an isolated network namespace with no route out (fail closed).
+    ///
+    /// Always binds inside a per-`exec` host-owned `0700` temp directory (mounted `--ro-bind` into
+    /// `bwrap`) rather than `agent_home_dir`, preventing concurrent `exec` socket collisions and
+    /// sandbox-side symlink/unlink tampering.
     fn start_egress_bridge(&self, proxy_url: &str) -> Option<(EgressBridge, PathBuf)> {
         let exe = resolve_live_current_exe()?;
         if !exe
@@ -892,35 +1039,29 @@ impl NativeOsSandboxInstance {
         {
             return None;
         }
-        let short_id: String = self
-            .instance_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .rev()
-            .take(8)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        let candidate = self
-            .config
-            .agent_home_dir
-            .join(format!(".eg-{short_id}.s"));
-        let (sock, temp_dir) = if candidate.as_os_str().len() < 96 {
-            (candidate, None)
-        } else {
-            let dir = PathBuf::from(format!(
-                "/tmp/aos-sbx-{}",
+        let dir = {
+            let preferred = PathBuf::from(format!(
+                "/tmp/aos-eg-{}",
                 &Uuid::new_v4().simple().to_string()[..12]
             ));
-            std::fs::create_dir_all(&dir).ok()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            if std::fs::create_dir_all(&preferred).is_ok() {
+                preferred
+            } else {
+                let fallback = std::env::temp_dir().join(format!(
+                    "aos-eg-{}",
+                    &Uuid::new_v4().simple().to_string()[..12]
+                ));
+                std::fs::create_dir_all(&fallback).ok()?;
+                fallback
             }
-            (dir.join("b.s"), Some(dir))
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let sock = dir.join("b.s");
+        let temp_dir = Some(dir);
         let token = bridge::new_token();
         match bridge::spawn_host_bridge(&sock, bridge::proxy_host_port(proxy_url), token.clone()) {
             Ok(handle) => Some((
@@ -1239,6 +1380,32 @@ impl NativeOsSandboxInstance {
                     args.extend(["--tmpfs".to_string(), path]);
                 }
             }
+            // Mask existing `.env` / `.env.*` secret files inside bound workspace/home/pub/ro roots.
+            let mut root_envs = Vec::new();
+            for root in [
+                &self.config.workspace_dir,
+                &self.config.agent_home_dir,
+                &self.config.org_shared_ro_dir,
+                &self.config.org_agent_pub_dir,
+            ] {
+                if let Ok(entries) = std::fs::read_dir(root) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name_str = name.to_string_lossy();
+                        if Self::is_masked_dotenv_filename(&name_str) {
+                            let p = entry.path();
+                            if p.is_file() {
+                                root_envs.push(p.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            root_envs.sort();
+            root_envs.dedup();
+            for env_path in root_envs {
+                args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), env_path]);
+            }
         }
         if (self.config.egress_proxy_addr.is_none() && !self.config.isolate_loopback_only)
             || aos_core::ablated("net_isolation")
@@ -1535,31 +1702,11 @@ impl SandboxInstance for NativeOsSandboxInstance {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(0)
             .min(8);
-        if requested_ports > 0 {
-            let mut exclude = self.effective_loopback_ports(&[]);
-            if let Some(proxy_port) = self
-                .config
-                .egress_proxy_addr
-                .as_deref()
-                .and_then(|s| s.rsplit_once(':'))
-                .and_then(|(_, p)| p.trim_end_matches('/').parse::<u16>().ok())
-            {
-                exclude.push(proxy_port);
-            }
-            let fresh = allocate_loopback_ports(requested_ports, &exclude);
-            if !fresh.is_empty() {
-                if let Ok(mut guard) = self.dynamic_loopback_ports.lock() {
-                    for p in fresh {
-                        if guard.len() >= MAX_DYNAMIC_LOOPBACK_PORTS {
-                            break;
-                        }
-                        if !guard.contains(&p) {
-                            guard.push(p);
-                        }
-                    }
-                }
-            }
-        }
+        let port_lease = self.acquire_dynamic_port_lease(requested_ports);
+        let leased_ports: Vec<u16> = port_lease
+            .as_ref()
+            .map(|l| l.ports.clone())
+            .unwrap_or_default();
 
         let work_dir = spec
             .cwd
@@ -1753,7 +1900,7 @@ impl SandboxInstance for NativeOsSandboxInstance {
             cmd.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
         }
 
-        if let Some(&first_port) = active_loopback_ports.first() {
+        if let Some(&first_port) = leased_ports.first().or_else(|| active_loopback_ports.first()) {
             let joined: Vec<String> = active_loopback_ports
                 .iter()
                 .map(ToString::to_string)
@@ -1807,6 +1954,7 @@ impl SandboxInstance for NativeOsSandboxInstance {
             tokio::spawn(async move {
                 let _keep_bridge = egress_bridge;
                 let _keep_preview = preview_bridge;
+                let _keep_ports = port_lease;
                 if let Ok(status) = child.wait().await {
                     let code = status.code().unwrap_or(-1);
                     let _ = tokio::fs::write(&pid_exit, code.to_string()).await;
@@ -1887,7 +2035,7 @@ impl SandboxInstance for NativeOsSandboxInstance {
             if let Some(ref proxy) = self.config.egress_proxy_addr {
                 fallback.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
             }
-            if let Some(&first_port) = active_loopback_ports.first() {
+            if let Some(&first_port) = leased_ports.first().or_else(|| active_loopback_ports.first()) {
                 let joined: Vec<String> = active_loopback_ports
                     .iter()
                     .map(ToString::to_string)
@@ -1954,6 +2102,9 @@ impl SandboxInstance for NativeOsSandboxInstance {
         let pgids: Vec<u32> = self.active_pgids.lock().unwrap().drain().collect();
         for pgid in pgids {
             kill_process_group(pgid);
+        }
+        if let Ok(mut guard) = self.dynamic_loopback_ports.lock() {
+            guard.clear();
         }
         Ok(())
     }
@@ -3239,5 +3390,151 @@ t.join(timeout=2)
             tmpfs_pos < bind_pos,
             "--bind shared_cache must appear after --tmpfs masks: {args:?}"
         );
+    }
+
+    #[test]
+    fn seatbelt_denies_dotenv_write_and_rejects_malformed_proxy_port() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_src = tmp.path().join("host_src");
+        std::fs::create_dir_all(&host_src).unwrap();
+
+        for bad_proxy in [
+            "http://127.0.0.1",
+            "http://127.0.0.1/",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:abc",
+            "https://user:pass@127.0.0.1:18080",
+            "not-a-url",
+            "",
+        ] {
+            let cfg = SandboxConfig {
+                identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+                tier: IsolationTier::NativeOsSandbox,
+                limits: ResourceLimits::default(),
+                workspace_dir: tmp.path().join("ws"),
+                agent_home_dir: tmp.path().join("home"),
+                org_shared_ro_dir: tmp.path().join("ro"),
+                org_agent_pub_dir: tmp.path().join("pub"),
+                egress_proxy_addr: Some(bad_proxy.to_string()),
+                host_source_dir: Some(host_src.clone()),
+                tighten_home_read: true,
+                allowed_loopback_ports: Vec::new(),
+                isolate_loopback_only: true,
+            };
+            let profile = NativeOsSandboxInstance::new(cfg).generate_macos_seatbelt_profile();
+            assert!(
+                !profile.contains(r#"(remote ip "localhost:*")"#),
+                "malformed proxy '{bad_proxy}' must never emit wildcard localhost:*: {profile}"
+            );
+            assert!(
+                !profile.contains(r#"(remote ip "localhost:"#),
+                "malformed proxy '{bad_proxy}' must omit remote ip rule: {profile}"
+            );
+        }
+
+        let cfg = SandboxConfig {
+            identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+            tier: IsolationTier::NativeOsSandbox,
+            limits: ResourceLimits::default(),
+            workspace_dir: tmp.path().join("ws"),
+            agent_home_dir: tmp.path().join("home"),
+            org_shared_ro_dir: tmp.path().join("ro"),
+            org_agent_pub_dir: tmp.path().join("pub"),
+            egress_proxy_addr: Some("http://[::1]:18080/".to_string()),
+            host_source_dir: Some(host_src.clone()),
+            tighten_home_read: true,
+            allowed_loopback_ports: Vec::new(),
+            isolate_loopback_only: true,
+        };
+        let profile = NativeOsSandboxInstance::new(cfg).generate_macos_seatbelt_profile();
+        assert!(
+            profile.contains(r#"(remote ip "localhost:18080")"#),
+            "{profile}"
+        );
+        assert!(
+            profile.contains("(deny file-write*\n    (regex #\".*/\\.env(\\.[^/]+)?$\")\n)"),
+            "expected file-write* deny on .env*: {profile}"
+        );
+        let host_src_sbpl = NativeOsSandboxInstance::sbpl_path(&host_src);
+        assert!(
+            !profile.contains(&format!(
+                "(allow file-write* (require-all (subpath \"{host_src_sbpl}\")"
+            )),
+            "read-only host_source_dir must not get file-write* exception: {profile}"
+        );
+    }
+
+    #[test]
+    fn bwrap_masks_dotenv_files_and_preserves_safe_examples() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("alice");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(home.join(".env"), "SECRET=1").unwrap();
+        if !home.join(".env").is_file() {
+            eprintln!("skipping: .env files are unreadable in this sandboxed environment");
+            return;
+        }
+        std::fs::write(home.join(".env.custom"), "SECRET=2").unwrap();
+        std::fs::write(home.join(".env.example"), "EXAMPLE=1").unwrap();
+        std::fs::write(ws.join(".env"), "WS_SECRET=1").unwrap();
+        std::fs::write(ws.join(".env.production"), "WS_SECRET=2").unwrap();
+        std::fs::write(ws.join(".env.sample"), "SAMPLE=1").unwrap();
+
+        let targets = NativeOsSandboxInstance::credential_mask_targets_for(std::slice::from_ref(&home));
+        assert!(targets.contains(&(home.join(".env").to_string_lossy().into_owned(), true)));
+        assert!(targets.contains(&(home.join(".env.custom").to_string_lossy().into_owned(), true)));
+        assert!(!targets.contains(&(home.join(".env.example").to_string_lossy().into_owned(), true)));
+
+        let cfg = SandboxConfig {
+            identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+            tier: IsolationTier::NativeOsSandbox,
+            limits: ResourceLimits::default(),
+            workspace_dir: ws.clone(),
+            agent_home_dir: tmp.path().join("agent_home"),
+            org_shared_ro_dir: tmp.path().join("ro"),
+            org_agent_pub_dir: tmp.path().join("pub"),
+            egress_proxy_addr: None,
+            host_source_dir: None,
+            tighten_home_read: true,
+            allowed_loopback_ports: Vec::new(),
+            isolate_loopback_only: false,
+        };
+        let args = NativeOsSandboxInstance::new(cfg).generate_linux_bwrap_args();
+        let ws_env = ws.join(".env").to_string_lossy().into_owned();
+        let ws_prod = ws.join(".env.production").to_string_lossy().into_owned();
+        let ws_sample = ws.join(".env.sample").to_string_lossy().into_owned();
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/dev/null", ws_env.as_str()]));
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/dev/null", ws_prod.as_str()]));
+        assert!(!args.iter().any(|a| a == &ws_sample));
+    }
+
+    #[test]
+    fn dynamic_loopback_port_lease_releases_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SandboxConfig {
+            identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+            tier: IsolationTier::NativeOsSandbox,
+            limits: ResourceLimits::default(),
+            workspace_dir: tmp.path().join("ws"),
+            agent_home_dir: tmp.path().join("home"),
+            org_shared_ro_dir: tmp.path().join("ro"),
+            org_agent_pub_dir: tmp.path().join("pub"),
+            egress_proxy_addr: None,
+            host_source_dir: None,
+            tighten_home_read: true,
+            allowed_loopback_ports: Vec::new(),
+            isolate_loopback_only: true,
+        };
+        let sbx = NativeOsSandboxInstance::new(cfg);
+        assert!(sbx.allocated_loopback_ports().is_empty());
+        let lease = sbx.acquire_dynamic_port_lease(2);
+        if let Some(lease) = lease {
+            assert_eq!(sbx.allocated_loopback_ports().len(), lease.ports.len());
+            drop(lease);
+        }
+        assert!(sbx.allocated_loopback_ports().is_empty());
     }
 }

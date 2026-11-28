@@ -1,6 +1,7 @@
 use crate::paas::PlanTier;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -56,6 +57,7 @@ pub trait BlobStore: Send + Sync {
     async fn put_chunk(&self, org_id: &str, sha256: &str, data: &[u8]) -> Result<u64>;
     async fn get_chunk(&self, org_id: &str, sha256: &str) -> Result<Option<Vec<u8>>>;
     async fn has_chunk(&self, org_id: &str, sha256: &str) -> Result<bool>;
+    async fn chunk_size(&self, org_id: &str, sha256: &str) -> Result<Option<u64>>;
     async fn delete_chunk(&self, org_id: &str, sha256: &str) -> Result<u64>;
     async fn org_usage_bytes(&self, org_id: &str) -> Result<u64>;
 }
@@ -133,6 +135,16 @@ impl BlobStore for LocalFsBlobStore {
         Ok(tokio::fs::try_exists(&path).await.unwrap_or(false))
     }
 
+    async fn chunk_size(&self, org_id: &str, sha256: &str) -> Result<Option<u64>> {
+        let path = self.chunk_path(org_id, sha256)?;
+        match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("stating chunk {}", path.display())),
+        }
+    }
+
     async fn delete_chunk(&self, org_id: &str, sha256: &str) -> Result<u64> {
         let path = self.chunk_path(org_id, sha256)?;
         let size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
@@ -198,6 +210,7 @@ impl HandoffStore {
         aos_core::session::write_json_pretty_unlocked(&self.index_file, &snapshot).await
     }
 
+    #[allow(dead_code)]
     async fn with_index_mut<R, F>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut PersistedHandoffIndex) -> Result<R>,
@@ -217,8 +230,12 @@ impl HandoffStore {
     }
 
     pub async fn org_total_usage_bytes(&self, org_id: &str) -> Result<u64> {
-        let blob_bytes = self.blobs.org_usage_bytes(org_id).await?;
         let _io = self.io_gate.lock().await;
+        self.org_total_usage_bytes_unlocked(org_id).await
+    }
+
+    async fn org_total_usage_bytes_unlocked(&self, org_id: &str) -> Result<u64> {
+        let blob_bytes = self.blobs.org_usage_bytes(org_id).await?;
         self.reload_unlocked().await;
         let core_bytes: u64 = self
             .index
@@ -237,6 +254,7 @@ impl HandoffStore {
         org_id: &str,
         hashes: &[String],
     ) -> Result<Vec<String>> {
+        let _io = self.io_gate.lock().await;
         let mut missing = Vec::new();
         for h in hashes {
             let clean = LocalFsBlobStore::validate_sha256(h)?;
@@ -272,11 +290,13 @@ impl HandoffStore {
                 actual_sha
             );
         }
-        if self.blobs.has_chunk(org_id, &clean_sha).await? {
-            return Ok(data.len() as u64);
+
+        let _io = self.io_gate.lock().await;
+        if let Some(existing_size) = self.blobs.chunk_size(org_id, &clean_sha).await? {
+            return Ok(existing_size);
         }
 
-        let current_usage = self.org_total_usage_bytes(org_id).await?;
+        let current_usage = self.org_total_usage_bytes_unlocked(org_id).await?;
         let limit = plan.max_handoff_total_bytes();
         if current_usage.saturating_add(data.len() as u64) > limit {
             bail!(
@@ -317,28 +337,67 @@ impl HandoffStore {
             );
         }
 
-        let mut validated_chunks = Vec::with_capacity(req.chunk_hashes.len());
-        for h in &req.chunk_hashes {
-            let clean = LocalFsBlobStore::validate_sha256(h)?;
-            if !self.blobs.has_chunk(org_id, &clean).await? {
-                bail!("missing encrypted chunk '{}' for handoff", clean);
-            }
-            validated_chunks.push(clean);
+        let nonce_bytes = B64
+            .decode(req.core_nonce_b64.trim())
+            .context("invalid base64 core_nonce_b64 in handoff manifest")?;
+        if nonce_bytes.len() != 12 {
+            bail!("invalid handoff core_nonce_b64 length (expected 12 bytes)");
+        }
+        let decoded_core = B64
+            .decode(req.encrypted_core_b64.trim())
+            .context("invalid base64 encrypted_core_b64 in handoff manifest")?;
+        let actual_core_bytes = decoded_core.len() as u64;
+        if actual_core_bytes > plan.max_handoff_core_bytes() {
+            bail!(
+                "HANDOFF_SIZE_LIMIT: decoded core payload {} exceeds plan limit {} bytes",
+                actual_core_bytes,
+                plan.max_handoff_core_bytes()
+            );
         }
 
-        let blob_usage = self.blobs.org_usage_bytes(org_id).await?;
         let now = Utc::now().timestamp_millis();
         let expires_at_ms = now.saturating_add(plan.handoff_ttl_secs().saturating_mul(1000));
         let handoff_id = req
             .handoff_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("hnd_{}", &Uuid::new_v4().simple().to_string()[..16]));
-        if handoff_id.contains('/') || handoff_id.contains("..") {
+        if handoff_id.contains('/') || handoff_id.contains('\\') || handoff_id.contains("..") {
             bail!("invalid handoff_id '{}'", handoff_id);
         }
 
+        let _io = self.io_gate.lock().await;
+        if let Some(parent) = self.index_file.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let _flock = aos_core::session::acquire_file_lock(&self.index_file).await?;
+        self.reload_unlocked().await;
+
+        let mut seen_chunks = HashSet::new();
+        let mut validated_chunks = Vec::with_capacity(req.chunk_hashes.len());
+        let mut actual_chunks_bytes = 0u64;
+        for h in &req.chunk_hashes {
+            let clean = LocalFsBlobStore::validate_sha256(h)?;
+            let Some(chunk_len) = self.blobs.chunk_size(org_id, &clean).await? else {
+                bail!("missing encrypted chunk '{}' for handoff", clean);
+            };
+            if seen_chunks.insert(clean.clone()) {
+                actual_chunks_bytes = actual_chunks_bytes.saturating_add(chunk_len);
+                validated_chunks.push(clean);
+            }
+        }
+        let actual_total_bytes = actual_core_bytes.saturating_add(actual_chunks_bytes);
+        if actual_total_bytes > plan.max_handoff_bundle_bytes() {
+            bail!(
+                "HANDOFF_SIZE_LIMIT: actual bundle {} exceeds per-handoff limit {} bytes",
+                actual_total_bytes,
+                plan.max_handoff_bundle_bytes()
+            );
+        }
+
+        let blob_usage = self.blobs.org_usage_bytes(org_id).await?;
         let total_limit = plan.max_handoff_total_bytes();
-        self.with_index_mut(|idx| {
+        let rec = {
+            let mut idx = self.index.write().await;
             let existing_core: u64 = idx
                 .manifests
                 .iter()
@@ -347,7 +406,7 @@ impl HandoffStore {
                 .sum();
             if blob_usage
                 .saturating_add(existing_core)
-                .saturating_add(req.core_bytes)
+                .saturating_add(actual_core_bytes)
                 > total_limit
             {
                 bail!(
@@ -364,16 +423,17 @@ impl HandoffStore {
                 created_at_ms: now,
                 expires_at_ms,
                 pinned: req.pinned,
-                core_bytes: req.core_bytes,
-                total_bytes: req.total_bytes,
+                core_bytes: actual_core_bytes,
+                total_bytes: actual_total_bytes,
                 chunk_hashes: validated_chunks,
                 core_nonce_b64: req.core_nonce_b64,
                 encrypted_core_b64: req.encrypted_core_b64,
             };
             idx.manifests.push(rec.clone());
-            Ok(rec)
-        })
-        .await
+            rec
+        };
+        self.flush_unlocked().await?;
+        Ok(rec)
     }
 
     pub async fn get_latest_manifest(
@@ -407,72 +467,82 @@ impl HandoffStore {
     }
 
     pub async fn delete_manifest(&self, org_id: &str, handoff_id: &str) -> Result<bool> {
-        let candidate_chunks = self
-            .with_index_mut(|idx| {
-                let Some(pos) = idx
-                    .manifests
-                    .iter()
-                    .position(|m| m.org_id == org_id && m.handoff_id == handoff_id)
-                else {
-                    return Ok(None);
-                };
-                let removed = idx.manifests.remove(pos);
-                let still_referenced: HashSet<String> = idx
-                    .manifests
-                    .iter()
-                    .filter(|m| m.org_id == org_id)
-                    .flat_map(|m| m.chunk_hashes.iter().cloned())
-                    .collect();
-                let orphan_chunks: Vec<String> = removed
-                    .chunk_hashes
-                    .into_iter()
-                    .filter(|h| !still_referenced.contains(h))
-                    .collect();
-                Ok(Some(orphan_chunks))
-            })
-            .await?;
+        let _io = self.io_gate.lock().await;
+        if let Some(parent) = self.index_file.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let _flock = aos_core::session::acquire_file_lock(&self.index_file).await?;
+        self.reload_unlocked().await;
 
-        let Some(orphans) = candidate_chunks else {
-            return Ok(false);
+        let candidate_chunks = {
+            let mut idx = self.index.write().await;
+            let Some(pos) = idx
+                .manifests
+                .iter()
+                .position(|m| m.org_id == org_id && m.handoff_id == handoff_id)
+            else {
+                return Ok(false);
+            };
+            let removed = idx.manifests.remove(pos);
+            let still_referenced: HashSet<String> = idx
+                .manifests
+                .iter()
+                .filter(|m| m.org_id == org_id)
+                .flat_map(|m| m.chunk_hashes.iter().cloned())
+                .collect();
+            removed
+                .chunk_hashes
+                .into_iter()
+                .filter(|h| !still_referenced.contains(h))
+                .collect::<Vec<String>>()
         };
-        for h in orphans {
+        self.flush_unlocked().await?;
+        for h in candidate_chunks {
             let _ = self.blobs.delete_chunk(org_id, &h).await;
         }
         Ok(true)
     }
 
     pub async fn gc_expired(&self, now_ms: i64) -> Result<(usize, usize)> {
-        let (removed_count, orphan_pairs) = self
-            .with_index_mut(|idx| {
-                let mut kept = Vec::with_capacity(idx.manifests.len());
-                let mut expired = Vec::new();
-                for m in std::mem::take(&mut idx.manifests) {
-                    if !m.pinned && m.expires_at_ms <= now_ms {
-                        expired.push(m);
-                    } else {
-                        kept.push(m);
+        let _io = self.io_gate.lock().await;
+        if let Some(parent) = self.index_file.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let _flock = aos_core::session::acquire_file_lock(&self.index_file).await?;
+        self.reload_unlocked().await;
+
+        let (removed_count, orphan_pairs) = {
+            let mut idx = self.index.write().await;
+            let mut kept = Vec::with_capacity(idx.manifests.len());
+            let mut expired = Vec::new();
+            for m in std::mem::take(&mut idx.manifests) {
+                if !m.pinned && m.expires_at_ms <= now_ms {
+                    expired.push(m);
+                } else {
+                    kept.push(m);
+                }
+            }
+            let removed_count = expired.len();
+            let mut still_referenced: HashSet<(String, String)> = HashSet::new();
+            for m in &kept {
+                for h in &m.chunk_hashes {
+                    still_referenced.insert((m.org_id.clone(), h.clone()));
+                }
+            }
+            let mut seen_orphans = HashSet::new();
+            let mut orphans: Vec<(String, String)> = Vec::new();
+            for m in expired {
+                for h in m.chunk_hashes {
+                    let key = (m.org_id.clone(), h);
+                    if !still_referenced.contains(&key) && seen_orphans.insert(key.clone()) {
+                        orphans.push(key);
                     }
                 }
-                let removed_count = expired.len();
-                let mut still_referenced: HashSet<(String, String)> = HashSet::new();
-                for m in &kept {
-                    for h in &m.chunk_hashes {
-                        still_referenced.insert((m.org_id.clone(), h.clone()));
-                    }
-                }
-                let mut orphans: Vec<(String, String)> = Vec::new();
-                for m in expired {
-                    for h in m.chunk_hashes {
-                        let key = (m.org_id.clone(), h);
-                        if !still_referenced.contains(&key) {
-                            orphans.push(key);
-                        }
-                    }
-                }
-                idx.manifests = kept;
-                Ok((removed_count, orphans))
-            })
-            .await?;
+            }
+            idx.manifests = kept;
+            (removed_count, orphans)
+        };
+        self.flush_unlocked().await?;
 
         let mut deleted_blobs = 0usize;
         for (org_id, sha) in orphan_pairs {
@@ -618,5 +688,36 @@ mod tests {
         // Deleting pinned h2 now sweeps the orphaned chunk!
         assert!(store.delete_manifest("org1", "h2").await.unwrap());
         assert!(store.get_chunk("org1", &ct_sha).await.unwrap().is_none());
+
+        // Spoofed small core_bytes/total_bytes in request is overridden by actual decoded/stored sizes
+        store
+            .put_chunk("org1", PlanTier::Pro, &ct_sha, &ct_bytes)
+            .await
+            .unwrap();
+        let (n3, c3) =
+            encrypt_handoff_core(&sync_key, "org1", "s3", "h3", b"actual-core-payload-bytes")
+                .unwrap();
+        let expected_core_len = B64.decode(&c3).unwrap().len() as u64;
+        let m3 = store
+            .commit_manifest(
+                "org1",
+                PlanTier::Pro,
+                CommitHandoffRequest {
+                    handoff_id: Some("h3".to_string()),
+                    session_id: "s3".to_string(),
+                    source_device_id: "dev_1".to_string(),
+                    pinned: false,
+                    core_bytes: 1,
+                    total_bytes: 1,
+                    chunk_hashes: vec![ct_sha.clone(), ct_sha.clone()],
+                    core_nonce_b64: n3,
+                    encrypted_core_b64: c3,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(m3.core_bytes, expected_core_len);
+        assert_eq!(m3.total_bytes, expected_core_len + ct_bytes.len() as u64);
+        assert_eq!(m3.chunk_hashes, vec![ct_sha]);
     }
 }

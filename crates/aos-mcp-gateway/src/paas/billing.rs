@@ -452,6 +452,19 @@ impl PaasControlPlane {
     pub const DEFAULT_POLAR_PRO_CHECKOUT_URL: &'static str =
         "https://buy.polar.sh/polar_cl_jCPpzbp4eOAyRbkDP4YzNIFVnYLddbvJZI5Fc27zL0x";
 
+    /// Percent-encode a single query parameter value (RFC 3986 unreserved characters preserved).
+    fn url_encode_component(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for b in raw.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(*b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+        out
+    }
+
     /// Generate hosted Merchant-of-Record (Polar.sh / Lemon Squeezy) checkout URLs pre-filled with `org_id` and `email`.
     pub fn build_checkout_info(
         &self,
@@ -469,19 +482,20 @@ impl PaasControlPlane {
                 .unwrap_or_else(|_| Self::DEFAULT_POLAR_PRO_CHECKOUT_URL.to_string()),
         };
         let sep = if base_url.contains('?') { '&' } else { '?' };
+        let enc_org = Self::url_encode_component(org_id.trim());
         let email_qs = customer_email
             .filter(|e| !e.trim().is_empty())
-            .map(|e| format!("&customer_email={}", e.trim()))
+            .map(|e| format!("&customer_email={}", Self::url_encode_component(e.trim())))
             .unwrap_or_default();
         let claim_qs = claim_id
-            .map(|c| format!("&metadata[claim_id]={}", c))
+            .map(|c| format!("&metadata[claim_id]={}", Self::url_encode_component(c.trim())))
             .unwrap_or_default();
         let checkout_url = format!(
             "{}{}reference_id={}&metadata[org_id]={}&metadata[plan_tier]={}{}{}",
             base_url,
             sep,
-            org_id,
-            org_id,
+            enc_org,
+            enc_org,
             plan_tier.as_str(),
             email_qs,
             claim_qs
@@ -496,14 +510,14 @@ impl PaasControlPlane {
         let ls_url = format!(
             "{}?checkout[custom][org_id]={}&checkout[custom][plan_tier]={}{}{}",
             ls_base,
-            org_id,
+            enc_org,
             plan_tier.as_str(),
             customer_email
                 .filter(|e| !e.trim().is_empty())
-                .map(|e| format!("&checkout[email]={}", e.trim()))
+                .map(|e| format!("&checkout[email]={}", Self::url_encode_component(e.trim())))
                 .unwrap_or_default(),
             claim_id
-                .map(|c| format!("&checkout[custom][claim_id]={}", c))
+                .map(|c| format!("&checkout[custom][claim_id]={}", Self::url_encode_component(c.trim())))
                 .unwrap_or_default()
         );
 
@@ -598,14 +612,41 @@ impl PaasControlPlane {
         Ok(info)
     }
 
+    const MAX_PROCESSED_WEBHOOK_IDS: usize = 2048;
+
     /// Process a Polar.sh, Lemon Squeezy, or Stripe billing webhook payload:
-    /// - On subscription activation (`subscription.created`, `subscription.active`, `subscription_created`, `checkout.session.completed`):
+    /// - On explicit subscription/order activation events (e.g. `subscription.created`, `subscription.active`,
+    ///   `subscription.updated`, `order.created`, `order.paid`, `checkout.session.completed`, `subscription_created`):
     ///   upgrades the tenant's `PlanTier`, mints a scoped `ak_live_*` API key, and stores a `BillingSubscriptionRecord`.
     /// - On subscription cancellation (`subscription.canceled`, `subscription.revoked`, `subscription_cancelled`, `customer.subscription.deleted`):
     ///   revokes the subscription API key, downgrades the tenant to `PlanTier::Community`, and hibernates active Cloud Workspaces.
+    /// - Other events (such as `invoice.payment_failed`, `subscription.past_due`, `order.refunded`, `charge.refunded`)
+    ///   are ignored and never activate subscriptions.
     pub async fn handle_billing_webhook(
         &self,
         kernel: &AegisRuntimeKernel,
+        payload: &Value,
+    ) -> anyhow::Result<Value> {
+        self.handle_billing_webhook_inner(kernel, None, None, payload)
+            .await
+    }
+
+    pub async fn handle_billing_webhook_with_headers(
+        &self,
+        kernel: &AegisRuntimeKernel,
+        headers: &std::collections::HashMap<String, String>,
+        raw_body: &str,
+        payload: &Value,
+    ) -> anyhow::Result<Value> {
+        self.handle_billing_webhook_inner(kernel, Some(headers), Some(raw_body), payload)
+            .await
+    }
+
+    async fn handle_billing_webhook_inner(
+        &self,
+        kernel: &AegisRuntimeKernel,
+        headers: Option<&std::collections::HashMap<String, String>>,
+        raw_body: Option<&str>,
         payload: &Value,
     ) -> anyhow::Result<Value> {
         self.reload().await;
@@ -620,7 +661,8 @@ impl PaasControlPlane {
                     .and_then(|m| m.get("event_name"))
                     .and_then(|v| v.as_str())
             })
-            .unwrap_or("subscription.created")
+            .unwrap_or("")
+            .trim()
             .to_lowercase();
 
         let provider = if payload.get("meta").and_then(|m| m.get("event_name")).is_some() {
@@ -650,6 +692,141 @@ impl PaasControlPlane {
             .and_then(|d| d.get("object"))
             .or_else(|| payload.get("data"))
             .unwrap_or(payload);
+
+        let is_cancel = event_type.contains("cancel")
+            || event_type.contains("revok")
+            || event_type.contains("delet")
+            || event_type.contains("expir");
+
+        let is_activate_type = matches!(
+            event_type.as_str(),
+            "subscription.created"
+                | "subscription.active"
+                | "subscription.updated"
+                | "subscription.uncanceled"
+                | "order.created"
+                | "order.paid"
+                | "checkout.session.completed"
+                | "customer.subscription.created"
+                | "customer.subscription.updated"
+                | "invoice.paid"
+                | "invoice.payment_succeeded"
+                | "subscription_created"
+                | "subscription_updated"
+                | "subscription_resumed"
+                | "subscription_payment_success"
+                | "order_created"
+        );
+
+        let is_activate = if !is_activate_type || is_cancel {
+            false
+        } else if matches!(
+            event_type.as_str(),
+            "subscription.updated" | "customer.subscription.updated" | "subscription_updated"
+        ) {
+            match data_node.get("status").and_then(|v| v.as_str()) {
+                Some(st) => matches!(
+                    st.trim().to_ascii_lowercase().as_str(),
+                    "active" | "trialing" | "on_trial"
+                ),
+                None => true,
+            }
+        } else if event_type == "checkout.session.completed" {
+            !data_node
+                .get("payment_status")
+                .and_then(|v| v.as_str())
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("unpaid"))
+        } else if matches!(event_type.as_str(), "order.created" | "order.paid" | "order_created") {
+            let unpaid = data_node.get("paid").and_then(|v| v.as_bool()) == Some(false);
+            let bad_status = data_node
+                .get("status")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| {
+                    !matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "paid" | "succeeded" | "complete" | "completed"
+                    )
+                });
+            !unpaid && !bad_status
+        } else {
+            true
+        };
+
+        if !is_cancel && !is_activate {
+            return Ok(json!({
+                "status": "ignored",
+                "provider": provider,
+                "event_type": event_type,
+                "reason": "event type or status is not in the billing activation or cancellation allowlist"
+            }));
+        }
+
+        // Compute bounded deduplication tokens (webhook-id, payload event id, signature/body hash)
+        let mut dedup_keys: Vec<String> = Vec::new();
+        if let Some(hdrs) = headers {
+            if let Some(wh_id) = hdrs.get("webhook-id").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                dedup_keys.push(format!("whid:{}", Self::sha256_hex(wh_id)));
+            }
+            let sig_hdr = hdrs
+                .get("webhook-signature")
+                .or_else(|| hdrs.get("stripe-signature"))
+                .or_else(|| hdrs.get("x-signature"))
+                .or_else(|| hdrs.get("x-polar-signature"))
+                .or_else(|| hdrs.get("x-aegis-webhook-signature"))
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if !sig_hdr.is_empty() || raw_body.is_some() {
+                let body_part = raw_body.unwrap_or("");
+                dedup_keys.push(format!(
+                    "sig:{}",
+                    Self::sha256_hex(&format!("{sig_hdr}\n{body_part}"))
+                ));
+            }
+        } else {
+            dedup_keys.push(format!("body:{}", Self::sha256_hex(&payload.to_string())));
+        }
+        if let Some(evt_id) = payload
+            .get("id")
+            .and_then(|v| v.as_str())
+            .or_else(|| payload.pointer("/meta/webhook_id").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            dedup_keys.push(format!("evtid:{}", Self::sha256_hex(evt_id)));
+        }
+
+        let dedup_keys_check = dedup_keys.clone();
+        let is_duplicate = self
+            .with_state_mut(move |state| {
+                if dedup_keys_check
+                    .iter()
+                    .any(|dk| state.processed_webhook_ids.contains(dk))
+                {
+                    return Ok(true);
+                }
+                for dk in dedup_keys_check {
+                    if !state.processed_webhook_ids.contains(&dk) {
+                        state.processed_webhook_ids.push(dk);
+                    }
+                }
+                if state.processed_webhook_ids.len() > Self::MAX_PROCESSED_WEBHOOK_IDS {
+                    let excess =
+                        state.processed_webhook_ids.len() - Self::MAX_PROCESSED_WEBHOOK_IDS;
+                    state.processed_webhook_ids.drain(0..excess);
+                }
+                Ok(false)
+            })
+            .await?;
+
+        if is_duplicate {
+            return Ok(json!({
+                "status": "duplicate",
+                "duplicate": true,
+                "provider": provider,
+                "event_type": event_type,
+                "reason": "webhook event already processed"
+            }));
+        }
 
         let metadata_node = data_node
             .get("metadata")
@@ -702,6 +879,7 @@ impl PaasControlPlane {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "aegis-os".to_string())
             });
+        Self::validate_tenant_org_id(&org_id)?;
 
         let raw_plan = metadata_node
             .and_then(|m| m.get("plan_tier").or_else(|| m.get("plan")))
@@ -742,11 +920,6 @@ impl PaasControlPlane {
         let sub_id = explicit_sub_id
             .clone()
             .unwrap_or_else(|| format!("sub-{}", &Uuid::new_v4().to_string()[..8]));
-
-        let is_cancel = event_type.contains("cancel")
-            || event_type.contains("revok")
-            || event_type.contains("delet")
-            || event_type.contains("expir");
 
         let now = Utc::now().timestamp_millis();
 

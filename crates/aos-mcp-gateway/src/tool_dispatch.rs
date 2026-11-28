@@ -30,11 +30,21 @@ impl AegisRuntimeKernel {
             let _ = env.workspace.refresh_from_host().await;
         }
 
-        let mut target_org = args
-            .get("target_org_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&identity.org_id)
-            .to_string();
+        let mut target_org = match args.get("target_org_id") {
+            Some(v) if !v.is_null() => {
+                let raw = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| crate::is_safe_single_segment_id(s))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Invalid 'target_org_id': must be a safe single-segment identifier ([A-Za-z0-9._-]+)"
+                        )
+                    })?;
+                raw.to_string()
+            }
+            _ => identity.org_id.clone(),
+        };
         let mut target_resource = args
             .get("path")
             .or_else(|| args.get("dst_host_path"))
@@ -81,76 +91,59 @@ impl AegisRuntimeKernel {
                 .get("skip_verify")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let host_verify_cfg: Option<serde_json::Value> = std::fs::read(
-                env.workspace.host_source_root().join(".aegis/verify.json"),
-            )
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-            let configured_verify_cmd = std::env::var("AOS_VERIFY_CMD")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    host_verify_cfg
-                        .as_ref()
-                        .and_then(|cfg| cfg.get("verify_cmd"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                });
-            if let Ok(mut touched) = env.workspace.changed_since_baseline().await {
-                if let Some(ref allow) = filter_paths {
-                    touched.retain(|p| allow.contains(p));
-                }
-                // Check peer file claims BEFORE policy evaluation so a claim conflict fails fast
-                // without minting a spurious escalation ticket or burning a One-Shot lease.
-                if let Some(msg) = self.claim_conflict_for_paths(identity, &touched).await? {
-                    bail!("{}", msg);
-                }
-                let base_dir = env
-                    .workspace
-                    .shadow_root()
-                    .parent()
-                    .map(|p| p.join("baseline_snapshot"))
-                    .filter(|p| p.exists())
-                    .unwrap_or_else(|| env.workspace.host_source_root().to_path_buf());
-                let diffs = CoWWorkspace::diff_dirs(
-                    &base_dir,
-                    env.workspace.shadow_root(),
-                    filter_paths.as_deref(),
-                )
-                .await
-                .unwrap_or_default();
-                let (_canonical_diff_payload, evidence_hash) =
-                    aos_core::compute_diff_evidence(&diffs, overwrite_binaries, skip_verify);
-                if let Some(obj) = audit_metadata.as_object_mut() {
-                    obj.insert("paths".to_string(), json!(touched));
-                    obj.insert(
-                        "host_root".to_string(),
-                        json!(env.workspace.host_source_root().display().to_string()),
-                    );
-                    obj.insert("overwrite_binaries".to_string(), json!(overwrite_binaries));
-                    obj.insert("skip_verify".to_string(), json!(skip_verify));
-                    obj.insert(
-                        "has_configured_verify_cmd".to_string(),
-                        json!(configured_verify_cmd.is_some()),
-                    );
-                    obj.insert("evidence_hash".to_string(), json!(evidence_hash));
-                    obj.insert(
-                        "evidence".to_string(),
-                        json!({
-                            "changed_files_count": diffs.len(),
-                            "paths": touched,
-                            "evidence_hash": evidence_hash,
-                            "overwrite_binaries": overwrite_binaries,
-                            "skip_verify": skip_verify,
-                            "configured_verify_cmd": configured_verify_cmd,
-                        }),
-                    );
-                }
-                pre_commit_diffs = Some(diffs);
-                pre_commit_evidence_hash = Some(evidence_hash);
+            let (configured_verify_cmd, _resolved_verify_cmd, _verify_timeout_ms) =
+                resolve_workspace_verify_config(env.workspace.host_source_root(), &args, skip_verify)?;
+            let mut touched = env.workspace.changed_since_baseline().await?;
+            if let Some(ref allow) = filter_paths {
+                touched.retain(|p| allow.contains(p));
             }
+            // Check peer file claims BEFORE policy evaluation so a claim conflict fails fast
+            // without minting a spurious escalation ticket or burning a One-Shot lease.
+            if let Some(msg) = self.claim_conflict_for_paths(identity, &touched).await? {
+                bail!("{}", msg);
+            }
+            let base_dir = env
+                .workspace
+                .shadow_root()
+                .parent()
+                .map(|p| p.join("baseline_snapshot"))
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| env.workspace.host_source_root().to_path_buf());
+            let diffs = CoWWorkspace::diff_dirs(
+                &base_dir,
+                env.workspace.shadow_root(),
+                filter_paths.as_deref(),
+            )
+            .await?;
+            let (_canonical_diff_payload, evidence_hash) =
+                aos_core::compute_diff_evidence(&diffs, overwrite_binaries, skip_verify);
+            if let Some(obj) = audit_metadata.as_object_mut() {
+                obj.insert("paths".to_string(), json!(touched));
+                obj.insert(
+                    "host_root".to_string(),
+                    json!(env.workspace.host_source_root().display().to_string()),
+                );
+                obj.insert("overwrite_binaries".to_string(), json!(overwrite_binaries));
+                obj.insert("skip_verify".to_string(), json!(skip_verify));
+                obj.insert(
+                    "has_configured_verify_cmd".to_string(),
+                    json!(configured_verify_cmd.is_some()),
+                );
+                obj.insert("evidence_hash".to_string(), json!(evidence_hash));
+                obj.insert(
+                    "evidence".to_string(),
+                    json!({
+                        "changed_files_count": diffs.len(),
+                        "paths": touched,
+                        "evidence_hash": evidence_hash,
+                        "overwrite_binaries": overwrite_binaries,
+                        "skip_verify": skip_verify,
+                        "configured_verify_cmd": configured_verify_cmd,
+                    }),
+                );
+            }
+            pre_commit_diffs = Some(diffs);
+            pre_commit_evidence_hash = Some(evidence_hash);
         } else if tool_name == "fs_export_file" {
             let src_path = args
                 .get("src_path")
@@ -375,13 +368,29 @@ impl AegisRuntimeKernel {
                 .as_ref()
                 .is_some_and(|u| canon_target.starts_with(u))
                 || canon_target == current_root;
-            let new_org_id = args
-                .get("org_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| identity.org_id.clone());
+            let new_org_id = match args.get("org_id") {
+                Some(v) if !v.is_null() => {
+                    let raw = v
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| crate::is_safe_single_segment_id(s))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Invalid 'org_id' in workspace_switch: must be a safe single-segment identifier ([A-Za-z0-9._-]+)"
+                            )
+                        })?;
+                    raw.to_string()
+                }
+                _ => {
+                    if !crate::is_safe_single_segment_id(&identity.org_id) {
+                        bail!(
+                            "Invalid 'org_id' in workspace_switch: must be a safe single-segment identifier ([A-Za-z0-9._-]+)"
+                        );
+                    }
+                    identity.org_id.clone()
+                }
+            };
+            target_org = new_org_id.clone();
 
             target_resource = canon_target.display().to_string();
             if let Some(obj) = audit_metadata.as_object_mut() {
@@ -705,6 +714,7 @@ impl AegisRuntimeKernel {
             // 1. Transactional CoW File System Tools (Zero-Prompt in Sandbox)
             // ----------------------------------------------------------------
             "fs_read" => {
+                const MAX_FS_READ_BYTES: u64 = 16 * 1024 * 1024;
                 let rel_path = args
                     .get("path")
                     .and_then(|v| v.as_str())
@@ -723,7 +733,60 @@ impl AegisRuntimeKernel {
                     FsScope::Shadow => "cow_shadow",
                     FsScope::TmpDir => "agent_tmp",
                 };
-                let raw_bytes = tokio::fs::read(&full_path).await?;
+                let read_meta = std::fs::symlink_metadata(&full_path)?;
+                if read_meta.file_type().is_symlink() || !read_meta.is_file() {
+                    bail!("Refusing fs_read on symlink or non-regular file '{}'", clean);
+                }
+                if read_meta.len() > MAX_FS_READ_BYTES {
+                    bail!(
+                        "File '{}' ({} bytes) exceeds maximum fs_read limit ({} bytes); inspect or slice with proc_exec",
+                        clean,
+                        read_meta.len(),
+                        MAX_FS_READ_BYTES
+                    );
+                }
+                let (anchor_root, anchor_rel) = match scope {
+                    FsScope::TmpDir => {
+                        let tmp_root = std::fs::canonicalize(ensure_agent_tmp_dir_no_symlink(
+                            &env.sandbox.config().agent_home_dir,
+                        )?)?;
+                        let rel = full_path
+                            .strip_prefix(&tmp_root)
+                            .with_context(|| {
+                                format!("Resolved path '{}' escaped $TMPDIR", clean)
+                            })?
+                            .to_path_buf();
+                        (tmp_root, rel)
+                    }
+                    FsScope::Shadow => {
+                        let canon_shadow = std::fs::canonicalize(env.workspace.shadow_root())?;
+                        if let Ok(rel) = full_path.strip_prefix(&canon_shadow) {
+                            (canon_shadow, rel.to_path_buf())
+                        } else {
+                            let canon_host =
+                                std::fs::canonicalize(env.workspace.host_source_root())?;
+                            let rel = full_path
+                                .strip_prefix(&canon_host)
+                                .with_context(|| {
+                                    format!("Resolved path '{}' escaped workspace roots", clean)
+                                })?
+                                .to_path_buf();
+                            (canon_host, rel)
+                        }
+                    }
+                };
+                let raw_bytes = tokio::task::spawn_blocking(move || {
+                    aos_core::security::read_file_no_symlink_under_root(&anchor_root, &anchor_rel)
+                })
+                .await
+                .context("fs_read task failed")??;
+                if (raw_bytes.len() as u64) > MAX_FS_READ_BYTES {
+                    bail!(
+                        "File '{}' exceeded maximum fs_read limit ({} bytes) while reading",
+                        clean,
+                        MAX_FS_READ_BYTES
+                    );
+                }
                 match encoding {
                     "base64" => Ok(json!({
                         "path": clean,
@@ -837,7 +900,35 @@ impl AegisRuntimeKernel {
                         plan.canon_src.display()
                     );
                 }
-                let bytes = tokio::fs::read(&plan.canon_src).await?;
+                if sym.len() > MAX_BINARY_EXPORT_BYTES {
+                    bail!(
+                        "Host source '{}' ({} bytes) exceeds maximum import size ({} bytes)",
+                        plan.canon_src.display(),
+                        sym.len(),
+                        MAX_BINARY_EXPORT_BYTES
+                    );
+                }
+                let src_parent = plan
+                    .canon_src
+                    .parent()
+                    .context("Invalid host source parent")?
+                    .to_path_buf();
+                let src_name = PathBuf::from(
+                    plan.canon_src
+                        .file_name()
+                        .context("Invalid host source file name")?,
+                );
+                let bytes = tokio::task::spawn_blocking(move || {
+                    aos_core::security::read_file_no_symlink_under_root(&src_parent, &src_name)
+                })
+                .await
+                .context("fs_import_file read task failed")??;
+                if (bytes.len() as u64) > MAX_BINARY_EXPORT_BYTES {
+                    bail!(
+                        "Host source '{}' exceeded maximum import size while reading",
+                        plan.canon_src.display()
+                    );
+                }
                 let actual_sha = hex::encode(Sha256::digest(&bytes));
                 if actual_sha != plan.src_sha256 {
                     bail!(
@@ -847,11 +938,31 @@ impl AegisRuntimeKernel {
                         actual_sha
                     );
                 }
-                if let Some(parent) = plan.dst_full_path.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
+                let dst_root = if plan.import_to == "shadow" {
+                    env.workspace.shadow_root().to_path_buf()
+                } else {
+                    let imports_root = env.sandbox.config().agent_home_dir.join("imports");
+                    if let Ok(meta) = std::fs::symlink_metadata(&imports_root) {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            bail!(
+                                "Agent imports directory '{}' must not be a symlink",
+                                imports_root.display()
+                            );
+                        }
+                    } else {
+                        std::fs::create_dir_all(&imports_root)?;
+                    }
+                    imports_root
+                };
+                let dst_rel = PathBuf::from(&plan.clean_dst_rel);
                 let byte_len = bytes.len();
-                aos_core::session::write_bytes_atomic_synced_async(&plan.dst_full_path, bytes).await?;
+                tokio::task::spawn_blocking(move || {
+                    aos_core::security::write_file_no_symlink_under_root(
+                        &dst_root, &dst_rel, &bytes,
+                    )
+                })
+                .await
+                .context("fs_import_file write task failed")??;
                 Ok(json!({
                     "status": "imported_from_host",
                     "src_host_path": plan.canon_src,
@@ -1167,43 +1278,12 @@ impl AegisRuntimeKernel {
                     .get("skip_verify")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let host_verify_cfg: Option<serde_json::Value> = std::fs::read(
-                    env.workspace.host_source_root().join(".aegis/verify.json"),
-                )
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-                let verify_cmd = if skip_verify {
-                    None
-                } else {
-                    args.get("verify_cmd")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            std::env::var("AOS_VERIFY_CMD")
-                                .ok()
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                        })
-                        .or_else(|| {
-                            host_verify_cfg
-                                .as_ref()
-                                .and_then(|cfg| cfg.get("verify_cmd"))
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                        })
-                };
-                let verify_timeout_ms = args
-                    .get("verify_timeout_ms")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| {
-                        host_verify_cfg
-                            .as_ref()
-                            .and_then(|cfg| cfg.get("timeout_ms"))
-                            .and_then(|v| v.as_u64())
-                    })
-                    .or(Some(30_000));
+                let (_configured_verify_cmd, verify_cmd, verify_timeout_ms) =
+                    resolve_workspace_verify_config(
+                        env.workspace.host_source_root(),
+                        &args,
+                        skip_verify,
+                    )?;
                 let pre_verify_epoch = env.workspace.read_host_commit_epoch();
                 // Refresh from host first so untouched peer-modified files (including binaries) fast-forward cleanly.
                 let mut refresh = env.workspace.refresh_from_host().await?;
@@ -1323,8 +1403,7 @@ impl AegisRuntimeKernel {
                         &frozen_dir,
                         filter_paths.as_deref(),
                     )
-                    .await
-                    .unwrap_or_default();
+                    .await?;
                     let frozen_paths: Vec<String> = frozen_diffs
                         .iter()
                         .map(|d| d.relative_path.clone())
@@ -1375,24 +1454,25 @@ impl AegisRuntimeKernel {
                                 );
                             }
                         }
-                    } else if verify_cmd.is_none() {
-                        if let Some(ref pre_diffs) = pre_commit_diffs {
-                            let pre_map: std::collections::HashMap<&str, Option<&str>> = pre_diffs
-                                .iter()
-                                .map(|d| (d.relative_path.trim_start_matches('/'), d.new_sha256.as_deref()))
-                                .collect();
-                            for d in &frozen_diffs {
-                                let rel = d.relative_path.trim_start_matches('/');
-                                if rebased_paths.contains(rel) {
-                                    continue;
-                                }
-                                match pre_map.get(rel) {
-                                    Some(expected_sha) if *expected_sha == d.new_sha256.as_deref() => {}
-                                    _ => bail!(
-                                        "workspace_commit aborted: unapproved post-authorization modification on '{}'",
-                                        rel
-                                    ),
-                                }
+                    } else {
+                        let pre_diffs = pre_commit_diffs
+                            .as_ref()
+                            .context("workspace_commit aborted: missing pre-authorization diff snapshot")?;
+                        let pre_map: std::collections::HashMap<&str, Option<&str>> = pre_diffs
+                            .iter()
+                            .map(|d| (d.relative_path.trim_start_matches('/'), d.new_sha256.as_deref()))
+                            .collect();
+                        for d in &frozen_diffs {
+                            let rel = d.relative_path.trim_start_matches('/');
+                            if rebased_paths.contains(rel) {
+                                continue;
+                            }
+                            match pre_map.get(rel) {
+                                Some(expected_sha) if *expected_sha == d.new_sha256.as_deref() => {}
+                                _ => bail!(
+                                    "workspace_commit aborted: unapproved post-authorization modification on '{}'",
+                                    rel
+                                ),
                             }
                         }
                     }
@@ -1615,7 +1695,16 @@ impl AegisRuntimeKernel {
             // 2. Sandboxed Command Execution Tools (Zero-Prompt in Sandbox)
             // ----------------------------------------------------------------
             "proc_exec" => {
-                if let Some(poll_pid) = args.get("poll_pid").and_then(|v| v.as_u64()) {
+                if let Some(raw_pid) = args.get("poll_pid").filter(|v| !v.is_null()) {
+                    let Some(poll_pid) = raw_pid
+                        .as_u64()
+                        .filter(|&p| p > 0 && p <= i32::MAX as u64)
+                    else {
+                        bail!(
+                            "Invalid 'poll_pid': must be a positive integer <= {}",
+                            i32::MAX
+                        );
+                    };
                     let pid = poll_pid as u32;
                     let bg_dir = env.sandbox.config().agent_home_dir.join("bg_jobs");
                     let out_path = bg_dir.join(format!("{}.stdout.log", pid));

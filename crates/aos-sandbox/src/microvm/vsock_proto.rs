@@ -3,11 +3,12 @@
 use anyhow::{bail, Context};
 pub use aos_guest_init::{GuestPtyClientFrame, GuestPtyServerFrame};
 use aos_guest_init::{
-    GuestRpcRequest, GuestRpcResponse, GUEST_CONTROL_VSOCK_PORT, GUEST_EGRESS_VSOCK_PORT,
+    read_bounded_line, GuestRpcRequest, GuestRpcResponse, GUEST_CONTROL_VSOCK_PORT,
+    GUEST_EGRESS_VSOCK_PORT, MAX_RPC_LINE_BYTES,
 };
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,9 +54,12 @@ pub async fn open_guest_control_stream(mode: &VsockTransportMode) -> anyhow::Res
             s.write_all(handshake.as_bytes()).await?;
             s.flush().await?;
             let mut reader = BufReader::new(s);
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await?;
-            if n == 0 || !line.starts_with("OK ") {
+            let Some(line) = read_bounded_line(&mut reader, 4096).await? else {
+                bail!(
+                    "Cloud Hypervisor vsock CONNECT {GUEST_CONTROL_VSOCK_PORT} rejected: ''"
+                );
+            };
+            if !line.starts_with("OK ") {
                 bail!(
                     "Cloud Hypervisor vsock CONNECT {GUEST_CONTROL_VSOCK_PORT} rejected: '{}'",
                     line.trim()
@@ -79,11 +83,9 @@ async fn send_guest_rpc_inner(
     wr.flush().await?;
 
     let mut reader = BufReader::new(rd);
-    let mut resp_line = String::new();
-    let n = reader.read_line(&mut resp_line).await?;
-    if n == 0 {
+    let Some(resp_line) = read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES).await? else {
         bail!("MicroVM guest RPC stream closed before responding");
-    }
+    };
     serde_json::from_str::<GuestRpcResponse>(resp_line.trim())
         .with_context(|| format!("parsing guest RPC JSON response: '{}'", resp_line.trim()))
 }

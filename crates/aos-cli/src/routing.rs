@@ -217,14 +217,20 @@ pub fn extract_subshell_segments(cmd: &str) -> Vec<String> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
     let mut in_single = false;
+    let mut in_double = false;
     while i < chars.len() {
         let c = chars[i];
         if c == '\\' && !in_single {
             i += 2;
             continue;
         }
-        if c == '\'' {
+        if c == '\'' && !in_double {
             in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
             i += 1;
             continue;
         }
@@ -232,17 +238,32 @@ pub fn extract_subshell_segments(cmd: &str) -> Vec<String> {
             let mut depth = 1;
             let start = i + 2;
             let mut j = start;
+            let mut sub_single = false;
+            let mut sub_double = false;
             while j < chars.len() && depth > 0 {
-                if chars[j] == '\\' {
+                let cj = chars[j];
+                if cj == '\\' && !sub_single {
                     j += 2;
                     continue;
                 }
-                if chars[j] == '(' {
-                    depth += 1;
-                } else if chars[j] == ')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
+                if cj == '\'' && !sub_double {
+                    sub_single = !sub_single;
+                    j += 1;
+                    continue;
+                }
+                if cj == '"' && !sub_single {
+                    sub_double = !sub_double;
+                    j += 1;
+                    continue;
+                }
+                if !sub_single && !sub_double {
+                    if cj == '(' {
+                        depth += 1;
+                    } else if cj == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
                     }
                 }
                 j += 1;
@@ -252,6 +273,9 @@ pub fn extract_subshell_segments(cmd: &str) -> Vec<String> {
                 for s in split_segments(&inner) {
                     sub_cmds.push(s);
                 }
+                if inner.contains("$(") || inner.contains('`') {
+                    sub_cmds.extend(extract_subshell_segments(&inner));
+                }
             }
             i = j + 1;
             continue;
@@ -259,12 +283,25 @@ pub fn extract_subshell_segments(cmd: &str) -> Vec<String> {
         if !in_single && c == '`' {
             let start = i + 1;
             let mut j = start;
+            let mut bt_single = false;
+            let mut bt_double = false;
             while j < chars.len() {
-                if chars[j] == '\\' {
+                let cj = chars[j];
+                if cj == '\\' && !bt_single {
                     j += 2;
                     continue;
                 }
-                if chars[j] == '`' {
+                if cj == '\'' && !bt_double {
+                    bt_single = !bt_single;
+                    j += 1;
+                    continue;
+                }
+                if cj == '"' && !bt_single {
+                    bt_double = !bt_double;
+                    j += 1;
+                    continue;
+                }
+                if !bt_single && !bt_double && cj == '`' {
                     break;
                 }
                 j += 1;
@@ -273,6 +310,9 @@ pub fn extract_subshell_segments(cmd: &str) -> Vec<String> {
                 let inner: String = chars[start..j].iter().collect();
                 for s in split_segments(&inner) {
                     sub_cmds.push(s);
+                }
+                if inner.contains("$(") || inner.contains('`') {
+                    sub_cmds.extend(extract_subshell_segments(&inner));
                 }
             }
             i = j + 1;
@@ -695,36 +735,74 @@ pub fn invokes_approval_cli(cmd: &str) -> bool {
     {
         return true;
     }
-    let words: Vec<String> = cmd
-        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '`'))
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_string())
-        .collect();
-    words.iter().enumerate().any(|(i, w)| {
-        if !matches!(basename(w), "aegis-os" | "aos") {
-            return false;
+    const VALUE_FLAGS: &[&str] = &[
+        "--org",
+        "--agent",
+        "--client",
+        "--role",
+        "--workspace",
+        "--runtime-dir",
+        "--ttl",
+        "--ttl-secs",
+        "--url",
+        "--admin-token",
+        "--store",
+        "--db",
+        "--config",
+        "--listen",
+        "--session",
+        "--code",
+        "-C",
+    ];
+    for chunk in cmd.split([';', '&', '|', '(', ')', '`', '\n']) {
+        let words: Vec<&str> = chunk
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+            .filter(|w| !w.is_empty())
+            .collect();
+        for (i, w) in words.iter().enumerate() {
+            if !matches!(basename(w), "aegis-os" | "aos") {
+                continue;
+            }
+            let mut rest: Vec<&str> = Vec::new();
+            let mut j = i + 1;
+            while j < words.len() {
+                let tok = words[j];
+                if tok.starts_with('-') {
+                    if VALUE_FLAGS.contains(&tok) {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                    continue;
+                }
+                rest.push(tok);
+                j += 1;
+            }
+            if rest.first().copied() == Some("approve")
+                || rest.first().copied() == Some("commit")
+                || rest.windows(2).any(|pair| {
+                    matches!(
+                        pair,
+                        ["policy", "approve"]
+                            | ["policy", "lease"]
+                            | ["workspace", "commit"]
+                            | ["approvals", "approve"]
+                            | ["approvals", "deny"]
+                            | ["approvals", "serve"]
+                            | ["cloud", "approve"]
+                            | ["cloud", "approver"]
+                            | ["memory", "approve"]
+                            | ["memory", "deny"]
+                            | ["memory", "ui"]
+                            | ["memory", "connect"]
+                    )
+                })
+            {
+                return true;
+            }
         }
-        let rest: Vec<&str> = words[i + 1..].iter().map(|s| s.as_str()).filter(|w| !w.starts_with('-')).collect();
-        rest.first().copied() == Some("approve")
-            || rest.contains(&"commit")
-            || rest.windows(2).any(|pair| {
-                matches!(
-                    pair,
-                    ["policy", "approve"]
-                        | ["policy", "lease"]
-                        | ["workspace", "commit"]
-                        | ["approvals", "approve"]
-                        | ["approvals", "deny"]
-                        | ["approvals", "serve"]
-                        | ["cloud", "approve"]
-                        | ["cloud", "approver"]
-                        | ["memory", "approve"]
-                        | ["memory", "deny"]
-                        | ["memory", "ui"]
-                        | ["memory", "connect"]
-                )
-            })
-    })
+    }
+    false
 }
 
 pub fn classify_run_command(cmd: &str, shadow_root: &Path, host_root: &Path) -> Route {
@@ -956,7 +1034,8 @@ pub fn classify_native_read(path: &Path, own_org_id: &str) -> Route {
             reason: "Blocked by Aegis OS Ring-0 policy: reading Aegis OS kernel state files (`policy.json`, `paas_state.json`, `hook_commit_tickets.json`, ...) via native file tools is forbidden.".to_string(),
         };
     }
-    if let Some((_, after)) = t.split_once("/orgs/") {
+    let stripped_t = aos_core::security::strip_nested_test_tmpdir(&t);
+    if let Some((_, after)) = stripped_t.split_once("/orgs/") {
         if let Some(target_org) = after.split('/').next() {
             if !target_org.is_empty() && !own_org_id.is_empty() && target_org != own_org_id {
                 return Route::Deny {
@@ -968,6 +1047,43 @@ pub fn classify_native_read(path: &Path, own_org_id: &str) -> Route {
         }
     }
     Route::Pass
+}
+
+fn is_anchored_shadow_upper_workspace(t: &str) -> bool {
+    t.contains("/cow_workspace/upper_workspace/")
+        && (t.contains("/.aegis/")
+            || t.contains("/aegis-os-runtime/")
+            || t.contains("/sessions/")
+            || t.contains("/orgs/"))
+}
+
+fn is_anchored_agy_brain_path(target: &Path, t: &str) -> bool {
+    if t.contains("/.aegis/sessions/") && t.contains("/agent_home/.gemini/antigravity-cli/brain/")
+    {
+        return true;
+    }
+    if t.contains("/.aegis/orgs/")
+        && t.contains("/agents/")
+        && t.contains("/home/.gemini/antigravity-cli/brain/")
+    {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let brain_dir = canonicalize_lossy(Path::new(&home)).join(".gemini/antigravity-cli/brain");
+        if target.starts_with(&brain_dir) {
+            return true;
+        }
+    }
+    for prefix in ["/Users/", "/home/"] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            if let Some((user, _)) = rest.split_once("/.gemini/antigravity-cli/brain/") {
+                if !user.is_empty() && !user.contains('/') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Classify a native `write_file` / `edit_file` targeting `path`.
@@ -1004,17 +1120,16 @@ pub fn classify_native_write(path: &Path, repo_root: &Path) -> Route {
     // `/tmp` counts as scratch only outside the repo and outside `/aegis-os-runtime`: a repo that itself
     // lives under `/tmp` (common on Linux) must still have its writes redirected.
     let in_repo = target.starts_with(&root);
-    if t.contains("/cow_workspace/")
-        || t.contains("/upper_workspace/")
-        || t.contains("/.gemini/antigravity-cli/brain/")
-        || (!in_repo
-            && (t.contains("/agent_home/tmp/")
-                || (t.contains("/.aegis/orgs/")
-                    && t.contains("/agents/")
-                    && t.contains("/home/tmp/"))
-                || ((t.starts_with("/tmp/") || t.starts_with("/private/tmp/"))
-                    && !t.contains("/orgs/")
-                    && !t.contains("/aegis-os-runtime/"))))
+    if !in_repo
+        && (is_anchored_shadow_upper_workspace(&t)
+            || is_anchored_agy_brain_path(&target, &t)
+            || (t.contains("/.aegis/sessions/") && t.contains("/agent_home/tmp/"))
+            || (t.contains("/.aegis/orgs/")
+                && t.contains("/agents/")
+                && t.contains("/home/tmp/"))
+            || ((t.starts_with("/tmp/") || t.starts_with("/private/tmp/"))
+                && !t.contains("/orgs/")
+                && !t.contains("/aegis-os-runtime/")))
     {
         return Route::Pass;
     }
@@ -1954,5 +2069,35 @@ mod tests {
                 .kind(),
             "deny_ring0"
         );
+
+        // Unanchored in-repo paths named cow_workspace / upper_workspace / .gemini/antigravity-cli/brain
+        // must NOT trigger Route::Pass.
+        assert_eq!(
+            classify_native_write(&ws.join("cow_workspace/notes.md"), ws).kind(),
+            "redirect_mcp_fs"
+        );
+        assert_eq!(
+            classify_native_write(&ws.join("upper_workspace/notes.md"), ws).kind(),
+            "redirect_mcp_fs"
+        );
+        assert_eq!(
+            classify_native_write(&ws.join("sub/.gemini/antigravity-cli/brain/fake.md"), ws)
+                .kind(),
+            "redirect_mcp_fs"
+        );
+
+        // Double-quoted subshell tracking (apostrophe inside double quotes, closing paren inside inner quotes).
+        assert_eq!(
+            classify_run_command("echo \"it's $(sudo id)\"", sh, ws).kind(),
+            "deny_ring0"
+        );
+        assert_eq!(
+            classify_run_command("echo \"$(echo ')'; sudo id)\"", sh, ws).kind(),
+            "deny_ring0"
+        );
+
+        // Value-taking flags in approval CLI detection.
+        assert!(invokes_approval_cli("aegis-os --org acme approve esc-1"));
+        assert!(!invokes_approval_cli("echo ok && git commit -m msg"));
     }
 }

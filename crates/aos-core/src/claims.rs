@@ -47,12 +47,65 @@ pub type ClaimTable = BTreeMap<String, Claim>;
 
 const CLAIM_KEY_SEP: char = '\u{1f}';
 
+fn normalize_claim_segments(input: &str, is_pattern: bool) -> Option<Vec<String>> {
+    if input.contains(CLAIM_KEY_SEP) || input.contains('\0') {
+        return None;
+    }
+    let norm = input.replace('\\', "/");
+    let has_trailing_slash = is_pattern && norm.ends_with('/');
+    let mut segs = Vec::new();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        segs.push(seg.to_string());
+    }
+    if has_trailing_slash && !segs.is_empty() && segs.last().map(String::as_str) != Some("**") {
+        segs.push("**".to_string());
+    }
+    Some(segs)
+}
+
+fn sanitize_claim_glob_for_key(glob: &str) -> String {
+    if glob.contains(CLAIM_KEY_SEP) || glob.contains('\0') {
+        return String::new();
+    }
+    let norm = glob.replace('\\', "/");
+    let has_trailing_slash = norm.ends_with('/');
+    let mut segs = Vec::new();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return String::new();
+        }
+        segs.push(seg);
+    }
+    if segs.is_empty() {
+        return String::new();
+    }
+    let mut out = segs.join("/");
+    if has_trailing_slash {
+        out.push('/');
+    }
+    out
+}
+
 /// Read claims need to coexist with other read claims on the same glob. The KV table is keyed by
 /// a single string, so read claims get an owner suffix; `claim_glob` strips it for matching.
 pub fn claim_key(glob: &str, owner: &str, mode: ClaimMode) -> String {
+    let clean_glob = sanitize_claim_glob_for_key(glob);
+    let clean_owner: String = owner
+        .chars()
+        .filter(|&c| c != CLAIM_KEY_SEP && c != '\0')
+        .collect();
     match mode {
-        ClaimMode::Read => format!("{glob}{CLAIM_KEY_SEP}{owner}"),
-        ClaimMode::Write => glob.to_string(),
+        ClaimMode::Read => format!("{clean_glob}{CLAIM_KEY_SEP}{clean_owner}"),
+        ClaimMode::Write => clean_glob,
     }
 }
 
@@ -81,15 +134,17 @@ pub fn parse_claims(value: &serde_json::Value) -> ClaimTable {
 /// Glob match on `/`-separated relative paths: `**` = any number of segments (incl. zero),
 /// `*` = any chars within one segment, `?` = one char. A pattern ending in `/` matches the subtree.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
-    let pattern = pattern.trim_start_matches("./");
-    let path = path.trim_start_matches("./");
-    let pattern = if let Some(stripped) = pattern.strip_suffix('/') {
-        format!("{stripped}/**")
-    } else {
-        pattern.to_string()
+    let Some(p_owned) = normalize_claim_segments(pattern, true) else {
+        return false;
     };
-    let p: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let s: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let Some(s_owned) = normalize_claim_segments(path, false) else {
+        return false;
+    };
+    if p_owned.is_empty() || s_owned.is_empty() {
+        return false;
+    }
+    let p: Vec<&str> = p_owned.iter().map(String::as_str).collect();
+    let s: Vec<&str> = s_owned.iter().map(String::as_str).collect();
     match_segments(&p, &s)
 }
 
@@ -206,18 +261,8 @@ pub fn prune_expired(table: &mut ClaimTable, now_ms: i64) {
     table.retain(|_, c| c.expires_at_ms > now_ms);
 }
 
-fn normalize_glob_segments(pattern: &str) -> Vec<String> {
-    let pattern = pattern.trim_start_matches("./");
-    let pattern = if let Some(stripped) = pattern.strip_suffix('/') {
-        format!("{stripped}/**")
-    } else {
-        pattern.to_string()
-    };
-    pattern
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect()
+fn normalize_glob_segments(pattern: &str) -> Option<Vec<String>> {
+    normalize_claim_segments(pattern, true).filter(|segs| !segs.is_empty())
 }
 
 fn segment_patterns_may_overlap(a: &[u8], b: &[u8]) -> bool {
@@ -297,14 +342,18 @@ fn segments_may_overlap(pa: &[String], pb: &[String]) -> bool {
 pub fn globs_may_overlap(pat_a: &str, pat_b: &str, workspace_files: &[String]) -> bool {
     let pat_a = claim_glob(pat_a);
     let pat_b = claim_glob(pat_b);
+    let Some(pa) = normalize_glob_segments(pat_a) else {
+        return false;
+    };
+    let Some(pb) = normalize_glob_segments(pat_b) else {
+        return false;
+    };
     if workspace_files
         .iter()
         .any(|f| glob_match(pat_a, f) && glob_match(pat_b, f))
     {
         return true;
     }
-    let pa = normalize_glob_segments(pat_a);
-    let pb = normalize_glob_segments(pat_b);
     segments_may_overlap(&pa, &pb)
 }
 
@@ -337,7 +386,7 @@ pub fn release_claims_matching_paths(
         if claim.owner == owner
             && committed_paths
                 .iter()
-                .any(|p| glob_match(claim_glob(glob), p) || globs_may_overlap(glob, p, committed_paths))
+                .any(|p| glob_match(claim_glob(glob), p))
         {
             released.push(claim_glob(glob).to_string());
             false
@@ -545,5 +594,29 @@ mod tests {
         let rel_task = release_claims_for_task(&mut table, "task-1");
         assert_eq!(rel_task.len(), 2);
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn normalizes_backslashes_collapses_dot_and_rejects_traversal_and_sep() {
+        assert!(glob_match("crates\\aos-vfs\\**", "crates/./aos-vfs/src\\lib.rs"));
+        assert!(!glob_match("crates/../secret/**", "secret/a.txt"));
+        assert!(!glob_match("crates/**", "crates/../secret/a.txt"));
+        assert!(!glob_match("crates/**\u{1f}spoof", "crates/a.txt"));
+        assert!(!glob_match("crates/**", "crates/a\u{1f}b.txt"));
+        assert!(!globs_may_overlap("../secret/**", "**", &[]));
+        assert!(normalize_glob_segments("src/**\u{1f}other").is_none());
+
+        let k = claim_key(".\\src\\.\\lib.rs", "owner\u{1f}x", ClaimMode::Read);
+        assert_eq!(claim_glob(&k), "src/lib.rs");
+        assert_eq!(claim_key("src/**\u{1f}spoof", "me", ClaimMode::Write), "");
+        assert_eq!(claim_key("../etc/passwd", "me", ClaimMode::Write), "");
+
+        // Literal committed paths containing glob metacharacters do not release unrelated claims
+        let mut table = parse_claims(&json!({
+            "docs/readme.md": {"owner": "agy-a", "expires_at_ms": 9_000},
+            "src/lib.rs": {"owner": "agy-a", "expires_at_ms": 9_000}
+        }));
+        let rel = release_claims_matching_paths(&mut table, "agy-a", &["docs/*.md".to_string()]);
+        assert!(rel.is_empty(), "literal path must not be treated as a wildcard pattern: {rel:?}");
     }
 }

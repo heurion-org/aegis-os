@@ -1,10 +1,10 @@
 use super::device::ensure_registered_on_cloud;
 use crate::cloud::client::{cloud_http_json_checked, cloud_ws_url, CloudAuthConfig};
 use crate::launcher::pty_hub::PtyHub;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use aos_mcp_gateway::relay::{
     host_accept_handshake, ControlNotice, DeviceIdentityKey, EncryptedFrame, HandshakeEnvelope,
-    InnerPayload, RelayEnvelope, SessionAccessMode, SessionCipher, SessionMode,
+    InnerPayload, RelayEnvelope, RelayRole, SessionAccessMode, SessionCipher, SessionMode,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
@@ -23,6 +23,21 @@ pub struct RelayHostHandle {
     join: Option<tokio::task::JoinHandle<()>>,
 }
 
+fn validate_path_id<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        bail!("invalid {} '{}'", label, raw);
+    }
+    Ok(id)
+}
+
 impl RelayHostHandle {
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
@@ -36,6 +51,7 @@ impl RelayHostHandle {
         mode: SessionMode,
     ) -> Result<Self> {
         let (host_key, store) = ensure_registered_on_cloud(runtime_dir, &auth, None).await?;
+        let clean_session_id = validate_path_id("session_id", &session_id)?.to_string();
         let host_device_id = host_key.device_id();
         let host_name = store.name.clone();
 
@@ -46,7 +62,7 @@ impl RelayHostHandle {
             Some(&auth.api_key),
             &[],
             Some(&json!({
-                "session_id": session_id,
+                "session_id": clean_session_id,
                 "org_id": auth.org_id,
                 "host_device_id": host_device_id,
                 "host_name": host_name,
@@ -61,7 +77,7 @@ impl RelayHostHandle {
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let auth_clone = auth.clone();
-        let sid_clone = session_id.clone();
+        let sid_clone = clean_session_id.clone();
         let host_key = Arc::new(host_key);
 
         let join = tokio::spawn(async move {
@@ -70,7 +86,7 @@ impl RelayHostHandle {
 
         Ok(Self {
             auth,
-            session_id,
+            session_id: clean_session_id,
             stop_tx,
             join: Some(join),
         })
@@ -86,15 +102,17 @@ impl RelayHostHandle {
         if let Some(join) = self.join.take() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), join).await;
         }
-        let _ = cloud_http_json_checked(
-            "DELETE",
-            &self.auth.endpoint,
-            &format!("/v1/sessions/{}", self.session_id),
-            Some(&self.auth.api_key),
-            &[],
-            None,
-        )
-        .await;
+        if let Ok(clean_sid) = validate_path_id("session_id", &self.session_id) {
+            let _ = cloud_http_json_checked(
+                "DELETE",
+                &self.auth.endpoint,
+                &format!("/v1/sessions/{}", clean_sid),
+                Some(&self.auth.api_key),
+                &[],
+                None,
+            )
+            .await;
+        }
     }
 }
 
@@ -249,6 +267,7 @@ async fn host_relay_loop(
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
         let mut pty_out_rx = hub.subscribe_output();
         let mut clients: HashMap<String, (SessionCipher, SessionAccessMode)> = HashMap::new();
+        let mut peer_ticket_modes: HashMap<String, SessionAccessMode> = HashMap::new();
         let mut epoch: u32 = 1;
 
         loop {
@@ -308,10 +327,41 @@ async fn host_relay_loop(
                         continue;
                     };
                     match env {
+                        RelayEnvelope::Control(ControlNotice::PeerJoined {
+                            device_id,
+                            role: RelayRole::Client,
+                            mode,
+                            ..
+                        }) => {
+                            peer_ticket_modes.insert(device_id, mode);
+                        }
                         RelayEnvelope::Handshake(HandshakeEnvelope::ClientHello(init)) => {
+                            let Some(ticket_mode) =
+                                peer_ticket_modes.get(&init.from_device_id).copied()
+                            else {
+                                let reject = RelayEnvelope::Handshake(HandshakeEnvelope::Reject {
+                                    session_id: session_id.clone(),
+                                    from: host_device_id.clone(),
+                                    to: init.from_device_id,
+                                    reason: "missing server-issued PeerJoined ticket mode"
+                                        .to_string(),
+                                });
+                                if let Ok(w) = serde_json::to_string(&reject) {
+                                    let _ = ws_tx.send(WsMsg::Text(w)).await;
+                                }
+                                continue;
+                            };
                             let (trusted_roots, revoked_ids) = fetch_org_device_keys(&auth).await;
                             epoch = epoch.saturating_add(1).max(1);
-                            let granted = init.requested_mode;
+                            if epoch >= (1 << 24) {
+                                break;
+                            }
+                            let granted = match (ticket_mode, init.requested_mode) {
+                                (SessionAccessMode::Interact, SessionAccessMode::Interact) => {
+                                    SessionAccessMode::Interact
+                                }
+                                _ => SessionAccessMode::Observe,
+                            };
                             match host_accept_handshake(
                                 &host_key,
                                 &trusted_roots,
@@ -362,6 +412,7 @@ async fn host_relay_loop(
                         }
                         RelayEnvelope::Control(ControlNotice::PeerLeft { device_id, .. })
                         | RelayEnvelope::Control(ControlNotice::DeviceRevoked { device_id }) => {
+                            peer_ticket_modes.remove(&device_id);
                             clients.remove(&device_id);
                         }
                         _ => {}
@@ -386,8 +437,11 @@ async fn handle_client_encrypted_frame(
     let Ok(payload) = serde_json::from_slice::<InnerPayload>(&plain) else {
         return;
     };
+    if frame.kind != payload.kind_name() {
+        return;
+    }
     // Host defense-in-depth: never let an observe-only peer mutate PTY input/size/signals.
-    if *mode == SessionAccessMode::Observe {
+    if *mode != SessionAccessMode::Interact {
         return;
     }
     match payload {

@@ -19,6 +19,22 @@ use uuid::Uuid;
 
 const INLINE_FILE_LIMIT_BYTES: usize = 64 * 1024;
 const MAX_HANDOFF_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_HANDOFF_CORE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn validate_path_id<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        bail!("invalid {} '{}'", label, raw);
+    }
+    Ok(id)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffInlineFile {
@@ -70,34 +86,33 @@ pub struct HandoffCorePayload {
 }
 
 pub fn should_exclude_handoff_path(rel: &str) -> Option<&'static str> {
-    let norm = rel.replace('\\', "/");
-    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    if rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\\') || rel.contains('\0') {
+        return Some("unsafe_path");
+    }
+    if aos_core::security::is_git_internal_path(rel) {
+        return Some("excluded_build_or_vcs_dir");
+    }
+    if aos_core::security::is_dotenv_secret_path(rel) {
+        return Some("secret_redline");
+    }
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
     if parts.is_empty() {
         return Some("empty_path");
     }
     for dir_part in &parts[..parts.len().saturating_sub(1)] {
         if matches!(
             *dir_part,
-            ".git"
-                | "target"
-                | "node_modules"
-                | ".venv"
-                | "__pycache__"
-                | "dist"
-                | "build"
-                | ".next"
+            "target" | "node_modules" | ".venv" | "__pycache__" | "dist" | "build" | ".next"
         ) {
             return Some("excluded_build_or_vcs_dir");
         }
     }
     let file_name = *parts.last().unwrap_or(&"");
     let lower = file_name.to_ascii_lowercase();
-    if norm == ".aegis/HANDOFF.md" {
+    if rel == ".aegis/HANDOFF.md" {
         return Some("generated_handoff_file");
     }
-    if lower == ".env"
-        || lower.starts_with(".env.")
-        || lower.ends_with(".pem")
+    if lower.ends_with(".pem")
         || lower.ends_with(".key")
         || lower.ends_with(".p12")
         || lower.ends_with(".pfx")
@@ -113,8 +128,17 @@ pub fn should_exclude_handoff_path(rel: &str) -> Option<&'static str> {
 }
 
 fn validate_safe_rel_path(root: &Path, rel: &str) -> Result<PathBuf> {
+    if rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\\') || rel.contains('\0') {
+        bail!("refusing unsafe path '{}' in handoff bundle", rel);
+    }
+    if aos_core::security::is_git_internal_path(rel) {
+        bail!("refusing to write inside .git directory");
+    }
+    if aos_core::security::is_dotenv_secret_path(rel) {
+        bail!("refusing to write secret file '{}'", rel);
+    }
     let mut clean = PathBuf::new();
-    for comp in Path::new(rel.trim_start_matches('/')).components() {
+    for comp in Path::new(rel).components() {
         match comp {
             Component::Normal(c) => clean.push(c),
             Component::CurDir => {}
@@ -123,9 +147,6 @@ fn validate_safe_rel_path(root: &Path, rel: &str) -> Result<PathBuf> {
     }
     if clean.as_os_str().is_empty() {
         bail!("empty relative path in handoff bundle");
-    }
-    if clean.components().next().is_some_and(|c| c.as_os_str() == ".git") {
-        bail!("refusing to write inside .git directory");
     }
     let mut cur = root.to_path_buf();
     for comp in clean.components() {
@@ -136,7 +157,7 @@ fn validate_safe_rel_path(root: &Path, rel: &str) -> Result<PathBuf> {
             }
         }
     }
-    Ok(root.join(clean))
+    Ok(clean)
 }
 
 fn collect_git_meta(workspace: &Path) -> (Option<String>, Option<String>) {
@@ -366,6 +387,7 @@ pub async fn handoff_push_with_auth(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("ses_{}", &Uuid::new_v4().simple().to_string()[..12]));
+    let resolved_session = validate_path_id("session_id", &resolved_session)?.to_string();
     let handoff_id = format!("hnd_{}", &Uuid::new_v4().simple().to_string()[..16]);
 
     let (inline_files, chunked_files, skipped_paths, encrypted_chunks) =
@@ -439,11 +461,12 @@ pub async fn handoff_push_with_auth(
         deduplicated_chunks = encrypted_chunks.len().saturating_sub(missing.len());
 
         for sha in missing {
-            if let Some(chunk_ct) = encrypted_chunks.get(&sha) {
+            let clean_sha = validate_path_id("chunk_sha256", &sha)?;
+            if let Some(chunk_ct) = encrypted_chunks.get(clean_sha) {
                 cloud_http_json_checked(
                     "PUT",
                     &auth.endpoint,
-                    &format!("/v1/sessions/{}/handoff/chunks/{}", resolved_session, sha),
+                    &format!("/v1/sessions/{}/handoff/chunks/{}", resolved_session, clean_sha),
                     Some(&auth.api_key),
                     &[],
                     Some(&json!({
@@ -498,23 +521,30 @@ pub async fn handoff_pull_with_auth(
     target_dir: Option<&Path>,
     apply: bool,
 ) -> Result<Value> {
+    let clean_target_id = validate_path_id("session_or_handoff_id", session_or_handoff_id)?;
     let sync_key = ensure_handoff_sync_key(runtime_dir)?;
     let resp = cloud_http_json_checked(
         "GET",
         &auth.endpoint,
-        &format!("/v1/sessions/{}/handoff", session_or_handoff_id.trim()),
+        &format!("/v1/sessions/{}/handoff", clean_target_id),
         Some(&auth.api_key),
         &[],
         None,
     )
     .await?;
     let manifest = &resp["handoff"];
-    let handoff_id = manifest["handoff_id"]
-        .as_str()
-        .context("missing handoff_id in manifest")?;
-    let session_id = manifest["session_id"]
-        .as_str()
-        .context("missing session_id in manifest")?;
+    let handoff_id = validate_path_id(
+        "handoff_id",
+        manifest["handoff_id"]
+            .as_str()
+            .context("missing handoff_id in manifest")?,
+    )?;
+    let session_id = validate_path_id(
+        "session_id",
+        manifest["session_id"]
+            .as_str()
+            .context("missing session_id in manifest")?,
+    )?;
     let nonce_b64 = manifest["core_nonce_b64"]
         .as_str()
         .context("missing core_nonce_b64 in manifest")?;
@@ -530,18 +560,35 @@ pub async fn handoff_pull_with_auth(
         nonce_b64,
         ct_b64,
     )?;
-    let mut decoder = GzDecoder::new(&compressed[..]);
+    let decoder = GzDecoder::new(&compressed[..]);
     let mut raw_json = Vec::new();
-    decoder.read_to_end(&mut raw_json)?;
+    decoder
+        .take(MAX_HANDOFF_CORE_BYTES + 1)
+        .read_to_end(&mut raw_json)?;
+    if (raw_json.len() as u64) > MAX_HANDOFF_CORE_BYTES {
+        bail!(
+            "HANDOFF_SIZE_LIMIT: decompressed handoff core exceeds {} byte limit",
+            MAX_HANDOFF_CORE_BYTES
+        );
+    }
     let core: HandoffCorePayload = serde_json::from_slice(&raw_json)?;
 
     // Fetch and decrypt chunked attachments in memory/ordered map before touching disk.
     let mut restored_chunked: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut cache: HashMap<String, Vec<u8>> = HashMap::new();
     for cf in &core.chunked_files {
+        if cf.total_bytes > MAX_HANDOFF_FILE_BYTES {
+            bail!(
+                "HANDOFF_SIZE_LIMIT: chunked file '{}' size {} exceeds {} byte limit",
+                cf.path,
+                cf.total_bytes,
+                MAX_HANDOFF_FILE_BYTES
+            );
+        }
         let mut assembled = Vec::with_capacity(cf.total_bytes as usize);
         for chunk_ref in &cf.chunks {
-            let ct = if let Some(existing) = cache.get(&chunk_ref.chunk_sha256) {
+            let clean_chunk_sha = validate_path_id("chunk_sha256", &chunk_ref.chunk_sha256)?;
+            let ct = if let Some(existing) = cache.get(clean_chunk_sha) {
                 existing.clone()
             } else {
                 let c_resp = cloud_http_json_checked(
@@ -549,7 +596,7 @@ pub async fn handoff_pull_with_auth(
                     &auth.endpoint,
                     &format!(
                         "/v1/sessions/{}/handoff/chunks/{}",
-                        session_id, chunk_ref.chunk_sha256
+                        session_id, clean_chunk_sha
                     ),
                     Some(&auth.api_key),
                     &[],
@@ -562,10 +609,17 @@ pub async fn handoff_pull_with_auth(
                         .context("missing chunk data_b64")?
                         .trim(),
                 )?;
-                cache.insert(chunk_ref.chunk_sha256.clone(), raw_ct.clone());
+                cache.insert(clean_chunk_sha.to_string(), raw_ct.clone());
                 raw_ct
             };
             let pt = decrypt_handoff_chunk(&sync_key, &auth.org_id, &chunk_ref.plaintext_sha256, &ct)?;
+            if (assembled.len() as u64).saturating_add(pt.len() as u64) > MAX_HANDOFF_FILE_BYTES {
+                bail!(
+                    "HANDOFF_SIZE_LIMIT: assembled chunked file '{}' exceeds {} byte limit",
+                    cf.path,
+                    MAX_HANDOFF_FILE_BYTES
+                );
+            }
             assembled.extend_from_slice(&pt);
         }
         restored_chunked.insert(cf.path.clone(), assembled);
@@ -631,27 +685,26 @@ pub async fn handoff_pull_with_auth(
         if should_exclude_handoff_path(&f.path).is_some() {
             continue;
         }
-        let target_path = validate_safe_rel_path(&dest, &f.path)?;
-        if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let clean_rel = validate_safe_rel_path(&dest, &f.path)?;
         let bytes = B64.decode(f.content_b64.trim())?;
-        aos_core::session::write_bytes_atomic_synced(&target_path, &bytes)?;
+        aos_core::security::write_file_no_symlink_under_root(&dest, &clean_rel, &bytes)?;
     }
 
     for (rel, bytes) in restored_chunked {
         if should_exclude_handoff_path(&rel).is_some() {
             continue;
         }
-        let target_path = validate_safe_rel_path(&dest, &rel)?;
-        if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        aos_core::session::write_bytes_atomic_synced(&target_path, &bytes)?;
+        let clean_rel = validate_safe_rel_path(&dest, &rel)?;
+        aos_core::security::write_file_no_symlink_under_root(&dest, &clean_rel, &bytes)?;
     }
 
-    let handoff_md_path = dest.join(".aegis").join("HANDOFF.md");
-    aos_core::session::write_bytes_atomic_synced(&handoff_md_path, core.context_md.as_bytes())?;
+    let handoff_rel = Path::new(".aegis").join("HANDOFF.md");
+    aos_core::security::write_file_no_symlink_under_root(
+        &dest,
+        &handoff_rel,
+        core.context_md.as_bytes(),
+    )?;
+    let handoff_md_path = dest.join(&handoff_rel);
 
     Ok(json!({
         "status": "handoff_applied",
@@ -738,12 +791,13 @@ pub async fn cmd_handoff_list(runtime_dir: &Path, as_json: bool) -> Result<()> {
 }
 
 pub async fn cmd_handoff_rm(runtime_dir: &Path, handoff_id: &str) -> Result<()> {
+    let clean_handoff_id = validate_path_id("handoff_id", handoff_id)?;
     let auth = load_cloud_auth(runtime_dir)
         .ok_or_else(|| anyhow::anyhow!("Not logged into Aegis Cloud (`aegis-os cloud login`)."))?;
     let resp = cloud_http_json_checked(
         "DELETE",
         &auth.endpoint,
-        &format!("/v1/handoffs/{}", handoff_id.trim()),
+        &format!("/v1/handoffs/{}", clean_handoff_id),
         Some(&auth.api_key),
         &[],
         None,

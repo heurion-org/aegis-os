@@ -261,6 +261,9 @@ pub(crate) async fn execute_pkg_install(
                 if plan.offline {
                     py_args.push("--offline".to_string());
                 }
+                if !plan.allow_scripts {
+                    py_args.push("--no-build".to_string());
+                }
                 if plan.packages.is_empty() {
                     if plan.target_dir.join("requirements.txt").is_file() {
                         py_args.extend([

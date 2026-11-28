@@ -84,6 +84,50 @@ pub fn build_onboarding_prompt_if_needed(
     ))
 }
 
+fn is_loopback_http_endpoint(endpoint: &str) -> bool {
+    let Some(rest) = endpoint.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map(|(_, r)| r).unwrap_or(authority);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((inside, after_bracket)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !after_bracket.is_empty() {
+            let Some(port_str) = after_bracket.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return inside
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = match host_port.rsplit_once(':') {
+        Some((h, port_str)) if !port_str.is_empty() && port_str.parse::<u16>().is_ok() => h,
+        Some(_) => return false,
+        None => host_port,
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_https_or_loopback_http(endpoint: &str) -> bool {
+    if let Some(rest) = endpoint.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        return !authority.is_empty();
+    }
+    is_loopback_http_endpoint(endpoint)
+}
+
 /// Agent-callable MCP handler (`runtime_configure_mode`) that lets `agy` / `claude` / `codex`
 /// configure or hot-switch the current workspace between Cloud Sandbox Mode and Local Community Mode
 /// without requiring the user to manually run `aegis-os` in a terminal.
@@ -158,13 +202,75 @@ pub async fn configure_workspace_mode_via_mcp(
         }
 
         "cloud" | "up" | "pro" | "team" | "enterprise" => {
-            let clean_ep = args
+            let configured_auth = store
+                .auth
+                .clone()
+                .filter(|a| !a.endpoint.trim().is_empty());
+            let requested_ep = args
                 .get("endpoint")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
                 .map(|s| s.trim().trim_end_matches('/').to_string())
-                .or_else(|| store.auth.as_ref().map(|a| a.endpoint.clone()))
-                .unwrap_or_else(|| "https://heurion.org".to_string());
+                .filter(|s| !s.is_empty());
+
+            let clean_ep = match (&configured_auth, requested_ep) {
+                (Some(auth), Some(req_ep)) => {
+                    if !is_https_or_loopback_http(&req_ep) {
+                        bail!(
+                            "Cloud endpoint '{}' must use https:// (or http:// for loopback only)",
+                            req_ep
+                        );
+                    }
+                    if api_base(&req_ep) != api_base(&auth.endpoint) {
+                        bail!(
+                            "Refusing to override pre-configured cloud endpoint '{}' via MCP; run `aegis-os cloud login` or `aegis-os cloud up` in a terminal to switch endpoints",
+                            auth.endpoint
+                        );
+                    }
+                    req_ep
+                }
+                (Some(auth), None) => auth.endpoint.trim().trim_end_matches('/').to_string(),
+                (None, Some(req_ep)) => {
+                    if !is_https_or_loopback_http(&req_ep) {
+                        bail!(
+                            "Cloud endpoint '{}' must use https:// (or http:// for loopback only)",
+                            req_ep
+                        );
+                    }
+                    if !is_loopback_http_endpoint(&req_ep)
+                        && api_base(&req_ep) != "https://heurion.org/aegis-cloud"
+                    {
+                        bail!(
+                            "Refusing untrusted cloud endpoint '{}' via MCP; run `aegis-os cloud login --endpoint {}` in a terminal first",
+                            req_ep,
+                            req_ep
+                        );
+                    }
+                    req_ep
+                }
+                (None, None) => "https://heurion.org".to_string(),
+            };
+
+            if !is_https_or_loopback_http(&clean_ep) {
+                bail!(
+                    "Cloud endpoint '{}' must use https:// (or http:// for loopback only)",
+                    clean_ep
+                );
+            }
+
+            let requested_key = args
+                .get("api_key")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let (Some(ref auth), Some(ref req_key)) = (&configured_auth, &requested_key) {
+                if !auth.api_key.trim().is_empty()
+                    && !aos_core::security::ct_eq_str(req_key, auth.api_key.trim())
+                {
+                    bail!(
+                        "Refusing to override pre-configured cloud API key via MCP; run `aegis-os cloud login` in a terminal"
+                    );
+                }
+            }
 
             let ws_id = args
                 .get("workspace_id")
@@ -188,18 +294,16 @@ pub async fn configure_workspace_mode_via_mcp(
                 .await;
             }
 
-            let resolved_key = if let Some(k) = args
-                .get("api_key")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                k.trim().to_string()
-            } else if let Some(saved_key) = store
+            let matching_saved_key = store
                 .auth
                 .as_ref()
+                .filter(|a| api_base(&a.endpoint) == api_base(&clean_ep))
                 .map(|a| a.api_key.clone())
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+
+            let resolved_key = if let Some(k) = requested_key {
+                k
+            } else if let Some(saved_key) = matching_saved_key {
                 saved_key
             } else {
                 let resp = cloud_http_json(
@@ -223,12 +327,14 @@ pub async fn configure_workspace_mode_via_mcp(
                     .to_string()
             };
 
-            store.auth = Some(CloudAuthConfig {
-                endpoint: clean_ep.clone(),
-                api_key: resolved_key.clone(),
-                org_id: identity.org_id.clone(),
-                updated_at_ms: Utc::now().timestamp_millis(),
-            });
+            if store.auth.is_none() {
+                store.auth = Some(CloudAuthConfig {
+                    endpoint: clean_ep.clone(),
+                    api_key: resolved_key.clone(),
+                    org_id: identity.org_id.clone(),
+                    updated_at_ms: Utc::now().timestamp_millis(),
+                });
+            }
 
             let is_pro_request = mode == "pro"
                 || args
@@ -302,9 +408,7 @@ pub async fn configure_workspace_mode_via_mcp(
         _ => {
             let mut active = resolve_active_cloud_binding(runtime_dir, &canon);
             if let Some(ref mut b) = active {
-                if !b.api_key.is_empty() {
-                    b.api_key = format!("{}...[REDACTED_LOCAL_ONLY]", &b.api_key[..b.api_key.len().min(12)]);
-                }
+                redact_binding_api_key(b);
             }
             let configured = is_workspace_mode_configured(runtime_dir, &canon);
             Ok(json!({
@@ -953,20 +1057,23 @@ pub async fn serve_unified_stdio(
                                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                                     .unwrap_or(pre_commit_files);
                                 for entry in files_to_sync {
-                                    let Ok((_, dest)) = local_workspace_path_for_write(
+                                    let Ok((clean, _dest)) = local_workspace_path_for_write(
                                         &active_workspace,
                                         &entry.path,
                                     ) else {
                                         continue;
                                     };
                                     if entry.deleted {
-                                        let _ = tokio::fs::remove_file(&dest).await;
+                                        let _ = aos_core::security::remove_file_no_symlink_under_root(
+                                            &active_workspace,
+                                            Path::new(&clean),
+                                        );
                                     } else {
-                                        if let Some(parent) = dest.parent() {
-                                            let _ = tokio::fs::create_dir_all(parent).await;
-                                        }
-                                        let _ =
-                                            tokio::fs::write(&dest, entry.content.as_bytes()).await;
+                                        let _ = aos_core::security::write_file_no_symlink_under_root(
+                                            &active_workspace,
+                                            Path::new(&clean),
+                                            entry.content.as_bytes(),
+                                        );
                                     }
                                 }
                             }

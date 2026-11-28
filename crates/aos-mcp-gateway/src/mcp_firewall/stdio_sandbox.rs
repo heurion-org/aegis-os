@@ -348,29 +348,55 @@ pub fn build_stdio_sandbox_plan_full(
                     .iter()
                     .any(|ro| p == ro.as_path() || p.starts_with(ro))
             };
+            let is_safe_tmp_target = |raw: &Path, resolved: &Path| -> bool {
+                let raw_str = raw.to_string_lossy();
+                let res_str = resolved.to_string_lossy();
+                resolved != Path::new("/tmp")
+                    && resolved.starts_with("/tmp")
+                    && !is_extra_ro(raw)
+                    && !is_extra_ro(resolved)
+                    && !aos_core::security::is_dotenv_secret_path(&raw_str)
+                    && !aos_core::security::is_dotenv_secret_path(&res_str)
+                    && !aos_core::security::is_git_internal_path(&raw_str)
+                    && !aos_core::security::is_git_internal_path(&res_str)
+                    && host_home.is_none_or(|hh| {
+                        raw != hh
+                            && !raw.starts_with(hh)
+                            && !is_unsafe_home_subpath(hh, raw)
+                            && resolved != hh
+                            && !resolved.starts_with(hh)
+                            && !is_unsafe_home_subpath(hh, resolved)
+                    })
+            };
             let mut rw_tmp_paths = std::collections::BTreeSet::<PathBuf>::new();
             for a in args {
                 let ap = Path::new(a);
                 if ap.is_absolute()
                     && ap.starts_with("/tmp")
                     && ap != Path::new("/tmp")
-                    && !is_extra_ro(ap)
                     && !ap
                         .components()
                         .any(|c| matches!(c, std::path::Component::ParentDir))
-                    && host_home
-                        .is_none_or(|hh| ap != hh && !ap.starts_with(hh) && !is_unsafe_home_subpath(hh, ap))
                 {
                     if ap.exists() {
-                        rw_tmp_paths.insert(ap.to_path_buf());
+                        if let Ok(canon_ap) = std::fs::canonicalize(ap) {
+                            if is_safe_tmp_target(ap, &canon_ap) {
+                                rw_tmp_paths.insert(ap.to_path_buf());
+                            }
+                        }
                     } else if let Some(parent) = ap.parent() {
                         if parent != Path::new("/tmp")
                             && parent.starts_with("/tmp")
                             && parent.is_dir()
-                            && !is_extra_ro(parent)
-                            && host_home.is_none_or(|hh| parent != hh && !parent.starts_with(hh))
                         {
-                            rw_tmp_paths.insert(parent.to_path_buf());
+                            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                                let resolved_ap = resolve_path_preserving_nonexistent(ap);
+                                if is_safe_tmp_target(parent, &canon_parent)
+                                    && is_safe_tmp_target(ap, &resolved_ap)
+                                {
+                                    rw_tmp_paths.insert(parent.to_path_buf());
+                                }
+                            }
                         }
                     }
                 }
@@ -461,15 +487,48 @@ pub fn build_stdio_sandbox_plan_full(
                 if is_extra_ro(dir) {
                     bargs.push("--chdir".to_string());
                     bargs.push(dir.display().to_string());
-                } else if dir.is_absolute()
-                    && dir.exists()
-                    && host_home.is_none_or(|hh| !is_unsafe_home_subpath(hh, dir))
-                {
-                    bargs.push("--bind".to_string());
-                    bargs.push(dir.display().to_string());
-                    bargs.push(dir.display().to_string());
-                    bargs.push("--chdir".to_string());
-                    bargs.push(dir.display().to_string());
+                } else if dir.is_absolute() && dir.exists() {
+                    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+                    let canon_iso = resolve_path_preserving_nonexistent(iso_home);
+                    if dir == iso_home || canon_dir.starts_with(&canon_iso) {
+                        bargs.push("--chdir".to_string());
+                        bargs.push(dir.display().to_string());
+                    } else if host_home.is_none_or(|hh| {
+                        !is_unsafe_home_subpath(hh, dir) && !is_unsafe_home_subpath(hh, &canon_dir)
+                    }) && !aos_core::security::is_git_internal_path(&canon_dir.to_string_lossy())
+                        && !aos_core::security::is_dotenv_secret_path(&canon_dir.to_string_lossy())
+                    {
+                        bargs.push("--ro-bind".to_string());
+                        bargs.push(dir.display().to_string());
+                        bargs.push(dir.display().to_string());
+                        let git_dir = dir.join(".git");
+                        if git_dir.is_dir() {
+                            bargs.push("--tmpfs".to_string());
+                            bargs.push(git_dir.display().to_string());
+                        } else if git_dir.is_file() {
+                            bargs.push("--ro-bind".to_string());
+                            bargs.push("/dev/null".to_string());
+                            bargs.push(git_dir.display().to_string());
+                        }
+                        if let Ok(entries) = std::fs::read_dir(dir) {
+                            for ent in entries.flatten() {
+                                let name = ent.file_name();
+                                let name_s = name.to_string_lossy();
+                                if aos_core::security::is_dotenv_secret_filename(&name_s)
+                                    && ent.path().is_file()
+                                {
+                                    bargs.push("--ro-bind".to_string());
+                                    bargs.push("/dev/null".to_string());
+                                    bargs.push(ent.path().display().to_string());
+                                }
+                            }
+                        }
+                        bargs.push("--chdir".to_string());
+                        bargs.push(dir.display().to_string());
+                    } else {
+                        bargs.push("--chdir".to_string());
+                        bargs.push(iso_home.display().to_string());
+                    }
                 } else {
                     bargs.push("--chdir".to_string());
                     bargs.push(iso_home.display().to_string());
@@ -519,7 +578,116 @@ pub fn build_stdio_sandbox_plan_full(
     #[cfg(target_os = "macos")]
     {
         if Path::new("/usr/bin/sandbox-exec").is_file() {
-            let mut sb = String::from("(version 1)\n(allow default)\n");
+            let iso_tmp = iso_home.join("tmp");
+            let sb_q = |raw: &str| raw.replace('"', "\\\"");
+            let push_private_mirror = |sb: &mut String, rule: &str, p: &str| {
+                if p.starts_with("/var/") || p.starts_with("/tmp/") {
+                    let pq = sb_q(&format!("/private{p}"));
+                    sb.push_str(&format!("({rule} (subpath \"{pq}\"))\n"));
+                }
+            };
+
+            let mut sb = String::from(
+                "(version 1)\n\
+                 (allow default)\n\
+                 (deny appleevent-send)\n\
+                 (deny file-write*)\n\
+                 (allow file-write*\n\
+                     (literal \"/dev/null\")\n\
+                     (literal \"/dev/zero\")\n\
+                     (literal \"/dev/random\")\n\
+                     (literal \"/dev/urandom\")\n\
+                     (literal \"/dev/tty\")\n\
+                 )\n\
+                 (deny file-read-data)\n\
+                 (allow file-read-data\n\
+                     (subpath \"/System\")\n\
+                     (subpath \"/usr\")\n\
+                     (subpath \"/bin\")\n\
+                     (subpath \"/sbin\")\n\
+                     (subpath \"/dev\")\n\
+                     (subpath \"/opt\")\n\
+                     (subpath \"/Library/Apple\")\n\
+                     (subpath \"/Library/Frameworks\")\n\
+                     (subpath \"/Library/Developer\")\n\
+                     (subpath \"/Library/Python\")\n\
+                     (subpath \"/Library/Java\")\n\
+                     (subpath \"/etc\")\n\
+                     (subpath \"/private/etc\")\n\
+                     (subpath \"/var/db\")\n\
+                     (subpath \"/private/var/db\")\n\
+                     (subpath \"/var/run\")\n\
+                     (subpath \"/private/var/run\")\n\
+                     (subpath \"/Applications\")\n\
+                 )\n",
+            );
+
+            let iso_str = iso_home.display().to_string();
+            let iso_q = sb_q(&iso_str);
+            sb.push_str(&format!("(allow file-read* file-write* (subpath \"{iso_q}\"))\n"));
+            push_private_mirror(&mut sb, "allow file-read* file-write*", &iso_str);
+            let iso_canon = resolve_path_preserving_nonexistent(iso_home);
+            let iso_canon_str = iso_canon.display().to_string();
+            if iso_canon_str != iso_str {
+                let ic_q = sb_q(&iso_canon_str);
+                sb.push_str(&format!("(allow file-read* file-write* (subpath \"{ic_q}\"))\n"));
+            }
+
+            let tmp_str = iso_tmp.display().to_string();
+            let tmp_q = sb_q(&tmp_str);
+            sb.push_str(&format!("(allow file-read* file-write* (subpath \"{tmp_q}\"))\n"));
+            push_private_mirror(&mut sb, "allow file-read* file-write*", &tmp_str);
+
+            let cmd_p = Path::new(command);
+            if cmd_p.is_absolute()
+                && host_home.is_none_or(|hh| !is_unsafe_home_subpath(hh, cmd_p))
+            {
+                let cs = cmd_p.display().to_string();
+                let cq = sb_q(&cs);
+                sb.push_str(&format!("(allow file-read* (literal \"{cq}\"))\n"));
+                if let Ok(canon_cmd) = std::fs::canonicalize(cmd_p) {
+                    let ccs = canon_cmd.display().to_string();
+                    if ccs != cs {
+                        let ccq = sb_q(&ccs);
+                        sb.push_str(&format!("(allow file-read* (literal \"{ccq}\"))\n"));
+                    }
+                }
+            }
+
+            for dir in &opts.extra_ro_dirs {
+                if !dir.is_absolute()
+                    || host_home.is_some_and(|hh| is_unsafe_home_subpath(hh, dir))
+                {
+                    continue;
+                }
+                let d_str = dir.display().to_string();
+                let d_q = sb_q(&d_str);
+                sb.push_str(&format!("(allow file-read* (subpath \"{d_q}\"))\n"));
+                push_private_mirror(&mut sb, "allow file-read*", &d_str);
+            }
+
+            if let Some(dir) = cwd {
+                let canon_dir = resolve_path_preserving_nonexistent(dir);
+                if dir.is_absolute()
+                    && dir.exists()
+                    && !aos_core::security::is_git_internal_path(&canon_dir.to_string_lossy())
+                    && !aos_core::security::is_dotenv_secret_path(&canon_dir.to_string_lossy())
+                    && host_home.is_none_or(|hh| {
+                        !is_unsafe_home_subpath(hh, dir) && !is_unsafe_home_subpath(hh, &canon_dir)
+                    })
+                {
+                    let c_str = dir.display().to_string();
+                    let c_q = sb_q(&c_str);
+                    sb.push_str(&format!("(allow file-read* (subpath \"{c_q}\"))\n"));
+                    push_private_mirror(&mut sb, "allow file-read*", &c_str);
+                    let cc_str = canon_dir.display().to_string();
+                    if cc_str != c_str {
+                        let cc_q = sb_q(&cc_str);
+                        sb.push_str(&format!("(allow file-read* (subpath \"{cc_q}\"))\n"));
+                    }
+                }
+            }
+
             if let Some(hh) = host_home {
                 for sub in [
                     ".ssh",
@@ -535,42 +703,61 @@ pub fn build_stdio_sandbox_plan_full(
                     ".git-credentials",
                     ".cargo",
                     ".local",
+                    ".mozilla",
+                    ".pki",
+                    ".zshrc",
+                    ".zshenv",
+                    ".zprofile",
+                    ".zlogin",
+                    ".bashrc",
+                    ".bash_profile",
+                    ".profile",
+                    "Library",
                     "Library/Keychains",
                 ] {
-                    let p = hh.join(sub).display().to_string().replace('"', "\\\"");
+                    let p_str = hh.join(sub).display().to_string();
+                    let p = sb_q(&p_str);
                     sb.push_str(&format!("(deny file-read* file-write* (subpath \"{p}\"))\n"));
-                    if p.starts_with("/var/") || p.starts_with("/tmp/") {
-                        sb.push_str(&format!(
-                            "(deny file-read* file-write* (subpath \"/private{p}\"))\n"
-                        ));
+                    push_private_mirror(&mut sb, "deny file-read* file-write*", &p_str);
+                }
+                let hh_str = hh.display().to_string();
+                let escape_re = |s: &str| {
+                    let mut out = String::with_capacity(s.len());
+                    for ch in s.chars() {
+                        if matches!(
+                            ch,
+                            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+                        ) {
+                            out.push('\\');
+                        }
+                        out.push(ch);
                     }
-                }
-            }
-            for dir in &opts.extra_ro_dirs {
-                if !dir.is_absolute()
-                    || host_home.is_some_and(|hh| is_unsafe_home_subpath(hh, dir))
-                {
-                    continue;
-                }
-                let d_q = dir.display().to_string().replace('"', "\\\"");
-                sb.push_str(&format!("(allow file-read* (subpath \"{d_q}\"))\n"));
-                if d_q.starts_with("/var/") || d_q.starts_with("/tmp/") {
-                    sb.push_str(&format!("(allow file-read* (subpath \"/private{d_q}\"))\n"));
-                }
-            }
-            let iso_q = iso_home.display().to_string().replace('"', "\\\"");
-            sb.push_str(&format!("(allow file-read* file-write* (subpath \"{iso_q}\"))\n"));
-            if iso_q.starts_with("/var/") || iso_q.starts_with("/tmp/") {
+                    out
+                };
+                let hh_re = escape_re(&hh_str).replace('"', "\\\"");
                 sb.push_str(&format!(
-                    "(allow file-read* file-write* (subpath \"/private{iso_q}\"))\n"
+                    "(deny file-read* file-write* (regex #\"^{hh_re}/\\.env(\\..*)?$\"))\n"
                 ));
+                if hh_str.starts_with("/var/") || hh_str.starts_with("/tmp/") {
+                    let priv_re = escape_re(&format!("/private{hh_str}")).replace('"', "\\\"");
+                    sb.push_str(&format!(
+                        "(deny file-read* file-write* (regex #\"^{priv_re}/\\.env(\\..*)?$\"))\n"
+                    ));
+                }
             }
+
+            sb.push_str(
+                "(deny file-read* file-write*\n\
+                     (regex #\".*/\\.git(/.*)?$\")\n\
+                     (regex #\".*/\\.env(\\.[^/]+)?$\")\n\
+                 )\n",
+            );
+
             if opts.isolate_network {
                 let mut outbound_targets = vec![format!("(remote unix-socket (subpath \"{iso_q}\"))")];
-                if iso_q.starts_with("/var/") || iso_q.starts_with("/tmp/") {
-                    outbound_targets.push(format!(
-                        "(remote unix-socket (subpath \"/private{iso_q}\"))"
-                    ));
+                if iso_str.starts_with("/var/") || iso_str.starts_with("/tmp/") {
+                    let pq = sb_q(&format!("/private{iso_str}"));
+                    outbound_targets.push(format!("(remote unix-socket (subpath \"{pq}\"))"));
                 }
                 if let Some(ref purl) = opts.proxy_url {
                     let port_pat = purl
@@ -590,7 +777,7 @@ pub fn build_stdio_sandbox_plan_full(
                 program: "/usr/bin/sandbox-exec".to_string(),
                 args: pargs,
                 sandbox_mode: "macos_seatbelt",
-                isolated_tmp_dir: None,
+                isolated_tmp_dir: Some(iso_tmp),
             };
         }
     }
@@ -763,6 +950,15 @@ pub(super) async fn spawn_upstream_stdio(
     let shim_exe: Option<PathBuf> = None;
 
     let sbx_avail = stdio_os_sandbox_available();
+    if (server.policy.isolate_upstream_home || server.policy.isolate_upstream_network)
+        && !sbx_avail
+        && !allow_unisolated_fallback
+    {
+        bail!(
+            "Refusing to spawn isolated stdio MCP server '{}': OS sandbox unavailable (set AOS_MCP_STDIO_ALLOW_UNISOLATED_FALLBACK=1 only for local dev/testing)",
+            server.server_id
+        );
+    }
     enforce_stdio_network_isolation_requirements(
         &server.server_id,
         server.policy.isolate_upstream_network,
@@ -1295,13 +1491,12 @@ pub(super) async fn warm_stdio_tool_annotations(
         "id": format!("aegis-tools-{}", Uuid::new_v4().simple()),
         "method": "tools/list"
     });
-    if let Ok(resp) = send_stdio_rpc(proc_state, &list_req, timeout, None).await {
-        if resp.get("error").is_none() {
-            if let Some(tools) = resp.pointer("/result/tools").and_then(|v| v.as_array()) {
-                if proc_state.annotations_epoch.load(Ordering::Acquire) == start_epoch {
-                    *proc_state.tool_annotations.lock().unwrap_or_else(|e| e.into_inner()) = extract_annotations_map(tools);
-                    proc_state.annotations_loaded.store(true, Ordering::Release);
-                }
+    let resp = send_stdio_rpc(proc_state, &list_req, timeout, None).await?;
+    if resp.get("error").is_none() {
+        if let Some(tools) = resp.pointer("/result/tools").and_then(|v| v.as_array()) {
+            if proc_state.annotations_epoch.load(Ordering::Acquire) == start_epoch {
+                *proc_state.tool_annotations.lock().unwrap_or_else(|e| e.into_inner()) = extract_annotations_map(tools);
+                proc_state.annotations_loaded.store(true, Ordering::Release);
             }
         }
     }

@@ -497,12 +497,6 @@ pub(super) async fn post_rpc(
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
     let k = &state.kernel;
-    if let Some(ref ws_id) = ctx.bound_ws_id {
-        let _ = k
-            .paas
-            .wake_workspace_if_needed(k, &ctx.org_id, ws_id)
-            .await;
-    }
     let identity = AgentIdentity::new(ctx.org_id.clone(), ctx.agent_id, ctx.role);
     let call_started = std::time::Instant::now();
     let mut rpc_req = match serde_json::from_str::<Value>(ctx.body_str.trim()) {
@@ -520,6 +514,36 @@ pub(super) async fn post_rpc(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let req_path = route_path(&ctx.full_target);
+    let is_a2a_route = req_path == "/a2a" || req_path == "/v1/a2a";
+    let is_workspace_less_a2a_task_op = is_a2a_route
+        && matches!(
+            rpc_method.as_str(),
+            "tasks/get" | "tasks/list" | "tasks/cancel"
+        );
+    if ctx.auth_mode == DaemonAuth::Required
+        && !ctx.is_operator
+        && ctx.bound_ws_path.is_none()
+        && !is_workspace_less_a2a_task_op
+    {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": "No org-owned CloudWorkspaceRecord is bound or matched for this tenant; provision a workspace via POST /v1/workspaces and specify X-Aegis-Workspace.",
+                "code": "WORKSPACE_REQUIRED"
+            }),
+        );
+    }
+
+    if ctx.bound_ws_path.is_some() {
+        if let Some(ref ws_id) = ctx.bound_ws_id {
+            let _ = k
+                .paas
+                .wake_workspace_if_needed(k, &ctx.org_id, ws_id)
+                .await;
+        }
+    }
+
     let tool_name = rpc_req
         .get("params")
         .and_then(|p| p.get("name"))
@@ -571,14 +595,16 @@ pub(super) async fn post_rpc(
             }
         }
         Ok(tier) => {
-            let _ = k
-                .ensure_agent_environment(
-                    identity.clone(),
-                    &ctx.bound_ws_path,
-                    IsolationTier::NativeOsSandbox,
-                    vec!["*".to_string()],
-                )
-                .await;
+            if let Some(ref ws_path) = ctx.bound_ws_path {
+                let _ = k
+                    .ensure_agent_environment(
+                        identity.clone(),
+                        ws_path,
+                        IsolationTier::NativeOsSandbox,
+                        vec!["*".to_string()],
+                    )
+                    .await;
+            }
             let max_timeout = tier.max_exec_timeout_ms();
             if let Some(params) = rpc_req.get_mut("params") {
                 if params.get("name").and_then(|v| v.as_str()) == Some("proc_exec") {

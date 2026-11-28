@@ -707,6 +707,117 @@ pub fn scan_client_configs(home_dir: &Path, workspace: &Path) -> Vec<DiscoveredC
 // Client Config Writers for `adopt` / `unadopt` / `bundle` / Confined Staging
 // ============================================================================
 
+fn read_client_config_no_symlink(path: &Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("reading client MCP config '{}'", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "Refusing to read client MCP config '{}': must be a regular non-symlink file",
+            path.display()
+        );
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("opening client MCP config '{}'", path.display()))?;
+    let mut out = String::new();
+    f.read_to_string(&mut out)?;
+    Ok(out)
+}
+
+fn write_client_config_atomic_no_symlink(path: &Path, content: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .with_context(|| format!("Client MCP config '{}' has no parent dir", path.display()))?;
+    if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
+        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+            bail!(
+                "Refusing to write client MCP config through symlink/non-dir parent '{}'",
+                parent.display()
+            );
+        }
+    }
+    #[cfg(unix)]
+    let existing_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    bail!(
+                        "Refusing to overwrite symlink/non-file client MCP config '{}'",
+                        path.display()
+                    );
+                }
+                meta.permissions().mode() & 0o7777
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o600,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(unix))]
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!(
+                "Refusing to overwrite symlink/non-file client MCP config '{}'",
+                path.display()
+            );
+        }
+    }
+
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("mcp-config");
+    let tmp_path = parent.join(format!(".{}.aegis-tmp-{}", fname, Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(existing_mode).custom_flags(libc::O_NOFOLLOW);
+    }
+    let write_res = (|| -> anyhow::Result<()> {
+        let mut f = opts
+            .open(&tmp_path)
+            .with_context(|| format!("creating temp config '{}'", tmp_path.display()))?;
+        f.write_all(content.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(existing_mode));
+        }
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&tmp_path);
+            bail!(
+                "Refusing to rename onto symlinked client MCP config '{}'",
+                path.display()
+            );
+        }
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 pub(super) fn build_json_proxy_entry(
     client: &str,
     bin_str: &str,
@@ -760,11 +871,18 @@ pub fn upsert_client_proxy_entry(
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let text = if config_path.is_file() {
-        std::fs::read_to_string(config_path)
-            .with_context(|| format!("reading client MCP config '{}'", config_path.display()))?
-    } else {
-        String::new()
+    let text = match std::fs::symlink_metadata(config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!(
+                    "Refusing to update symlink/non-file client MCP config '{}'",
+                    config_path.display()
+                );
+            }
+            read_client_config_no_symlink(config_path)?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
     };
     match client {
         "codex" => {
@@ -792,7 +910,7 @@ pub fn upsert_client_proxy_entry(
                 out.push_str(&replacement);
                 out
             };
-            std::fs::write(config_path, updated)?;
+            write_client_config_atomic_no_symlink(config_path, &updated)?;
         }
         "opencode" => {
             let mut root: Value = if text.trim().is_empty() {
@@ -811,7 +929,10 @@ pub fn upsert_client_proxy_entry(
             } else {
                 bail!("opencode.json root is not an object in {}", config_path.display());
             }
-            std::fs::write(config_path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+            write_client_config_atomic_no_symlink(
+                config_path,
+                &format!("{}\n", serde_json::to_string_pretty(&root)?),
+            )?;
         }
         c if claude_project_key(c).is_some() => {
             let proj = claude_project_key(c)
@@ -852,7 +973,10 @@ pub fn upsert_client_proxy_entry(
                 server_key.to_string(),
                 build_json_proxy_entry(client, bin_str, proxy_args, extra_env),
             );
-            std::fs::write(config_path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+            write_client_config_atomic_no_symlink(
+                config_path,
+                &format!("{}\n", serde_json::to_string_pretty(&root)?),
+            )?;
         }
         _ => {
             let mut root: Value = if text.trim().is_empty() {
@@ -877,7 +1001,10 @@ pub fn upsert_client_proxy_entry(
                 server_key.to_string(),
                 build_json_proxy_entry(client, bin_str, proxy_args, extra_env),
             );
-            std::fs::write(config_path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+            write_client_config_atomic_no_symlink(
+                config_path,
+                &format!("{}\n", serde_json::to_string_pretty(&root)?),
+            )?;
         }
     }
     Ok(true)
@@ -889,10 +1016,22 @@ pub fn remove_client_proxy_entry(
     config_path: &Path,
     server_key: &str,
 ) -> anyhow::Result<bool> {
-    if !config_path.is_file() {
-        return Ok(false);
+    match std::fs::symlink_metadata(config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "Refusing to modify symlinked client MCP config '{}'",
+                    config_path.display()
+                );
+            }
+            if !meta.is_file() {
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
     }
-    let text = std::fs::read_to_string(config_path)?;
+    let text = read_client_config_no_symlink(config_path)?;
     if text.trim().is_empty() {
         return Ok(false);
     }
@@ -909,7 +1048,7 @@ pub fn remove_client_proxy_entry(
                 changed = true;
             }
             if changed {
-                std::fs::write(config_path, updated)?;
+                write_client_config_atomic_no_symlink(config_path, &updated)?;
                 return Ok(true);
             }
             Ok(false)
@@ -923,7 +1062,10 @@ pub fn remove_client_proxy_entry(
                 removed = mcp_obj.remove(server_key).is_some();
             }
             if removed {
-                std::fs::write(config_path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+                write_client_config_atomic_no_symlink(
+                    config_path,
+                    &format!("{}\n", serde_json::to_string_pretty(&root)?),
+                )?;
             }
             Ok(removed)
         }
@@ -938,7 +1080,10 @@ pub fn remove_client_proxy_entry(
                 .and_then(|v| v.as_object_mut())
                 .is_some_and(|m| m.remove(server_key).is_some());
             if removed {
-                std::fs::write(config_path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+                write_client_config_atomic_no_symlink(
+                    config_path,
+                    &format!("{}\n", serde_json::to_string_pretty(&root)?),
+                )?;
             }
             Ok(removed)
         }
@@ -949,7 +1094,10 @@ pub fn remove_client_proxy_entry(
                 .and_then(|v| v.as_object_mut())
                 .is_some_and(|m| m.remove(server_key).is_some());
             if removed {
-                std::fs::write(config_path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+                write_client_config_atomic_no_symlink(
+                    config_path,
+                    &format!("{}\n", serde_json::to_string_pretty(&root)?),
+                )?;
             }
             Ok(removed)
         }
@@ -961,10 +1109,19 @@ pub(super) fn restore_client_config_from_origin(
     original_val: &Value,
 ) -> anyhow::Result<()> {
     let path = Path::new(&origin.config_path);
-    if !path.exists() {
-        return Ok(());
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!(
+                    "Refusing to restore onto symlink/non-file client MCP config '{}'",
+                    path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
     }
-    let text = std::fs::read_to_string(path)?;
+    let text = read_client_config_no_symlink(path)?;
     match origin.client.as_str() {
         "codex" => {
             let raw_block = original_val
@@ -979,13 +1136,13 @@ pub(super) fn restore_client_config_from_origin(
                     target.end_line,
                     raw_block,
                 );
-                std::fs::write(path, updated)?;
+                write_client_config_atomic_no_symlink(path, &updated)?;
             } else {
                 let mut appended = text.trim_end().to_string();
                 appended.push_str("\n\n");
                 appended.push_str(raw_block.trim_end());
                 appended.push('\n');
-                std::fs::write(path, appended)?;
+                write_client_config_atomic_no_symlink(path, &appended)?;
             }
         }
         "opencode" => {
@@ -995,7 +1152,10 @@ pub(super) fn restore_client_config_from_origin(
             } else if let Some(mcp_obj) = root.get_mut("mcp").and_then(|v| v.as_object_mut()) {
                 mcp_obj.insert(origin.server_key.clone(), original_val.clone());
             }
-            std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+            write_client_config_atomic_no_symlink(
+                path,
+                &format!("{}\n", serde_json::to_string_pretty(&root)?),
+            )?;
         }
         c if claude_project_key(c).is_some() => {
             let proj = claude_project_key(c)
@@ -1008,14 +1168,20 @@ pub(super) fn restore_client_config_from_origin(
                 .and_then(|v| v.as_object_mut())
             {
                 servers.insert(origin.server_key.clone(), original_val.clone());
-                std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+                write_client_config_atomic_no_symlink(
+                    path,
+                    &format!("{}\n", serde_json::to_string_pretty(&root)?),
+                )?;
             }
         }
         _ => {
             let mut root: Value = serde_json::from_str(&text)?;
             if let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
                 servers.insert(origin.server_key.clone(), original_val.clone());
-                std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+                write_client_config_atomic_no_symlink(
+                    path,
+                    &format!("{}\n", serde_json::to_string_pretty(&root)?),
+                )?;
             }
         }
     }

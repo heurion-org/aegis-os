@@ -237,12 +237,56 @@ pub fn authorize_request(
     }
 }
 
+fn percent_decode(input: &str, plus_as_space: bool) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b'+' if plus_as_space => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn validate_decoded_key(key: &str) -> Result<(), GatewayError> {
+    if key.is_empty()
+        || key.contains('/')
+        || key.contains('\\')
+        || key.contains("..")
+        || key.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        return Err(GatewayError::UnsupportedEndpoint);
+    }
+    Ok(())
+}
+
 fn route_request(method: &str, path: &str) -> Result<GatewayRoute, GatewayError> {
-    if method == "POST" && path == "/v1/payload" {
+    let (path_only, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    if method == "POST" && path_only == "/v1/payload" && query.is_none() {
         return Ok(GatewayRoute::Payload);
     }
-    if method == "GET" {
-        if let Some(id) = path.strip_prefix("/v1/payload/") {
+    if method == "GET" && query.is_none() {
+        if let Some(id) = path_only.strip_prefix("/v1/payload/") {
             let lower = id.to_ascii_lowercase();
             if id.is_empty()
                 || id.contains('/')
@@ -257,10 +301,9 @@ fn route_request(method: &str, path: &str) -> Result<GatewayRoute, GatewayError>
         }
     }
     if method == "PUT" {
-        if let Some(key) = path.strip_prefix("/v1/memory/") {
-            if key.is_empty() || key.contains('/') {
-                return Err(GatewayError::UnsupportedEndpoint);
-            }
+        if let Some(raw_key) = path_only.strip_prefix("/v1/memory/") {
+            let key = percent_decode(raw_key, false).ok_or(GatewayError::UnsupportedEndpoint)?;
+            validate_decoded_key(&key)?;
             return Ok(GatewayRoute::Memory(
                 MemoryAction::Write,
                 format!("memory:key:{key}"),
@@ -271,21 +314,32 @@ fn route_request(method: &str, path: &str) -> Result<GatewayRoute, GatewayError>
     if method != "GET" {
         return Err(GatewayError::UnsupportedEndpoint);
     }
-    if let Some(key) = path.strip_prefix("/v1/memory/") {
-        if key.is_empty() || key.contains('/') {
-            return Err(GatewayError::UnsupportedEndpoint);
-        }
+    if let Some(raw_key) = path_only.strip_prefix("/v1/memory/") {
+        let key = percent_decode(raw_key, false).ok_or(GatewayError::UnsupportedEndpoint)?;
+        validate_decoded_key(&key)?;
         return Ok(GatewayRoute::Memory(
             MemoryAction::Read,
             format!("memory:key:{key}"),
         ));
     }
-    if path == "/v1/memory" || path.starts_with("/v1/memory?") {
-        let tag = path
-            .split_once("tag=")
-            .map(|(_, value)| value.split('&').next().unwrap_or(value))
-            .filter(|value| !value.is_empty())
-            .ok_or(GatewayError::UnsupportedEndpoint)?;
+    if path_only == "/v1/memory" {
+        let query_str = query.ok_or(GatewayError::UnsupportedEndpoint)?;
+        let mut found_tag: Option<String> = None;
+        for pair in query_str.split('&').filter(|p| !p.is_empty()) {
+            let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = percent_decode(raw_k, true).ok_or(GatewayError::UnsupportedEndpoint)?;
+            if k == "tag" {
+                if found_tag.is_some() {
+                    return Err(GatewayError::UnsupportedEndpoint);
+                }
+                let v = percent_decode(raw_v, true).ok_or(GatewayError::UnsupportedEndpoint)?;
+                if v.is_empty() || v.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+                    return Err(GatewayError::UnsupportedEndpoint);
+                }
+                found_tag = Some(v);
+            }
+        }
+        let tag = found_tag.ok_or(GatewayError::UnsupportedEndpoint)?;
         return Ok(GatewayRoute::Memory(
             MemoryAction::Read,
             format!("memory:tag:{tag}"),
@@ -499,11 +553,12 @@ async fn serve_inner(
     ));
     let conn_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(256));
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer_addr) = listener.accept().await?;
         let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
             drop(stream);
             continue;
         };
+        let peer_ip = peer_addr.ip();
         let config = config.clone();
         let guard = guard.clone();
         let limiter = limiter.clone();
@@ -519,7 +574,7 @@ async fn serve_inner(
                 .await
                 {
                     Ok(Ok(stream)) => {
-                        handle_connection(stream, &config, &guard, &limiter, &audit).await
+                        handle_connection(stream, peer_ip, &config, &guard, &limiter, &audit).await
                     }
                     Ok(Err(error)) => {
                         eprintln!("memory gateway TLS handshake failed: {error}");
@@ -530,7 +585,7 @@ async fn serve_inner(
                         return;
                     }
                 },
-                None => handle_connection(stream, &config, &guard, &limiter, &audit).await,
+                None => handle_connection(stream, peer_ip, &config, &guard, &limiter, &audit).await,
             };
             if let Err(error) = result {
                 eprintln!("memory gateway connection error: {error}");
@@ -637,6 +692,7 @@ fn configured_bridge_token() -> Option<String> {
 
 async fn handle_connection<S>(
     mut stream: S,
+    peer_ip: std::net::IpAddr,
     config: &GatewayConfig,
     guard: &GuardTarget,
     limiter: &RateLimiter,
@@ -774,7 +830,8 @@ where
     };
 
     if is_public_route(&request.method, &request.path) {
-        if !limiter.allow("__public__") {
+        let public_rate_key = format!("public:{peer_ip}");
+        if !limiter.allow(&public_rate_key) {
             audit
                 .record("", "", &request.method, &request.path, "rate_limited", 429)
                 .await;
@@ -784,7 +841,7 @@ where
         audit
             .record("", "", &request.method, &request.path, "allow", 200)
             .await;
-        return forward(stream, request, guard).await;
+        return forward(stream, request, guard, false).await;
     }
 
     match authorize_request(config, &request, false, now_ms()) {
@@ -842,7 +899,7 @@ where
                     200,
                 )
                 .await;
-            forward(stream, request, guard).await
+            forward(stream, request, guard, true).await
         }
         Err(error) => {
             audit
@@ -891,6 +948,7 @@ async fn forward<S>(
     mut client: S,
     request: GatewayRequest,
     guard: &GuardTarget,
+    attach_bridge_token: bool,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -903,16 +961,24 @@ where
     } else {
         "Content-Type: application/json\r\n"
     };
-    let bridge_hdr = configured_bridge_token()
-        .map(|t| format!("X-Uomp-Bridge-Token: {t}\r\n"))
+    let auth_hdr = request
+        .authorization
+        .as_deref()
+        .map(|a| format!("Authorization: {a}\r\n"))
         .unwrap_or_default();
+    let bridge_hdr = if attach_bridge_token {
+        configured_bridge_token()
+            .map(|t| format!("X-Uomp-Bridge-Token: {t}\r\n"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let request_head = format!(
-        "{} {} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: {}\r\n{bridge_hdr}{content_type_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}:{}\r\n{auth_hdr}{bridge_hdr}{content_type_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         request.method,
         request.path,
         guard.host,
         guard.port,
-        request.authorization.unwrap_or_default(),
         body.len()
     );
     let response = tokio::time::timeout(IO_TIMEOUT, async {
@@ -1448,5 +1514,153 @@ mod tests {
             "v1/memory",
             None,
         ));
+    }
+
+    #[test]
+    fn route_request_parses_query_strictly_and_decodes_percent_encoding() {
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let config = config(&signing_key);
+        let token = token(
+            &signing_key,
+            "remote",
+            "https://gateway.example.com",
+            1_300,
+            scopes("notes/projects"),
+        );
+
+        // Non-`tag` query parameter containing `tag=` substring must not match.
+        let xtag = GatewayRequest {
+            method: "GET".to_string(),
+            path: "/v1/memory?xtag=notes/projects".to_string(),
+            authorization: Some(format!("Bearer {token}")),
+            body: vec![],
+        };
+        assert!(matches!(
+            authorize_request(&config, &xtag, false, 1_000_000),
+            Err(GatewayError::UnsupportedEndpoint)
+        ));
+
+        // Duplicate `tag` parameters (HPP attempt) must be rejected.
+        let dup_tag = GatewayRequest {
+            path: "/v1/memory?tag=notes/projects&tag=private/secrets".to_string(),
+            ..xtag.clone()
+        };
+        assert!(matches!(
+            authorize_request(&config, &dup_tag, false, 1_000_000),
+            Err(GatewayError::UnsupportedEndpoint)
+        ));
+
+        // Percent-encoded tag must be decoded before `scope_allows`.
+        let encoded_forbidden_tag = GatewayRequest {
+            path: "/v1/memory?tag=private%2Fsecrets".to_string(),
+            ..xtag.clone()
+        };
+        assert!(matches!(
+            authorize_request(&config, &encoded_forbidden_tag, false, 1_000_000),
+            Err(GatewayError::Access(RemoteAccessError::ScopeDenied))
+        ));
+
+        let encoded_allowed_tag = GatewayRequest {
+            path: "/v1/memory?foo=1&tag=notes%2Fprojects".to_string(),
+            ..xtag
+        };
+        let auth = authorize_request(&config, &encoded_allowed_tag, false, 1_000_000).unwrap();
+        assert_eq!(auth.resource, "memory:tag:notes/projects");
+    }
+
+    #[tokio::test]
+    async fn public_route_omits_bridge_token_and_rate_limits_per_ip() {
+        let mut guard_listener = None;
+        if let Ok(raw) = std::env::var("AOS_LOOPBACK_PORTS") {
+            for p in raw.split(',').filter_map(|s| s.trim().parse::<u16>().ok()) {
+                if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", p)).await {
+                    guard_listener = Some(l);
+                    break;
+                }
+            }
+        }
+        let guard_listener = match guard_listener {
+            Some(l) => l,
+            None => tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        };
+        let guard_addr = guard_listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = captured.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = guard_listener.accept().await {
+                let raw = read_full_http_request(&mut sock).await;
+                captured_srv.lock().await.push(raw);
+                let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let mut cfg = config(&signing_key);
+        cfg.rate_limit_per_minute = 1;
+        let guard = GuardTarget {
+            host: "127.0.0.1".to_string(),
+            port: guard_addr.port(),
+        };
+        let limiter = std::sync::Arc::new(RateLimiter::new(1));
+        let audit = std::sync::Arc::new(AuditLog::new(None, "gw".to_string()));
+        std::env::set_var("AOS_MEMORY_BRIDGE_TOKEN", "bridge-secret-xyz");
+
+        // IP 1 request 1 succeeds and omits X-Uomp-Bridge-Token.
+        let ip1: std::net::IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: std::net::IpAddr = "198.51.100.2".parse().unwrap();
+        let req_bytes = b"POST /v1/remote/requests HTTP/1.1\r\nHost: gw\r\nContent-Length: 2\r\n\r\n{}";
+
+        let (mut c1, s1) = tokio::io::duplex(4096);
+        let h1 = tokio::spawn({
+            let cfg = cfg.clone();
+            let guard = guard.clone();
+            let limiter = limiter.clone();
+            let audit = audit.clone();
+            async move { handle_connection(s1, ip1, &cfg, &guard, &limiter, &audit).await }
+        });
+        c1.write_all(req_bytes).await.unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        h1.await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&r1).starts_with("HTTP/1.1 200 OK"));
+
+        // IP 1 request 2 is rate-limited (429), while IP 2 request 1 still succeeds!
+        let (mut c1_b, s1_b) = tokio::io::duplex(4096);
+        let h1_b = tokio::spawn({
+            let cfg = cfg.clone();
+            let guard = guard.clone();
+            let limiter = limiter.clone();
+            let audit = audit.clone();
+            async move { handle_connection(s1_b, ip1, &cfg, &guard, &limiter, &audit).await }
+        });
+        c1_b.write_all(req_bytes).await.unwrap();
+        let mut r1_b = Vec::new();
+        c1_b.read_to_end(&mut r1_b).await.unwrap();
+        h1_b.await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&r1_b).starts_with("HTTP/1.1 429 Too Many Requests"));
+
+        let (mut c2, s2) = tokio::io::duplex(4096);
+        let h2 = tokio::spawn({
+            let cfg = cfg.clone();
+            let guard = guard.clone();
+            let limiter = limiter.clone();
+            let audit = audit.clone();
+            async move { handle_connection(s2, ip2, &cfg, &guard, &limiter, &audit).await }
+        });
+        c2.write_all(req_bytes).await.unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        h2.await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&r2).starts_with("HTTP/1.1 200 OK"));
+
+        let seen = captured.lock().await;
+        assert_eq!(seen.len(), 2);
+        for req in seen.iter() {
+            assert!(
+                !req.to_ascii_lowercase().contains("x-uomp-bridge-token"),
+                "public route leaked bridge token: {req}"
+            );
+        }
     }
 }

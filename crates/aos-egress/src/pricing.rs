@@ -74,19 +74,42 @@ impl ModelPricingTable {
     }
 
     fn builtin_rate_for(lower: &str) -> ModelRate {
-        if lower.contains("claude-opus") || lower.contains("opus-4") {
+        if lower.contains("claude-opus")
+            || lower.contains("claude-3-opus")
+            || lower.contains("opus-4")
+        {
             ModelRate {
                 input_micro_usd_per_mtok: 15_000_000,
                 output_micro_usd_per_mtok: 75_000_000,
                 cached_input_micro_usd_per_mtok: 1_500_000,
             }
-        } else if lower.contains("claude-sonnet") || lower.contains("sonnet-4") {
+        } else if lower.contains("claude-sonnet")
+            || lower.contains("claude-3-7-sonnet")
+            || lower.contains("claude-3-5-sonnet")
+            || lower.contains("claude-3-sonnet")
+            || lower.contains("sonnet-4")
+        {
             ModelRate {
                 input_micro_usd_per_mtok: 3_000_000,
                 output_micro_usd_per_mtok: 15_000_000,
                 cached_input_micro_usd_per_mtok: 300_000,
             }
-        } else if lower.contains("claude-haiku") || lower.contains("haiku-") {
+        } else if lower.contains("claude-3-haiku") {
+            ModelRate {
+                input_micro_usd_per_mtok: 250_000,
+                output_micro_usd_per_mtok: 1_250_000,
+                cached_input_micro_usd_per_mtok: 30_000,
+            }
+        } else if lower.contains("claude-haiku-4") || lower.contains("haiku-4") {
+            ModelRate {
+                input_micro_usd_per_mtok: 1_000_000,
+                output_micro_usd_per_mtok: 5_000_000,
+                cached_input_micro_usd_per_mtok: 100_000,
+            }
+        } else if lower.contains("claude-haiku")
+            || lower.contains("claude-3-5-haiku")
+            || lower.contains("haiku-")
+        {
             ModelRate {
                 input_micro_usd_per_mtok: 800_000,
                 output_micro_usd_per_mtok: 4_000_000,
@@ -181,6 +204,17 @@ impl ModelPricingTable {
     pub fn estimate_preflight_cost_micro_usd(&self, model: &str, estimated_input_tokens: u64) -> u64 {
         self.compute_cost_micro_usd(model, estimated_input_tokens, 0, 0)
     }
+
+    /// Pre-flight cost reservation accounting for both estimated input tokens and reserved
+    /// output tokens (`max_tokens` / `max_completion_tokens` / default cap).
+    pub fn estimate_preflight_cost_with_output_micro_usd(
+        &self,
+        model: &str,
+        estimated_input_tokens: u64,
+        estimated_output_tokens: u64,
+    ) -> u64 {
+        self.compute_cost_micro_usd(model, estimated_input_tokens, estimated_output_tokens, 0)
+    }
 }
 
 #[cfg(test)]
@@ -204,12 +238,36 @@ mod tests {
             75_000_000
         );
         assert_eq!(
+            table.rate_for("claude-3-opus-20240229").output_micro_usd_per_mtok,
+            75_000_000
+        );
+        assert_eq!(
+            table.rate_for("claude-3-5-sonnet-20241022").input_micro_usd_per_mtok,
+            3_000_000
+        );
+        assert_eq!(
+            table.rate_for("claude-3-haiku-20240307").input_micro_usd_per_mtok,
+            250_000
+        );
+        assert_eq!(
+            table.rate_for("claude-3-5-haiku-20241022").input_micro_usd_per_mtok,
+            800_000
+        );
+        assert_eq!(
+            table.rate_for("claude-haiku-4-5-20251001").input_micro_usd_per_mtok,
+            1_000_000
+        );
+        assert_eq!(
             table.rate_for("gpt-4o-mini").input_micro_usd_per_mtok,
             400_000
         );
         assert_eq!(
             table.compute_cost_micro_usd("custom-test-model", 1_000_000, 500_000, 500_000),
             2_000_000 + 4_000_000 + 100_000
+        );
+        assert_eq!(
+            table.estimate_preflight_cost_with_output_micro_usd("claude-3-opus-20240229", 1_000, 2_000),
+            15_000 + 150_000
         );
         // $2 / MTok => 2 micro_usd per single input token; $0.20 / MTok cached => rounds up to 1.
         assert_eq!(

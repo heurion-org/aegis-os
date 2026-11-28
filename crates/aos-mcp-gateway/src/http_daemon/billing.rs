@@ -89,14 +89,33 @@ pub(super) async fn billing_status(
             }
         }
     }
-    if s_org.is_none() && ctx.org_id != "default-org" {
+    if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator {
+        if let Some(ref own_org) = ctx.key_org {
+            s_org = Some(own_org.clone());
+            s_email = None;
+        }
+    } else if s_org.is_none() && ctx.org_id != "default-org" {
         s_org = Some(ctx.org_id.clone());
     }
-    let status_val = state
+    let mut status_val = state
         .kernel
         .paas
         .get_subscription_and_quota_status(s_org.as_deref(), s_email.as_deref())
         .await;
+    if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator && ctx.key_org.is_none() {
+        if let Some(obj) = status_val.as_object_mut() {
+            let masked = obj
+                .get("customer_email")
+                .and_then(|v| v.as_str())
+                .map(crate::approver::mask_email)
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+            obj.insert("customer_email".to_string(), masked);
+            if let Some(q) = obj.get_mut("quotas").and_then(|v| v.as_object_mut()) {
+                q.insert("active_agents".to_string(), json!([]));
+            }
+        }
+    }
     json_response(StatusCode::OK, status_val)
 }
 
@@ -180,7 +199,11 @@ pub(super) async fn post_billing_webhook(
         );
     }
     let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
-    match k.paas.handle_billing_webhook(k, &payload).await {
+    match k
+        .paas
+        .handle_billing_webhook_with_headers(k, &ctx.headers, &ctx.body_str, &payload)
+        .await
+    {
         Ok(val) => json_response(StatusCode::OK, val),
         Err(e) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -218,7 +241,17 @@ pub(super) async fn post_tenants_keys(
     let k_org = payload
         .get("org_id")
         .and_then(|v| v.as_str())
-        .unwrap_or(&ctx.org_id);
+        .unwrap_or(&ctx.org_id)
+        .trim();
+    if let Err(e) = paas::PaasControlPlane::validate_tenant_org_id(k_org) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": e.to_string(),
+                "code": "INVALID_ORG_ID"
+            }),
+        );
+    }
     let k_agent = payload
         .get("agent_id")
         .and_then(|v| v.as_str())
@@ -243,14 +276,16 @@ pub(super) async fn post_tenants_keys(
         .get("x-aegis-admin-secret")
         .map(|s| paas::PaasControlPlane::secrets_match(s.trim(), expected_admin.trim()))
         .unwrap_or(false);
-    let has_same_org_auth = ctx.has_raw_auth && ctx.org_id == k_org;
+    let has_same_org_auth = ctx.key_org.as_deref() == Some(k_org);
     let enforce_paid_guard = std::env::var("AOS_REQUIRE_API_KEY").as_deref() == Ok("1")
         || !expected_admin.trim().is_empty();
-    let org_has_keys = !k.paas.list_api_keys(Some(k_org)).await.is_empty();
+    let org_exists = k.paas.org_exists(k_org).await
+        || !k.relay.store.list_devices(k_org).await.is_empty()
+        || !k.relay.store.list_sessions(k_org).await.is_empty();
     let anonymous_takeover = ctx.auth_mode == DaemonAuth::Required
         && !ctx.is_operator
         && !has_same_org_auth
-        && org_has_keys;
+        && org_exists;
 
     if anonymous_takeover {
         return json_response(

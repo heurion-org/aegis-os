@@ -33,6 +33,42 @@ pub struct ConsentRequest {
     pub granted_scopes: Option<MemoryScopes>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApproveConsentOutcome {
+    Approved,
+    ConsentNotPending,
+    SessionConflict,
+}
+
+struct ImmediateTx<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(conn: &'a Connection) -> anyhow::Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> anyhow::Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
 pub struct AuthStore {
     conn: Connection,
 }
@@ -62,7 +98,9 @@ impl AuthStore {
                 requested_scopes TEXT NOT NULL,
                 granted_scopes TEXT,
                 token_hash TEXT,
-                task_id TEXT
+                task_id TEXT,
+                profile TEXT NOT NULL DEFAULT 'local',
+                audience TEXT
             );
             CREATE TABLE IF NOT EXISTS consent_requests (
                 request_id TEXT PRIMARY KEY,
@@ -77,7 +115,9 @@ impl AuthStore {
                 granted_scopes TEXT,
                 token TEXT,
                 token_delivered INTEGER NOT NULL DEFAULT 0,
-                task_id TEXT
+                task_id TEXT,
+                profile TEXT NOT NULL DEFAULT 'local',
+                audience TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_consent_status ON consent_requests(status);
             CREATE TABLE IF NOT EXISTS audit_logs (
@@ -95,7 +135,11 @@ impl AuthStore {
             "#,
         )?;
         self.ensure_column("sessions", "task_id", "TEXT")?;
+        self.ensure_column("sessions", "profile", "TEXT NOT NULL DEFAULT 'local'")?;
+        self.ensure_column("sessions", "audience", "TEXT")?;
         self.ensure_column("consent_requests", "task_id", "TEXT")?;
+        self.ensure_column("consent_requests", "profile", "TEXT NOT NULL DEFAULT 'local'")?;
+        self.ensure_column("consent_requests", "audience", "TEXT")?;
         self.ensure_column("audit_logs", "task_id", "TEXT")?;
         Ok(())
     }
@@ -174,6 +218,87 @@ impl AuthStore {
             ],
         )?;
         Ok(session)
+    }
+
+    pub fn set_session_profile(
+        &self,
+        session_id: &str,
+        profile: &str,
+        audience: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET profile = ?, audience = ? WHERE session_id = ?",
+            params![profile, audience, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session_profile(&self, session_id: &str) -> anyhow::Result<(String, Option<String>)> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT profile, audience FROM sessions WHERE session_id = ?",
+                params![session_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        Ok(row.unwrap_or_else(|| ("local".to_string(), None)))
+    }
+
+    pub fn set_consent_profile(
+        &self,
+        request_id: &str,
+        profile: &str,
+        audience: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE consent_requests SET profile = ?, audience = ? WHERE request_id = ?",
+            params![profile, audience, request_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_consent_profile(&self, request_id: &str) -> anyhow::Result<(String, Option<String>)> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT profile, audience FROM consent_requests WHERE request_id = ?",
+                params![request_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        Ok(row.unwrap_or_else(|| ("local".to_string(), None)))
+    }
+
+    pub fn approve_consent_and_grant_session(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        granted_scopes: &MemoryScopes,
+        token_hash: &str,
+        token: &str,
+    ) -> anyhow::Result<ApproveConsentOutcome> {
+        let scopes_json = serde_json::to_string(granted_scopes)?;
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let session_updated = self.conn.execute(
+            "UPDATE sessions SET status = 'active', granted_scopes = ?, token_hash = ?
+             WHERE session_id = ? AND status = 'created'",
+            params![scopes_json, token_hash, session_id],
+        )?;
+        if session_updated == 0 {
+            return Ok(ApproveConsentOutcome::SessionConflict);
+        }
+        let consent_updated = self.conn.execute(
+            "UPDATE consent_requests
+             SET status = 'approved', approved_at = ?, granted_scopes = ?, token = ?, token_delivered = 0
+             WHERE request_id = ? AND status = 'pending'",
+            params![Utc::now().to_rfc3339(), scopes_json, token, request_id],
+        )?;
+        if consent_updated == 0 {
+            return Ok(ApproveConsentOutcome::ConsentNotPending);
+        }
+        tx.commit()?;
+        Ok(ApproveConsentOutcome::Approved)
     }
 
     pub fn grant_session(
@@ -490,7 +615,7 @@ impl AuthStore {
             return Ok(None);
         };
         let updated = self.conn.execute(
-            "UPDATE consent_requests SET token_delivered = 1 WHERE request_id = ? AND status = 'approved' AND token_delivered = 0",
+            "UPDATE consent_requests SET token_delivered = 1, token = NULL WHERE request_id = ? AND status = 'approved' AND token_delivered = 0",
             params![request_id],
         )?;
         if updated == 0 {
@@ -561,5 +686,65 @@ mod tests {
         assert!(!store
             .approve_consent(&consent.request_id, &scopes, "token")
             .unwrap());
+    }
+
+    #[test]
+    fn take_consent_token_clears_stored_token_and_tx_rolls_back_on_conflict() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = AuthStore::open(temp.path().join("auth.db")).unwrap();
+        let scopes = MemoryScopes::default();
+        let session = store
+            .create_session("agent", None, &scopes, 5, Some("task-2"))
+            .unwrap();
+        let consent = store.create_consent(&session, &scopes).unwrap();
+
+        // Atomic approval succeeds when both rows match.
+        let outcome = store
+            .approve_consent_and_grant_session(
+                &consent.request_id,
+                &session.session_id,
+                &scopes,
+                "hash-1",
+                "secret-jwt",
+            )
+            .unwrap();
+        assert_eq!(outcome, ApproveConsentOutcome::Approved);
+
+        // Delivery returns token once and clears `token = NULL` in SQLite.
+        assert_eq!(
+            store.take_consent_token(&consent.request_id).unwrap().as_deref(),
+            Some("secret-jwt")
+        );
+        assert!(store.take_consent_token(&consent.request_id).unwrap().is_none());
+        let stored_token: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT token FROM consent_requests WHERE request_id = ?",
+                params![consent.request_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored_token.is_none());
+
+        // Atomic rollback if consent is not pending even if session is created.
+        let s2 = store
+            .create_session("agent", None, &scopes, 5, None)
+            .unwrap();
+        let c2 = store.create_consent(&s2, &scopes).unwrap();
+        store.deny_consent(&c2.request_id).unwrap();
+        let outcome2 = store
+            .approve_consent_and_grant_session(
+                &c2.request_id,
+                &s2.session_id,
+                &scopes,
+                "hash-2",
+                "jwt-2",
+            )
+            .unwrap();
+        assert_eq!(outcome2, ApproveConsentOutcome::ConsentNotPending);
+        assert_eq!(
+            store.get_session(&s2.session_id).unwrap().unwrap().status,
+            "created"
+        );
     }
 }

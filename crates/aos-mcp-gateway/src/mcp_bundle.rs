@@ -166,7 +166,7 @@ impl Default for BundleInstallOptions {
             allow_local_http: false,
             dry_run: false,
             expected_manifest_sha256: None,
-            clamp_untrusted_policy: false,
+            clamp_untrusted_policy: true,
             trust_override: None,
             preserve_existing_policies: false,
             airgap_allowed_origins: None,

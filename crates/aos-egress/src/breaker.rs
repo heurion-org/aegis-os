@@ -409,6 +409,11 @@ impl SessionBreakerState {
         g.soft_cap_bps = soft_cap_bps;
     }
 
+    pub(crate) fn shared_pool_and_cap(&self) -> (Option<Arc<SharedBudgetPool>>, Option<u16>) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.shared_pool.clone(), g.soft_cap_bps)
+    }
+
     pub fn record_dlp_block(&self) {
         self.dlp_blocks.fetch_add(1, Ordering::Relaxed);
     }
@@ -500,7 +505,20 @@ impl SessionBreakerState {
             .and_then(extract_latest_tool_turn_fingerprint);
 
         let est_in = ((req_body.len() / 4) as u64).max(1);
-        let est_cost = pricing.estimate_preflight_cost_micro_usd(&model, est_in);
+        let requested_max_output = parsed.as_ref().and_then(|v| {
+            v.get("max_completion_tokens")
+                .or_else(|| v.get("max_tokens"))
+                .or_else(|| v.pointer("/generationConfig/maxOutputTokens"))
+                .and_then(|n| n.as_u64())
+        });
+        let est_out_for_cost = requested_max_output.unwrap_or(512);
+        let est_out_for_tokens = requested_max_output.unwrap_or_else(|| est_in.clamp(64, 512));
+        let est_tokens = est_in.saturating_add(est_out_for_tokens);
+        let est_cost = pricing.estimate_preflight_cost_with_output_micro_usd(
+            &model,
+            est_in,
+            est_out_for_cost,
+        );
 
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref existing) = g.tripped {
@@ -559,7 +577,7 @@ impl SessionBreakerState {
             .saturating_add(g.cached_input_tokens)
             .saturating_add(g.inflight_tokens);
         if let Some(max_tok) = g.policy.max_tokens {
-            if cur_tokens.saturating_add(est_in) > max_tok {
+            if cur_tokens.saturating_add(est_tokens) > max_tok {
                 let reason = CircuitTripReason::TokenLimitExceeded {
                     used_tokens: cur_tokens,
                     limit_tokens: max_tok,
@@ -583,7 +601,7 @@ impl SessionBreakerState {
 
         let pool_reservation = if let Some(ref pool) = g.shared_pool {
             let lane_after = cur_cost.saturating_add(est_cost);
-            match pool.try_reserve(est_cost, est_in, g.soft_cap_bps, lane_after) {
+            match pool.try_reserve(est_cost, est_tokens, g.soft_cap_bps, lane_after) {
                 Ok(res) => Some(res),
                 Err(reason) => {
                     return Err(make_trip_err(&mut g, reason));
@@ -594,13 +612,13 @@ impl SessionBreakerState {
         };
 
         g.requests = g.requests.saturating_add(1);
-        g.inflight_tokens = g.inflight_tokens.saturating_add(est_in);
+        g.inflight_tokens = g.inflight_tokens.saturating_add(est_tokens);
         g.inflight_cost_micro_usd = g.inflight_cost_micro_usd.saturating_add(est_cost);
 
         Ok(PreFlightReservation {
             model,
             reserved_cost_micro_usd: est_cost,
-            reserved_tokens: est_in,
+            reserved_tokens: est_tokens,
             pool_reservation,
         })
     }
@@ -1004,6 +1022,13 @@ fn extract_latest_tool_turn_fingerprint(req: &Value) -> Option<ToolTurnFingerpri
 #[derive(Debug, Default)]
 pub struct UsageAccumulator {
     report: UsageReport,
+    inclusive_input_max: u64,
+    inclusive_cached_max: u64,
+    anthropic_input_max: u64,
+    anthropic_cache_creation_max: u64,
+    anthropic_cache_read_max: u64,
+    saw_inclusive: bool,
+    saw_anthropic: bool,
 }
 
 impl UsageAccumulator {
@@ -1013,6 +1038,28 @@ impl UsageAccumulator {
 
     pub fn into_report(self) -> UsageReport {
         self.report
+    }
+
+    fn refresh_input_totals(&mut self) {
+        let mut input = 0u64;
+        let mut cached = 0u64;
+        if self.saw_inclusive {
+            input = input.saturating_add(
+                self.inclusive_input_max
+                    .saturating_sub(self.inclusive_cached_max),
+            );
+            cached = cached.saturating_add(self.inclusive_cached_max);
+        }
+        if self.saw_anthropic {
+            // Anthropic `cache_creation_input_tokens` are billed at cache-write (>=1x input)
+            // rather than discounted cache-read rate (`cached_input_tokens`).
+            input = input
+                .saturating_add(self.anthropic_input_max)
+                .saturating_add(self.anthropic_cache_creation_max);
+            cached = cached.saturating_add(self.anthropic_cache_read_max);
+        }
+        self.report.input_tokens = input;
+        self.report.cached_input_tokens = cached;
     }
 
     pub fn observe_json(&mut self, val: &Value) {
@@ -1033,13 +1080,6 @@ impl UsageAccumulator {
             .into_iter()
             .flatten()
         {
-            if let Some(inp) = u
-                .get("input_tokens")
-                .or_else(|| u.get("prompt_tokens"))
-                .and_then(|v| v.as_u64())
-            {
-                self.report.input_tokens = self.report.input_tokens.max(inp);
-            }
             if let Some(out) = u
                 .get("output_tokens")
                 .or_else(|| u.get("completion_tokens"))
@@ -1047,23 +1087,49 @@ impl UsageAccumulator {
             {
                 self.report.output_tokens = self.report.output_tokens.max(out);
             }
-            let cached = u
-                .get("cache_read_input_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .saturating_add(
-                    u.get("cache_creation_input_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                )
-                .max(
-                    u.pointer("/prompt_tokens_details/cached_tokens")
-                        .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                );
-            if cached > 0 {
-                self.report.cached_input_tokens = self.report.cached_input_tokens.max(cached);
+
+            let is_openai_chat =
+                u.get("prompt_tokens").is_some() || u.get("prompt_tokens_details").is_some();
+            let is_openai_responses_usage = u.get("input_tokens_details").is_some();
+
+            if is_openai_chat || is_openai_responses_usage {
+                self.saw_inclusive = true;
+                if let Some(inp) = u
+                    .get("prompt_tokens")
+                    .or_else(|| u.get("input_tokens"))
+                    .and_then(|v| v.as_u64())
+                {
+                    self.inclusive_input_max = self.inclusive_input_max.max(inp);
+                }
+                if let Some(cached) = u
+                    .pointer("/prompt_tokens_details/cached_tokens")
+                    .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
+                    .and_then(|v| v.as_u64())
+                {
+                    self.inclusive_cached_max = self.inclusive_cached_max.max(cached);
+                }
+            } else {
+                let has_anthropic_fields = u.get("input_tokens").is_some()
+                    || u.get("cache_read_input_tokens").is_some()
+                    || u.get("cache_creation_input_tokens").is_some();
+                if has_anthropic_fields {
+                    self.saw_anthropic = true;
+                    if let Some(inp) = u.get("input_tokens").and_then(|v| v.as_u64()) {
+                        self.anthropic_input_max = self.anthropic_input_max.max(inp);
+                    }
+                    if let Some(cache_read) =
+                        u.get("cache_read_input_tokens").and_then(|v| v.as_u64())
+                    {
+                        self.anthropic_cache_read_max =
+                            self.anthropic_cache_read_max.max(cache_read);
+                    }
+                    if let Some(cache_create) =
+                        u.get("cache_creation_input_tokens").and_then(|v| v.as_u64())
+                    {
+                        self.anthropic_cache_creation_max =
+                            self.anthropic_cache_creation_max.max(cache_create);
+                    }
+                }
             }
         }
 
@@ -1074,8 +1140,9 @@ impl UsageAccumulator {
                     self.report.model = m.to_string();
                 }
             }
+            self.saw_inclusive = true;
             if let Some(inp) = ru.get("input_tokens").and_then(|v| v.as_u64()) {
-                self.report.input_tokens = self.report.input_tokens.max(inp);
+                self.inclusive_input_max = self.inclusive_input_max.max(inp);
             }
             if let Some(out) = ru.get("output_tokens").and_then(|v| v.as_u64()) {
                 self.report.output_tokens = self.report.output_tokens.max(out);
@@ -1084,22 +1151,25 @@ impl UsageAccumulator {
                 .pointer("/input_tokens_details/cached_tokens")
                 .and_then(|v| v.as_u64())
             {
-                self.report.cached_input_tokens = self.report.cached_input_tokens.max(cached);
+                self.inclusive_cached_max = self.inclusive_cached_max.max(cached);
             }
         }
 
-        // Gemini `usageMetadata`.
+        // Gemini `usageMetadata` (promptTokenCount includes cachedContentTokenCount).
         if let Some(gm) = val.get("usageMetadata") {
+            self.saw_inclusive = true;
             if let Some(inp) = gm.get("promptTokenCount").and_then(|v| v.as_u64()) {
-                self.report.input_tokens = self.report.input_tokens.max(inp);
+                self.inclusive_input_max = self.inclusive_input_max.max(inp);
             }
             if let Some(out) = gm.get("candidatesTokenCount").and_then(|v| v.as_u64()) {
                 self.report.output_tokens = self.report.output_tokens.max(out);
             }
             if let Some(cached) = gm.get("cachedContentTokenCount").and_then(|v| v.as_u64()) {
-                self.report.cached_input_tokens = self.report.cached_input_tokens.max(cached);
+                self.inclusive_cached_max = self.inclusive_cached_max.max(cached);
             }
         }
+
+        self.refresh_input_totals();
     }
 
     pub fn observe_body_bytes(&mut self, body: &[u8]) {
@@ -1436,8 +1506,55 @@ mod tests {
         tap.push_wire_bytes(b"data: [DONE]\n\n");
         let report = tap.finish();
         assert_eq!(report.model, "gpt-4o");
-        assert_eq!(report.input_tokens, 1200);
+        // OpenAI `prompt_tokens` (1200) includes `cached_tokens` (200); normalized to 1000 uncached + 200 cached.
+        assert_eq!(report.input_tokens, 1000);
         assert_eq!(report.output_tokens, 300);
         assert_eq!(report.cached_input_tokens, 200);
+        assert_eq!(report.total_tokens(), 1500);
+    }
+
+    #[test]
+    fn preflight_reserves_requested_max_output_tokens_and_anthropic_cache_creation_not_discounted() {
+        let pricing = ModelPricingTable::new();
+        // Budget = $0.05 (50_000 micro-USD); claude-sonnet-4-5 output = $15/MTok.
+        // Requesting max_tokens=4000 reserves >= 4000 * 15 = 60_000 micro-USD -> blocked preflight.
+        let breaker = SessionBreakerState::new(
+            "acme",
+            "coder-1",
+            BudgetPolicy {
+                max_tokens: None,
+                max_cost_micro_usd: Some(50_000),
+                max_requests: None,
+                max_identical_loop_streak: 0,
+            },
+            None,
+            None,
+        );
+        let req_body = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 4000,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let err = breaker
+            .pre_flight_check_and_reserve(&req_body, &pricing)
+            .unwrap_err();
+        assert!(matches!(err.0, CircuitTripReason::SessionBudgetExceeded { .. }));
+
+        // Anthropic cache_creation_input_tokens is not discounted to 0.1x cached rate.
+        let mut acc = UsageAccumulator::new();
+        acc.observe_json(&json!({
+            "model": "claude-sonnet-4-5",
+            "usage": {
+                "input_tokens": 100,
+                "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": 2000,
+                "output_tokens": 50
+            }
+        }));
+        let report = acc.into_report();
+        assert_eq!(report.input_tokens, 1100);
+        assert_eq!(report.cached_input_tokens, 2000);
+        assert_eq!(report.output_tokens, 50);
     }
 }

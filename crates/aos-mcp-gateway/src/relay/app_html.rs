@@ -111,13 +111,13 @@ pub const WEBCRYPTO_E2EE_JS: &str = r#"
   }
 
   function buildNonce(dirByte, epoch, seq) {
-    if (epoch < 0 || epoch >= (1 << 24)) {
-      throw new Error("Epoch out of 24-bit range");
+    if (!Number.isInteger(epoch) || epoch < 0 || epoch >= (1 << 24)) {
+      throw new Error("Epoch out of 24-bit integer range");
+    }
+    if (!Number.isSafeInteger(seq) || seq <= 0) {
+      throw new Error("Sequence number must be a positive safe integer");
     }
     const bigSeq = BigInt(seq);
-    if (bigSeq <= 0n) {
-      throw new Error("Sequence number must be positive");
-    }
     const nonce = new Uint8Array(12);
     nonce[0] = dirByte & 0xff;
     nonce[1] = (epoch >>> 16) & 0xff;
@@ -199,6 +199,12 @@ pub const WEBCRYPTO_E2EE_JS: &str = r#"
   }
 
   async function completeHandshake({ state, accept, hostRawPub, orgId }) {
+    if (!state || state.consumed || !state.ephPriv) {
+      throw new Error("Handshake state already consumed");
+    }
+    if (!Number.isInteger(accept.epoch) || accept.epoch < 0 || accept.epoch >= (1 << 24)) {
+      throw new Error("Invalid ServerHello epoch (must be integer < 2^24)");
+    }
     if (accept.session_id !== state.sessionId) {
       throw new Error("ServerHello session_id mismatch");
     }
@@ -267,6 +273,10 @@ pub const WEBCRYPTO_E2EE_JS: &str = r#"
       state.ephPriv,
       256
     );
+    // Consume handshake state immediately once ECDH completes to prevent ServerHello replay.
+    state.consumed = true;
+    state.ephPriv = null;
+
     const hkdfKey = await subtle.importKey("raw", sharedBits, "HKDF", false, [
       "deriveKey",
     ]);
@@ -349,6 +359,9 @@ pub const WEBCRYPTO_E2EE_JS: &str = r#"
         if (frame.from !== peerDeviceId || frame.to !== localDeviceId) {
           throw new Error("Peer routing mismatch");
         }
+        if (!Number.isSafeInteger(frame.seq) || frame.seq <= 0) {
+          throw new Error("Invalid frame sequence number");
+        }
         if (frame.seq <= lastRxSeq) {
           throw new Error("REPLAY_DETECTED");
         }
@@ -379,6 +392,23 @@ pub const WEBCRYPTO_E2EE_JS: &str = r#"
         return pt;
       },
     };
+  }
+
+  async function signPairClaim({ keyPair, pairId, pairNonce, hostDeviceId }) {
+    const transcript = encodeTranscript([
+      utf8("aegis-pair-claim-v1"),
+      utf8(pairId),
+      utf8(pairNonce),
+      utf8(hostDeviceId),
+    ]);
+    const sig = new Uint8Array(
+      await subtle.sign(
+        { name: "ECDSA", hash: "SHA-256" },
+        keyPair.privateKey,
+        transcript
+      )
+    );
+    return b64Encode(sig);
   }
 
   async function decryptHandoffCore({
@@ -429,6 +459,7 @@ pub const WEBCRYPTO_E2EE_JS: &str = r#"
     initiateHandshake,
     completeHandshake,
     decryptHandoffCore,
+    signPairClaim,
   };
 })(typeof globalThis !== "undefined" ? globalThis : window);
 "#;
@@ -719,6 +750,7 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     <div class="row">
       <button id="btn-save-key"><span data-zh>保存密钥并加载会话</span><span data-en>Save Key &amp; Load Sessions</span></button>
       <button id="btn-pair" class="secondary"><span data-zh>认领配对码</span><span data-en>Claim Pairing Code</span></button>
+      <button id="btn-reset-key" class="danger"><span data-zh>重置密钥</span><span data-en>Reset Key</span></button>
     </div>
     <div id="setup-msg" class="muted" style="margin-top:0.65rem; font-family:var(--font-mono); font-size:0.76rem;"></div>
   </section>
@@ -1056,20 +1088,43 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     }
     try {
       const payload = JSON.parse(AegisE2ee.decoder.decode(AegisE2ee.b64UrlDecode(raw.slice(11))));
+      const existingOrg = localState.orgId || (localState.trustCert && localState.trustCert.org_id) || "";
+      if (localState.trustCert && existingOrg && payload.org_id && existingOrg !== payload.org_id) {
+        const ok = confirm(
+          `This device is already paired with org "${existingOrg}". Overwrite pairing for org "${payload.org_id}"?`
+        );
+        if (!ok) {
+          msg.textContent = "Pairing cancelled.";
+          return;
+        }
+      }
       const rawPub = await AegisE2ee.exportRawPublicKey(localState.keyPair.publicKey);
+      const claimSigB64 = await AegisE2ee.signPairClaim({
+        keyPair: localState.keyPair,
+        pairId: payload.pair_id,
+        pairNonce: payload.pair_nonce,
+        hostDeviceId: payload.host_device_id,
+      });
       const claimResp = await apiJson("POST", "/v1/devices/pair/claim", {
         pair_id: payload.pair_id,
         pair_nonce: payload.pair_nonce,
         name: "mobile-pwa",
         platform: "web",
         pubkey_sec1_b64: AegisE2ee.b64Encode(rawPub),
+        claim_sig_b64: claimSigB64,
       }, false);
 
+      if (!claimResp || !claimResp.pairing || claimResp.pairing.org_id !== payload.org_id) {
+        throw new Error("PAIR_ORG_MISMATCH: server org_id does not match pairing code");
+      }
       const hostRaw = AegisE2ee.b64Decode(claimResp.pairing.host_pubkey_sec1_b64);
       const hostId = await AegisE2ee.deviceIdFromRawPub(hostRaw);
       const hostFp = await AegisE2ee.fingerprintFromRawPub(hostRaw);
       if (hostId !== payload.host_device_id || hostFp !== payload.host_fp) {
         throw new Error("PAIR_MITM_DETECTED: host fingerprint mismatch");
+      }
+      if (existingOrg && existingOrg !== payload.org_id) {
+        localState.trustCert = null;
       }
       localState.orgId = payload.org_id;
       localState.trustedPeers[hostId] = claimResp.pairing.host_pubkey_sec1_b64;
@@ -1125,7 +1180,7 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     activeWs = ws;
     setConnBadge("Handshaking...", "warn");
 
-    const hs = await AegisE2ee.initiateHandshake({
+    let hs = await AegisE2ee.initiateHandshake({
       clientKeyPair: localState.keyPair,
       trustCert: localState.trustCert,
       orgId,
@@ -1133,8 +1188,9 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       hostDeviceId: sess.host_device_id,
       requestedMode: mode,
     });
+    let handshakeInFlight = false;
     const sendClientHello = () => {
-      if (ws.readyState === WebSocket.OPEN) {
+      if (ws.readyState === WebSocket.OPEN && hs && hs.init && !activeCipher) {
         ws.send(JSON.stringify({
           envelope: "handshake",
           handshake: "client_hello",
@@ -1148,14 +1204,26 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     ws.onmessage = async (ev) => {
       const env = JSON.parse(ev.data);
       if (env.envelope === "handshake" && env.handshake === "server_hello") {
-        activeCipher = await AegisE2ee.completeHandshake({
-          state: hs.state,
-          accept: env,
-          hostRawPub: AegisE2ee.b64Decode(hostPubB64),
-          orgId,
-        });
-        setConnBadge("E2EE Active", "ok");
-        document.getElementById("prompt-bar").style.display = mode === "interact" ? "flex" : "none";
+        if (activeCipher || handshakeInFlight || !hs || !hs.state) {
+          return;
+        }
+        handshakeInFlight = true;
+        try {
+          const cipher = await AegisE2ee.completeHandshake({
+            state: hs.state,
+            accept: env,
+            hostRawPub: AegisE2ee.b64Decode(hostPubB64),
+            orgId,
+          });
+          hs.state = null;
+          hs = null;
+          activeCipher = cipher;
+          setConnBadge("E2EE Active", "ok");
+          document.getElementById("prompt-bar").style.display =
+            activeCipher.grantedMode === "interact" ? "flex" : "none";
+        } finally {
+          handshakeInFlight = false;
+        }
       } else if (env.envelope === "encrypted" && activeCipher) {
         const pt = await activeCipher.decryptFrame(env);
         const payload = JSON.parse(AegisE2ee.decoder.decode(pt));
@@ -1207,6 +1275,28 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   document.getElementById("btn-pair").onclick = async () => {
     await claimPairing();
     if (localState.apiKey) await refreshSessions();
+  };
+  document.getElementById("btn-reset-key").onclick = async () => {
+    if (activeWs) {
+      activeWs.close();
+      activeWs = null;
+    }
+    activeCipher = null;
+    activeSession = null;
+    localState.apiKey = "";
+    localState.orgId = "";
+    localState.trustCert = null;
+    localState.trustedPeers = {};
+    localState.handoffSyncKeyB64 = "";
+    await persistProfile();
+    document.getElementById("api-key").value = "";
+    document.getElementById("pair-code").value = "";
+    document.getElementById("detail-card").classList.add("hidden");
+    document.getElementById("sessions-list").textContent = "Enter your Aegis Cloud API key above.";
+    document.getElementById("setup-msg").textContent = "Cleared saved key and pairing state.";
+    setConnBadge("Offline", "");
+    updateDashboardNavLinks("");
+    updatePairedChrome();
   };
   document.getElementById("btn-refresh").onclick = refreshSessions;
   document.getElementById("btn-disconnect").onclick = () => {
@@ -1296,7 +1386,7 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
             org_id: orgId,
             escalation_id: esc.escalation_id,
             decision: "approve",
-            code,
+            totp: code,
           });
           document.getElementById("btn-load-approvals").click();
         };

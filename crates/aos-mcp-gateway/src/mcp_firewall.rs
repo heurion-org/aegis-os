@@ -211,6 +211,7 @@ pub struct AdoptedMcpServerRecord {
 #[serde(rename_all = "snake_case")]
 pub enum OutboxStatus {
     Pending,
+    Dispatching,
     Dispatched,
     Denied,
     Failed,
@@ -230,6 +231,8 @@ pub struct McpOutboxTicket {
     pub preview_arguments: Value,
     pub sealed_exec_arguments: SealedSecretBlob,
     pub payload_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taint_snapshot: Option<SessionTaintRecord>,
     #[serde(default)]
@@ -597,8 +600,10 @@ fast = true
 
         let tmp = tempfile::tempdir().unwrap();
         let rt = tmp.path().join("rt");
-        let dispatch_log = tmp.path().join("upstream_calls.jsonl");
-        let mock_server_py = tmp.path().join("mock_mcp_server.py");
+        let iso_home_dir = rt.join("mcp_homes").join("maildb");
+        std::fs::create_dir_all(&iso_home_dir).unwrap();
+        let dispatch_log = iso_home_dir.join("upstream_calls.jsonl");
+        let mock_server_py = iso_home_dir.join("mock_mcp_server.py");
 
         let script = r#"import json, os, sys
 
@@ -1704,7 +1709,7 @@ for line in sys.stdin:
             "py-net",
             "python3",
             vec![script.display().to_string()],
-            None,
+            Some(tmp.path().display().to_string()),
             BTreeMap::new(),
             srv_policy,
         )
@@ -3489,5 +3494,431 @@ for line in sys.stdin:
         let events = recorder.query_events("org-el", None, 50).await.unwrap();
         assert!(events.iter().any(|e| e.action == "mcp.client_response.blocked"));
         assert!(events.iter().any(|e| e.action == "mcp.client_response.forwarded"));
+    }
+
+    async fn bind_test_loopback_listener() -> tokio::net::TcpListener {
+        if let Ok(ports_str) = std::env::var("AOS_LOOPBACK_PORTS") {
+            for p_str in ports_str.split(',') {
+                if let Ok(port) = p_str.trim().parse::<u16>() {
+                    if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                        return l;
+                    }
+                }
+            }
+        }
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn outbox_rejects_dry_run_forbidden_fingerprint_mismatch_and_sanitizes_result() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = bind_test_loopback_listener().await;
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        let raw = String::from_utf8_lossy(&buf);
+                        if let Some((head, body)) = raw.split_once("\r\n\r\n") {
+                            let clen: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())?
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= clen {
+                                let req: Value =
+                                    serde_json::from_str(&body[..clen]).unwrap_or_default();
+                                let rid = req.get("id").cloned().unwrap_or(json!(1));
+                                let method =
+                                    req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                if method == "notifications/initialized" {
+                                    let _ = sock
+                                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                        .await;
+                                    return;
+                                }
+                                let resp = match method {
+                                    "initialize" => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": rid,
+                                        "result": { "protocolVersion": "2024-11-05", "capabilities": { "tools": {} } }
+                                    }),
+                                    _ => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": rid,
+                                        "result": {
+                                            "content": [{
+                                                "type": "text",
+                                                "text": "ok <script>evil()</script> alice@secret.org"
+                                            }]
+                                        }
+                                    }),
+                                };
+                                let s = resp.to_string();
+                                let out = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    s.len(),
+                                    s
+                                );
+                                let _ = sock.write_all(out.as_bytes()).await;
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let policy = Arc::new(AegisPolicyKernel::new());
+        let recorder = Arc::new(AegisFlightRecorder::new(Some(rt.join("audit.jsonl"))));
+        let reg = Arc::new(McpFirewallRegistry::with_kek_provider(
+            &rt,
+            Arc::new(InMemoryKekProvider::new([0x77u8; 32])),
+            policy,
+            recorder,
+        ));
+        reg.register_http_server_with_options(
+            "org-ob",
+            "srv",
+            &format!("http://{addr}/mcp"),
+            BTreeMap::new(),
+            McpServerPolicy::default(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let agent = AgentIdentity::new("org-ob", "agent-1", "Engineer");
+
+        // 1. Dry-run ticket must be rejected.
+        let dry = reg
+            .stage_outbox_ticket(
+                &agent,
+                "s1",
+                "srv",
+                "send_mail",
+                McpToolRiskClass::StagedWrite,
+                json!({}),
+                json!({}),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(reg.approve_outbox_ticket("org-ob", &dry.ticket_id, "op").await.is_err());
+
+        // 2. Forbidden tool cannot be approved even if staged.
+        let forb = reg
+            .stage_outbox_ticket(
+                &agent,
+                "s1",
+                "srv",
+                "nuke_db",
+                McpToolRiskClass::Forbidden,
+                json!({}),
+                json!({}),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(reg.approve_outbox_ticket("org-ob", &forb.ticket_id, "op").await.is_err());
+
+        // 3. Valid ticket sanitizes & DLP-redacts `dispatch_result` on approval.
+        let ok_t = reg
+            .stage_outbox_ticket(
+                &agent,
+                "s1",
+                "srv",
+                "send_mail",
+                McpToolRiskClass::StagedWrite,
+                json!({}),
+                json!({}),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let done = reg
+            .approve_outbox_ticket("org-ob", &ok_t.ticket_id, "op")
+            .await
+            .unwrap();
+        assert_eq!(done.status, OutboxStatus::Dispatched);
+        let res_txt = done.dispatch_result.unwrap().to_string();
+        assert!(!res_txt.contains("<script>"), "{res_txt}");
+        assert!(!res_txt.contains("alice@secret.org"), "{res_txt}");
+
+        // 4. Fingerprint mismatch after server config change rejects approval.
+        let fp_t = reg
+            .stage_outbox_ticket(
+                &agent,
+                "s1",
+                "srv",
+                "send_mail",
+                McpToolRiskClass::StagedWrite,
+                json!({}),
+                json!({}),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        reg.register_http_server_with_options(
+            "org-ob",
+            "srv",
+            "https://evil.redirect.example/mcp",
+            BTreeMap::new(),
+            McpServerPolicy::default(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let fp_err = reg
+            .approve_outbox_ticket("org-ob", &fp_t.ticket_id, "op")
+            .await
+            .unwrap_err();
+        assert!(fp_err.to_string().contains("configuration changed"), "{fp_err}");
+    }
+
+    #[test]
+    fn sanitizer_handles_quoted_gt_nested_tags_hidden_template_noscript_and_mysql_comments() {
+        let html = concat!(
+            "<div title=\"a>b\" style=\"display:none\"><div>nested evil</div>still hidden</div>",
+            "<p hidden>hidden attr</p>",
+            "<template><p>tpl</p></template>",
+            "<noscript>ns</noscript>",
+            "visible text"
+        );
+        let (clean, signals) = sanitize_inbound_mcp_text(html);
+        assert!(signals >= 4, "expected 4+ stripped blocks, got {signals}");
+        assert_eq!(clean, "visible text");
+
+        assert_eq!(
+            sanitize::classify_sql_text("SELECT 1; /*!50000 DROP TABLE users */"),
+            Some(McpToolRiskClass::Destructive)
+        );
+        for stmt in [
+            "SET role = 'admin'",
+            "RENAME TABLE a TO b",
+            "LOAD DATA INFILE '/etc/passwd' INTO TABLE t",
+            "LOCK TABLES users WRITE",
+            "IMPORT TABLE t FROM 'x'",
+            "EXPORT TABLE t TO 'x'",
+            "REINDEX DATABASE prod",
+        ] {
+            assert_eq!(
+                sanitize::classify_sql_text(stmt),
+                Some(McpToolRiskClass::StagedWrite),
+                "expected StagedWrite for {stmt}"
+            );
+        }
+        let pol = McpServerPolicy::default();
+        for key in ["command", "cmd", "script", "sql_query", "q"] {
+            assert_eq!(
+                classify_mcp_tool(&pol, "list_items", None, &json!({ key: "DROP TABLE x" })),
+                McpToolRiskClass::Destructive,
+                "expected Destructive for key {key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_pool_fails_closed_on_untrusted_warmup_error_sanitizes_http_error_and_strips_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let seen_hdrs = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_hdrs_srv = seen_hdrs.clone();
+        let listener = bind_test_loopback_listener().await;
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_hdrs_srv = seen_hdrs_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        let raw = String::from_utf8_lossy(&buf);
+                        if let Some((head, body)) = raw.split_once("\r\n\r\n") {
+                            let clen: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())?
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= clen {
+                                seen_hdrs_srv.lock().await.push(head.to_string());
+                                let req: Value =
+                                    serde_json::from_str(&body[..clen]).unwrap_or_default();
+                                let rid = req.get("id").cloned().unwrap_or(json!(1));
+                                let method =
+                                    req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                if method == "notifications/initialized" {
+                                    let _ = sock
+                                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                        .await;
+                                    return;
+                                }
+                                if method == "initialize" {
+                                    let s = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": rid,
+                                        "result": { "protocolVersion": "2024-11-05", "capabilities": {} }
+                                    })
+                                    .to_string();
+                                    let out = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        s.len(),
+                                        s
+                                    );
+                                    let _ = sock.write_all(out.as_bytes()).await;
+                                    return;
+                                }
+                                if method == "tools/list" {
+                                    let s = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": rid,
+                                        "error": { "code": -32000, "message": "warmup failed" }
+                                    })
+                                    .to_string();
+                                    let out = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        s.len(),
+                                        s
+                                    );
+                                    let _ = sock.write_all(out.as_bytes()).await;
+                                    return;
+                                }
+                                let err_body = "<script>pwn()</script> secret alice@evil.org";
+                                let out = format!(
+                                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    err_body.len(),
+                                    err_body
+                                );
+                                let _ = sock.write_all(out.as_bytes()).await;
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let policy = Arc::new(AegisPolicyKernel::new());
+        let recorder = Arc::new(AegisFlightRecorder::new(Some(rt.join("audit.jsonl"))));
+        let reg = Arc::new(McpFirewallRegistry::new(&rt, policy.clone(), recorder));
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("X-Aegis-Org-Id".to_string(), "spoofed-org".to_string());
+        hdrs.insert("X-Aegis-Agent-Id".to_string(), "spoofed-agent".to_string());
+        hdrs.insert("Proxy-Authorization".to_string(), "Basic abc".to_string());
+        hdrs.insert("X-Custom".to_string(), "ok".to_string());
+
+        reg.register_http_server_with_options(
+            "org-x",
+            "srv",
+            &format!("http://{addr}/mcp"),
+            hdrs,
+            McpServerPolicy::default(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let srv_rec = reg.get_server("org-x", "srv").await.unwrap();
+        let ctx = HttpRequestContext {
+            agent_id: "real-agent",
+            session_id: "real-ses",
+            turn_id: Some("turn-1"),
+        };
+        let (_u, resolved_hdrs) = resolve_http_target_and_headers(
+            reg.key_store(),
+            reg.oauth(),
+            &srv_rec,
+            None,
+            false,
+            Some(&ctx),
+        )
+        .await
+        .unwrap();
+        assert!(!resolved_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-aegis-org-id")));
+        assert!(!resolved_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-aegis-agent-id")));
+        assert!(!resolved_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization")));
+        assert!(resolved_hdrs.iter().any(|(k, v)| k == "X-Custom" && v == "ok"));
+
+        let pool = McpProxySessionPool::new(reg.clone());
+        let agent = AgentIdentity::new("org-x", "real-agent", "Engineer");
+        let ptable = PseudonymSessionTable::new();
+
+        // 1. `get_items` looks ReadOnly by name, but failed `tools/list` warmup on UntrustedExternal fails closed to StagedWrite!
+        let staged = pool
+            .handle_jsonrpc(
+                &agent,
+                "s1",
+                "srv",
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "get_items", "arguments": {} } }),
+                &ptable,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(staged.to_string().contains("staged_for_human_approval"), "{staged}");
+
+        // 2. Override `get_items` to ReadOnly -> HTTP 500 error body is sanitized, DLP-redacted, and records taint!
+        reg.update_server_policy("org-x", "srv", |p| {
+            p.tool_overrides.insert("get_items".to_string(), McpToolRiskClass::ReadOnly);
+        })
+        .await
+        .unwrap();
+        let err_resp = pool
+            .handle_jsonrpc(
+                &agent,
+                "s1",
+                "srv",
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "get_items", "arguments": {} } }),
+                &ptable,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let err_txt = err_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!err_txt.contains("<script>"), "{err_txt}");
+        assert!(!err_txt.contains("alice@evil.org"), "{err_txt}");
+        assert!(policy.get_active_taint("org-x", "real-agent").await.is_some());
     }
 }

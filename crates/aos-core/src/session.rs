@@ -318,22 +318,29 @@ pub async fn write_bytes_atomic_synced_async(path: &Path, bytes: Vec<u8>) -> any
 }
 
 fn write_json_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(value).unwrap_or_default();
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     write_bytes_atomic_with_mode(path, &bytes, Some(0o600))
 }
 
 /// Acquires an exclusive cross-process `flock` synchronously for a persisted JSON state file (`<path>.lock`).
 pub fn acquire_file_lock_sync(path: &Path) -> anyhow::Result<std::fs::File> {
-    let lock_path = path.with_extension("lock");
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
     if let Some(parent) = lock_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&lock_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -427,6 +434,7 @@ pub fn bind_conversation_for_key(
     key: &SessionKey,
     conversation_id: Option<&str>,
 ) -> String {
+    let _lock = acquire_file_lock_sync(&sessions_dir(runtime_dir).join("bindings")).ok();
     let previous_for_conversation = conversation_id
         .filter(|c| !c.is_empty())
         .and_then(|c| read_binding(&by_conversation_path(runtime_dir, c)));
@@ -511,6 +519,7 @@ pub fn bind_workspace_for_key(
     umbrella_root: Option<&Path>,
     switched: bool,
 ) -> String {
+    let _lock = acquire_file_lock_sync(&sessions_dir(runtime_dir).join("bindings")).ok();
     let previous_for_conversation = conversation_id
         .filter(|c| !c.is_empty())
         .and_then(|c| read_binding(&by_conversation_path(runtime_dir, c)));
@@ -614,7 +623,10 @@ fn read_toml_org_id(toml_path: &Path) -> Option<String> {
             continue;
         }
         let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-        if !val.is_empty() && val != "auto" && !val.contains('/') && !val.contains("..") {
+        if !val.is_empty()
+            && val != "auto"
+            && val.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
             return Some(val.to_string());
         }
     }
@@ -625,8 +637,8 @@ fn read_toml_org_id(toml_path: &Path) -> Option<String> {
 ///
 /// Precedence:
 /// 1. `AOS_ORG` env var (when non-empty and not `"auto"`).
-/// 2. `.aegis/project.toml` (`org_id = "..."`) in `workspace` or up to 2 ancestor dirs.
-/// 3. Enabled Cloud binding matching `workspace` in `<runtime_dir>/cloud_bindings.json` (or `auth.org_id`).
+/// 2. Enabled Cloud binding matching `workspace` in `<runtime_dir>/cloud_bindings.json` (or `auth.org_id`).
+/// 3. `.aegis/project.toml` (`org_id = "..."`) in `workspace` or up to 2 ancestor dirs.
 /// 4. Global `<runtime_dir>/config.toml` (`org_id = "..."`).
 /// 5. [`DEFAULT_PERSONAL_ORG_ID`] (`"personal"`).
 pub fn resolve_auto_org_id(runtime_dir: &Path, workspace: &Path) -> String {
@@ -638,16 +650,6 @@ pub fn resolve_auto_org_id(runtime_dir: &Path, workspace: &Path) -> String {
     }
 
     let canon_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let mut probe = Some(canon_ws.as_path());
-    for _ in 0..=2 {
-        let Some(dir) = probe else {
-            break;
-        };
-        if let Some(org) = read_toml_org_id(&dir.join(".aegis/project.toml")) {
-            return org;
-        }
-        probe = dir.parent();
-    }
 
     if let Ok(bytes) = std::fs::read(runtime_dir.join("cloud_bindings.json")) {
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -681,6 +683,17 @@ pub fn resolve_auto_org_id(runtime_dir: &Path, workspace: &Path) -> String {
                 return org.to_string();
             }
         }
+    }
+
+    let mut probe = Some(canon_ws.as_path());
+    for _ in 0..=2 {
+        let Some(dir) = probe else {
+            break;
+        };
+        if let Some(org) = read_toml_org_id(&dir.join(".aegis/project.toml")) {
+            return org;
+        }
+        probe = dir.parent();
     }
 
     if let Some(org) = read_toml_org_id(&runtime_dir.join("config.toml")) {
@@ -942,7 +955,7 @@ mod tests {
         assert_eq!(resolve_auto_org_id(&rt, &dir_a), "acme-team");
         assert_eq!(resolve_auto_org_id(&rt, &sub_a), "acme-team");
 
-        // Cloud binding in runtime_dir overrides config when no project.toml exists.
+        // Cloud binding in runtime_dir overrides repo-local `.aegis/project.toml` and defaults.
         let canon_b = std::fs::canonicalize(&dir_b).unwrap();
         std::fs::write(
             rt.join("cloud_bindings.json"),
@@ -958,5 +971,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolve_auto_org_id(&rt, &dir_b), "cloud-ws-org");
+        assert_eq!(resolve_auto_org_id(&rt, &dir_a), "cloud-auth-org");
+    }
+
+    #[test]
+    fn toml_org_id_rejects_unsafe_chars_and_lock_appends_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join("project.toml");
+        for bad in ["*", "a/b", "a\\b", "..", "org..id", "auto", "org:id"] {
+            std::fs::write(&toml_path, format!("org_id = \"{bad}\"\n")).unwrap();
+            assert_eq!(read_toml_org_id(&toml_path), None, "should reject {bad:?}");
+        }
+        std::fs::write(&toml_path, "org_id = \"acme_team-1\"\n").unwrap();
+        assert_eq!(read_toml_org_id(&toml_path).as_deref(), Some("acme_team-1"));
+
+        let state_a = tmp.path().join("state.json");
+        let state_b = tmp.path().join("state.toml");
+        let _la = acquire_file_lock_sync(&state_a).unwrap();
+        let _lb = acquire_file_lock_sync(&state_b).unwrap();
+        assert!(tmp.path().join("state.json.lock").exists());
+        assert!(tmp.path().join("state.toml.lock").exists());
     }
 }

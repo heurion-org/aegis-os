@@ -1,4 +1,7 @@
-use super::crypto::{derive_device_id_from_sec1, fingerprint_from_sec1};
+use super::crypto::{
+    derive_device_id_from_sec1, device_register_pop_transcript, fingerprint_from_sec1,
+    pair_claim_transcript, verify_p256_signature,
+};
 use super::protocol::{
     DeviceTrustCert, RelayRole, SessionAccessMode, SessionMode, SessionStatus,
 };
@@ -41,6 +44,10 @@ pub struct ClaimedPairingInfo {
     pub pubkey_sec1_b64: String,
     pub fingerprint: String,
     pub claimed_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_sig_b64: Option<String>,
+    #[serde(default)]
+    pub claim_sig_verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,17 +185,65 @@ impl RelayStore {
         pubkey_sec1_b64: &str,
         trust_cert: Option<DeviceTrustCert>,
     ) -> Result<PairedDeviceRecord> {
+        self.register_device_with_pop(
+            org_id,
+            plan,
+            device_name,
+            platform,
+            pubkey_sec1_b64,
+            trust_cert,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_device_with_pop(
+        &self,
+        org_id: &str,
+        plan: PlanTier,
+        device_name: &str,
+        platform: &str,
+        pubkey_sec1_b64: &str,
+        trust_cert: Option<DeviceTrustCert>,
+        pop_sig_b64: Option<&str>,
+        requested_is_root: Option<bool>,
+    ) -> Result<PairedDeviceRecord> {
         let (pub_bytes, device_id, fingerprint) = Self::decode_and_derive_device(pubkey_sec1_b64)?;
         let clean_name = device_name.trim();
         if clean_name.is_empty() {
             bail!("device_name must not be empty");
         }
+        if let Some(sig_b64) = pop_sig_b64.map(str::trim).filter(|s| !s.is_empty()) {
+            let sig = B64.decode(sig_b64).map_err(|e| {
+                anyhow::anyhow!("PROOF_OF_POSSESSION_REQUIRED: invalid pop_sig_b64: {}", e)
+            })?;
+            let transcript = device_register_pop_transcript(org_id, &device_id, &pub_bytes);
+            verify_p256_signature(&pub_bytes, &transcript, &sig).map_err(|_| {
+                anyhow::anyhow!("PROOF_OF_POSSESSION_REQUIRED: invalid pop_sig_b64 signature")
+            })?;
+        } else if let Some(ref cert) = trust_cert {
+            if cert.verify(&pub_bytes, org_id).is_err() {
+                bail!(
+                    "PROOF_OF_POSSESSION_REQUIRED: pop_sig_b64 is required when trust_cert is not self-signed"
+                );
+            }
+        } else {
+            bail!("PROOF_OF_POSSESSION_REQUIRED: pop_sig_b64 (or self-signed trust_cert) is required");
+        }
         let now = Utc::now().timestamp_millis();
 
         self.with_state_mut(|state| {
-            if let Some(ref cert) = trust_cert {
-                let verified_against_self = cert.verify(&pub_bytes, org_id).is_ok();
-                let verified_against_existing_root = state
+            let has_active_root = state
+                .devices
+                .iter()
+                .any(|d| d.org_id == org_id && d.is_root && d.revoked_at_ms.is_none());
+            let endorsed_by_existing_root = if let Some(ref cert) = trust_cert {
+                if cert.device_id != device_id {
+                    bail!("trust_cert device_id does not match registered pubkey");
+                }
+                let ok_existing = state
                     .devices
                     .iter()
                     .filter(|d| d.org_id == org_id && d.is_root && d.revoked_at_ms.is_none())
@@ -197,10 +252,14 @@ impl RelayStore {
                             .ok()
                             .is_some_and(|pk| cert.verify(&pk, org_id).is_ok())
                     });
-                if !verified_against_self && !verified_against_existing_root {
+                let ok_self = cert.verify(&pub_bytes, org_id).is_ok();
+                if !ok_existing && !ok_self {
                     bail!("trust_cert signature is invalid for org '{}'", org_id);
                 }
-            }
+                ok_existing
+            } else {
+                false
+            };
             if let Some(existing) = state
                 .devices
                 .iter_mut()
@@ -209,13 +268,32 @@ impl RelayStore {
                 if existing.revoked_at_ms.is_some() {
                     bail!("DEVICE_REVOKED: device '{}' has been revoked", device_id);
                 }
+                if requested_is_root == Some(true) && !existing.is_root && !endorsed_by_existing_root
+                {
+                    bail!(
+                        "ROOT_ENDORSEMENT_REQUIRED: non-root device '{}' cannot escalate to root without endorsement from an active root",
+                        device_id
+                    );
+                }
                 existing.name = clean_name.to_string();
                 existing.platform = platform.trim().to_string();
                 existing.last_seen_ms = now;
+                if requested_is_root == Some(true) && endorsed_by_existing_root {
+                    existing.is_root = true;
+                }
                 if let Some(cert) = trust_cert {
-                    existing.trust_cert = Some(cert);
+                    if endorsed_by_existing_root || !has_active_root || existing.is_root {
+                        existing.trust_cert = Some(cert);
+                    }
                 }
                 return Ok(existing.clone());
+            }
+
+            if has_active_root && !endorsed_by_existing_root {
+                bail!(
+                    "ROOT_ENDORSEMENT_REQUIRED: org '{}' already has an active root device; new devices must be paired or endorsed by an active root trust_cert",
+                    org_id
+                );
             }
 
             let active_count = state
@@ -231,6 +309,12 @@ impl RelayStore {
                 );
             }
 
+            let is_root = if !has_active_root {
+                true
+            } else {
+                requested_is_root.unwrap_or(false) && endorsed_by_existing_root
+            };
+
             let record = PairedDeviceRecord {
                 org_id: org_id.to_string(),
                 device_id,
@@ -239,7 +323,7 @@ impl RelayStore {
                 pubkey_sec1_b64: pubkey_sec1_b64.trim().to_string(),
                 fingerprint,
                 trust_cert,
-                is_root: true,
+                is_root,
                 created_at_ms: now,
                 last_seen_ms: now,
                 revoked_at_ms: None,
@@ -306,13 +390,22 @@ impl RelayStore {
         device_name: &str,
         platform: &str,
         pubkey_sec1_b64: &str,
+        claim_sig_b64: &str,
     ) -> Result<PendingPairingRecord> {
-        let (_pub_bytes, device_id, fingerprint) = Self::decode_and_derive_device(pubkey_sec1_b64)?;
+        let (pub_bytes, device_id, fingerprint) = Self::decode_and_derive_device(pubkey_sec1_b64)?;
         let clean_name = device_name.trim();
         if clean_name.is_empty() {
             bail!("device_name must not be empty");
         }
-        let computed_hash = hex::encode(Sha256::digest(pair_nonce.trim().as_bytes()));
+        let clean_sig_b64 = claim_sig_b64.trim();
+        if clean_sig_b64.is_empty() {
+            bail!("PAIR_POP_INVALID: claim_sig_b64 is required");
+        }
+        let claim_sig = B64
+            .decode(clean_sig_b64)
+            .map_err(|e| anyhow::anyhow!("PAIR_POP_INVALID: invalid claim_sig_b64: {}", e))?;
+        let clean_nonce = pair_nonce.trim();
+        let computed_hash = hex::encode(Sha256::digest(clean_nonce.as_bytes()));
         let now = Utc::now().timestamp_millis();
 
         self.with_state_mut(|state| {
@@ -333,6 +426,14 @@ impl RelayStore {
                 );
             }
 
+            let transcript =
+                pair_claim_transcript(&pending.pair_id, clean_nonce, &pending.host_device_id);
+            verify_p256_signature(&pub_bytes, &transcript, &claim_sig).map_err(|_| {
+                anyhow::anyhow!(
+                    "PAIR_POP_INVALID: client pairing proof-of-possession signature failed"
+                )
+            })?;
+
             pending.claimed_by = Some(ClaimedPairingInfo {
                 device_id,
                 name: clean_name.to_string(),
@@ -340,6 +441,8 @@ impl RelayStore {
                 pubkey_sec1_b64: pubkey_sec1_b64.trim().to_string(),
                 fingerprint,
                 claimed_at_ms: now,
+                claim_sig_b64: Some(clean_sig_b64.to_string()),
+                claim_sig_verified: true,
             });
             Ok(pending.clone())
         })
@@ -380,6 +483,10 @@ impl RelayStore {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("pairing '{}' has not been claimed yet", pair_id))?
                 .clone();
+
+            if !claimed.claim_sig_verified {
+                bail!("PAIR_POP_INVALID: claimed pairing lacks verified client proof-of-possession");
+            }
 
             let host_pub = B64
                 .decode(pending.host_pubkey_sec1_b64.trim())

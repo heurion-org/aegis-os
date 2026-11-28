@@ -71,7 +71,7 @@ impl AegisRuntimeKernel {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let (configured_verify_cmd, verify_cmd, verify_timeout_ms) =
-            resolve_workspace_verify_config(&host_root, args, skip_verify);
+            resolve_workspace_verify_config(&host_root, args, skip_verify)?;
 
         let checkout_branch = args
             .get("checkout_branch")
@@ -223,11 +223,7 @@ impl AegisRuntimeKernel {
         if auto_commit_shadow {
             let _ = env.workspace.refresh_from_host().await;
         }
-        let shadow_changed = env
-            .workspace
-            .changed_since_baseline()
-            .await
-            .unwrap_or_default();
+        let shadow_changed = env.workspace.changed_since_baseline().await?;
         let to_ws_path = |p: &str| -> String {
             match repo_rel.as_deref() {
                 Some(rel) => format!("{rel}/{p}"),
@@ -996,7 +992,20 @@ impl AegisRuntimeKernel {
             }
         }
 
-        let bytes = tokio::fs::read(&canon_src).await?;
+        let src_parent = canon_src
+            .parent()
+            .context("Invalid host source parent")?
+            .to_path_buf();
+        let src_name = PathBuf::from(
+            canon_src
+                .file_name()
+                .context("Invalid host source file name")?,
+        );
+        let bytes = tokio::task::spawn_blocking(move || {
+            aos_core::security::read_file_no_symlink_under_root(&src_parent, &src_name)
+        })
+        .await
+        .context("fs_import_file plan read task failed")??;
         if (bytes.len() as u64) > MAX_BINARY_EXPORT_BYTES {
             bail!(
                 "Host source '{}' exceeded maximum import size while reading",

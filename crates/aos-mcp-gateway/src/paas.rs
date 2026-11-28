@@ -145,8 +145,8 @@ impl PaasControlPlane {
         format!("anon-{}", &digest[..16])
     }
 
-    /// Standard RFC 2104 HMAC-SHA256 in pure Rust (zero external crate dependencies).
-    pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
+    /// Standard RFC 2104 HMAC-SHA256 returning the raw 32-byte digest.
+    pub fn hmac_sha256_bytes(secret: &[u8], message: &[u8]) -> [u8; 32] {
         const BLOCK_SIZE: usize = 64;
         let mut key_block = [0u8; BLOCK_SIZE];
         if secret.len() > BLOCK_SIZE {
@@ -173,7 +173,12 @@ impl PaasControlPlane {
         let mut outer = Sha256::new();
         outer.update(opad);
         outer.update(inner_hash);
-        hex::encode(outer.finalize())
+        outer.finalize().into()
+    }
+
+    /// Standard RFC 2104 HMAC-SHA256 in pure Rust (zero external crate dependencies).
+    pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
+        hex::encode(Self::hmac_sha256_bytes(secret, message))
     }
 
     /// Constant-time exact comparison for bearer/admin secrets. Case-sensitive; rejects empty.
@@ -186,8 +191,8 @@ impl PaasControlPlane {
         aos_core::security::ct_eq_hex(provided, expected)
     }
 
-    /// Verify webhook HMAC-SHA256 signature from Polar.sh, Lemon Squeezy, or Stripe. Fails closed:
-    /// an unset `secret` (`AOS_BILLING_WEBHOOK_SECRET`) rejects every request.
+    /// Verify webhook HMAC-SHA256 signature from Polar.sh (Standard Webhooks & legacy hex),
+    /// Lemon Squeezy, or Stripe. Fails closed: an unset `secret` rejects every request.
     pub fn verify_webhook_signature(
         secret: &str,
         headers: &std::collections::HashMap<String, String>,
@@ -197,21 +202,74 @@ impl PaasControlPlane {
     }
 
     /// Same as [`Self::verify_webhook_signature`], parameterized by current Unix timestamp (seconds)
-    /// for deterministic Stripe replay-window enforcement (`±300s`).
+    /// for deterministic Polar Standard Webhooks and Stripe replay-window enforcement (`±300s`).
     pub fn verify_webhook_signature_at(
         secret: &str,
         headers: &std::collections::HashMap<String, String>,
         raw_body: &str,
         now_unix_secs: i64,
     ) -> bool {
-        const STRIPE_TOLERANCE_SECS: i64 = 300;
+        const TOLERANCE_SECS: i64 = 300;
         let secret = secret.trim();
         if secret.is_empty() {
             return false;
         }
+
+        // Enforce ±300s replay window whenever a webhook timestamp header is supplied.
+        let webhook_ts_header = headers
+            .get("webhook-timestamp")
+            .or_else(|| headers.get("x-webhook-timestamp"))
+            .map(|s| s.trim());
+        if let Some(ts_str) = webhook_ts_header {
+            let Ok(ts_val) = ts_str.parse::<i64>() else {
+                return false;
+            };
+            if (now_unix_secs - ts_val).abs() > TOLERANCE_SECS {
+                return false;
+            }
+        }
+
+        // 1. Polar / Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64>`)
+        if let Some(wh_sig) = headers.get("webhook-signature").map(|s| s.trim()) {
+            if wh_sig.split_whitespace().any(|tok| tok.starts_with("v1,")) {
+                let Some(wh_id) = headers
+                    .get("webhook-id")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                let Some(wh_ts) = webhook_ts_header.filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+                let signed_payload = format!("{wh_id}.{wh_ts}.{raw_body}");
+                let key_bytes: Vec<u8> = if let Some(after_whsec) = secret.strip_prefix("whsec_") {
+                    STANDARD
+                        .decode(after_whsec)
+                        .or_else(|_| STANDARD_NO_PAD.decode(after_whsec.trim_end_matches('=')))
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or_else(|| secret.as_bytes().to_vec())
+                } else {
+                    secret.as_bytes().to_vec()
+                };
+                let mac = Self::hmac_sha256_bytes(&key_bytes, signed_payload.as_bytes());
+                let expected_b64 = STANDARD.encode(mac);
+                for tok in wh_sig.split_whitespace() {
+                    if let Some(sig_b64) = tok.strip_prefix("v1,") {
+                        if Self::secrets_match(sig_b64, &expected_b64) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+
         let expected_hex = Self::hmac_sha256_hex(secret.as_bytes(), raw_body.as_bytes());
 
-        // 1. Lemon Squeezy (`x-signature: <hex>`) or Aegis/Polar hex header (`x-polar-signature`, `x-aegis-webhook-signature`)
+        // 2. Lemon Squeezy (`x-signature: <hex>`) or Aegis/Polar hex header (`x-polar-signature`, `x-aegis-webhook-signature`)
         for hdr_name in [
             "x-signature",
             "x-polar-signature",
@@ -230,7 +288,7 @@ impl PaasControlPlane {
             }
         }
 
-        // 2. Stripe (`stripe-signature: t=1700000,v1=<hex>`) with ±300s replay tolerance
+        // 3. Stripe (`stripe-signature: t=1700000,v1=<hex>`) with ±300s replay tolerance
         if let Some(stripe_sig) = headers.get("stripe-signature") {
             let mut ts = "";
             let mut v1 = "";
@@ -243,7 +301,7 @@ impl PaasControlPlane {
             }
             if !ts.is_empty() && !v1.is_empty() {
                 if let Ok(ts_val) = ts.parse::<i64>() {
-                    if (now_unix_secs - ts_val).abs() <= STRIPE_TOLERANCE_SECS {
+                    if (now_unix_secs - ts_val).abs() <= TOLERANCE_SECS {
                         let signed_payload = format!("{}.{}", ts, raw_body);
                         let stripe_expected =
                             Self::hmac_sha256_hex(secret.as_bytes(), signed_payload.as_bytes());
@@ -554,7 +612,7 @@ impl PaasControlPlane {
         .await?;
 
         let link = format!(
-            "{}/approver/enroll?token={}",
+            "{}/approver/enroll#token={}",
             self.public_url.read().unwrap_or_else(|e| e.into_inner()),
             token
         );
@@ -692,6 +750,29 @@ impl PaasControlPlane {
         .await
     }
 
+    /// Validate a tenant `org_id` supplied via unauthenticated/public signup (`POST /v1/tenants/keys`).
+    pub fn validate_tenant_org_id(org_id: &str) -> anyhow::Result<()> {
+        let trimmed = org_id.trim();
+        Self::validate_identifier("org_id", trimmed)?;
+        if trimmed == "*" || trimmed.eq_ignore_ascii_case("default-org") {
+            bail!("Invalid org_id '{}': reserved or wildcard org_id is not allowed", org_id);
+        }
+        Ok(())
+    }
+
+    /// Returns true if `org_id` is already present in any PaaS store (`api_keys`, `tenants`,
+    /// `workspaces`, `subscriptions`, `approvers`, or `approver_enrollments`).
+    pub async fn org_exists(&self, org_id: &str) -> bool {
+        self.reload().await;
+        let guard = self.state.read().await;
+        guard.api_keys.iter().any(|k| k.org_id == org_id)
+            || guard.tenants.iter().any(|t| t.org_id == org_id)
+            || guard.workspaces.iter().any(|w| w.org_id == org_id)
+            || guard.subscriptions.iter().any(|s| s.org_id == org_id)
+            || guard.approvers.iter().any(|a| a.org_id == org_id)
+            || guard.approver_enrollments.iter().any(|e| e.org_id == org_id)
+    }
+
     /// Issue a new scoped `ak_live_*` API key for a tenant organization and agent principal.
     pub async fn issue_api_key(
         &self,
@@ -701,6 +782,8 @@ impl PaasControlPlane {
         workspace_id: Option<String>,
         label: &str,
     ) -> anyhow::Result<(String, TenantApiKeyRecord)> {
+        let clean_org = org_id.trim();
+        Self::validate_identifier("org_id", clean_org)?;
         let raw_secret = format!(
             "ak_live_{}{}",
             Uuid::new_v4().simple(),
@@ -712,7 +795,7 @@ impl PaasControlPlane {
             key_id,
             key_prefix,
             token_sha256: Self::sha256_hex(&raw_secret),
-            org_id: org_id.to_string(),
+            org_id: clean_org.to_string(),
             agent_id: agent_id.to_string(),
             role: role.to_string(),
             workspace_id,
@@ -1133,19 +1216,9 @@ pub const INSTALL_SH: &str = include_str!("../../../scripts/install.sh");
 /// Displays clear, human-friendly operational controls in the visual language of `https://heurion.org`.
 pub const DASHBOARD_HTML: &str = include_str!("assets/dashboard.html");
 
-/// Serves the Mission Control HTML, hot-reloading from `crates/aos-mcp-gateway/src/assets/dashboard.html` if present on disk.
-pub fn render_dashboard_html(workspace_root: &Path) -> String {
-    load_dashboard_html(workspace_root).replace("{{AOS_VERSION}}", env!("CARGO_PKG_VERSION"))
-}
-
-fn load_dashboard_html(workspace_root: &Path) -> String {
-    let live_asset = workspace_root.join("crates/aos-mcp-gateway/src/assets/dashboard.html");
-    if let Ok(raw) = std::fs::read_to_string(&live_asset) {
-        if !raw.trim().is_empty() {
-            return raw;
-        }
-    }
-    DASHBOARD_HTML.to_string()
+/// Serves the compiled Mission Control HTML (never hot-loaded from an untrusted workspace path).
+pub fn render_dashboard_html(_workspace_root: &Path) -> String {
+    DASHBOARD_HTML.replace("{{AOS_VERSION}}", env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(test)]
@@ -1574,5 +1647,195 @@ mod tests {
         let paas2 = PaasControlPlane::new(tmp.path());
         let code_now = format!("{:06}", crate::approver::hotp(&raw_secret, step_now as u64));
         paas2.verify_approver_code("legacy-org", &code_now).await.unwrap();
+    }
+
+    #[test]
+    fn polar_standard_webhooks_verify_and_enforce_replay_window() {
+        use base64::engine::general_purpose::STANDARD;
+        let raw_key = b"polar-std-webhook-test-key-32bytes";
+        let secret = format!("whsec_{}", STANDARD.encode(raw_key));
+        let body = r#"{"type":"subscription.created","data":{"id":"sub_1"}}"#;
+        let wh_id = "msg_polar_001";
+        let ts = 1_700_000_000i64;
+        let signed = format!("{wh_id}.{ts}.{body}");
+        let mac = PaasControlPlane::hmac_sha256_bytes(raw_key, signed.as_bytes());
+        let sig_hdr = format!("v1,{}", STANDARD.encode(mac));
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("webhook-id".to_string(), wh_id.to_string());
+        hdrs.insert("webhook-timestamp".to_string(), ts.to_string());
+        hdrs.insert("webhook-signature".to_string(), sig_hdr.clone());
+
+        assert!(PaasControlPlane::verify_webhook_signature_at(
+            &secret,
+            &hdrs,
+            body,
+            ts + 120
+        ));
+        // Outside ±300s replay window fails
+        assert!(!PaasControlPlane::verify_webhook_signature_at(
+            &secret,
+            &hdrs,
+            body,
+            ts + 301
+        ));
+        assert!(!PaasControlPlane::verify_webhook_signature_at(
+            &secret,
+            &hdrs,
+            body,
+            ts - 301
+        ));
+        // Missing webhook-id fails closed
+        let mut no_id = hdrs.clone();
+        no_id.remove("webhook-id");
+        assert!(!PaasControlPlane::verify_webhook_signature_at(
+            &secret,
+            &no_id,
+            body,
+            ts
+        ));
+        // Tampered body fails
+        assert!(!PaasControlPlane::verify_webhook_signature_at(
+            &secret,
+            &hdrs,
+            r#"{"type":"subscription.created","data":{"id":"sub_evil"}}"#,
+            ts
+        ));
+        // Legacy hex signature with stale webhook-timestamp also fails ±300s check
+        let hex_sig = PaasControlPlane::hmac_sha256_hex(secret.as_bytes(), body.as_bytes());
+        let mut legacy_ts = HashMap::new();
+        legacy_ts.insert("x-polar-signature".to_string(), format!("sha256={hex_sig}"));
+        legacy_ts.insert("webhook-timestamp".to_string(), ts.to_string());
+        assert!(PaasControlPlane::verify_webhook_signature_at(
+            &secret,
+            &legacy_ts,
+            body,
+            ts + 10
+        ));
+        assert!(!PaasControlPlane::verify_webhook_signature_at(
+            &secret,
+            &legacy_ts,
+            body,
+            ts + 400
+        ));
+    }
+
+    #[tokio::test]
+    async fn billing_webhook_allowlist_and_replay_dedup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap();
+
+        // Non-activation / negative events must NOT activate or mint keys
+        for (ev, extra) in [
+            ("invoice.payment_failed", json!({})),
+            ("subscription.past_due", json!({})),
+            ("order.refunded", json!({})),
+            ("charge.refunded", json!({})),
+            ("subscription.updated", json!({ "status": "past_due" })),
+            ("order.paid", json!({ "paid": false })),
+            ("checkout.session.completed", json!({ "payment_status": "unpaid" })),
+        ] {
+            let mut data = json!({
+                "id": "sub_bad",
+                "metadata": { "org_id": "bad-org", "plan_tier": "pro" }
+            });
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    data[k] = v.clone();
+                }
+            }
+            let resp = kernel
+                .paas
+                .handle_billing_webhook(&kernel, &json!({ "type": ev, "data": data }))
+                .await
+                .unwrap();
+            assert_eq!(resp["status"], "ignored", "event {ev} must be ignored: {resp}");
+        }
+        assert_eq!(kernel.paas.get_tenant_plan("bad-org").await, PlanTier::Community);
+        assert!(kernel.paas.list_api_keys(Some("bad-org")).await.is_empty());
+
+        // Legitimate activation event upgrades org & mints 1 key; replay is deduplicated
+        let mut hdrs = HashMap::new();
+        hdrs.insert("webhook-id".to_string(), "msg_dedup_1".to_string());
+        hdrs.insert("webhook-signature".to_string(), "v1,sig1".to_string());
+        let body_json = json!({
+            "type": "subscription.active",
+            "data": {
+                "id": "sub_good_1",
+                "metadata": { "org_id": "good-org", "plan_tier": "pro" }
+            }
+        });
+        let first = kernel
+            .paas
+            .handle_billing_webhook_with_headers(&kernel, &hdrs, &body_json.to_string(), &body_json)
+            .await
+            .unwrap();
+        assert_eq!(first["status"], "subscription_activated");
+        assert_eq!(kernel.paas.list_api_keys(Some("good-org")).await.len(), 1);
+
+        let replay = kernel
+            .paas
+            .handle_billing_webhook_with_headers(&kernel, &hdrs, &body_json.to_string(), &body_json)
+            .await
+            .unwrap();
+        assert_eq!(replay["status"], "duplicate");
+        assert_eq!(replay["duplicate"], true);
+        assert_eq!(
+            kernel.paas.list_api_keys(Some("good-org")).await.len(),
+            1,
+            "replay must not mint another API key"
+        );
+    }
+
+    #[test]
+    fn checkout_info_percent_encodes_and_dashboard_ignores_workspace_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paas = PaasControlPlane::new(tmp.path());
+        let info = paas.build_checkout_info(
+            "org&plan=ent",
+            PlanTier::Pro,
+            Some("user+tag@example.com&evil=1"),
+            Some("clm 1&x=2"),
+        );
+        let polar_url = info["checkout_url"].as_str().unwrap();
+        assert!(polar_url.contains("org%26plan%3Dent"), "{polar_url}");
+        assert!(polar_url.contains("user%2Btag%40example.com%26evil%3D1"), "{polar_url}");
+        assert!(polar_url.contains("clm%201%26x%3D2"), "{polar_url}");
+
+        let malicious_asset = tmp
+            .path()
+            .join("crates/aos-mcp-gateway/src/assets/dashboard.html");
+        std::fs::create_dir_all(malicious_asset.parent().unwrap()).unwrap();
+        std::fs::write(&malicious_asset, "<script>alert('xss')</script>").unwrap();
+        let rendered = render_dashboard_html(tmp.path());
+        assert!(!rendered.contains("alert('xss')"));
+        assert!(rendered.contains("Aegis Cloud — Developer Console"));
+    }
+
+    #[tokio::test]
+    async fn issue_api_key_rejects_wildcard_and_traversal_and_enroll_uses_fragment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paas = PaasControlPlane::new(tmp.path());
+        for bad in ["", "*", "../evil", "a/b", "a\\b", "."] {
+            assert!(
+                paas.issue_api_key(bad, "ag", "Role", None, "lbl").await.is_err(),
+                "expected error for org_id '{bad}'"
+            );
+        }
+
+        let outbox = tmp.path().join("outbox");
+        paas.set_mailer(
+            crate::approver::Mailer::Directory(outbox.clone()),
+            "https://cloud.example",
+        );
+        paas.request_approver_email_enrollment("frag-org", "ops@frag.dev")
+            .await
+            .unwrap();
+        let mail = std::fs::read_dir(&outbox).unwrap().next().unwrap().unwrap().path();
+        let content = std::fs::read_to_string(mail).unwrap();
+        assert!(content.contains("https://cloud.example/approver/enroll#token=aet_"), "{content}");
+        assert!(!content.contains("?token="), "{content}");
+        assert!(crate::approver::ENROLL_PAGE_HTML.contains("hashParams.get('token')"));
+        assert!(crate::approver::ENROLL_PAGE_HTML.contains("history.replaceState"));
     }
 }

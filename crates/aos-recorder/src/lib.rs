@@ -69,35 +69,79 @@ impl AegisFlightRecorder {
             .collect()
     }
 
-    fn last_hash_from_disk(path: &Path) -> Option<String> {
+    fn last_hash_from_disk(path: &Path) -> anyhow::Result<Option<String>> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(path).ok()?;
-        let len = file.metadata().ok()?.len();
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(None);
+        }
         let start = len.saturating_sub(65_536);
-        file.seek(SeekFrom::Start(start)).ok()?;
+        file.seek(SeekFrom::Start(start))?;
         let mut tail = Vec::new();
-        file.read_to_end(&mut tail).ok()?;
-        for slice in tail.split(|&b| b == b'\n').rev() {
-            let Ok(s) = std::str::from_utf8(slice) else {
-                continue;
-            };
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
+        file.read_to_end(&mut tail)?;
+
+        let slices: Vec<&[u8]> = tail.split(|&b| b == b'\n').collect();
+        for (idx, slice) in slices.into_iter().enumerate().rev() {
+            if slice.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
-            if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
-                if let Some(h) = ev.event_hash {
-                    return Some(h);
-                }
+            if start > 0 && idx == 0 {
+                // Trailing event exceeded 64 KiB and starts before `start`; fall back to strict full scan.
+                break;
             }
+            let s = std::str::from_utf8(slice).map_err(|e| {
+                anyhow::anyhow!(
+                    "audit log '{}' ends with invalid UTF-8 bytes: {}",
+                    path.display(),
+                    e
+                )
+            })?;
+            let ev = serde_json::from_str::<AuditEvent>(s.trim()).map_err(|e| {
+                anyhow::anyhow!(
+                    "audit log '{}' ends with corrupt or truncated JSON line: {}",
+                    path.display(),
+                    e
+                )
+            })?;
+            let h = ev.event_hash.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "last audit event '{}' in '{}' is missing event_hash",
+                    ev.event_id,
+                    path.display()
+                )
+            })?;
+            return Ok(Some(h));
         }
-        // If log exceeded 64 KiB and had a very large single trailing event, fall back to full strict scan.
+
         if start > 0 {
-            if let Ok(all) = Self::read_events_strict(path) {
-                return all.into_iter().rev().find_map(|e| e.event_hash);
-            }
+            let all = Self::read_events_strict(path).map_err(|(_, msg)| {
+                anyhow::anyhow!("corrupt audit log '{}': {}", path.display(), msg)
+            })?;
+            let last = all.last().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "audit log '{}' is non-empty but contains no audit events",
+                    path.display()
+                )
+            })?;
+            let h = last.event_hash.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "last audit event '{}' in '{}' is missing event_hash",
+                    last.event_id,
+                    path.display()
+                )
+            })?;
+            return Ok(Some(h));
         }
-        None
+
+        anyhow::bail!(
+            "audit log '{}' is non-empty but contains no valid audit event",
+            path.display()
+        )
     }
 
     fn file_needs_leading_newline(path: &Path) -> bool {
@@ -121,11 +165,10 @@ impl AegisFlightRecorder {
         }
     }
 
-    fn tail_hash_and_needs_newline(path: &Path) -> (Option<String>, bool) {
-        (
-            Self::last_hash_from_disk(path),
-            Self::file_needs_leading_newline(path),
-        )
+    fn tail_hash_and_needs_newline(path: &Path) -> anyhow::Result<(Option<String>, bool)> {
+        let last_hash = Self::last_hash_from_disk(path)?;
+        let needs_nl = Self::file_needs_leading_newline(path);
+        Ok((last_hash, needs_nl))
     }
 
     fn read_events_strict(path: &Path) -> Result<Vec<AuditEvent>, (usize, String)> {
@@ -254,9 +297,18 @@ impl AegisFlightRecorder {
     /// Returns all audit events in chronological order correlated with `task_id` inside `org_id`.
     pub async fn trace_task(&self, org_id: &str, task_id: &str) -> anyhow::Result<Vec<AuditEvent>> {
         let _guard = self.state_mutex.lock().await;
+        let _file_lock = if let Some(ref path) = self.jsonl_log_path {
+            if let Some(parent) = path.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            aos_core::session::acquire_file_lock(path).await.ok()
+        } else {
+            None
+        };
         let all_events: Vec<AuditEvent> = if let Some(ref path) = self.jsonl_log_path {
             if path.exists() {
-                Self::load_all_events_from_disk(path)
+                let p = path.clone();
+                tokio::task::spawn_blocking(move || Self::load_all_events_from_disk(&p)).await?
             } else {
                 self.events.read().await.iter().cloned().collect()
             }
@@ -295,17 +347,22 @@ impl FlightRecorder for AegisFlightRecorder {
             let (last_hash, needs_leading_newline) = tokio::task::spawn_blocking(move || {
                 Self::tail_hash_and_needs_newline(&path_for_blocking)
             })
-            .await?;
+            .await??;
             let prev_hash =
                 last_hash.unwrap_or_else(|| AuditEvent::GENESIS_HASH.to_string());
             let event_hash = event.compute_hash(&prev_hash);
             event.prev_hash = Some(prev_hash);
             event.event_hash = Some(event_hash);
-            let mut file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .await?;
+            if let Ok(meta) = tokio::fs::symlink_metadata(path).await {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    anyhow::bail!("refusing symlink or non-regular audit log '{}'", path.display());
+                }
+            }
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut file = opts.open(path).await?;
             let json_line = serde_json::to_string(&event)?;
             let line = if needs_leading_newline {
                 format!("\n{json_line}\n")
@@ -343,9 +400,20 @@ impl FlightRecorder for AegisFlightRecorder {
         agent_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<AuditEvent>> {
+        let _guard = self.state_mutex.lock().await;
+        let _file_lock = if let Some(ref path) = self.jsonl_log_path {
+            if let Some(parent) = path.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            aos_core::session::acquire_file_lock(path).await.ok()
+        } else {
+            None
+        };
         if let Some(ref path) = self.jsonl_log_path {
             if path.exists() {
-                let disk_events = Self::load_events_from_disk(path);
+                let p = path.clone();
+                let disk_events =
+                    tokio::task::spawn_blocking(move || Self::load_events_from_disk(&p)).await?;
                 if !disk_events.is_empty() {
                     let filtered: Vec<AuditEvent> = disk_events
                         .iter()
@@ -538,5 +606,54 @@ mod tests {
         let report = rec.verify_chain(None).await.unwrap();
         assert_eq!(report["verified"], true, "report: {report}");
         assert_eq!(report["chained_events"], 2);
+    }
+
+    #[tokio::test]
+    async fn record_fails_closed_on_corrupt_tail_and_sets_0600_mode() {
+        let dir = std::env::temp_dir().join(format!("aos-rec-hardening-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("audit.jsonl");
+        let rec = AegisFlightRecorder::new(Some(log_path.clone()));
+
+        let ev = |id: &str| AuditEvent {
+            event_id: id.to_string(),
+            timestamp_ms: 1000,
+            org_id: "acme".to_string(),
+            agent_id: "agy-lead".to_string(),
+            action: "fs_write".to_string(),
+            resource: "a.rs".to_string(),
+            policy_decision: "allow".to_string(),
+            snapshot_id: None,
+            details: json!({}),
+            task_id: None,
+            prev_hash: None,
+            event_hash: None,
+        };
+        rec.record(ev("ev-1")).await.unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 1. Corrupt/truncated trailing JSON line must fail closed instead of skipping backwards.
+        let mut raw = std::fs::read(&log_path).unwrap();
+        raw.extend_from_slice(b"{\"event_id\":\"truncated\"\n");
+        std::fs::write(&log_path, &raw).unwrap();
+        assert!(rec.record(ev("ev-2")).await.is_err());
+
+        // 2. Non-UTF-8 trailing bytes must fail closed.
+        let mut bad_utf8 = std::fs::read(&log_path).unwrap();
+        bad_utf8.pop(); // remove \n
+        bad_utf8.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        std::fs::write(&log_path, &bad_utf8).unwrap();
+        assert!(rec.record(ev("ev-3")).await.is_err());
+
+        // 3. Trailing event with event_hash: None must fail closed.
+        let no_hash_line = serde_json::to_string(&ev("ev-nohash")).unwrap();
+        std::fs::write(&log_path, format!("{no_hash_line}\n")).unwrap();
+        assert!(rec.record(ev("ev-4")).await.is_err());
     }
 }

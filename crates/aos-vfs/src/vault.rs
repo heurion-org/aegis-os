@@ -290,6 +290,19 @@ impl MasterKekProvider for InMemoryKekProvider {
     fn load_or_create_kek(&self) -> anyhow::Result<(Zeroizing<[u8; 32]>, &'static str)> {
         Ok((self.key.clone(), "in_memory_test"))
     }
+
+    fn load_existing_kek_for_source(
+        &self,
+        expected_source: &str,
+    ) -> anyhow::Result<Option<KekWithSource>> {
+        if expected_source != "in_memory_test" {
+            bail!(
+                "unsupported or unknown KEK key_source '{}' for InMemoryKekProvider",
+                expected_source
+            );
+        }
+        Ok(Some((self.key.clone(), "in_memory_test")))
+    }
 }
 
 fn load_or_create_sealed_hex_file(
@@ -409,7 +422,10 @@ impl MasterKekProvider for EphemeralRuntimeKekProvider {
         expected_source: &str,
     ) -> anyhow::Result<Option<KekWithSource>> {
         if expected_source != "ephemeral_runtime_kek" {
-            return Ok(None);
+            bail!(
+                "unsupported or unknown KEK key_source '{}' for EphemeralRuntimeKekProvider",
+                expected_source
+            );
         }
         if !self.kek_path.exists() {
             bail!(
@@ -485,30 +501,47 @@ impl DefaultOsKekProvider {
         )
     }
 
+    fn resolve_keychain_lookup_result<F>(
+        lookup_res: anyhow::Result<Option<Zeroizing<[u8; 32]>>>,
+        store_fn: F,
+    ) -> anyhow::Result<Option<Zeroizing<[u8; 32]>>>
+    where
+        F: FnOnce() -> anyhow::Result<Zeroizing<[u8; 32]>>,
+    {
+        match lookup_res {
+            Ok(Some(kek)) => Ok(Some(kek)),
+            Ok(None) => match store_fn() {
+                Ok(kek) => Ok(Some(kek)),
+                Err(_) => Ok(None),
+            },
+            Err(err) => Err(err),
+        }
+    }
+
     #[cfg(target_os = "macos")]
-    fn try_macos_keychain(&self) -> anyhow::Result<Zeroizing<[u8; 32]>> {
-        if let Some(existing) = self.lookup_macos_keychain()? {
-            return Ok(existing);
-        }
-        let generated = random_bytes_32()?;
-        let hex_key = Zeroizing::new(hex::encode(*generated));
-        // Pipe command over `/usr/bin/security -i` stdin so the hex KEK never appears in argv (`ps`)
-        // and omit `-U` so a racing writer cannot silently clobber an initialized KEK.
-        let escaped_svc = KEYCHAIN_SERVICE.replace('\\', "\\\\").replace('"', "\\\"");
-        let escaped_acc = KEYCHAIN_ACCOUNT.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = Zeroizing::new(format!(
-            "add-generic-password -s \"{escaped_svc}\" -a \"{escaped_acc}\" -w \"{}\"\n",
-            hex_key.as_str()
-        ));
-        let add = run_cmd_with_stdin("/usr/bin/security", &["-i"], script.as_bytes())
-            .context("spawning /usr/bin/security -i add-generic-password")?;
-        if !add.status.success() {
-            bail!(
-                "macOS Keychain add-generic-password via stdin failed: {}",
-                String::from_utf8_lossy(&add.stderr).trim()
-            );
-        }
-        Ok(generated)
+    fn try_macos_keychain(&self) -> anyhow::Result<Option<Zeroizing<[u8; 32]>>> {
+        let lookup_res = self.lookup_macos_keychain();
+        Self::resolve_keychain_lookup_result(lookup_res, || {
+            let generated = random_bytes_32()?;
+            let hex_key = Zeroizing::new(hex::encode(*generated));
+            // Pipe command over `/usr/bin/security -i` stdin so the hex KEK never appears in argv (`ps`)
+            // and omit `-U` so a racing writer cannot silently clobber an initialized KEK.
+            let escaped_svc = KEYCHAIN_SERVICE.replace('\\', "\\\\").replace('"', "\\\"");
+            let escaped_acc = KEYCHAIN_ACCOUNT.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = Zeroizing::new(format!(
+                "add-generic-password -s \"{escaped_svc}\" -a \"{escaped_acc}\" -w \"{}\"\n",
+                hex_key.as_str()
+            ));
+            let add = run_cmd_with_stdin("/usr/bin/security", &["-i"], script.as_bytes())
+                .context("spawning /usr/bin/security -i add-generic-password")?;
+            if !add.status.success() {
+                bail!(
+                    "macOS Keychain add-generic-password via stdin failed: {}",
+                    String::from_utf8_lossy(&add.stderr).trim()
+                );
+            }
+            Ok(generated)
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -581,7 +614,7 @@ impl MasterKekProvider for DefaultOsKekProvider {
         let _lock = aos_core::session::acquire_file_lock_sync(&kek_lock_path)?;
 
         #[cfg(target_os = "macos")]
-        if let Ok(kek) = self.try_macos_keychain() {
+        if let Some(kek) = self.try_macos_keychain()? {
             return Ok((kek, "macos_keychain"));
         }
 
@@ -665,7 +698,7 @@ impl MasterKekProvider for DefaultOsKekProvider {
                 let raw = Zeroizing::new(std::fs::read_to_string(&path)?);
                 Ok(Some((decode_hex_32(&raw)?, "sealed_local_kek")))
             }
-            _ => Ok(None),
+            other => bail!("unsupported or unknown KEK key_source '{}'", other),
         }
     }
 }
@@ -732,13 +765,11 @@ impl VaultKeyStore {
                 org_id
             );
         }
-        let kek = match self
+        let kek = self
             .kek_provider
             .load_existing_kek_for_source(&env.key_source)?
-        {
-            Some((k, _)) => k,
-            None => self.kek_provider.load_or_create_kek()?.0,
-        };
+            .with_context(|| format!("unknown or unavailable KEK key_source '{}'", env.key_source))?
+            .0;
         let nonce_bytes = hex::decode(env.nonce_hex.trim())
             .context("decoding DEK envelope nonce_hex")?;
         if nonce_bytes.len() != 12 {
@@ -778,6 +809,7 @@ impl VaultKeyStore {
         org_id: &str,
         dek_path: &Path,
     ) -> anyhow::Result<(Zeroizing<String>, String)> {
+        let _lock = aos_core::session::acquire_file_lock_sync(dek_path)?;
         if std::fs::symlink_metadata(dek_path).is_ok() {
             return self.unseal_existing_dek(org_id, dek_path);
         }
@@ -808,7 +840,7 @@ impl VaultKeyStore {
             ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&in_out),
             created_at_ms: Utc::now().timestamp_millis(),
         };
-        aos_core::session::write_json_pretty_atomic_sync(dek_path, &env)?;
+        aos_core::session::write_json_pretty_unlocked_sync(dek_path, &env)?;
         Ok((dek_hex, key_source.to_string()))
     }
 
@@ -862,13 +894,13 @@ impl VaultKeyStore {
                 aad_context
             );
         }
-        let kek = match self
+        let kek = self
             .kek_provider
             .load_existing_kek_for_source(&blob.key_source)?
-        {
-            Some((k, _)) => k,
-            None => self.kek_provider.load_or_create_kek()?.0,
-        };
+            .with_context(|| {
+                format!("unknown or unavailable KEK key_source '{}'", blob.key_source)
+            })?
+            .0;
         let nonce_bytes = hex::decode(blob.nonce_hex.trim())
             .context("decoding sealed secret nonce_hex")?;
         if nonce_bytes.len() != 12 {
@@ -1883,7 +1915,8 @@ impl OrgVaultManager {
         if is_existing_vault {
             std::fs::create_dir_all(&mount_dir)?;
             let _ = set_dir_0700(&mount_dir);
-            self.mounter
+            if let Err(err) = self
+                .mounter
                 .mount_existing(backend, org_id, &backing_path, &mount_dir, &dek)
                 .with_context(|| {
                     format!(
@@ -1891,7 +1924,16 @@ impl OrgVaultManager {
                         backing_path.display(),
                         mount_dir.display()
                     )
-                })?;
+                })
+            {
+                if !self.mounter.is_mounted(&mount_dir)
+                    && mount_dir.is_dir()
+                    && backend.is_encrypted()
+                {
+                    let _ = set_dir_mode(&mount_dir, 0o500);
+                }
+                return Err(err);
+            }
             return Ok(VaultStatus {
                 org_id: org_id.to_string(),
                 mode: self.mode,
@@ -2061,23 +2103,53 @@ impl OrgVaultManager {
         #[cfg(target_os = "linux")]
         {
             if backend == VaultBackendKind::LuksBtrfs {
-                let _ = OsVolumeMounter::luks_unmount(org_id, &mount_dir);
+                OsVolumeMounter::luks_unmount(org_id, &mount_dir)?;
             }
         }
 
         if let Some((_, backing)) = existing_backing {
-            if backing.is_dir() {
-                let _ = std::fs::remove_dir_all(&backing);
-            } else if backing.exists() {
-                let _ = std::fs::remove_file(&backing);
+            match std::fs::symlink_metadata(&backing) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                    std::fs::remove_dir_all(&backing).with_context(|| {
+                        format!("removing vault backing directory '{}'", backing.display())
+                    })?;
+                }
+                Ok(_) => {
+                    std::fs::remove_file(&backing).with_context(|| {
+                        format!("removing vault backing file '{}'", backing.display())
+                    })?;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
         }
-        if dek.exists() {
-            let _ = std::fs::remove_file(&dek);
+        match std::fs::remove_file(&dek) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("removing DEK envelope '{}'", dek.display()));
+            }
         }
-        if mount_dir.is_dir() {
-            let _ = set_dir_0700(&mount_dir);
-            let _ = std::fs::remove_dir_all(&mount_dir);
+        match std::fs::symlink_metadata(&mount_dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                set_dir_0700(&mount_dir).with_context(|| {
+                    format!(
+                        "restoring permissions on mount dir '{}' before removal",
+                        mount_dir.display()
+                    )
+                })?;
+                std::fs::remove_dir_all(&mount_dir).with_context(|| {
+                    format!("removing vault mount directory '{}'", mount_dir.display())
+                })?;
+            }
+            Ok(_) => {
+                std::fs::remove_file(&mount_dir).with_context(|| {
+                    format!("removing vault mount entry '{}'", mount_dir.display())
+                })?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
         Ok(())
     }
@@ -2860,5 +2932,99 @@ pub mod tests {
         );
         assert_eq!(std::fs::read(&acme_dek_path).unwrap(), beta_dek_bytes);
         assert!(mounter.compact_calls().is_empty());
+    }
+
+    #[test]
+    fn vault_hardening_rejects_unknown_key_source_keychain_err_and_restores_0500_on_mount_fail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VaultKeyStore::new(Arc::new(InMemoryKekProvider::new([0x42u8; 32])));
+        let dek_path = tmp.path().join("unknown.dek.enc.json");
+        let (_, _) = store.load_or_create_dek("acme", &dek_path).unwrap();
+        let mut env: EncryptedDekEnvelope =
+            serde_json::from_slice(&std::fs::read(&dek_path).unwrap()).unwrap();
+        env.key_source = "unknown_future_kek".to_string();
+        std::fs::write(&dek_path, serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+        assert!(store.unseal_existing_dek("acme", &dek_path).is_err());
+
+        let mut blob = store.seal_secret("ctx:1", b"secret").unwrap();
+        blob.key_source = "unknown_future_kek".to_string();
+        assert!(store.open_secret("ctx:1", &blob).is_err());
+
+        // Non-NotFound Keychain error must propagate and never invoke fallback creation.
+        let mut called_store = false;
+        let res = DefaultOsKekProvider::resolve_keychain_lookup_result(
+            Err(anyhow::anyhow!("keychain locked")),
+            || {
+                called_store = true;
+                Ok(Zeroizing::new([0u8; 32]))
+            },
+        );
+        assert!(res.is_err());
+        assert!(!called_store);
+
+        // Failed mount_existing must restore 0o500 on mount_dir.
+        struct FailingMountMounter;
+        impl VolumeMounter for FailingMountMounter {
+            fn detect_preferred_backend(&self) -> VaultBackendKind {
+                VaultBackendKind::GocryptfsFuse
+            }
+            fn is_mounted(&self, _mount_dir: &Path) -> bool {
+                false
+            }
+            fn create_and_mount(
+                &self,
+                _backend: VaultBackendKind,
+                _org_id: &str,
+                backing_path: &Path,
+                mount_dir: &Path,
+                _size_gb: u64,
+                _dek: &str,
+            ) -> anyhow::Result<()> {
+                std::fs::create_dir_all(backing_path)?;
+                std::fs::create_dir_all(mount_dir)?;
+                Ok(())
+            }
+            fn mount_existing(
+                &self,
+                _backend: VaultBackendKind,
+                _org_id: &str,
+                _backing_path: &Path,
+                _mount_dir: &Path,
+                _dek: &str,
+            ) -> anyhow::Result<()> {
+                bail!("simulated mount failure")
+            }
+            fn unmount(
+                &self,
+                _backend: VaultBackendKind,
+                _org_id: &str,
+                _mount_dir: &Path,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let rt = tmp.path().join("rt");
+        let kek = Arc::new(InMemoryKekProvider::new([0x11u8; 32]));
+        let mgr = OrgVaultManager::with_components(
+            &rt,
+            VaultMode::Enforced,
+            1,
+            kek,
+            Arc::new(FailingMountMounter),
+        );
+        mgr.ensure_org_unlocked("acme").unwrap();
+        mgr.lock_org("acme").unwrap();
+        assert!(mgr.ensure_org_unlocked("acme").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(rt.join("orgs/acme"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o500);
+        }
     }
 }

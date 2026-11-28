@@ -184,8 +184,10 @@ impl PseudonymSessionTable {
         }
         let mut spans: Vec<(usize, usize, String)> = Vec::new();
 
-        // Preserve any already-generated Aegis placeholders unchanged for idempotency.
-        let preserved = find_existing_pseudonym_spans(text);
+        // Preserve any already-generated Aegis placeholders and `$AOS_SECRET_<IDENT>` tokens
+        // unchanged so secret injection stays intact while surrounding PII is still pseudonymized.
+        let mut preserved = find_existing_pseudonym_spans(text);
+        preserved.extend(find_aos_secret_placeholder_spans(text));
 
         let is_free = |spans: &[(usize, usize, String)], start: usize, end: usize| -> bool {
             start < end
@@ -293,9 +295,6 @@ impl PseudonymSessionTable {
         }
         match val {
             Value::String(s) => {
-                if s.contains("$AOS_SECRET_") {
-                    return;
-                }
                 if let Some(updated) = self.pseudonymize_text(s, custom_rules) {
                     *s = updated;
                     *changed = true;
@@ -421,23 +420,33 @@ impl PseudonymSessionTable {
         }
     }
 
-    /// Pseudonymizes string leaves of an arbitrary JSON payload (e.g. an MCP tool result),
-    /// skipping MCP JSON-RPC structural keys (`jsonrpc`, `id`, `method`, `type`, `mimeType`,
-    /// `uri`, `name`, `role`) and `$AOS_SECRET_*` tokens. Returns the number of modified string leaves.
+    /// Pseudonymizes string leaves of an arbitrary MCP JSON-RPC payload (`tools/call`,
+    /// `resources/read`, etc.), skipping MCP protocol envelope/content-wrapper metadata keys
+    /// (`jsonrpc`, `id`, `method` at depth 0; `type`, `mimeType`, `role`, `uri`, `name` inside
+    /// content-type wrappers) while still pseudonymizing arbitrary nested payload fields and
+    /// preserving `$AOS_SECRET_<IDENT>` spans. Returns the number of modified string leaves.
     pub fn pseudonymize_json_value(
         &self,
         val: &mut Value,
         custom_rules: &[CustomRedactionRule],
     ) -> u64 {
         let mut modified = 0u64;
-        self.walk_json_mcp_pseudonymize(val, custom_rules, false, &mut modified);
+        self.walk_json_mcp_pseudonymize(val, custom_rules, 0, false, false, &mut modified);
         modified
+    }
+
+    fn is_mcp_content_type_wrapper(map: &serde_json::Map<String, Value>) -> bool {
+        map.get("type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| matches!(t, "text" | "image" | "audio" | "resource" | "resource_link"))
     }
 
     fn walk_json_mcp_pseudonymize(
         &self,
         val: &mut Value,
         custom_rules: &[CustomRedactionRule],
+        depth: usize,
+        in_content_item: bool,
         skip_subtree: bool,
         modified: &mut u64,
     ) {
@@ -446,9 +455,6 @@ impl PseudonymSessionTable {
         }
         match val {
             Value::String(s) => {
-                if s.contains("$AOS_SECRET_") {
-                    return;
-                }
                 if let Some(updated) = self.pseudonymize_text(s, custom_rules) {
                     *s = updated;
                     *modified += 1;
@@ -456,23 +462,39 @@ impl PseudonymSessionTable {
             }
             Value::Array(arr) => {
                 for item in arr {
-                    self.walk_json_mcp_pseudonymize(item, custom_rules, false, modified);
+                    self.walk_json_mcp_pseudonymize(
+                        item,
+                        custom_rules,
+                        depth + 1,
+                        in_content_item,
+                        false,
+                        modified,
+                    );
                 }
             }
             Value::Object(map) => {
+                let is_content_wrapper =
+                    in_content_item || (depth == 0 && Self::is_mcp_content_type_wrapper(map));
                 for (k, v) in map.iter_mut() {
-                    let skip_key = matches!(
-                        k.as_str(),
-                        "jsonrpc"
-                            | "id"
-                            | "method"
-                            | "type"
-                            | "mimeType"
-                            | "uri"
-                            | "name"
-                            | "role"
+                    let skip_key = (depth == 0
+                        && matches!(k.as_str(), "jsonrpc" | "id" | "method"))
+                        || (is_content_wrapper
+                            && matches!(
+                                k.as_str(),
+                                "type" | "mimeType" | "role" | "uri" | "name"
+                            ));
+                    let child_in_content = (depth <= 1
+                        && matches!(k.as_str(), "content" | "contents" | "messages")
+                        && v.is_array())
+                        || (is_content_wrapper && k == "resource");
+                    self.walk_json_mcp_pseudonymize(
+                        v,
+                        custom_rules,
+                        depth + 1,
+                        child_in_content,
+                        skip_key,
+                        modified,
                     );
-                    self.walk_json_mcp_pseudonymize(v, custom_rules, skip_key, modified);
                 }
             }
             _ => {}
@@ -1111,6 +1133,34 @@ impl<'a> SseResponseTransformer<'a> {
     }
 }
 
+fn find_aos_secret_placeholder_spans(text: &str) -> Vec<(usize, usize)> {
+    const PREFIX: &str = "$AOS_SECRET_";
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find(PREFIX) {
+        let start = from + rel;
+        let tail = &text[start + PREFIX.len()..];
+        let mut ext = 0usize;
+        let mut ident_chars = 0usize;
+        for (i, ch) in tail.char_indices() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ext = i + ch.len_utf8();
+                ident_chars += 1;
+            } else {
+                break;
+            }
+        }
+        if ident_chars >= 1 && !tail[ext..].starts_with('*') {
+            let end = start + PREFIX.len() + ext;
+            out.push((start, end));
+            from = end;
+        } else {
+            from = start + PREFIX.len();
+        }
+    }
+    out
+}
+
 fn find_existing_pseudonym_spans(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for marker in ["@aegis-redact.invalid", ".aegis-redact.invalid"] {
@@ -1644,5 +1694,55 @@ mod tests {
         });
         assert!(table.restore_json_value(&mut args));
         assert_eq!(args["to"], "customer@corp.example");
+    }
+
+    #[test]
+    fn aos_secret_placeholder_does_not_bypass_surrounding_pii_and_nested_name_uri_are_masked() {
+        let table = PseudonymSessionTable::new();
+        let outbound = json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{
+                "role": "user",
+                "content": "Auth with $AOS_SECRET_GITHUB_TOKEN and email alice@corp.example at 10.24.8.12"
+            }]
+        });
+        let masked_bytes = table
+            .pseudonymize_json_request_body(&serde_json::to_vec(&outbound).unwrap(), &[])
+            .unwrap();
+        let masked_out: Value = serde_json::from_slice(&masked_bytes).unwrap();
+        let content = masked_out["messages"][0]["content"].as_str().unwrap();
+        assert!(content.contains("$AOS_SECRET_GITHUB_TOKEN"), "{content}");
+        assert!(!content.contains("alice@corp.example"), "{content}");
+        assert!(!content.contains("10.24.8.12"), "{content}");
+
+        let mut mcp_val = json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": "Token $AOS_SECRET_API for bob@corp.example"
+                }],
+                "structuredContent": {
+                    "name": "bob@corp.example",
+                    "uri": "https://db.corp.internal/users/1"
+                }
+            }
+        });
+        let count = table.pseudonymize_json_value(&mut mcp_val, &[]);
+        assert_eq!(count, 3);
+        let text = mcp_val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("$AOS_SECRET_API"), "{text}");
+        assert!(!text.contains("bob@corp.example"), "{text}");
+        assert_ne!(
+            mcp_val["result"]["structuredContent"]["name"],
+            "bob@corp.example"
+        );
+        assert!(
+            !mcp_val["result"]["structuredContent"]["uri"]
+                .as_str()
+                .unwrap()
+                .contains("db.corp.internal")
+        );
     }
 }

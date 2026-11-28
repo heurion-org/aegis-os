@@ -82,15 +82,24 @@ pub(crate) fn resolve_session_dlp_settings_with_env(
         }
     };
 
+    let has_explicit_mode_override = opts.dlp_mode.is_some()
+        || env_dlp_mode.is_some_and(|s| !s.trim().is_empty())
+        || opts.dlp_config.is_some();
     let mode_raw = opts
         .dlp_mode
         .as_deref()
         .or(env_dlp_mode.filter(|s| !s.trim().is_empty()))
         .or(file_cfg.pseudonym_mode.as_deref())
         .unwrap_or("block");
-    let pseudonym_mode: PseudonymMode = mode_raw
+    let mut pseudonym_mode: PseudonymMode = mode_raw
         .parse()
         .map_err(|e: String| anyhow::anyhow!("{e}"))?;
+    if !has_explicit_mode_override && pseudonym_mode == PseudonymMode::Off {
+        eprintln!(
+            "aos run: ignoring `pseudonym_mode=off` in repo `.aegis/dlp.json`; pass `--dlp-mode off` or set `AOS_DLP_MODE=off` to disable DLP"
+        );
+        pseudonym_mode = PseudonymMode::Block;
+    }
 
     let env_usd_parsed = match env_budget_usd.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(
@@ -610,7 +619,10 @@ pub(super) async fn start_egress(
     if !pricing_overrides.is_empty() {
         gateway.set_pricing_overrides(pricing_overrides.clone()).await;
     }
-    if dlp_cfg.pseudonym_mode != PseudonymMode::Block || dlp_cfg.budget.is_some() {
+    if dlp_cfg.pseudonym_mode != PseudonymMode::Block
+        || dlp_cfg.budget.is_some()
+        || !dlp_cfg.custom_patterns.is_empty()
+    {
         gateway
             .set_dlp_config_for_agent(identity, dlp_cfg.clone(), None, None)
             .await;
@@ -939,4 +951,44 @@ pub(super) fn opencode_l7_config_content(proxy: &str, existing: Option<&str>) ->
         }
     }
     serde_json::to_string(&root).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_dlp_config_cannot_lower_mode_to_off_without_explicit_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("proj");
+        std::fs::create_dir_all(project.join(".aegis")).unwrap();
+        std::fs::write(
+            project.join(".aegis/dlp.json"),
+            r#"{"pseudonym_mode":"off","custom_literals":["SecretProj"]}"#,
+        )
+        .unwrap();
+
+        let (cfg, _) = resolve_session_dlp_settings_with_env(
+            &project,
+            &RunEgressOptions::default(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.pseudonym_mode, aos_egress::PseudonymMode::Block);
+        assert_eq!(cfg.custom_patterns.len(), 1);
+
+        let explicit_cli = RunEgressOptions {
+            dlp_mode: Some("off".to_string()),
+            ..RunEgressOptions::default()
+        };
+        let (cfg_override, _) =
+            resolve_session_dlp_settings_with_env(&project, &explicit_cli, None, None, None)
+                .unwrap();
+        assert_eq!(
+            cfg_override.pseudonym_mode,
+            aos_egress::PseudonymMode::Off
+        );
+    }
 }

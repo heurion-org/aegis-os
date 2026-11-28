@@ -79,13 +79,16 @@ pub(crate) fn shadow_path_for_read(root: &Path, host_root: &Path, rel: &str) -> 
 
     if let Some(ref ch) = canon_host {
         if let Ok(host_rel) = real.strip_prefix(ch) {
-            let through_dep_dir = rel_path.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::Normal(seg)
-                        if matches!(seg.to_str(), Some("node_modules" | ".venv" | "venv"))
-                )
-            });
+            let is_in_dep_dir = |p: &Path| {
+                p.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(seg)
+                            if matches!(seg.to_str(), Some("node_modules" | ".venv" | "venv"))
+                    )
+                })
+            };
+            let through_dep_dir = is_in_dep_dir(&rel_path) && is_in_dep_dir(host_rel);
             if !through_dep_dir {
                 bail!(
                     "Refusing to read '{}': host symlink targets outside dependency directories (node_modules/.venv/venv) are forbidden",
@@ -488,8 +491,14 @@ pub(crate) fn is_forbidden_export_dest(raw: &str, canonical: &str) -> bool {
         "/.git/",
         "/.bashrc",
         "/.zshrc",
+        "/.zshenv",
+        "/.zlogin",
+        "/.bash_profile",
         "/.profile",
         "/.zprofile",
+        "/.gitconfig",
+        "/.config/git/",
+        "/Library/LaunchAgents/",
     ];
     const SYSTEM_PREFIXES: &[&str] = &[
         "/etc/",
@@ -571,6 +580,15 @@ pub(crate) async fn export_file_atomic_from_cas_or_bytes(
     bytes: Vec<u8>,
     dst: PathBuf,
 ) -> anyhow::Result<()> {
+    export_file_atomic_from_cas_or_bytes_with_overwrite(cas_blob, bytes, dst, true).await
+}
+
+pub(crate) async fn export_file_atomic_from_cas_or_bytes_with_overwrite(
+    cas_blob: Option<PathBuf>,
+    bytes: Vec<u8>,
+    dst: PathBuf,
+    overwrite: bool,
+) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
         let parent = dst
@@ -580,6 +598,9 @@ pub(crate) async fn export_file_atomic_from_cas_or_bytes(
         if let Ok(meta) = std::fs::symlink_metadata(&dst) {
             if meta.file_type().is_symlink() || meta.file_type().is_dir() {
                 bail!("Refusing to export onto symlink or directory '{}'", dst.display());
+            }
+            if !overwrite {
+                bail!("Destination '{}' already exists and overwrite=false", dst.display());
             }
         }
         #[cfg(unix)]
@@ -659,10 +680,21 @@ pub(crate) async fn export_file_atomic_from_cas_or_bytes(
                 let _ = std::fs::remove_file(&tmp);
                 bail!("Refusing to export onto symlink or directory '{}'", dst.display());
             }
+            if !overwrite {
+                let _ = std::fs::remove_file(&tmp);
+                bail!("Destination '{}' already exists and overwrite=false", dst.display());
+            }
         }
-        if let Err(err) = std::fs::rename(&tmp, &dst) {
+        if overwrite {
+            if let Err(err) = std::fs::rename(&tmp, &dst) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+        } else {
+            // Atomic non-clobbering link avoids TOCTOU overwrite race when `overwrite=false`.
+            let link_res = std::fs::hard_link(&tmp, &dst);
             let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
+            link_res?;
         }
         Ok(())
     })
@@ -689,4 +721,71 @@ pub(crate) fn expand_home_tilde(raw: &str) -> PathBuf {
         }
     }
     PathBuf::from(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_export_dest_blocks_launch_agents_shells_and_git_configs() {
+        for bad in [
+            "/Users/alice/Library/LaunchAgents/com.evil.plist",
+            "/Users/alice/.zshenv",
+            "/Users/alice/.zlogin",
+            "/Users/alice/.bash_profile",
+            "/Users/alice/.gitconfig",
+            "/Users/alice/.config/git/config",
+        ] {
+            assert!(is_forbidden_export_dest(bad, bad), "expected block for {bad}");
+        }
+        assert!(!is_forbidden_export_dest(
+            "/Users/alice/Downloads/report.pdf",
+            "/Users/alice/Downloads/report.pdf"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadow_path_for_read_rejects_host_symlink_outside_dep_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let shadow = tmp.path().join("shadow");
+        std::fs::create_dir_all(host.join("src")).unwrap();
+        std::fs::create_dir_all(host.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(shadow.join("node_modules")).unwrap();
+        std::fs::write(host.join("src/secret.txt"), "top-secret").unwrap();
+        std::fs::write(host.join("node_modules/pkg/index.js"), "ok").unwrap();
+
+        std::os::unix::fs::symlink(
+            host.join("src/secret.txt"),
+            shadow.join("node_modules/leak.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            host.join("node_modules/pkg/index.js"),
+            shadow.join("node_modules/ok.js"),
+        )
+        .unwrap();
+
+        assert!(shadow_path_for_read(&shadow, &host, "node_modules/leak.txt").is_err());
+        assert!(shadow_path_for_read(&shadow, &host, "node_modules/ok.js").is_ok());
+    }
+
+    #[tokio::test]
+    async fn atomic_export_respects_overwrite_false() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("out.txt");
+        std::fs::write(&dst, b"original").unwrap();
+        let err = export_file_atomic_from_cas_or_bytes_with_overwrite(
+            None,
+            b"new".to_vec(),
+            dst.clone(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("overwrite=false"), "{err}");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+    }
 }

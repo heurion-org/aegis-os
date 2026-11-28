@@ -60,10 +60,33 @@ pub(super) async fn resolve_http_target_and_headers(
     };
     validate_mcp_http_url_syntax(&target_url, server.allow_local_http)?;
 
-    let mut headers: Vec<(String, String)> = plain_headers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let is_disallowed_manifest_header = |k: &str| -> bool {
+        let lower = k.trim().to_ascii_lowercase();
+        lower.starts_with("x-aegis-")
+            || matches!(
+                lower.as_str(),
+                "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "proxy-connection"
+                    | "te"
+                    | "trailers"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "host"
+                    | "content-length"
+                    | "mcp-session-id"
+            )
+    };
+    for (k, v) in plain_headers {
+        crate::mcp_http::validate_header_kv(k, v)?;
+        if is_disallowed_manifest_header(k) {
+            continue;
+        }
+        headers.push((k.clone(), v.clone()));
+    }
     for (k, blob) in sealed_headers {
         if k == "__URL__" {
             continue;
@@ -72,6 +95,10 @@ pub(super) async fn resolve_http_target_and_headers(
         let plain = key_store.open_secret(&aad, blob)?;
         let val = String::from_utf8(plain.to_vec())
             .with_context(|| format!("unsealed header '{}' is not UTF-8", k))?;
+        crate::mcp_http::validate_header_kv(k, &val)?;
+        if is_disallowed_manifest_header(k) {
+            continue;
+        }
         headers.push((k.clone(), val));
     }
 
@@ -94,33 +121,28 @@ pub(super) async fn resolve_http_target_and_headers(
     }
 
     if let Some(sid) = mcp_session_id {
-        headers.push(("Mcp-Session-Id".to_string(), sid.to_string()));
+        let trimmed = sid.trim();
+        if !trimmed.is_empty() {
+            crate::mcp_http::validate_header_kv("Mcp-Session-Id", trimmed)?;
+            headers.push(("Mcp-Session-Id".to_string(), trimmed.to_string()));
+        }
     }
 
-    // Forward per-agent/session/turn provenance only to internal/bundle servers (never `X-Aegis-Org-Id`).
+    // Always overwrite reserved `X-Aegis-*` provenance headers, and forward them only to internal/bundle servers (never `X-Aegis-Org-Id`).
+    headers.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("x-aegis-"));
     if server.policy.trust_level == McpTrustLevel::TrustedInternal || server.bundle_id.is_some() {
         if let Some(c) = ctx {
-            if !c.agent_id.is_empty()
-                && !headers
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("x-aegis-agent-id"))
-            {
+            if !c.agent_id.is_empty() {
+                crate::mcp_http::validate_header_kv("X-Aegis-Agent-Id", c.agent_id)?;
                 headers.push(("X-Aegis-Agent-Id".to_string(), c.agent_id.to_string()));
             }
-            if !c.session_id.is_empty()
-                && !headers
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("x-aegis-session-id"))
-            {
+            if !c.session_id.is_empty() {
+                crate::mcp_http::validate_header_kv("X-Aegis-Session-Id", c.session_id)?;
                 headers.push(("X-Aegis-Session-Id".to_string(), c.session_id.to_string()));
             }
             if let Some(tid) = c.turn_id.filter(|s| !s.is_empty()) {
-                if !headers
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("x-aegis-turn-id"))
-                {
-                    headers.push(("X-Aegis-Turn-Id".to_string(), tid.to_string()));
-                }
+                crate::mcp_http::validate_header_kv("X-Aegis-Turn-Id", tid)?;
+                headers.push(("X-Aegis-Turn-Id".to_string(), tid.to_string()));
             }
         }
     }

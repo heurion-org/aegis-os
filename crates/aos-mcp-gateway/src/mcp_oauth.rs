@@ -196,7 +196,13 @@ pub fn host_matches_allowed_patterns(
         };
         let pat_host = pat_without_port.trim_matches(['[', ']']);
         if let Some(suffix) = pat_host.strip_prefix("*.") {
-            if suffix.is_empty() || suffix.contains('*') {
+            if suffix.is_empty()
+                || suffix.contains('*')
+                || !suffix.contains('.')
+                || suffix.starts_with('.')
+                || suffix.ends_with('.')
+                || suffix.contains("..")
+            {
                 continue;
             }
             if clean_host.len() > suffix.len() + 1
@@ -209,6 +215,31 @@ pub fn host_matches_allowed_patterns(
         }
     }
     false
+}
+
+fn validate_oauth_endpoint_pinning(
+    label: &str,
+    endpoint: &str,
+    issuer_url: Option<&str>,
+    allowed_hosts: &[String],
+    allow_local_http: bool,
+) -> anyhow::Result<()> {
+    crate::mcp_http::validate_mcp_http_url_syntax(endpoint, allow_local_http)
+        .with_context(|| format!("Invalid {label} '{}'", redact_url_for_log(endpoint)))?;
+    let (ep_https, ep_host) = parse_url_scheme_and_host(endpoint)?;
+    let matches_issuer = issuer_url
+        .and_then(|u| parse_url_scheme_and_host(u).ok())
+        .is_some_and(|(ih, ihost)| ep_https == ih && ep_host == ihost);
+    let matches_hosts =
+        host_matches_allowed_patterns(&ep_host, ep_https, allow_local_http, allowed_hosts);
+    if !(matches_issuer || matches_hosts) {
+        bail!(
+            "Security policy blocked untrusted {label} '{}' (must match issuer or allowed_hosts {:?})",
+            redact_url_for_log(endpoint),
+            allowed_hosts
+        );
+    }
+    Ok(())
 }
 
 fn split_origin_and_path(raw_url: &str) -> anyhow::Result<(String, String)> {
@@ -486,6 +517,20 @@ impl McpOAuthManager {
                     if norm_got != cand_expected_iss.to_ascii_lowercase() {
                         continue;
                     }
+                    let eps_valid = [
+                        meta.authorization_endpoint.as_deref(),
+                        meta.token_endpoint.as_deref(),
+                        meta.device_authorization_endpoint.as_deref(),
+                        meta.registration_endpoint.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .all(|ep| {
+                        crate::mcp_http::validate_mcp_http_url_syntax(ep, allow_local_http).is_ok()
+                    });
+                    if !eps_valid {
+                        continue;
+                    }
                     if meta.authorization_endpoint.is_some()
                         || meta.token_endpoint.is_some()
                         || meta.device_authorization_endpoint.is_some()
@@ -511,6 +556,44 @@ impl McpOAuthManager {
         let clean_realm = sanitize_realm_id(realm_id)?;
         let now_ms = Utc::now().timestamp_millis();
         self.with_state_mut(|st| {
+            let existing_snap = st
+                .realms
+                .iter()
+                .find(|r| r.org_id == org_id && r.realm_id == clean_realm);
+            let effective_local = spec.allow_local_http
+                || existing_snap.is_some_and(|r| r.allow_local_http);
+            let mut effective_hosts = existing_snap
+                .map(|r| r.allowed_hosts.clone())
+                .unwrap_or_default();
+            merge_unique_hosts(&mut effective_hosts, &spec.allowed_hosts);
+            let effective_issuer = spec
+                .issuer_url
+                .as_deref()
+                .or_else(|| existing_snap.and_then(|r| r.issuer_url.as_deref()));
+            if let Some(iss) = spec.issuer_url.as_deref() {
+                crate::mcp_http::validate_mcp_http_url_syntax(iss, effective_local)
+                    .with_context(|| format!("Invalid issuer_url '{}'", redact_url_for_log(iss)))?;
+            }
+            for (label, ep_opt) in [
+                ("authorization_endpoint", spec.authorization_endpoint.as_deref()),
+                ("token_endpoint", spec.token_endpoint.as_deref()),
+                (
+                    "device_authorization_endpoint",
+                    spec.device_authorization_endpoint.as_deref(),
+                ),
+                ("registration_endpoint", spec.registration_endpoint.as_deref()),
+            ] {
+                if let Some(ep) = ep_opt {
+                    validate_oauth_endpoint_pinning(
+                        label,
+                        ep,
+                        effective_issuer,
+                        &effective_hosts,
+                        effective_local,
+                    )?;
+                }
+            }
+
             if let Some(existing) = st
                 .realms
                 .iter_mut()
@@ -879,6 +962,13 @@ impl McpOAuthManager {
         }
 
         if let Some(ref reg_ep) = realm.registration_endpoint {
+            validate_oauth_endpoint_pinning(
+                "registration_endpoint",
+                reg_ep,
+                realm.issuer_url.as_deref(),
+                &realm.allowed_hosts,
+                allow_local_http,
+            )?;
             let mut reg_body = json!({
                 "client_name": "Aegis OS MCP Edge Gateway",
                 "grant_types": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
@@ -1045,6 +1135,52 @@ impl McpOAuthManager {
             .context("Realm missing `token_endpoint` (provide `--issuer` or register via MCP bundle)")?;
         let effective_local = allow_local_http || realm.allow_local_http;
 
+        validate_oauth_endpoint_pinning(
+            "authorization_endpoint",
+            auth_ep,
+            realm.issuer_url.as_deref(),
+            &realm.allowed_hosts,
+            effective_local,
+        )?;
+        validate_oauth_endpoint_pinning(
+            "token_endpoint",
+            token_ep,
+            realm.issuer_url.as_deref(),
+            &realm.allowed_hosts,
+            effective_local,
+        )?;
+
+        let (auth_base, auth_existing_q) = auth_ep.split_once('?').unwrap_or((auth_ep, ""));
+        let mut preserved_pairs: Vec<(String, String)> = Vec::new();
+        if !auth_existing_q.is_empty() {
+            const RESERVED_OAUTH_KEYS: &[&str] = &[
+                "response_type",
+                "client_id",
+                "redirect_uri",
+                "code_challenge",
+                "code_challenge_method",
+                "state",
+                "scope",
+            ];
+            for pair in auth_existing_q.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                let dk = crate::mcp_http::percent_decode_component(k);
+                if RESERVED_OAUTH_KEYS.iter().any(|r| r.eq_ignore_ascii_case(&dk)) {
+                    bail!(
+                        "Security policy rejected authorization_endpoint '{}' containing reserved OAuth parameter '{}'",
+                        redact_url_for_log(auth_ep),
+                        dk
+                    );
+                }
+                if !preserved_pairs.iter().any(|(pk, _)| pk == &dk) {
+                    preserved_pairs.push((dk, crate::mcp_http::percent_decode_component(v)));
+                }
+            }
+        }
+
         let _ = resolve_and_validate_mcp_endpoint(auth_ep, effective_local).await?;
         let _ = resolve_and_validate_mcp_endpoint(token_ep, effective_local).await?;
 
@@ -1069,19 +1205,22 @@ impl McpOAuthManager {
         let state = hex::encode(state_raw);
 
         let scope_str = realm.scopes.join(" ");
-        let mut query_pairs = vec![
+        let mut query_pairs: Vec<(&str, &str)> = preserved_pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        query_pairs.extend([
             ("response_type", "code"),
             ("client_id", client_id.as_str()),
             ("redirect_uri", redirect_uri.as_str()),
             ("code_challenge", code_challenge.as_str()),
             ("code_challenge_method", "S256"),
             ("state", state.as_str()),
-        ];
+        ]);
         if !scope_str.is_empty() {
             query_pairs.push(("scope", scope_str.as_str()));
         }
-        let sep = if auth_ep.contains('?') { "&" } else { "?" };
-        let full_auth_url = format!("{}{}{}", auth_ep, sep, form_urlencode(&query_pairs));
+        let full_auth_url = format!("{}?{}", auth_base, form_urlencode(&query_pairs));
 
         if let Some(cb) = on_authorize_url {
             cb(&full_auth_url);
@@ -1109,16 +1248,16 @@ impl McpOAuthManager {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
                 let target = first_line.split_whitespace().nth(1).unwrap_or("/");
-                if !target.starts_with("/callback") {
+                let (path, q) = target.split_once('?').unwrap_or((target, ""));
+                if path != "/callback" {
                     let _ = sock
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await;
                     continue;
                 }
-                let q = target.split_once('?').map(|(_, q)| q).unwrap_or("");
                 let params = parse_query_params(q);
                 let got_state = params.get("state").map(String::as_str).unwrap_or("");
-                if got_state != state {
+                if !aos_core::security::ct_eq_str(got_state, &state) {
                     let _ = sock
                         .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 13\r\nConnection: close\r\n\r\ninvalid state")
                         .await;
@@ -1257,6 +1396,21 @@ impl McpOAuthManager {
             .context("Realm missing `token_endpoint`")?;
         let effective_local = allow_local_http || realm.allow_local_http;
 
+        validate_oauth_endpoint_pinning(
+            "device_authorization_endpoint",
+            device_ep,
+            realm.issuer_url.as_deref(),
+            &realm.allowed_hosts,
+            effective_local,
+        )?;
+        validate_oauth_endpoint_pinning(
+            "token_endpoint",
+            token_ep,
+            realm.issuer_url.as_deref(),
+            &realm.allowed_hosts,
+            effective_local,
+        )?;
+
         let (client_id, client_secret) = self
             .dynamic_register_client_if_needed(org_id, &realm, None, effective_local)
             .await?;
@@ -1298,13 +1452,19 @@ impl McpOAuthManager {
             .unwrap_or("")
             .to_string();
         if !verification_uri.is_empty() {
-            crate::mcp_http::validate_mcp_http_url_syntax(&verification_uri, effective_local)
-                .with_context(|| {
-                    format!(
-                        "Device authorization returned disallowed verification_uri '{}'",
-                        sanitize_terminal_str(&verification_uri)
-                    )
-                })?;
+            validate_oauth_endpoint_pinning(
+                "verification_uri",
+                &verification_uri,
+                realm.issuer_url.as_deref(),
+                &realm.allowed_hosts,
+                effective_local,
+            )
+            .with_context(|| {
+                format!(
+                    "Device authorization returned disallowed verification_uri '{}'",
+                    sanitize_terminal_str(&verification_uri)
+                )
+            })?;
         }
         let safe_uri = sanitize_terminal_str(&verification_uri);
         let safe_code = sanitize_terminal_str(&user_code);
@@ -1952,5 +2112,74 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Failed discovering"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn oauth_rejects_tld_wildcards_unpinned_endpoints_and_hpp() {
+        assert!(!host_matches_allowed_patterns(
+            "evil.com",
+            true,
+            false,
+            &["*.com".to_string()]
+        ));
+        assert!(!host_matches_allowed_patterns(
+            "evil.org",
+            true,
+            false,
+            &["*.org".to_string()]
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ks = Arc::new(VaultKeyStore::new(Arc::new(InMemoryKekProvider::new(
+            [0x44u8; 32],
+        ))));
+        let mgr = McpOAuthManager::new(tmp.path(), ks);
+
+        let unpinned = mgr
+            .upsert_realm_config(
+                "org-p",
+                "r-pin",
+                RealmUpsertSpec {
+                    allowed_hosts: vec!["api.good.example".to_string()],
+                    issuer_url: Some("https://auth.good.example".to_string()),
+                    token_endpoint: Some("https://evil.attacker.example/token".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(unpinned.is_err(), "expected unpinned token_endpoint rejection");
+
+        mgr.upsert_realm_config(
+            "org-p",
+            "r-hpp",
+            RealmUpsertSpec {
+                allowed_hosts: vec!["auth.good.example".to_string()],
+                issuer_url: Some("https://auth.good.example".to_string()),
+                authorization_endpoint: Some(
+                    "https://auth.good.example/authorize?redirect_uri=https://evil.example/cb"
+                        .to_string(),
+                ),
+                token_endpoint: Some("https://auth.good.example/token".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let hpp_err = mgr
+            .login_pkce_loopback(
+                "org-p",
+                "r-hpp",
+                None,
+                None,
+                vec![],
+                vec![],
+                false,
+                false,
+                10,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(hpp_err.to_string().contains("reserved OAuth parameter"), "{hpp_err}");
     }
 }

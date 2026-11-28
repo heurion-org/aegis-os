@@ -2113,7 +2113,7 @@ pub(super) async fn run_isolated_inner(
 
     let mut env = std::collections::HashMap::new();
     let mut cred_envs = Vec::new();
-    append_credential_and_tls_envs(&mut cred_envs, Some(&proxy), &harvested_secrets, command);
+    append_credential_and_tls_envs(&mut cred_envs, Some(&guest_proxy), &harvested_secrets, command);
     for (k, v) in cred_envs {
         env.insert(k, v);
     }
@@ -2126,7 +2126,7 @@ pub(super) async fn run_isolated_inner(
             env.insert(key.to_string(), val);
         }
     }
-    let proxy_url = format!("http://{proxy}");
+    let proxy_url = format!("http://{guest_proxy}");
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
         env.insert(key.to_string(), proxy_url.clone());
     }

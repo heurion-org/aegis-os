@@ -74,6 +74,26 @@ pub fn verify_p256_signature(pubkey_sec1: &[u8], msg: &[u8], sig: &[u8]) -> Resu
         .map_err(|_| anyhow!("P-256 ECDSA signature verification failed"))
 }
 
+/// Canonical transcript signed by a registering device to prove possession of its P-256 private key.
+pub fn device_register_pop_transcript(org_id: &str, device_id: &str, pubkey_sec1: &[u8]) -> Vec<u8> {
+    encode_transcript(&[
+        b"aegis-device-register-v1",
+        org_id.as_bytes(),
+        device_id.as_bytes(),
+        pubkey_sec1,
+    ])
+}
+
+/// Canonical transcript signed by a client device when claiming a pairing session.
+pub fn pair_claim_transcript(pair_id: &str, pair_nonce: &str, host_device_id: &str) -> Vec<u8> {
+    encode_transcript(&[
+        b"aegis-pair-claim-v1",
+        pair_id.as_bytes(),
+        pair_nonce.as_bytes(),
+        host_device_id.as_bytes(),
+    ])
+}
+
 /// Long-term P-256 device identity keypair backed by PKCS#8 material.
 pub struct DeviceIdentityKey {
     pkcs8_bytes: Zeroizing<Vec<u8>>,

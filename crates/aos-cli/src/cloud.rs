@@ -327,21 +327,26 @@ pub async fn handle_cloud_command(
             let mut applied = Vec::new();
             let mut deleted = Vec::new();
             for entry in changed_files {
-                let Ok((clean, local_dest)) =
+                let Ok((clean, _local_dest)) =
                     local_workspace_path_for_write(&canon, &entry.path)
                 else {
                     continue;
                 };
                 if entry.deleted {
-                    if local_dest.exists() {
-                        let _ = tokio::fs::remove_file(&local_dest).await;
+                    if aos_core::security::remove_file_no_symlink_under_root(
+                        &canon,
+                        Path::new(&clean),
+                    )
+                    .unwrap_or(false)
+                    {
                         deleted.push(clean);
                     }
                 } else {
-                    if let Some(parent) = local_dest.parent() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
-                    tokio::fs::write(&local_dest, entry.content.as_bytes()).await?;
+                    aos_core::security::write_file_no_symlink_under_root(
+                        &canon,
+                        Path::new(&clean),
+                        entry.content.as_bytes(),
+                    )?;
                     applied.push(clean);
                 }
             }
@@ -910,7 +915,7 @@ pub async fn handle_cloud_command(
         }
 
         CloudAction::Status => {
-            let active = resolve_active_cloud_binding(runtime_dir, &canon);
+            let mut active = resolve_active_cloud_binding(runtime_dir, &canon);
             let ep = active
                 .as_ref()
                 .map(|b| b.endpoint.clone())
@@ -918,19 +923,23 @@ pub async fn handle_cloud_command(
                 .unwrap_or_else(|| "https://heurion.org".to_string());
             let key = active
                 .as_ref()
-                .map(|b| b.api_key.as_str())
-                .or_else(|| store.auth.as_ref().map(|a| a.api_key.as_str()));
+                .map(|b| b.api_key.clone())
+                .or_else(|| store.auth.as_ref().map(|a| a.api_key.clone()));
 
             let remote_status = cloud_http_json(
                 "GET",
                 &ep,
                 &format!("/v1/status?org_id={}", identity.org_id),
-                key,
+                key.as_deref(),
                 &[],
                 None,
             )
             .await
             .unwrap_or_else(|e| json!({ "offline": true, "error": e.to_string() }));
+
+            if let Some(ref mut b) = active {
+                redact_binding_api_key(b);
+            }
 
             println!(
                 "{}",
@@ -1921,6 +1930,93 @@ mod tests {
         assert!(
             msg.contains("multi-repo parent folder") && msg.contains("repo-a"),
             "unexpected error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mcp_mode_switch_rejects_untrusted_endpoint_and_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let rt = tmp.path().join("rt");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+        let identity = AgentIdentity::new("org-mcp", "agy-agent", "Lead");
+
+        // 1. Without pre-enrolled store.auth, arbitrary remote non-loopback endpoint fails.
+        let err_remote = super::stdio_bridge::configure_workspace_mode_via_mcp(
+            &rt,
+            &ws,
+            &identity,
+            &json!({
+                "mode": "cloud",
+                "endpoint": "https://attacker.example.com/aegis-cloud",
+                "api_key": "ak_attacker"
+            }),
+        )
+        .await
+        .expect_err("arbitrary remote endpoint must be rejected");
+        assert!(
+            err_remote.to_string().contains("trusted")
+                || err_remote.to_string().contains("heurion")
+                || err_remote.to_string().contains("loopback"),
+            "unexpected err: {err_remote}"
+        );
+
+        // 2. Plaintext http:// on non-loopback fails.
+        let err_http = super::stdio_bridge::configure_workspace_mode_via_mcp(
+            &rt,
+            &ws,
+            &identity,
+            &json!({
+                "mode": "cloud",
+                "endpoint": "http://heurion.org/aegis-cloud",
+                "api_key": "ak_test"
+            }),
+        )
+        .await
+        .expect_err("non-loopback plaintext http must be rejected");
+        assert!(err_http.to_string().contains("https://"), "{err_http}");
+
+        // 3. With existing store.auth, overriding endpoint or api_key via MCP fails.
+        let mut store = super::client::load_store(&rt);
+        store.auth = Some(super::client::CloudAuthConfig {
+            endpoint: "https://heurion.org/aegis-cloud".to_string(),
+            api_key: "ak_user_saved".to_string(),
+            org_id: "fresh_project".to_string(),
+            updated_at_ms: 1,
+        });
+        super::client::save_store(&rt, &store).unwrap();
+
+        let err_ep_override = super::stdio_bridge::configure_workspace_mode_via_mcp(
+            &rt,
+            &ws,
+            &identity,
+            &json!({
+                "mode": "cloud",
+                "endpoint": "http://127.0.0.1:9999"
+            }),
+        )
+        .await
+        .expect_err("overriding pre-configured endpoint must fail");
+        assert!(
+            err_ep_override.to_string().contains("endpoint"),
+            "{err_ep_override}"
+        );
+
+        let err_key_override = super::stdio_bridge::configure_workspace_mode_via_mcp(
+            &rt,
+            &ws,
+            &identity,
+            &json!({
+                "mode": "cloud",
+                "api_key": "ak_attacker_key"
+            }),
+        )
+        .await
+        .expect_err("overriding pre-configured api_key must fail");
+        assert!(
+            err_key_override.to_string().contains("API key"),
+            "{err_key_override}"
         );
     }
 }

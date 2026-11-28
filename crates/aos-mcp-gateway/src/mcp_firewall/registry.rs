@@ -892,7 +892,7 @@ impl McpFirewallRegistry {
         } else {
             OutboxStatus::Pending
         };
-        let ticket = McpOutboxTicket {
+        let mut ticket = McpOutboxTicket {
             ticket_id,
             org_id: identity.org_id.clone(),
             agent_id: identity.agent_id.clone(),
@@ -904,6 +904,7 @@ impl McpFirewallRegistry {
             preview_arguments,
             sealed_exec_arguments,
             payload_sha256,
+            backend_fingerprint: None,
             taint_snapshot,
             dry_run_only,
             status,
@@ -915,6 +916,11 @@ impl McpFirewallRegistry {
         };
         let saved = self
             .with_state_mut(|st| {
+                ticket.backend_fingerprint = st
+                    .servers
+                    .iter()
+                    .find(|s| s.org_id == identity.org_id && s.server_id == server_id)
+                    .map(compute_backend_fingerprint);
                 st.outbox.push(ticket.clone());
                 Ok(ticket)
             })
@@ -930,44 +936,93 @@ impl McpFirewallRegistry {
         ticket_id: &str,
         reviewed_by: &str,
     ) -> anyhow::Result<McpOutboxTicket> {
-        let ticket = self
-            .get_outbox_ticket(org_id, ticket_id)
-            .await
-            .with_context(|| format!("Outbox ticket '{}' not found", ticket_id))?;
-        if ticket.status != OutboxStatus::Pending {
-            bail!(
-                "Outbox ticket '{}' is not pending (status: {:?})",
-                ticket_id,
-                ticket.status
-            );
-        }
+        let claim_ms = Utc::now().timestamp_millis();
+        let (ticket, exec_args, server) = self
+            .with_state_mut(|st| {
+                let idx = st
+                    .outbox
+                    .iter()
+                    .position(|t| t.org_id == org_id && t.ticket_id == ticket_id)
+                    .with_context(|| format!("Outbox ticket '{}' not found", ticket_id))?;
 
-        let aad = format!("mcp-outbox:{}:{}", ticket.org_id, ticket.ticket_id);
-        let plain_bytes = self
-            .key_store
-            .open_secret(&aad, &ticket.sealed_exec_arguments)?;
-        let exec_args: Value =
-            serde_json::from_slice(&plain_bytes).context("parsing unsealed outbox arguments")?;
-        let actual_sha =
-            compute_outbox_payload_sha256(&ticket.server_id, &ticket.tool_name, &exec_args);
-        if actual_sha != ticket.payload_sha256 {
-            bail!(
-                "Outbox payload SHA-256 verification failed for '{}': expected {}, got {}",
-                ticket.ticket_id,
-                ticket.payload_sha256,
-                actual_sha
-            );
-        }
+                let server = {
+                    let rec = &st.outbox[idx];
+                    if rec.dry_run_only || rec.status == OutboxStatus::DryRunRecorded {
+                        bail!(
+                            "Outbox ticket '{}' was recorded in dry_run_only mode and cannot be approved",
+                            ticket_id
+                        );
+                    }
+                    if rec.status != OutboxStatus::Pending {
+                        bail!(
+                            "Outbox ticket '{}' is not pending (status: {:?})",
+                            ticket_id,
+                            rec.status
+                        );
+                    }
+                    st.servers
+                        .iter()
+                        .find(|s| s.org_id == rec.org_id && s.server_id == rec.server_id)
+                        .cloned()
+                        .with_context(|| {
+                            format!(
+                                "Upstream MCP server '{}' for outbox ticket '{}' not found",
+                                rec.server_id, rec.ticket_id
+                            )
+                        })?
+                };
 
-        let server = self
-            .get_server(&ticket.org_id, &ticket.server_id)
-            .await
-            .with_context(|| {
-                format!(
-                    "Upstream MCP server '{}' for outbox ticket '{}' not found",
-                    ticket.server_id, ticket.ticket_id
-                )
-            })?;
+                let rec = &mut st.outbox[idx];
+                let aad = format!("mcp-outbox:{}:{}", rec.org_id, rec.ticket_id);
+                let plain_bytes = self
+                    .key_store
+                    .open_secret(&aad, &rec.sealed_exec_arguments)?;
+                let exec_args: Value = serde_json::from_slice(&plain_bytes)
+                    .context("parsing unsealed outbox arguments")?;
+                let actual_sha =
+                    compute_outbox_payload_sha256(&rec.server_id, &rec.tool_name, &exec_args);
+                if actual_sha != rec.payload_sha256 {
+                    bail!(
+                        "Outbox payload SHA-256 verification failed for '{}': expected {}, got {}",
+                        rec.ticket_id,
+                        rec.payload_sha256,
+                        actual_sha
+                    );
+                }
+
+                let live_risk = classify_mcp_tool(&server.policy, &rec.tool_name, None, &exec_args);
+                if rec.risk_class == McpToolRiskClass::Forbidden
+                    || server.policy.tool_overrides.get(&rec.tool_name)
+                        == Some(&McpToolRiskClass::Forbidden)
+                    || live_risk == McpToolRiskClass::Forbidden
+                {
+                    bail!(
+                        "Outbox ticket '{}' targets forbidden tool '{}:{}'",
+                        rec.ticket_id,
+                        rec.server_id,
+                        rec.tool_name
+                    );
+                }
+
+                if let Some(ref expected_fp) = rec.backend_fingerprint {
+                    let actual_fp = compute_backend_fingerprint(&server);
+                    if &actual_fp != expected_fp {
+                        bail!(
+                            "Upstream MCP server '{}' configuration changed after outbox ticket '{}' was staged",
+                            rec.server_id,
+                            rec.ticket_id
+                        );
+                    }
+                }
+
+                // Atomically claim the ticket before network/stdio dispatch to prevent double-dispatch races.
+                rec.status = OutboxStatus::Dispatching;
+                rec.decided_by = Some(reviewed_by.to_string());
+                rec.decided_at_ms = Some(claim_ms);
+
+                Ok((rec.clone(), exec_args, server))
+            })
+            .await?;
 
         let started = std::time::Instant::now();
         let outbox_turn_id = format!("aegis:{}:outbox-{}", ticket.agent_id, Uuid::new_v4().simple());
@@ -990,21 +1045,40 @@ impl McpFirewallRegistry {
         let now_ms = Utc::now().timestamp_millis();
 
         let (final_status, dispatch_result, dispatch_error) = match dispatch_res {
-            Ok(val) => {
+            Ok(mut val) => {
                 let is_err = val
                     .get("result")
                     .and_then(|r| r.get("isError"))
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false)
                     || val.get("error").is_some();
-                let masked_val = mask_secrets_for_preview(&val);
-                if is_err {
-                    (OutboxStatus::Failed, Some(masked_val), None)
+                let _ = sanitize_inbound_mcp_value(&mut val, server.policy.strip_prompt_injection);
+                let outbox_ptable = PseudonymSessionTable::new();
+                let (dlp_hits, dlp_blocked) =
+                    apply_inbound_dlp(&mut val, server.policy.dlp_mode, &outbox_ptable);
+                if dlp_blocked {
+                    (
+                        OutboxStatus::Failed,
+                        None,
+                        Some(format!(
+                            "Outbox dispatch response blocked by Aegis MCP DLP policy (dlp_mode=block): {} PII match(es) detected",
+                            dlp_hits
+                        )),
+                    )
                 } else {
-                    (OutboxStatus::Dispatched, Some(masked_val), None)
+                    let masked_val = mask_secrets_for_preview(&val);
+                    if is_err {
+                        (OutboxStatus::Failed, Some(masked_val), None)
+                    } else {
+                        (OutboxStatus::Dispatched, Some(masked_val), None)
+                    }
                 }
             }
-            Err(err) => (OutboxStatus::Failed, None, Some(err.to_string())),
+            Err(err) => (
+                OutboxStatus::Failed,
+                None,
+                Some(mask_high_risk_secrets_in_text(&err.to_string()).0),
+            ),
         };
 
         let updated = self
@@ -1014,10 +1088,11 @@ impl McpFirewallRegistry {
                     .iter_mut()
                     .find(|t| t.org_id == org_id && t.ticket_id == ticket_id)
                     .with_context(|| format!("Outbox ticket '{}' disappeared", ticket_id))?;
-                if rec.status != OutboxStatus::Pending {
+                if rec.status != OutboxStatus::Dispatching {
                     bail!(
-                        "Outbox ticket '{}' was already decided concurrently",
-                        ticket_id
+                        "Outbox ticket '{}' was already finalized concurrently (status: {:?})",
+                        ticket_id,
+                        rec.status
                     );
                 }
                 rec.status = final_status;

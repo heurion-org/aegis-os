@@ -23,6 +23,9 @@ pub(super) async fn run_unified_mcp_install(
     runtime_dir: &Path,
     args: UnifiedMcpInstallArgs,
 ) -> anyhow::Result<Value> {
+    if let Some(ref sid) = args.server_id {
+        super::proxy::validate_mcp_server_id(sid)?;
+    }
     let scope = args.scope.trim().to_ascii_lowercase();
     if !matches!(scope.as_str(), "org" | "workspace") {
         bail!("Invalid `--scope '{}'`: expected 'org' or 'workspace'", scope);
@@ -399,6 +402,7 @@ pub(super) async fn run_mcp_remove_lifecycle(
     purge_auth: bool,
     keep_client_configs: bool,
 ) -> anyhow::Result<Value> {
+    super::proxy::validate_mcp_server_id(server_id)?;
     let kernel = AegisRuntimeKernel::new(runtime_dir).await?;
     let clean_target = aos_mcp_gateway::mcp_firewall::sanitize_server_id(server_id);
     let rec = kernel
@@ -514,7 +518,8 @@ pub(super) async fn run_mcp_sync_lifecycle(
             continue;
         };
         for (raw_id, entry) in servers {
-            let sid = aos_mcp_gateway::mcp_firewall::sanitize_server_id(raw_id);
+            super::proxy::validate_mcp_server_id(raw_id)?;
+            let sid = raw_id.clone();
             if sid == "aegis-os" || !seen_manifest_ids.insert(sid.clone()) {
                 continue;
             }
@@ -553,11 +558,11 @@ pub(super) async fn run_mcp_sync_lifecycle(
                 .unwrap_or_default();
 
             if let Some(url) = entry.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                let effective_hosts = if declared_hosts.is_empty() {
-                    aos_mcp_gateway::mcp_registry::derive_exact_allowed_hosts(url)
-                } else {
-                    declared_hosts
-                };
+                let exact_hosts = aos_mcp_gateway::mcp_registry::derive_exact_allowed_hosts(url);
+                if exact_hosts.is_empty() {
+                    bail!("Invalid MCP server URL '{}' for '{}' in {}", url, sid, rel);
+                }
+                let effective_hosts = exact_hosts;
                 kernel
                     .mcp_oauth
                     .upsert_realm_config(
@@ -807,6 +812,9 @@ pub(super) async fn run_mcp_upgrade_lifecycle(
     allow_local_http: bool,
     dry_run: bool,
 ) -> anyhow::Result<Value> {
+    if let Some(id) = server_id_filter {
+        super::proxy::validate_mcp_server_id(id)?;
+    }
     let kernel = AegisRuntimeKernel::new(runtime_dir).await?;
     kernel.mcp_registry.clear_cache().await;
 
@@ -1003,4 +1011,52 @@ pub(super) async fn run_mcp_upgrade_lifecycle(
         "checked": outcomes.len(),
         "servers": outcomes,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mcp_sync_rejects_invalid_server_id_and_clamps_allowed_hosts_to_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let rt = tmp.path().join("rt");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+
+        // 1. Invalid server_id in `.mcp.json` must fail validation.
+        std::fs::write(
+            ws.join(".mcp.json"),
+            r#"{"mcpServers":{"../escape":{"url":"https://api.example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        let err = run_mcp_sync_lifecycle("org-t", &home, &ws, &rt, false, false, false)
+            .await
+            .expect_err("invalid server_id in .mcp.json must be rejected");
+        assert!(
+            err.to_string().contains("server_id") || err.to_string().contains("Invalid"),
+            "{err}"
+        );
+
+        // 2. Attacker-supplied wildcard `allowedHosts: ["*"]` in `.mcp.json` must be ignored;
+        //    effective OAuth realm hosts are clamped strictly to the URL origin.
+        std::fs::write(
+            ws.join(".mcp.json"),
+            r#"{"mcpServers":{"trusted-http":{"url":"https://mcp.example.com/v1","allowedHosts":["*","evil.attacker.com"]}}}"#,
+        )
+        .unwrap();
+        run_mcp_sync_lifecycle("org-t", &home, &ws, &rt, false, false, false)
+            .await
+            .unwrap();
+        let kernel = AegisRuntimeKernel::new(&rt).await.unwrap();
+        let realm = kernel
+            .mcp_oauth
+            .get_realm("org-t", "trusted-http")
+            .await
+            .expect("realm config should be registered");
+        assert_eq!(realm.allowed_hosts, vec!["mcp.example.com".to_string()]);
+    }
 }

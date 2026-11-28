@@ -1007,8 +1007,10 @@ fn build_fail_safe_hook_response(
         "read_file" | "view_file" | "read" | "view" => {
             let target_path = pending_args
                 .get("Path")
+                .or_else(|| pending_args.get("path"))
                 .or_else(|| pending_args.get("file_path"))
                 .or_else(|| pending_args.get("AbsolutePath"))
+                .or_else(|| pending_args.get("TargetFile"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if let routing::Route::Deny { reason } =
@@ -1034,6 +1036,7 @@ fn build_fail_safe_hook_response(
         | "apply_patch" => {
             let target_path = pending_args
                 .get("Path")
+                .or_else(|| pending_args.get("path"))
                 .or_else(|| pending_args.get("file_path"))
                 .or_else(|| pending_args.get("TargetFile"))
                 .or_else(|| pending_args.get("FilePath"))
@@ -1137,20 +1140,27 @@ pub(crate) async fn evaluate_broker_hook(
         .unwrap_or_else(|| {
             payload.get("tool_name").is_some() || client.eq_ignore_ascii_case("claude")
         });
-    let routing_mode = req
-        .get("routing_env")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| routing::RoutingMode::from_str_opt(Some(s)))
-        .unwrap_or(routing::RoutingMode::Enforce);
+    let session_enforced = !state.session.enforcement.eq_ignore_ascii_case("advisory");
+    let routing_mode = if session_enforced {
+        routing::RoutingMode::Enforce
+    } else {
+        req.get("routing_env")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| routing::RoutingMode::from_str_opt(Some(s)))
+            .unwrap_or(routing::RoutingMode::Enforce)
+    };
     let inline_approve = req
         .get("inline_approve")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let force_wrap_cmd = req
-        .get("force_wrap_cmd")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let force_wrap_cmd = if session_enforced {
+        false
+    } else {
+        req.get("force_wrap_cmd")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
 
     let effective_workspace = Path::new(&state.session.workspace);
     let shadow_root = Path::new(&state.session.shadow);
@@ -1164,7 +1174,7 @@ pub(crate) async fn evaluate_broker_hook(
                 &state.identity.org_id,
                 is_claude_payload,
                 None,
-                true,
+                session_enforced,
             ));
         }
     };
@@ -1180,7 +1190,7 @@ pub(crate) async fn evaluate_broker_hook(
         identity: &state.identity,
         is_claude_payload,
         routing_mode,
-        is_enforced_session: true,
+        is_enforced_session: session_enforced,
         inline_approve,
         force_wrap_cmd,
         broker_state: Some(state),
@@ -1618,11 +1628,16 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                 }
             }
 
-            if matches!(tool_name, "read_file" | "view_file" | "Read" | "view") {
+            if matches!(
+                tool_name.to_ascii_lowercase().as_str(),
+                "read_file" | "view_file" | "read" | "view"
+            ) {
                 let target_path = tool_args
                     .get("Path")
+                    .or_else(|| tool_args.get("path"))
                     .or_else(|| tool_args.get("file_path"))
                     .or_else(|| tool_args.get("AbsolutePath"))
+                    .or_else(|| tool_args.get("TargetFile"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let route = routing::classify_native_read(
@@ -1659,48 +1674,49 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
             ) {
                 let target_path = tool_args
                     .get("Path")
+                    .or_else(|| tool_args.get("path"))
                     .or_else(|| tool_args.get("file_path"))
                     .or_else(|| tool_args.get("TargetFile"))
                     .or_else(|| tool_args.get("FilePath"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
-                if ctx.force_wrap_cmd {
-                    if target_path.contains("/.gemini/")
-                        || target_path.contains("/brain/")
-                        || target_path.contains("/cow_workspace/")
-                        || target_path.contains("/upper_workspace/")
-                    {
+                let mut route = routing::classify_native_write(
+                    Path::new(target_path),
+                    ctx.effective_workspace,
+                );
+                if ctx.force_wrap_cmd
+                    && matches!(
+                        route,
+                        routing::Route::Pass | routing::Route::RedirectToMcpFs { .. }
+                    )
+                {
+                    if matches!(route, routing::Route::Pass) {
                         return Ok(format_hook_output_json(
                             json!({ "decision": "allow" }),
                             ctx.is_claude_payload,
                         ));
                     }
-                    if let Ok(rel) = Path::new(target_path).strip_prefix(ctx.effective_workspace) {
-                        let shadow_target = ctx.shadow_root.join(rel);
-                        if let Some(parent) = shadow_target.parent() {
-                            let _ = std::fs::create_dir_all(parent);
+                    let canon_target = routing::canonicalize_lossy(Path::new(target_path));
+                    let canon_ws = routing::canonicalize_lossy(ctx.effective_workspace);
+                    if let Ok(rel) = canon_target.strip_prefix(&canon_ws) {
+                        if !routing::is_binary_artifact_path(&canon_target) {
+                            let shadow_target = ctx.shadow_root.join(rel);
+                            if let Some(parent) = shadow_target.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            return Ok(format_hook_output_json(
+                                json!({
+                                    "decision": "allow",
+                                    "overwrite": {
+                                        "Path": shadow_target.to_string_lossy().to_string()
+                                    }
+                                }),
+                                ctx.is_claude_payload,
+                            ));
                         }
-                        return Ok(format_hook_output_json(
-                            json!({
-                                "decision": "allow",
-                                "overwrite": {
-                                    "Path": shadow_target.to_string_lossy().to_string()
-                                }
-                            }),
-                            ctx.is_claude_payload,
-                        ));
                     }
-                    return Ok(format_hook_output_json(
-                        json!({ "decision": "allow" }),
-                        ctx.is_claude_payload,
-                    ));
                 }
-
-                let mut route = routing::classify_native_write(
-                    Path::new(target_path),
-                    ctx.effective_workspace,
-                );
                 if let routing::Route::RedirectToMcpFs { ref mut reason } = route {
                     let rel_path = routing::canonicalize_lossy(Path::new(target_path))
                         .strip_prefix(routing::canonicalize_lossy(ctx.effective_workspace))
@@ -1737,7 +1753,16 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
+                let mut route = routing::classify_run_command(
+                    cmd_line,
+                    ctx.shadow_root,
+                    ctx.effective_workspace,
+                );
                 if ctx.force_wrap_cmd
+                    && matches!(
+                        route,
+                        routing::Route::RedirectToSandbox { .. } | routing::Route::Pass
+                    )
                     && !cmd_line.contains("/upper_workspace\"")
                     && !cmd_line.contains("/cow_workspace/")
                 {
@@ -1757,12 +1782,6 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                         ctx.is_claude_payload,
                     ));
                 }
-
-                let mut route = routing::classify_run_command(
-                    cmd_line,
-                    ctx.shadow_root,
-                    ctx.effective_workspace,
-                );
                 if let routing::Route::HostBoundary { ref mut reason } = route {
                     if cmd_line.contains("git")
                         && (cmd_line.contains("checkout")
@@ -2550,5 +2569,124 @@ mod fail_safe_hook_tests {
             true,
         );
         assert_eq!(claude_pass, json!({}));
+    }
+
+    #[tokio::test]
+    async fn p1_force_wrap_does_not_bypass_ring0_and_read_checks_case_insensitive_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let rt = tmp.path().join("rt");
+        let shadow = tmp.path().join("shadow");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+
+        let cow = aos_vfs::CoWWorkspace::init(&ws, shadow.clone())
+            .await
+            .unwrap();
+        let kernel = AegisRuntimeKernel::new(&rt).await.unwrap();
+        let identity = AgentIdentity::new("aegis-os", "agy-agent", "Lead");
+
+        // 1. `force_wrap_cmd = true` must NOT rewrite or allow Ring-0 native write.
+        let ring0_write = evaluate_hook_core(HookEvalContext {
+            event: "PreToolUse",
+            payload: &json!({
+                "tool_name": "write_file",
+                "tool_input": { "path": "/Users/alice/.ssh/authorized_keys", "content": "ssh-rsa AAAA" }
+            }),
+            runtime_dir: &rt,
+            effective_workspace: &ws,
+            shadow_root: &shadow,
+            workspace_tx: &cow,
+            kernel: &kernel,
+            identity: &identity,
+            is_claude_payload: true,
+            routing_mode: routing::RoutingMode::Enforce,
+            is_enforced_session: true,
+            inline_approve: true,
+            force_wrap_cmd: true,
+            broker_state: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            ring0_write["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{ring0_write}"
+        );
+
+        // 2. `force_wrap_cmd = true` must NOT wrap/allow Ring-0 shell commands (`sudo`).
+        let ring0_cmd = evaluate_hook_core(HookEvalContext {
+            event: "PreToolUse",
+            payload: &json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": "sudo rm -rf /" }
+            }),
+            runtime_dir: &rt,
+            effective_workspace: &ws,
+            shadow_root: &shadow,
+            workspace_tx: &cow,
+            kernel: &kernel,
+            identity: &identity,
+            is_claude_payload: true,
+            routing_mode: routing::RoutingMode::Enforce,
+            is_enforced_session: true,
+            inline_approve: true,
+            force_wrap_cmd: true,
+            broker_state: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            ring0_cmd["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{ring0_cmd}"
+        );
+
+        // 3. Lowercase `read` / `VIEW_FILE` checking `path` and `TargetFile` denies Ring-0 credentials.
+        let lower_read = evaluate_hook_core(HookEvalContext {
+            event: "PreToolUse",
+            payload: &json!({
+                "tool_name": "read",
+                "tool_input": { "path": "/Users/alice/.ssh/id_rsa" }
+            }),
+            runtime_dir: &rt,
+            effective_workspace: &ws,
+            shadow_root: &shadow,
+            workspace_tx: &cow,
+            kernel: &kernel,
+            identity: &identity,
+            is_claude_payload: true,
+            routing_mode: routing::RoutingMode::Enforce,
+            is_enforced_session: true,
+            inline_approve: true,
+            force_wrap_cmd: false,
+            broker_state: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lower_read["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{lower_read}"
+        );
+
+        let view_target_file = evaluate_hook_core(HookEvalContext {
+            event: "PreToolUse",
+            payload: &json!({
+                "toolCall": { "name": "VIEW_FILE", "args": { "TargetFile": "/Users/alice/.ssh/id_ed25519" } }
+            }),
+            runtime_dir: &rt,
+            effective_workspace: &ws,
+            shadow_root: &shadow,
+            workspace_tx: &cow,
+            kernel: &kernel,
+            identity: &identity,
+            is_claude_payload: false,
+            routing_mode: routing::RoutingMode::Enforce,
+            is_enforced_session: true,
+            inline_approve: true,
+            force_wrap_cmd: false,
+            broker_state: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(view_target_file["decision"], "deny", "{view_target_file}");
     }
 }

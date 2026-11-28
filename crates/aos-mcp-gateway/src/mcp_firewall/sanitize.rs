@@ -137,65 +137,210 @@ pub fn sanitize_server_id(raw: &str) -> String {
     }
 }
 
+fn find_html_tag_end(s: &str, open_pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = open_pos + 1;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+        } else if b == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn tag_matches_name_at(lower_bytes: &[u8], pos: usize, tag_name: &str, is_close: bool) -> bool {
+    let prefix = if is_close { "</" } else { "<" };
+    if !lower_bytes[pos..].starts_with(prefix.as_bytes()) {
+        return false;
+    }
+    let name_start = pos + prefix.len();
+    let name_end = name_start + tag_name.len();
+    if name_end > lower_bytes.len() || &lower_bytes[name_start..name_end] != tag_name.as_bytes() {
+        return false;
+    }
+    matches!(
+        lower_bytes.get(name_end).copied(),
+        Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+    )
+}
+
+fn find_matching_closing_html_tag(s: &str, after_open: usize, tag_name: &str) -> Option<usize> {
+    let lower = s.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut depth = 1usize;
+    let mut i = after_open;
+    while i < lower_bytes.len() {
+        let Some(rel) = lower[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel;
+        if lower[lt..].starts_with("<!--") {
+            if let Some(c_rel) = lower[lt + 4..].find("-->") {
+                i = lt + 4 + c_rel + 3;
+                continue;
+            }
+            return Some(lower.len());
+        }
+        if tag_matches_name_at(lower_bytes, lt, tag_name, true) {
+            if let Some(end) = find_html_tag_end(s, lt) {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(end);
+                }
+                i = end;
+                continue;
+            }
+        } else if tag_matches_name_at(lower_bytes, lt, tag_name, false) {
+            if let Some(end) = find_html_tag_end(s, lt) {
+                let raw_tag = &s[lt..end];
+                if !raw_tag.trim_end().ends_with("/>") {
+                    depth += 1;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i = lt + 1;
+    }
+    None
+}
+
+fn has_html_hidden_attribute(tag_raw: &str, tag_name_len: usize) -> bool {
+    let inner = tag_raw
+        .get(1 + tag_name_len..tag_raw.len().saturating_sub(1))
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let attr_name = &inner[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+        }
+        if attr_name.eq_ignore_ascii_case("hidden") {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn strip_hidden_html_blocks(input: &str) -> (String, usize) {
     let mut current = input.to_string();
     let mut signals = 0usize;
 
-    // 1. Strip `<script ...>...</script>`, `<style ...>...</style>`, and `<!-- ... -->`.
-    for (open_tag, close_tag) in [
-        ("<script", "</script>"),
-        ("<style", "</style>"),
-        ("<!--", "-->"),
-    ] {
+    // 1. Strip `<!-- ... -->` comments.
+    {
         let mut search_offset = 0usize;
         loop {
             let lower = current.to_ascii_lowercase();
             if search_offset >= lower.len() {
                 break;
             }
-            let Some(rel) = lower[search_offset..].find(open_tag) else {
+            let Some(rel) = lower[search_offset..].find("<!--") else {
                 break;
             };
             let start = search_offset + rel;
-            // Ensure `<script` matches `<script>` or `<script ...`, not `<scripting>`.
-            if open_tag.starts_with('<') && open_tag != "<!--" {
-                let after = lower.as_bytes().get(start + open_tag.len()).copied();
-                if after.is_some_and(|b| !b.is_ascii_whitespace() && b != b'>' && b != b'/') {
-                    search_offset = start + open_tag.len();
-                    continue;
-                }
-            }
-            let search_from = start + open_tag.len();
+            let search_from = start + 4;
             let end = lower[search_from..]
-                .find(close_tag)
-                .map(|r| search_from + r + close_tag.len())
-                .unwrap_or_else(|| {
-                    lower[search_from..]
-                        .find('>')
-                        .map(|r| search_from + r + 1)
-                        .unwrap_or(current.len())
-                });
+                .find("-->")
+                .map(|r| search_from + r + 3)
+                .unwrap_or(current.len());
             current.replace_range(start..end, "");
             signals += 1;
             search_offset = start.min(current.len());
         }
     }
 
-    // 2. Strip HTML tags carrying hidden inline CSS styles or 1x1 / 0x0 tracking <img> pixels.
+    // 2. Strip `<script ...>...</script>`, `<style ...>...</style>`, `<template ...>...</template>`, and `<noscript ...>...</noscript>`.
+    for tag_name in ["script", "style", "template", "noscript"] {
+        let open_prefix = format!("<{tag_name}");
+        let mut search_offset = 0usize;
+        loop {
+            let lower = current.to_ascii_lowercase();
+            if search_offset >= lower.len() {
+                break;
+            }
+            let Some(rel) = lower[search_offset..].find(&open_prefix) else {
+                break;
+            };
+            let start = search_offset + rel;
+            if !tag_matches_name_at(lower.as_bytes(), start, tag_name, false) {
+                search_offset = start + open_prefix.len();
+                continue;
+            }
+            let open_end = find_html_tag_end(&current, start).unwrap_or(current.len());
+            let is_self_closing = current[start..open_end].trim_end().ends_with("/>");
+            let end = if is_self_closing {
+                open_end
+            } else {
+                find_matching_closing_html_tag(&current, open_end, tag_name).unwrap_or(open_end)
+            };
+            current.replace_range(start..end, "");
+            signals += 1;
+            search_offset = start.min(current.len());
+        }
+    }
+
+    // 3. Strip HTML tags carrying `hidden`, hidden inline CSS styles, or 1x1 / 0x0 tracking <img> pixels.
     let mut out = String::with_capacity(current.len());
     let mut idx = 0usize;
     let bytes = current.as_bytes();
     while idx < bytes.len() {
         if bytes[idx] == b'<' {
-            if let Some(close_rel) = current[idx..].find('>') {
-                let tag_end = idx + close_rel + 1;
+            if let Some(tag_end) = find_html_tag_end(&current, idx) {
                 let tag_raw = &current[idx..tag_end];
+                let tag_name: String = tag_raw[1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+                    .collect::<String>()
+                    .to_ascii_lowercase();
                 let tag_compact: String = tag_raw
                     .to_ascii_lowercase()
                     .chars()
                     .filter(|c| !c.is_ascii_whitespace())
                     .collect();
 
+                let is_hidden_attr =
+                    !tag_name.is_empty() && has_html_hidden_attribute(tag_raw, tag_name.len());
                 let is_hidden_style = tag_compact.contains("display:none")
                     || tag_compact.contains("visibility:hidden")
                     || tag_compact.contains("opacity:0;")
@@ -203,7 +348,7 @@ pub(super) fn strip_hidden_html_blocks(input: &str) -> (String, usize) {
                     || tag_compact.contains("opacity:0'")
                     || tag_compact.contains("font-size:0")
                     || tag_compact.contains("fontsize:0");
-                let is_tracking_pixel = tag_compact.starts_with("<img")
+                let is_tracking_pixel = tag_name == "img"
                     && (tag_compact.contains("width=\"1\"")
                         || tag_compact.contains("width='1'")
                         || tag_compact.contains("width=1")
@@ -212,19 +357,13 @@ pub(super) fn strip_hidden_html_blocks(input: &str) -> (String, usize) {
                         || tag_compact.contains("width=\"0\"")
                         || tag_compact.contains("height=\"0\""));
 
-                if is_hidden_style {
+                if is_hidden_attr || is_hidden_style {
                     signals += 1;
-                    // If paired tag, advance past matching closing tag when present.
-                    let tag_name: String = tag_raw[1..]
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
-                        .collect::<String>()
-                        .to_ascii_lowercase();
-                    if !tag_raw.ends_with("/>") && !tag_name.is_empty() {
-                        let closing = format!("</{tag_name}>");
-                        let rest_lower = current[tag_end..].to_ascii_lowercase();
-                        if let Some(close_tag_rel) = rest_lower.find(&closing) {
-                            idx = tag_end + close_tag_rel + closing.len();
+                    if !tag_raw.trim_end().ends_with("/>") && !tag_name.is_empty() {
+                        if let Some(close_end) =
+                            find_matching_closing_html_tag(&current, tag_end, &tag_name)
+                        {
+                            idx = close_end;
                             continue;
                         }
                     }
@@ -388,6 +527,7 @@ pub(super) fn strip_sql_comments_and_literals(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0usize;
+    let mut cond_comment_depth = 0usize;
     while i < chars.len() {
         let ch = chars[i];
         // Line comment `-- ...`
@@ -395,6 +535,23 @@ pub(super) fn strip_sql_comments_and_literals(sql: &str) -> String {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
+            out.push(' ');
+            continue;
+        }
+        // MySQL executable conditional comment `/*!...*/` -> preserve interior SQL tokens.
+        if ch == '/' && chars.get(i + 1) == Some(&'*') && chars.get(i + 2) == Some(&'!') {
+            i += 3;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            cond_comment_depth += 1;
+            out.push(' ');
+            continue;
+        }
+        // Closing `*/` of an active MySQL conditional comment.
+        if cond_comment_depth > 0 && ch == '*' && chars.get(i + 1) == Some(&'/') {
+            cond_comment_depth -= 1;
+            i += 2;
             out.push(' ');
             continue;
         }
@@ -478,6 +635,13 @@ pub(super) fn is_sql_statement_starter(word: &str) -> bool {
             | "COMMIT"
             | "ROLLBACK"
             | "SAVEPOINT"
+            | "SET"
+            | "RENAME"
+            | "LOAD"
+            | "LOCK"
+            | "IMPORT"
+            | "EXPORT"
+            | "REINDEX"
     )
 }
 
@@ -566,7 +730,7 @@ pub fn classify_mcp_tool(
     }
 
     if let Some(obj) = arguments.as_object() {
-        for key in ["sql", "query", "statement"] {
+        for key in ["sql", "sql_query", "query", "statement", "command", "cmd", "script", "q"] {
             if let Some(raw_sql) = obj.get(key).and_then(|v| v.as_str()) {
                 if let Some(sql_class) = classify_sql_text(raw_sql) {
                     if sql_class != McpToolRiskClass::ReadOnly {

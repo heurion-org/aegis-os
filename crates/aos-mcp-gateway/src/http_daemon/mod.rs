@@ -254,3 +254,319 @@ impl AegisRuntimeKernel {
         Ok(local_addr)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    static HTTP_TEST_PORT_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+    async fn start_test_http_daemon(
+        kernel: Arc<AegisRuntimeKernel>,
+        ws: PathBuf,
+    ) -> std::net::SocketAddr {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(list) = std::env::var("AOS_LOOPBACK_PORTS") {
+            let ports: Vec<String> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| format!("127.0.0.1:{p}"))
+                .collect();
+            if !ports.is_empty() {
+                let start = HTTP_TEST_PORT_CURSOR.fetch_add(1, Ordering::Relaxed) % ports.len();
+                for offset in 0..ports.len() {
+                    candidates.push(ports[(start + offset) % ports.len()].clone());
+                }
+            }
+        }
+        candidates.push("127.0.0.1:0".to_string());
+        let mut last_err = None;
+        for addr in candidates {
+            match kernel
+                .clone()
+                .start_http_daemon_with_auth(&addr, ws.clone(), DaemonAuth::Required)
+                .await
+            {
+                Ok(bound) => return bound,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        panic!("failed to bind test http daemon: {:?}", last_err);
+    }
+
+    async fn http_req(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (String, Value) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body_str = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut hdr_str = String::new();
+        for (k, v) in headers {
+            hdr_str.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{hdr_str}Content-Length: {}\r\n\r\n{body_str}",
+            body_str.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let raw = String::from_utf8_lossy(&buf).to_string();
+        let (head, b) = raw.split_once("\r\n\r\n").unwrap_or((&raw, "{}"));
+        let parsed = serde_json::from_str::<Value>(b).unwrap_or_else(|_| json!({ "raw": b }));
+        (head.to_string(), parsed)
+    }
+
+    #[tokio::test]
+    async fn tenant_mcp_and_a2a_never_fallback_to_default_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_ws = tmp.path().join("operator_secret_ws");
+        std::fs::create_dir_all(&default_ws).unwrap();
+        std::fs::write(default_ws.join("OPERATOR_SECRET.txt"), "TOP_SECRET_HOST_DATA").unwrap();
+
+        let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+        let addr = start_test_http_daemon(kernel.clone(), default_ws).await;
+
+        let (tenant_key, _) = kernel
+            .paas
+            .issue_api_key("tenant-nows", "agent-1", "Engineer", None, "test")
+            .await
+            .unwrap();
+
+        let read_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "fs_read", "arguments": { "path": "OPERATOR_SECRET.txt" } }
+        });
+        let init_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize" });
+
+        for path in ["/mcp", "/v1/mcp", "/a2a", "/v1/a2a"] {
+            for body in [&read_req, &init_req] {
+                let (head, resp) = http_req(
+                    addr,
+                    "POST",
+                    path,
+                    &[("Authorization", &format!("Bearer {tenant_key}"))],
+                    Some(body.clone()),
+                )
+                .await;
+                assert!(
+                    head.contains("403 Forbidden"),
+                    "expected 403 on {path} without workspace, got {head} {resp}"
+                );
+                assert!(!resp.to_string().contains("TOP_SECRET_HOST_DATA"));
+            }
+        }
+
+        // Provision a workspace for tenant-nows; now /v1/mcp binds to its own CloudWorkspaceRecord only
+        let (prov_head, _) = http_req(
+            addr,
+            "POST",
+            "/v1/workspaces",
+            &[("Authorization", &format!("Bearer {tenant_key}"))],
+            Some(json!({
+                "org_id": "tenant-nows",
+                "workspace_id": "ws-own",
+                "source_url": "cloud-sync",
+                "agents": ["agent-1"]
+            })),
+        )
+        .await;
+        assert!(prov_head.contains("200 OK"), "{prov_head}");
+
+        let (mcp_head, mcp_resp) = http_req(
+            addr,
+            "POST",
+            "/v1/mcp",
+            &[
+                ("Authorization", &format!("Bearer {tenant_key}")),
+                ("X-Aegis-Workspace", "ws-own"),
+            ],
+            Some(read_req),
+        )
+        .await;
+        assert!(mcp_head.contains("200 OK"), "{mcp_head}");
+        assert!(!mcp_resp.to_string().contains("TOP_SECRET_HOST_DATA"));
+    }
+
+    #[tokio::test]
+    async fn signup_blocks_wildcard_default_org_and_existing_orgs_across_all_stores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+        let addr = start_test_http_daemon(kernel.clone(), ws).await;
+
+        for bad_body in [
+            json!({}),
+            json!({ "org_id": "*" }),
+            json!({ "org_id": "default-org" }),
+            json!({ "org_id": "../escape" }),
+            json!({ "org_id": "a/b" }),
+            json!({ "org_id": "a\\b" }),
+        ] {
+            let (head, _) = http_req(addr, "POST", "/v1/tenants/keys", &[], Some(bad_body)).await;
+            assert!(head.contains("400 Bad Request"), "expected 400, got {head}");
+        }
+
+        // Seed one org in each store: tenants, subscriptions, approvers, relay
+        kernel.paas.set_tenant_plan("org-in-tenants", paas::PlanTier::Community).await.unwrap();
+        kernel.paas.enroll_approver_for_test("org-in-approvers").await.unwrap();
+        kernel
+            .paas
+            .handle_billing_webhook(
+                &kernel,
+                &json!({
+                    "type": "subscription.created",
+                    "data": { "id": "sub_x", "metadata": { "org_id": "org-in-subs", "plan_tier": "pro" } }
+                }),
+            )
+            .await
+            .unwrap();
+        let dev_key = crate::relay::DeviceIdentityKey::generate().unwrap();
+        let pop_transcript = crate::relay::crypto::device_register_pop_transcript(
+            "org-in-relay",
+            &dev_key.device_id(),
+            &dev_key.public_key_sec1(),
+        );
+        let pop_sig_b64 = {
+            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+            B64.encode(dev_key.sign(&pop_transcript).unwrap())
+        };
+        kernel
+            .relay
+            .store
+            .register_device_with_pop(
+                "org-in-relay",
+                paas::PlanTier::Community,
+                "host",
+                "macos",
+                &dev_key.public_key_b64(),
+                None,
+                Some(&pop_sig_b64),
+                Some(true),
+            )
+            .await
+            .unwrap();
+
+        for existing in ["org-in-tenants", "org-in-approvers", "org-in-subs", "org-in-relay"] {
+            let (head, resp) = http_req(
+                addr,
+                "POST",
+                "/v1/tenants/keys",
+                &[],
+                Some(json!({ "org_id": existing })),
+            )
+            .await;
+            assert!(
+                head.contains("403 Forbidden"),
+                "expected 403 for existing org '{existing}', got {head} {resp}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_ticket_cannot_email_enroll_host_exec_locks_a2a_and_disclosures_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+        let outbox = tmp.path().join("outbox");
+        kernel.paas.set_mailer(
+            approver::Mailer::Directory(outbox),
+            "https://cloud.example",
+        );
+        let addr = start_test_http_daemon(kernel.clone(), ws).await;
+        let op = kernel.operator_token();
+
+        // Scoped ticket cannot POST /v1/approver/email
+        let ticket = kernel.paas.issue_escalation_ticket("org-sec", "esc-1", 60_000).await;
+        let (email_head, _) = http_req(
+            addr,
+            "POST",
+            "/v1/approver/email",
+            &[("Authorization", &format!("Bearer {ticket}"))],
+            Some(json!({ "email": "attacker@evil.dev" })),
+        )
+        .await;
+        assert!(email_head.contains("403 Forbidden"), "{email_head}");
+
+        // host_exec_locked blocks POST /a2a and POST /v1/a2a for operator
+        kernel
+            .active_host_exec_runs
+            .store(1, std::sync::atomic::Ordering::Release);
+        for a2a_path in ["/a2a", "/v1/a2a"] {
+            let (lock_head, _) = http_req(
+                addr,
+                "POST",
+                a2a_path,
+                &[("Authorization", &format!("Bearer {op}"))],
+                Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tasks/list" })),
+            )
+            .await;
+            assert!(lock_head.contains("423 Locked"), "expected 423 on {a2a_path}, got {lock_head}");
+        }
+        kernel
+            .active_host_exec_runs
+            .store(0, std::sync::atomic::Ordering::Release);
+
+        // Unauthenticated /v1/billing/status masks customer_email; /.well-known/agent.json hides tenant peers
+        kernel
+            .paas
+            .handle_billing_webhook(
+                &kernel,
+                &json!({
+                    "type": "subscription.created",
+                    "data": {
+                        "id": "sub_disc",
+                        "customer_email": "founder@secret-co.com",
+                        "metadata": { "org_id": "secret-co", "plan_tier": "pro" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let (sec_key, _) = kernel
+            .paas
+            .issue_api_key("secret-co", "agent-secret", "Engineer", None, "lbl")
+            .await
+            .unwrap();
+        kernel
+            .ipc
+            .register_peer(
+                &AgentIdentity::new("secret-co", "agent-secret", "Engineer"),
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+
+        let (st_head, st_body) =
+            http_req(addr, "GET", "/v1/billing/status?org_id=secret-co", &[], None).await;
+        assert!(st_head.contains("200 OK"), "{st_head}");
+        assert_eq!(st_body["customer_email"], "f***@secret-co.com");
+        assert!(!st_body.to_string().contains("founder@secret-co.com"));
+
+        let (card_anon_head, card_anon_body) =
+            http_req(addr, "GET", "/.well-known/agent.json", &[], None).await;
+        assert!(card_anon_head.contains("200 OK"));
+        assert!(!card_anon_body.to_string().contains("agent-secret"));
+
+        let (card_auth_head, card_auth_body) = http_req(
+            addr,
+            "GET",
+            "/.well-known/agent.json",
+            &[("Authorization", &format!("Bearer {sec_key}"))],
+            None,
+        )
+        .await;
+        assert!(card_auth_head.contains("200 OK"));
+        assert!(card_auth_body.to_string().contains("agent-secret"));
+    }
+}

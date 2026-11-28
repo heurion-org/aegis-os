@@ -339,7 +339,21 @@ impl CoWWorkspace {
                     Self::atomic_write_str(&base_path, &merged_content).await?;
                     // Mirroring into the shadow is best-effort: the host write above already landed,
                     // and a missing shadow parent must not turn this into a half-applied commit.
-                    let _ = Self::atomic_write_str(&shadow_path, &merged_content).await;
+                    let s_root = self.shadow_root.clone();
+                    let rel_owned = PathBuf::from(&rel);
+                    let bytes = merged_content.as_bytes().to_vec();
+                    if tokio::task::spawn_blocking(move || {
+                        aos_core::security::write_file_no_symlink_under_root(
+                            &s_root,
+                            &rel_owned,
+                            &bytes,
+                        )
+                    })
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                    {
+                        Self::touch_mtime(&shadow_path);
+                    }
                     committed.push(rel);
                 }
                 StagedCommitAction::DeleteFile { rel } => {
@@ -434,7 +448,14 @@ impl CoWWorkspace {
     }
 
     fn touch_mtime(path: &Path) {
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(f) = opts.open(path) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
     }
@@ -448,14 +469,26 @@ impl CoWWorkspace {
         let shadow: BTreeMap<String, PathBuf> =
             Self::collect_files(&self.shadow_root).await?.into_iter().collect();
         let mut out = Vec::new();
-        for (rel, sp) in &shadow {
+        for rel in shadow.keys() {
             match base.get(rel) {
                 None => out.push(rel.clone()),
-                Some(bp) => {
-                    if Self::same_fingerprint(sp, bp) {
-                        continue;
-                    }
-                    if tokio::fs::read(sp).await? != tokio::fs::read(bp).await? {
+                Some(_) => {
+                    let s_root = self.shadow_root.clone();
+                    let b_root = self.baseline_root.clone();
+                    let rel_path = PathBuf::from(rel);
+                    let differs = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                        let sb = aos_core::security::read_file_no_symlink_under_root(
+                            &s_root,
+                            &rel_path,
+                        )?;
+                        let bb = aos_core::security::read_file_no_symlink_under_root(
+                            &b_root,
+                            &rel_path,
+                        )?;
+                        Ok(Self::sha256_bytes(&sb) != Self::sha256_bytes(&bb))
+                    })
+                    .await??;
+                    if differs {
                         out.push(rel.clone());
                     }
                 }
@@ -487,6 +520,9 @@ impl CoWWorkspace {
         let mut report = RefreshReport::default();
 
         for (rel, host_path) in &host {
+            if aos_core::security::is_dotenv_secret_path(rel) {
+                continue;
+            }
             let rel_path = Path::new(rel);
             let _ = Self::ensure_no_symlink_components(&self.host_source_root, rel_path)?;
             let shadow_dst = Self::ensure_no_symlink_components(&self.shadow_root, rel_path)?;
@@ -536,7 +572,17 @@ impl CoWWorkspace {
                             };
                             match merged {
                                 Ok(m) => {
-                                    tokio::fs::write(&shadow_dst, m).await?;
+                                    let s_root = self.shadow_root.clone();
+                                    let rel_owned = rel_path.to_path_buf();
+                                    let bytes = m.into_bytes();
+                                    tokio::task::spawn_blocking(move || {
+                                        aos_core::security::write_file_no_symlink_under_root(
+                                            &s_root,
+                                            &rel_owned,
+                                            &bytes,
+                                        )
+                                    })
+                                    .await??;
                                     Self::touch_mtime(&shadow_dst);
                                     Self::clone_into(host_path, &base_dst).await?;
                                     report.merged.push(rel.clone());
@@ -585,13 +631,30 @@ impl CoWWorkspace {
             // Deleted on host since our baseline.
             match shadow.get(rel) {
                 None => {
-                    let _ = tokio::fs::remove_file(base_path).await;
+                    let b_root = self.baseline_root.clone();
+                    let rel_owned = PathBuf::from(rel);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        aos_core::security::remove_file_no_symlink_under_root(&b_root, &rel_owned)
+                    })
+                    .await;
                     report.removed_from_host.push(rel.clone());
                 }
                 Some(sp) => {
                     if tokio::fs::read(sp).await? == tokio::fs::read(base_path).await? {
-                        let _ = tokio::fs::remove_file(sp).await;
-                        let _ = tokio::fs::remove_file(base_path).await;
+                        let s_root = self.shadow_root.clone();
+                        let b_root = self.baseline_root.clone();
+                        let rel_owned = PathBuf::from(rel);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = aos_core::security::remove_file_no_symlink_under_root(
+                                &s_root,
+                                &rel_owned,
+                            );
+                            let _ = aos_core::security::remove_file_no_symlink_under_root(
+                                &b_root,
+                                &rel_owned,
+                            );
+                        })
+                        .await;
                         report.removed_from_host.push(rel.clone());
                     } else {
                         report.conflicts.push(rel.clone());
@@ -623,6 +686,13 @@ impl CoWWorkspace {
             //    from timed-out `proc_exec` commands never poison the workspace.
             let mut clean_stack = vec![(shadow_root.to_path_buf(), 0usize)];
             while let Some((cur_dir, depth)) = clean_stack.pop() {
+                if let Ok(rel) = cur_dir.strip_prefix(shadow_root) {
+                    if !rel.as_os_str().is_empty()
+                        && Self::ensure_no_symlink_components(shadow_root, rel).is_err()
+                    {
+                        continue;
+                    }
+                }
                 let Ok(rd) = std::fs::read_dir(&cur_dir) else {
                     continue;
                 };
@@ -647,6 +717,20 @@ impl CoWWorkspace {
             // 2. Link existing host dependency directories (`node_modules`, `.venv`, `venv`) into `shadow_root`.
             let mut link_stack = vec![(host_root.to_path_buf(), shadow_root.to_path_buf(), 0usize)];
             while let Some((h_dir, s_dir, depth)) = link_stack.pop() {
+                if let Ok(rel_s) = s_dir.strip_prefix(shadow_root) {
+                    if !rel_s.as_os_str().is_empty()
+                        && Self::ensure_no_symlink_components(shadow_root, rel_s).is_err()
+                    {
+                        continue;
+                    }
+                }
+                if let Ok(rel_h) = h_dir.strip_prefix(host_root) {
+                    if !rel_h.as_os_str().is_empty()
+                        && Self::ensure_no_symlink_components(host_root, rel_h).is_err()
+                    {
+                        continue;
+                    }
+                }
                 let Ok(rd) = std::fs::read_dir(&h_dir) else {
                     continue;
                 };
@@ -656,9 +740,21 @@ impl CoWWorkspace {
                     let s_path = s_dir.join(&name);
 
                     if DEP_DIRS.contains(&name.as_str()) {
+                        let Ok(rel_s_dir) = s_dir.strip_prefix(shadow_root) else {
+                            continue;
+                        };
+                        if !rel_s_dir.as_os_str().is_empty()
+                            && Self::ensure_no_symlink_components(shadow_root, rel_s_dir).is_err()
+                        {
+                            continue;
+                        }
                         if h_path.exists() && std::fs::symlink_metadata(&s_path).is_err() {
                             let _ = std::fs::create_dir_all(&s_dir);
-                            let _ = std::os::unix::fs::symlink(&h_path, &s_path);
+                            if rel_s_dir.as_os_str().is_empty()
+                                || Self::ensure_no_symlink_components(shadow_root, rel_s_dir).is_ok()
+                            {
+                                let _ = std::os::unix::fs::symlink(&h_path, &s_path);
+                            }
                         }
                         continue;
                     }
@@ -667,6 +763,12 @@ impl CoWWorkspace {
                         && !Self::is_ignored_dir_name(&name)
                         && entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
                     {
+                        if let Ok(rel_s_next) = s_path.strip_prefix(shadow_root) {
+                            if Self::ensure_no_symlink_components(shadow_root, rel_s_next).is_err()
+                            {
+                                continue;
+                            }
+                        }
                         link_stack.push((h_path, s_path, depth + 1));
                     }
                 }
@@ -1259,6 +1361,9 @@ impl CoWWorkspace {
                 if ft.is_dir() {
                     stack.push(entry.path());
                 } else if ft.is_file() {
+                    if aos_core::security::is_dotenv_secret_filename(&name) {
+                        continue;
+                    }
                     file_count += 1;
                     total_bytes = total_bytes
                         .saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
@@ -1282,30 +1387,29 @@ impl CoWWorkspace {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn contains_ignored_subdir(dir: &Path, max_depth: usize) -> bool {
-        if max_depth == 0 {
-            return false;
-        }
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return false;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if Self::is_ignored_dir_name(&name_str) {
-                return true;
-            }
-            let Ok(ft) = entry.file_type() else {
+    fn contains_ignored_subdir(dir: &Path) -> bool {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&cur) else {
                 continue;
             };
-            if ft.is_symlink() {
-                return true;
-            }
-            if max_depth > 1
-                && ft.is_dir()
-                && Self::contains_ignored_subdir(&entry.path(), max_depth - 1)
-            {
-                return true;
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                let Ok(ft) = entry.file_type() else {
+                    return true;
+                };
+                if ft.is_symlink() {
+                    return true;
+                }
+                if ft.is_dir() {
+                    if Self::is_ignored_dir_name(&name_str) {
+                        return true;
+                    }
+                    stack.push(entry.path());
+                } else if ft.is_file() && aos_core::security::is_dotenv_secret_filename(&name_str) {
+                    return true;
+                }
             }
         }
         false
@@ -1480,7 +1584,7 @@ impl CoWWorkspace {
         }
 
         #[cfg(target_os = "macos")]
-        if !Self::contains_ignored_subdir(src, 4) {
+        if !Self::contains_ignored_subdir(src) {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
             if let (Ok(c_src), Ok(c_dst)) = (
@@ -1501,7 +1605,7 @@ impl CoWWorkspace {
 
         #[cfg(target_os = "linux")]
         if std::env::var_os("AOS_BTRFS_SUBVOL").is_some() {
-            if !Self::contains_ignored_subdir(src, 4) && Self::try_btrfs_subvol_snapshot(src, dst) {
+            if !Self::contains_ignored_subdir(src) && Self::try_btrfs_subvol_snapshot(src, dst) {
                 if let Some(p) = progress {
                     if let Ok(files) = Self::collect_files_blocking(dst) {
                         p.fetch_add(files.len(), Ordering::Relaxed);
@@ -1541,7 +1645,7 @@ impl CoWWorkspace {
                 }
                 if ft.is_dir() {
                     #[cfg(target_os = "macos")]
-                    if !Self::contains_ignored_subdir(&entry_src, 4) {
+                    if !Self::contains_ignored_subdir(&entry_src) {
                         use std::ffi::CString;
                         use std::os::unix::ffi::OsStrExt;
                         if let (Ok(c_src), Ok(c_dst)) = (
@@ -1565,6 +1669,9 @@ impl CoWWorkspace {
                     }
                     stack.push((entry_src, entry_dst));
                 } else if ft.is_file() {
+                    if aos_core::security::is_dotenv_secret_filename(&name) {
+                        continue;
+                    }
                     Self::cow_clone_file_inner(
                         &entry_src,
                         &entry_dst,
@@ -1605,7 +1712,7 @@ impl CoWWorkspace {
         }
 
         #[cfg(target_os = "macos")]
-        if !Self::contains_ignored_subdir(src, 4) {
+        if !Self::contains_ignored_subdir(src) {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
             if let (Ok(c_src), Ok(c_dst)) = (
@@ -1655,6 +1762,9 @@ impl CoWWorkspace {
                     }
                     stack.push((entry_src, entry_dst));
                 } else if ft.is_file() {
+                    if aos_core::security::is_dotenv_secret_filename(&name) {
+                        continue;
+                    }
                     let mut linked = false;
                     if allow_hardlink {
                         match std::fs::hard_link(&entry_src, &entry_dst) {
@@ -1730,6 +1840,9 @@ impl CoWWorkspace {
                 if ft.is_dir() {
                     stack.push(path);
                 } else if ft.is_file() {
+                    if aos_core::security::is_dotenv_secret_filename(&name) {
+                        continue;
+                    }
                     let rel = path
                         .strip_prefix(root)
                         .unwrap_or(&path)
@@ -1845,7 +1958,24 @@ impl TransactionalWorkspace for CoWWorkspace {
         filter_paths: Option<Vec<String>>,
         overwrite_binaries: bool,
     ) -> anyhow::Result<Vec<String>> {
-        let staged_actions = self.stage_commit(filter_paths, overwrite_binaries).await?;
+        struct StagingCleanup(PathBuf);
+        impl Drop for StagingCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        // First auto-rebase onto the current host tree, then freeze `shadow_root` into an
+        // out-of-sandbox staging directory so a concurrent live-shadow writer cannot race Phase 1/2.
+        let _ = self.refresh_from_host().await?;
+        let staging_dir = self
+            .snapshots_root
+            .join(format!(".commit-staging-{}", Uuid::new_v4().simple()));
+        let _cleanup = StagingCleanup(staging_dir.clone());
+        Self::cow_sync_dir(&self.shadow_root, &staging_dir).await?;
+        let staged_actions = self
+            .stage_commit_frozen(&staging_dir, filter_paths, overwrite_binaries)
+            .await?;
         // Phase 2: All conflicts cleared; apply staged actions atomically across the commit batch
         self.apply_staged_actions(staged_actions).await
     }
@@ -2689,5 +2819,60 @@ mod frozen_stage_tests {
         let diffs = ws.diff(None).await.unwrap();
         assert_eq!(diffs.len(), 1);
         assert_eq!(diffs[0].relative_path, "src/index.ts");
+    }
+
+    #[tokio::test]
+    async fn excludes_dotenv_secrets_at_any_depth_and_detects_backdated_shadow_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let rt = tmp.path().join("rt");
+        std::fs::create_dir_all(host.join("a/b/c/d/e/node_modules/pkg")).unwrap();
+        std::fs::write(host.join(".env"), "API_KEY=secret\n").unwrap();
+        std::fs::write(host.join("a/.ENV.production"), "DB_PASS=secret\n").unwrap();
+        std::fs::write(host.join(".env.example"), "API_KEY=changeme\n").unwrap();
+        std::fs::write(host.join("a/b/c/d/e/node_modules/pkg/index.js"), "ignored\n").unwrap();
+        std::fs::write(host.join("app.txt"), "AAAA\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(host.join("app.txt"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+
+        let ws = CoWWorkspace::init(&host, &rt).await.unwrap();
+        assert!(!ws.shadow_root().join(".env").exists());
+        assert!(!ws.shadow_root().join("a/.ENV.production").exists());
+        assert!(!ws.baseline_root.join(".env").exists());
+        assert!(ws.shadow_root().join(".env.example").is_file());
+        assert!(!ws
+            .shadow_root()
+            .join("a/b/c/d/e/node_modules/pkg/index.js")
+            .exists());
+        assert!(ws.diff(None).await.unwrap().is_empty());
+
+        // Same-length edit in shadow with backdated mtime matching baseline must STILL be detected.
+        let base_mtime = std::fs::metadata(ws.baseline_root.join("app.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::write(ws.shadow_root().join("app.txt"), "BBBB\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(ws.shadow_root().join("app.txt"))
+            .unwrap()
+            .set_modified(base_mtime)
+            .unwrap();
+
+        assert_eq!(
+            ws.changed_since_baseline().await.unwrap(),
+            vec!["app.txt".to_string()]
+        );
+        let diffs = ws.diff(None).await.unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].relative_path, "app.txt");
+
+        let committed = ws.commit_to_host(None).await.unwrap();
+        assert_eq!(committed, vec!["app.txt".to_string()]);
+        assert_eq!(std::fs::read_to_string(host.join("app.txt")).unwrap(), "BBBB\n");
     }
 }

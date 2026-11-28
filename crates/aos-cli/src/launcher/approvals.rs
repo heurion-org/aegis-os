@@ -29,21 +29,57 @@ pub(super) fn html_escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let hostname = host
-        .rsplit_once(':')
-        .map(|(hostname, _)| hostname)
-        .unwrap_or(host);
-    matches!(hostname, "127.0.0.1" | "localhost" | "[::1]")
+fn is_loopback_host(raw_host: &str) -> bool {
+    let host = raw_host.trim();
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let inside = &rest[..end];
+        let port_part = &rest[end + 1..];
+        if !port_part.is_empty() {
+            let Some(port_str) = port_part.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return inside
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
+    {
+        return true;
+    }
+    if let Some((name, port_str)) = host.rsplit_once(':') {
+        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            return false;
+        }
+        return name.eq_ignore_ascii_case("localhost")
+            || name
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback());
+    }
+    false
 }
 
 async fn loopback_and_security_headers(request: Request, next: Next) -> Response {
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    if !is_loopback_host(host) {
+    let mut host_headers = request.headers().get_all(header::HOST).iter();
+    let host_ok = match (host_headers.next(), host_headers.next()) {
+        (Some(value), None) => value.to_str().ok().is_some_and(is_loopback_host),
+        _ => false,
+    };
+    if !host_ok {
         return (
             StatusCode::FORBIDDEN,
             Html("<h1>403 Forbidden: loopback host required</h1>".to_string()),
@@ -71,10 +107,14 @@ async fn loopback_and_security_headers(request: Request, next: Next) -> Response
 pub(super) async fn approvals_index(
     State(state): State<ApprovalState>,
     Query(query): Query<TokenQuery>,
-) -> Html<String> {
+) -> Response {
     let provided = query.token.as_deref().unwrap_or("");
     if !aos_core::security::ct_eq_str(provided, &state.token) {
-        return Html("<h1>401 Unauthorized</h1>".to_string());
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html("<h1>401 Unauthorized</h1>".to_string()),
+        )
+            .into_response();
     }
     let mut rows = String::new();
     for (_dir, ticket) in collect_approvals(&state.runtime_dir) {
@@ -130,15 +170,20 @@ pub(super) async fn approvals_index(
          <div class=wrap><div class=kicker>AEGIS OS · LOCAL POLICY KERNEL</div><h1>Aegis Approval Console</h1><p>Local launcher commit tickets.</p>\
          <table><tr><th>Escalation</th><th>Status</th><th>Evidence</th><th>Paths</th><th>Actions</th></tr>{rows}</table></div>"
     ))
+    .into_response()
 }
 
 pub(super) async fn approvals_web_approve(
     State(state): State<ApprovalState>,
     AxumPath(id): AxumPath<String>,
     Form(form): Form<DecisionForm>,
-) -> Html<String> {
+) -> Response {
     if !aos_core::security::ct_eq_str(&form.token, &state.token) {
-        return Html("<h1>401 Unauthorized</h1>".to_string());
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html("<h1>401 Unauthorized</h1>".to_string()),
+        )
+            .into_response();
     }
     let message = match approval_decide(&state.runtime_dir, &id, true).await {
         Ok(()) => format!("approved {id}"),
@@ -149,15 +194,20 @@ pub(super) async fn approvals_web_approve(
         html_escape(&message),
         html_escape(&state.token)
     ))
+    .into_response()
 }
 
 pub(super) async fn approvals_web_deny(
     State(state): State<ApprovalState>,
     AxumPath(id): AxumPath<String>,
     Form(form): Form<DecisionForm>,
-) -> Html<String> {
+) -> Response {
     if !aos_core::security::ct_eq_str(&form.token, &state.token) {
-        return Html("<h1>401 Unauthorized</h1>".to_string());
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html("<h1>401 Unauthorized</h1>".to_string()),
+        )
+            .into_response();
     }
     let message = match approval_decide(&state.runtime_dir, &id, false).await {
         Ok(()) => format!("denied {id}"),
@@ -168,6 +218,7 @@ pub(super) async fn approvals_web_deny(
         html_escape(&message),
         html_escape(&state.token)
     ))
+    .into_response()
 }
 
 pub(crate) async fn approvals_serve(
@@ -333,6 +384,18 @@ pub(crate) async fn approval_decide(runtime_dir: &Path, id: &str, approve: bool)
         }
     }
 
+    let session_evidence_hash = session_hit
+        .as_ref()
+        .and_then(|(_, t)| t.get("evidence_hash").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string);
+    if policy_hit.is_none() && approve && session_evidence_hash.is_none() {
+        bail!(
+            "Refusing to approve escalation '{id}' without a non-empty evidence_hash (wildcard '*' leases are forbidden)"
+        );
+    }
+
     let now_ms = chrono::Utc::now().timestamp_millis();
     let mut org_id = "default".to_string();
     let mut agent_id = "agy-agent".to_string();
@@ -361,19 +424,26 @@ pub(crate) async fn approval_decide(runtime_dir: &Path, id: &str, approve: bool)
             }
         }
         if evidence_hash.is_none() {
-            evidence_hash = ticket
-                .get("evidence_hash")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            evidence_hash = session_evidence_hash.clone();
         }
         // If a standalone session ticket was created without a matching entry in policy_state.json,
         // mint a SHA-256-pinned OneShot lease on approval so both ledgers stay synchronized.
         if policy_hit.is_none() && approve {
-            let resource_pattern = match evidence_hash.as_deref() {
-                Some(h) if !h.is_empty() => format!("sha256:{h}"),
-                _ => "*".to_string(),
-            };
-            let _ = kernel
+            let clean_hash = evidence_hash
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Refusing to approve escalation '{id}' without a non-empty evidence_hash"
+                    )
+                })?;
+            let bare_hex = clean_hash.trim_start_matches("sha256:");
+            if bare_hex.is_empty() {
+                bail!("Refusing to approve escalation '{id}' with empty evidence_hash");
+            }
+            let resource_pattern = format!("sha256:{bare_hex}");
+            kernel
                 .policy
                 .grant_lease(LeaseGrant {
                     lease_id: format!("lease-{}", &uuid::Uuid::new_v4().to_string()[..8]),
@@ -387,7 +457,7 @@ pub(crate) async fn approval_decide(runtime_dir: &Path, id: &str, approve: bool)
                     kind: LeaseKind::OneShot,
                     task_id: None,
                 })
-                .await;
+                .await?;
         }
         ticket["status"] = json!(if approve { "approved" } else { "denied" });
         ticket["decided_by"] = json!("cli-human");
@@ -513,6 +583,65 @@ mod tests {
         assert!(lower_ok.contains("content-security-policy:"), "{ok_raw}");
         assert!(ok_raw.contains("Aegis Approval Console"), "{ok_raw}");
 
+        // Invalid token returns HTTP 401 Unauthorized (not 200 OK).
+        let mut s_unauth = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s_unauth
+            .write_all(
+                format!("GET /?token=wrong-token HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut unauth_raw = String::new();
+        s_unauth.read_to_string(&mut unauth_raw).await.unwrap();
+        assert!(unauth_raw.contains("401 Unauthorized"), "{unauth_raw}");
+
         srv.abort();
+    }
+
+    #[test]
+    fn is_loopback_host_accepts_bare_ipv6_and_rejects_malformed() {
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("[::1]:8080"));
+        assert!(is_loopback_host("127.0.0.1:4000"));
+        assert!(is_loopback_host("localhost"));
+        assert!(!is_loopback_host("[::1"));
+        assert!(!is_loopback_host("evil.example:8080"));
+    }
+
+    #[tokio::test]
+    async fn approval_decide_fails_closed_when_session_ticket_lacks_evidence_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let ses = rt.join("sessions/ses_no_hash");
+        std::fs::create_dir_all(&ses).unwrap();
+        std::fs::write(
+            ses.join("session.json"),
+            serde_json::to_string(&json!({
+                "session_id": "ses_no_hash",
+                "org_id": "org-test",
+                "agent_id": "agent-test"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            ses.join("approval.json"),
+            serde_json::to_string(&json!({
+                "escalation_id": "esc_no_hash",
+                "status": "pending",
+                "evidence_hash": ""
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let err = approval_decide(&rt, "esc_no_hash", true)
+            .await
+            .expect_err("approving ticket with empty evidence_hash must fail closed");
+        assert!(
+            err.to_string().contains("evidence_hash"),
+            "unexpected error: {err}"
+        );
     }
 }

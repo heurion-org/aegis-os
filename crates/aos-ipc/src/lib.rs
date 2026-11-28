@@ -249,8 +249,21 @@ impl AegisIpcBus {
         Ok(())
     }
 
-    fn mailbox_key(org_id: &str, agent_id: &str) -> String {
-        format!("{}::{}", org_id, agent_id)
+    fn mailbox_key(org_id: &str, agent_id: &str) -> anyhow::Result<String> {
+        if org_id.is_empty()
+            || agent_id.is_empty()
+            || org_id.contains("::")
+            || agent_id.contains("::")
+            || org_id.contains('\0')
+            || agent_id.contains('\0')
+        {
+            bail!(
+                "Invalid org_id/agent_id for IPC mailbox key: '{}/{}'",
+                org_id,
+                agent_id
+            );
+        }
+        Ok(format!("{}::{}", org_id, agent_id))
     }
 
     async fn send_unlocked(&self, mut envelope: IpcEnvelope) -> anyhow::Result<IpcEnvelope> {
@@ -295,6 +308,12 @@ impl AegisIpcBus {
                 .strip_prefix("agent:")
                 .unwrap_or(&envelope.to_target);
             let peers = self.peers.read().await;
+            let target_has_peers = peers
+                .get(&envelope.org_id)
+                .is_some_and(|m| !m.is_empty());
+            let any_verified_peers = peers
+                .values()
+                .any(|m| m.values().any(|p| p.pid.is_some()));
             if let Some((sender_org, sender_agent)) = envelope.from_agent.split_once('/') {
                 if sender_org != envelope.org_id {
                     let sender_verified = peers
@@ -313,6 +332,17 @@ impl AegisIpcBus {
                             target_agent
                         );
                     }
+                } else {
+                    let in_target_org = peers
+                        .get(&envelope.org_id)
+                        .is_some_and(|m| m.contains_key(sender_agent));
+                    if !in_target_org && (target_has_peers || any_verified_peers) {
+                        bail!(
+                            "Sender spoofing denied by broker tenant guard: '{}' is not a registered peer in '{}'",
+                            envelope.from_agent,
+                            envelope.org_id
+                        );
+                    }
                 }
             } else {
                 let in_target_org = peers
@@ -321,7 +351,7 @@ impl AegisIpcBus {
                 let in_other_org = peers.iter().any(|(org, m)| {
                     org != &envelope.org_id && m.contains_key(&envelope.from_agent)
                 });
-                if !in_target_org && in_other_org {
+                if !in_target_org && (in_other_org || target_has_peers || any_verified_peers) {
                     bail!(
                         "Cross-organization sender spoofing denied by broker tenant guard: '{}' does not belong to '{}'",
                         envelope.from_agent,
@@ -333,6 +363,10 @@ impl AegisIpcBus {
 
         match &envelope.kind {
             IpcKind::TopicBroadcast { topic } => {
+                let (from_org, from_name) = envelope
+                    .from_agent
+                    .split_once('/')
+                    .unwrap_or((envelope.org_id.as_str(), envelope.from_agent.as_str()));
                 let subscribers: Vec<String> = {
                     let peers = self.peers.read().await;
                     peers
@@ -341,7 +375,7 @@ impl AegisIpcBus {
                             org_peers
                                 .values()
                                 .filter(|p| {
-                                    p.agent_id != envelope.from_agent
+                                    !(from_org == envelope.org_id && p.agent_id == from_name)
                                         && p.subscribed_topics
                                             .iter()
                                             .any(|t| t == "*" || t == topic)
@@ -352,16 +386,37 @@ impl AegisIpcBus {
                         .unwrap_or_default()
                 };
 
+                let fanout_targets: Vec<(String, String)> = subscribers
+                    .into_iter()
+                    .map(|sub_agent| {
+                        let fanout_id = format!("{}-{}", envelope.msg_id, sub_agent);
+                        (sub_agent, fanout_id)
+                    })
+                    .collect();
+                {
+                    let idx = self.msg_index.read().await;
+                    let tasks = self.tasks.read().await;
+                    for (sub_agent, fanout_id) in &fanout_targets {
+                        let _ = Self::mailbox_key(&envelope.org_id, sub_agent)?;
+                        if fanout_id == &envelope.msg_id
+                            || idx.contains_key(fanout_id)
+                            || tasks.contains_key(fanout_id)
+                        {
+                            bail!("Duplicate IPC fanout msg_id '{}' rejected", fanout_id);
+                        }
+                    }
+                }
+
                 self.msg_index
                     .write()
                     .await
                     .insert(envelope.msg_id.clone(), envelope.clone());
 
-                for sub_agent in subscribers {
+                for (sub_agent, fanout_id) in fanout_targets {
                     let mut fanout_copy = envelope.clone();
-                    fanout_copy.msg_id = format!("{}-{}", envelope.msg_id, sub_agent);
+                    fanout_copy.msg_id = fanout_id;
                     self.deliver_to_agent(&envelope.org_id, &sub_agent, fanout_copy)
-                        .await;
+                        .await?;
                 }
             }
             IpcKind::DirectMessage | IpcKind::TaskRequest { .. } | IpcKind::TaskResponse { .. } => {
@@ -442,7 +497,7 @@ impl AegisIpcBus {
                 }
 
                 self.deliver_to_agent(&envelope.org_id, &target_agent, envelope.clone())
-                    .await;
+                    .await?;
             }
         }
 
@@ -474,8 +529,13 @@ impl AegisIpcBus {
         Ok(())
     }
 
-    async fn deliver_to_agent(&self, org_id: &str, target_agent: &str, env: IpcEnvelope) {
-        let key = Self::mailbox_key(org_id, target_agent);
+    async fn deliver_to_agent(
+        &self,
+        org_id: &str,
+        target_agent: &str,
+        env: IpcEnvelope,
+    ) -> anyhow::Result<()> {
+        let key = Self::mailbox_key(org_id, target_agent)?;
         self.mailboxes
             .write()
             .await
@@ -491,6 +551,7 @@ impl AegisIpcBus {
         if let Some(tx) = self.wakeup_channels.read().await.get(&key) {
             let _ = tx.send(env);
         }
+        Ok(())
     }
 
     async fn refresh_and_prune_peers(
@@ -682,7 +743,7 @@ impl AegisIpcBus {
                 status: MessageDeliveryStatus::Unread,
                 created_at_ms: now_ms,
             };
-            self.deliver_to_agent(&req_org, &req_agent, notif).await;
+            self.deliver_to_agent(&req_org, &req_agent, notif).await?;
         }
 
         self.flush_to_disk().await?;
@@ -905,7 +966,7 @@ impl IpcBus for AegisIpcBus {
             .or_default()
             .insert(identity.agent_id.clone(), info.clone());
 
-        let key = Self::mailbox_key(&identity.org_id, &identity.agent_id);
+        let key = Self::mailbox_key(&identity.org_id, &identity.agent_id)?;
         self.wakeup_channels
             .write()
             .await
@@ -1136,7 +1197,7 @@ impl IpcBus for AegisIpcBus {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
         self.reload_from_disk().await;
-        let key = Self::mailbox_key(org_id, agent_id);
+        let key = Self::mailbox_key(org_id, agent_id)?;
         let mut results = Vec::new();
         {
             let mut mailboxes = self.mailboxes.write().await;
@@ -1171,7 +1232,7 @@ impl IpcBus for AegisIpcBus {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
         self.reload_from_disk().await;
-        let key = Self::mailbox_key(org_id, agent_id);
+        let key = Self::mailbox_key(org_id, agent_id)?;
         {
             let mut mailboxes = self.mailboxes.write().await;
             let inbox = mailboxes
@@ -1218,7 +1279,7 @@ impl IpcBus for AegisIpcBus {
 
         let original = if !aos_core::ablated("tenant_gate") {
             let fanout_id = format!("{}-{}", original_msg_id, responder.agent_id);
-            let mb_key = Self::mailbox_key(&responder.org_id, &responder.agent_id);
+            let mb_key = Self::mailbox_key(&responder.org_id, &responder.agent_id)?;
             let delivered = self
                 .mailboxes
                 .read()
@@ -1338,9 +1399,13 @@ impl IpcBus for AegisIpcBus {
         }
 
         // Only consume the original message after the task transition has passed validation.
-        let key = Self::mailbox_key(&responder.org_id, &responder.agent_id);
+        let fanout_id = format!("{}-{}", original_msg_id, responder.agent_id);
+        let key = Self::mailbox_key(&responder.org_id, &responder.agent_id)?;
         if let Some(inbox) = self.mailboxes.write().await.get_mut(&key) {
-            if let Some(m) = inbox.iter_mut().find(|m| m.msg_id == original_msg_id) {
+            if let Some(m) = inbox
+                .iter_mut()
+                .find(|m| m.msg_id == original_msg_id || m.msg_id == fanout_id)
+            {
                 m.status = MessageDeliveryStatus::Replied;
             }
         }
@@ -1373,7 +1438,7 @@ impl IpcBus for AegisIpcBus {
         org_id: &str,
         agent_id: &str,
     ) -> anyhow::Result<broadcast::Receiver<IpcEnvelope>> {
-        let key = Self::mailbox_key(org_id, agent_id);
+        let key = Self::mailbox_key(org_id, agent_id)?;
         let mut channels = self.wakeup_channels.write().await;
         let tx = channels.entry(key).or_insert_with(|| {
             let (tx, _) = broadcast::channel(256);
@@ -1390,7 +1455,7 @@ impl IpcBus for AegisIpcBus {
     ) -> anyhow::Result<Vec<IpcEnvelope>> {
         let _state = self.state_guard().await;
         self.reload_from_disk().await;
-        let key = Self::mailbox_key(org_id, agent_id);
+        let key = Self::mailbox_key(org_id, agent_id)?;
         let mailboxes = self.mailboxes.read().await;
         Ok(mailboxes
             .get(&key)
@@ -1422,7 +1487,7 @@ impl IpcBus for AegisIpcBus {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
         self.reload_from_disk().await;
-        let key = Self::mailbox_key(org_id, agent_id);
+        let key = Self::mailbox_key(org_id, agent_id)?;
         {
             let mut mailboxes = self.mailboxes.write().await;
             if let Some(inbox) = mailboxes.get_mut(&key) {
@@ -2721,5 +2786,118 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(valid_pair.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hardening_rejects_separator_unregistered_bare_sender_and_fanout_collisions() {
+        let bus = AegisIpcBus::new();
+        let a = AgentIdentity::new("acme", "alice", "Dev");
+        let b = AgentIdentity::new("acme", "bob", "Dev");
+        bus.register_peer(&a, vec!["*".to_string()]).await.unwrap();
+        bus.register_peer(&b, vec!["*".to_string()]).await.unwrap();
+        bus.update_peer_metadata(&a, None, Some(std::process::id()), None, None)
+            .await
+            .unwrap();
+
+        // 1. `::` in org_id or agent_id must be rejected in mailbox keys
+        assert!(bus.peek_inbox("acme::x", "alice", 10).await.is_err());
+        assert!(bus.peek_inbox("acme", "alice::x", 10).await.is_err());
+
+        // 2. Unregistered bare sender cannot spoof into org with registered peers
+        let bare_err = bus
+            .send(IpcEnvelope {
+                msg_id: String::new(),
+                org_id: "acme".to_string(),
+                from_agent: "ghost".to_string(),
+                to_target: "alice".to_string(),
+                kind: IpcKind::DirectMessage,
+                subject: "spoof".to_string(),
+                payload: json!({}),
+                attachments: vec![],
+                status: MessageDeliveryStatus::Unread,
+                created_at_ms: 0,
+            })
+            .await;
+        assert!(bare_err.is_err());
+
+        // 3. TopicBroadcast normalizes `org/agent` when excluding sender, and reply marks fanout_id Replied
+        let sent = bus
+            .send(IpcEnvelope {
+                msg_id: "bcast-1".to_string(),
+                org_id: "acme".to_string(),
+                from_agent: "acme/alice".to_string(),
+                to_target: "topic:coord".to_string(),
+                kind: IpcKind::TopicBroadcast {
+                    topic: "coord".to_string(),
+                },
+                subject: "sync".to_string(),
+                payload: json!({}),
+                attachments: vec![],
+                status: MessageDeliveryStatus::Unread,
+                created_at_ms: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(sent.msg_id, "bcast-1");
+        assert!(bus.peek_inbox("acme", "alice", 10).await.unwrap().is_empty());
+        let bob_inbox = bus.peek_inbox("acme", "bob", 10).await.unwrap();
+        assert_eq!(bob_inbox.len(), 1);
+        assert_eq!(bob_inbox[0].msg_id, "bcast-1-bob");
+
+        bus.reply(&b, "bcast-1", true, json!({"ok": true}), vec![])
+            .await
+            .unwrap();
+        assert!(bus.peek_inbox("acme", "bob", 10).await.unwrap().is_empty());
+
+        // 4. Fanout msg_id collision is rejected before delivery
+        let collide = bus
+            .send(IpcEnvelope {
+                msg_id: "bcast".to_string(),
+                org_id: "acme".to_string(),
+                from_agent: "alice".to_string(),
+                to_target: "topic:coord".to_string(),
+                kind: IpcKind::TopicBroadcast {
+                    topic: "coord".to_string(),
+                },
+                subject: "collide".to_string(),
+                payload: json!({}),
+                attachments: vec![],
+                status: MessageDeliveryStatus::Unread,
+                created_at_ms: 0,
+            })
+            .await;
+        // Wait: "bcast" -> "bcast-bob" does not collide with "bcast-1-bob"; test exact collision:
+        drop(collide);
+        bus.send(IpcEnvelope {
+            msg_id: "bcast2-bob".to_string(),
+            org_id: "acme".to_string(),
+            from_agent: "alice".to_string(),
+            to_target: "bob".to_string(),
+            kind: IpcKind::DirectMessage,
+            subject: "preoccupy".to_string(),
+            payload: json!({}),
+            attachments: vec![],
+            status: MessageDeliveryStatus::Unread,
+            created_at_ms: 0,
+        })
+        .await
+        .unwrap();
+        let fanout_collide = bus
+            .send(IpcEnvelope {
+                msg_id: "bcast2".to_string(),
+                org_id: "acme".to_string(),
+                from_agent: "alice".to_string(),
+                to_target: "topic:coord".to_string(),
+                kind: IpcKind::TopicBroadcast {
+                    topic: "coord".to_string(),
+                },
+                subject: "collide".to_string(),
+                payload: json!({}),
+                attachments: vec![],
+                status: MessageDeliveryStatus::Unread,
+                created_at_ms: 0,
+            })
+            .await;
+        assert!(fanout_collide.is_err());
     }
 }

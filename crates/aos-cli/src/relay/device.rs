@@ -1,6 +1,7 @@
 use crate::cloud::client::{cloud_http_json_checked, load_cloud_auth, CloudAuthConfig};
 use anyhow::{bail, Context, Result};
 use aos_core::AgentIdentity;
+use aos_mcp_gateway::relay::crypto::{device_register_pop_transcript, pair_claim_transcript};
 use aos_mcp_gateway::relay::{
     decode_sync_key_b64, derive_device_id_from_sec1, fingerprint_from_sec1,
     generate_sync_key_b64, DeviceIdentityKey, DeviceTrustCert,
@@ -148,6 +149,61 @@ pub fn ensure_handoff_sync_key(runtime_dir: &Path) -> Result<Zeroizing<[u8; 32]>
     Ok(decoded)
 }
 
+fn validate_path_id<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        bail!("invalid {} '{}'", label, raw);
+    }
+    Ok(id)
+}
+
+fn validate_pairing_endpoint(endpoint: &str) -> Result<()> {
+    let trimmed = endpoint.trim();
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let host_port = rest.split('/').next().unwrap_or("");
+        if host_port.is_empty() || host_port.contains('@') {
+            bail!("Invalid HTTPS pairing endpoint '{}'", endpoint);
+        }
+        return Ok(());
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let host_port = rest.split('/').next().unwrap_or("");
+        if host_port.is_empty() || host_port.contains('@') {
+            bail!("Invalid HTTP pairing endpoint '{}'", endpoint);
+        }
+        let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+            after_bracket
+                .split_once(']')
+                .map(|(h, _)| h)
+                .unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        let is_loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if is_loopback {
+            return Ok(());
+        }
+        bail!(
+            "INSECURE_ENDPOINT: non-loopback pairing endpoint '{}' must use https://",
+            endpoint
+        );
+    }
+    bail!(
+        "INSECURE_ENDPOINT: pairing endpoint '{}' must use https:// (or http:// for loopback)",
+        endpoint
+    );
+}
+
 pub async fn ensure_registered_on_cloud(
     runtime_dir: &Path,
     auth: &CloudAuthConfig,
@@ -164,6 +220,10 @@ pub async fn ensure_registered_on_cloud(
         DeviceTrustCert::issue(&key, &auth.org_id, &store.name, &key.public_key_sec1())?
     };
 
+    let pop_transcript =
+        device_register_pop_transcript(&auth.org_id, &key.device_id(), &key.public_key_sec1());
+    let pop_sig = key.sign(&pop_transcript)?;
+
     cloud_http_json_checked(
         "POST",
         &auth.endpoint,
@@ -176,6 +236,7 @@ pub async fn ensure_registered_on_cloud(
             "platform": store.platform,
             "pubkey_sec1_b64": key.public_key_b64(),
             "trust_cert": cert,
+            "pop_sig_b64": B64.encode(pop_sig),
         })),
     )
     .await?;
@@ -274,7 +335,12 @@ pub async fn pair_claim_code(
     device_name: Option<&str>,
 ) -> Result<(PairingQrPayload, LocalDeviceStore)> {
     let payload = decode_pair_code(pair_code)?;
+    validate_pairing_endpoint(&payload.endpoint)?;
+    validate_path_id("pair_id", &payload.pair_id)?;
     let (client_key, mut store) = ensure_local_device(runtime_dir, device_name)?;
+    let claim_transcript =
+        pair_claim_transcript(&payload.pair_id, &payload.pair_nonce, &payload.host_device_id);
+    let claim_sig = client_key.sign(&claim_transcript)?;
     let resp = cloud_http_json_checked(
         "POST",
         &payload.endpoint,
@@ -287,6 +353,7 @@ pub async fn pair_claim_code(
             "name": store.name,
             "platform": store.platform,
             "pubkey_sec1_b64": client_key.public_key_b64(),
+            "claim_sig_b64": B64.encode(claim_sig),
         })),
     )
     .await?;
@@ -338,10 +405,11 @@ pub async fn pair_approve_with_auth(
     host_key: &DeviceIdentityKey,
     pair_id: &str,
 ) -> Result<Value> {
+    let clean_pair_id = validate_path_id("pair_id", pair_id)?;
     let status_resp = cloud_http_json_checked(
         "GET",
         &auth.endpoint,
-        &format!("/v1/devices/pair/{}", pair_id),
+        &format!("/v1/devices/pair/{}", clean_pair_id),
         Some(&auth.api_key),
         &[],
         None,
@@ -349,13 +417,29 @@ pub async fn pair_approve_with_auth(
     .await?;
     let claimed = &status_resp["pairing"]["claimed_by"];
     if claimed.is_null() {
-        bail!("Pairing '{}' has not been claimed yet", pair_id);
+        bail!("Pairing '{}' has not been claimed yet", clean_pair_id);
+    }
+    if claimed["claim_sig_verified"].as_bool() != Some(true)
+        || claimed["claim_sig_b64"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        bail!(
+            "PAIR_POP_INVALID: pairing '{}' claimed device lacks verified client signature",
+            clean_pair_id
+        );
     }
     let client_name = claimed["name"].as_str().unwrap_or("client-device");
     let client_pub_b64 = claimed["pubkey_sec1_b64"]
         .as_str()
         .context("Missing claimed pubkey_sec1_b64")?;
     let client_pub_bytes = B64.decode(client_pub_b64.trim())?;
+    let derived_client_id = derive_device_id_from_sec1(&client_pub_bytes)?;
+    if claimed["device_id"].as_str() != Some(derived_client_id.as_str()) {
+        bail!(
+            "PAIR_POP_INVALID: claimed device_id does not match claimed pubkey_sec1_b64"
+        );
+    }
     let cert = DeviceTrustCert::issue(host_key, &auth.org_id, client_name, &client_pub_bytes)?;
 
     let approved = cloud_http_json_checked(
@@ -366,7 +450,7 @@ pub async fn pair_approve_with_auth(
         &[],
         Some(&json!({
             "org_id": auth.org_id,
-            "pair_id": pair_id,
+            "pair_id": clean_pair_id,
             "trust_cert": cert,
         })),
     )
@@ -586,13 +670,14 @@ pub async fn cmd_devices_list(runtime_dir: &Path, as_json: bool) -> Result<()> {
 }
 
 pub async fn cmd_devices_revoke(runtime_dir: &Path, device_id: &str) -> Result<()> {
+    let clean_device_id = validate_path_id("device_id", device_id)?;
     let auth = load_cloud_auth(runtime_dir).ok_or_else(|| {
         anyhow::anyhow!("Not logged into Aegis Cloud; cannot revoke remote device.")
     })?;
     let resp = cloud_http_json_checked(
         "DELETE",
         &auth.endpoint,
-        &format!("/v1/devices/{}", device_id.trim()),
+        &format!("/v1/devices/{}", clean_device_id),
         Some(&auth.api_key),
         &[],
         None,
@@ -601,7 +686,7 @@ pub async fn cmd_devices_revoke(runtime_dir: &Path, device_id: &str) -> Result<(
 
     if let Some(mut store) = load_local_device_store(runtime_dir) {
         for peer in &mut store.trusted_peers {
-            if peer.device_id == device_id.trim() {
+            if peer.device_id == clean_device_id {
                 peer.revoked = true;
             }
         }

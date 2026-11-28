@@ -33,33 +33,62 @@ pub struct VfkitLaunchSpec {
     pub mounts: Vec<VfkitMountSpec>,
 }
 
+fn validate_vmm_path_or_tag(label: &str, value: &str) -> anyhow::Result<()> {
+    if value.is_empty() {
+        bail!("vfkit argument '{label}' must not be empty");
+    }
+    if value.chars().any(|c| matches!(c, ',' | '\n' | '\r' | '\0')) {
+        bail!("vfkit argument '{label}' contains forbidden delimiter or control character");
+    }
+    Ok(())
+}
+
+fn validate_vmm_cmdline(cmdline: &str) -> anyhow::Result<()> {
+    if cmdline.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+        bail!("vfkit kernel cmdline contains forbidden control character");
+    }
+    Ok(())
+}
+
 /// Builds `vfkit` / `krunkit` launch flags with zero virtual network interfaces (`virtio-net` omitted),
 /// strict `virtio-fs` shared directory allowlist, and two `virtio-vsock` bridges (`10700` control,
-/// `18080` host egress proxy).
-pub fn build_vfkit_args(spec: &VfkitLaunchSpec) -> Vec<String> {
+/// `18080` host egress proxy), validating all path/tag arguments against option delimiters.
+pub fn try_build_vfkit_args(spec: &VfkitLaunchSpec) -> anyhow::Result<Vec<String>> {
+    let kernel = spec.kernel.display().to_string();
+    let initrd = spec.initrd.display().to_string();
+    let serial_log = spec.serial_log.display().to_string();
+    let exec_vsock = spec.exec_vsock_sock.display().to_string();
+    let egress_vsock = spec.egress_vsock_sock.display().to_string();
+    let rest_sock = spec.rest_sock.display().to_string();
+
+    validate_vmm_path_or_tag("kernel", &kernel)?;
+    validate_vmm_path_or_tag("initrd", &initrd)?;
+    validate_vmm_cmdline(&spec.cmdline)?;
+    validate_vmm_path_or_tag("serial_log", &serial_log)?;
+    validate_vmm_path_or_tag("exec_vsock_sock", &exec_vsock)?;
+    validate_vmm_path_or_tag("egress_vsock_sock", &egress_vsock)?;
+    validate_vmm_path_or_tag("rest_sock", &rest_sock)?;
+
     let mut args = vec![
         "--cpus".to_string(),
         spec.cpus.max(1).to_string(),
         "--memory".to_string(),
         spec.memory_mb.max(256).to_string(),
         "--bootloader".to_string(),
-        format!(
-            "linux,kernel={},initrd={},cmdline={}",
-            spec.kernel.display(),
-            spec.initrd.display(),
-            spec.cmdline
-        ),
+        format!("linux,kernel={kernel},initrd={initrd},cmdline={}", spec.cmdline),
         "--device".to_string(),
         "virtio-rng".to_string(),
         "--device".to_string(),
-        format!("virtio-serial,logFilePath={}", spec.serial_log.display()),
+        format!("virtio-serial,logFilePath={serial_log}"),
     ];
 
     for m in &spec.mounts {
+        let shared_dir = m.shared_dir.display().to_string();
+        validate_vmm_path_or_tag("mount.shared_dir", &shared_dir)?;
+        validate_vmm_path_or_tag("mount.mount_tag", &m.mount_tag)?;
         args.push("--device".to_string());
         args.push(format!(
-            "virtio-fs,sharedDir={},mountTag={}",
-            m.shared_dir.display(),
+            "virtio-fs,sharedDir={shared_dir},mountTag={}",
             m.mount_tag
         ));
     }
@@ -67,20 +96,25 @@ pub fn build_vfkit_args(spec: &VfkitLaunchSpec) -> Vec<String> {
     // Port 10700: guest `aos-guest-init` listens on AF_VSOCK; host connects via `exec.s` (`connect`).
     args.push("--device".to_string());
     args.push(format!(
-        "virtio-vsock,port={GUEST_CONTROL_VSOCK_PORT},socketURL={},connect",
-        spec.exec_vsock_sock.display()
+        "virtio-vsock,port={GUEST_CONTROL_VSOCK_PORT},socketURL={exec_vsock},connect"
     ));
 
     // Port 18080: host `spawn_host_bridge` listens on `egress.s`; guest connects out (`listen`).
     args.push("--device".to_string());
     args.push(format!(
-        "virtio-vsock,port={GUEST_EGRESS_VSOCK_PORT},socketURL={},listen",
-        spec.egress_vsock_sock.display()
+        "virtio-vsock,port={GUEST_EGRESS_VSOCK_PORT},socketURL={egress_vsock},listen"
     ));
 
     args.push("--restful-uri".to_string());
-    args.push(format!("unix://{}", spec.rest_sock.display()));
-    args
+    args.push(format!("unix://{rest_sock}"));
+    Ok(args)
+}
+
+/// Builds `vfkit` / `krunkit` launch flags with zero virtual network interfaces (`virtio-net` omitted),
+/// strict `virtio-fs` shared directory allowlist, and two `virtio-vsock` bridges (`10700` control,
+/// `18080` host egress proxy).
+pub fn build_vfkit_args(spec: &VfkitLaunchSpec) -> Vec<String> {
+    try_build_vfkit_args(spec).expect("invalid vfkit launch specification")
 }
 
 /// Calls `vfkit` / `krunkit` `--restful-uri` control socket (`POST /vm/state` -> `"Pause"` / `"Resume"` / `"HardStop"`).

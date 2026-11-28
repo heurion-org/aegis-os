@@ -90,6 +90,20 @@ pub enum EgressVerdict {
 /// forward-proxy request; keep a bounded buffer for DLP and reject oversized requests instead of
 /// silently truncating them.
 const MAX_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
+const UPSTREAM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const UPSTREAM_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const UPSTREAM_IDLE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn header_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn has_header_ci(headers: &HashMap<String, String>, name: &str) -> bool {
+    headers.keys().any(|k| k.eq_ignore_ascii_case(name))
+}
 
 trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ProxyStream for T {}
@@ -286,18 +300,83 @@ impl AegisEgressGateway {
     ) {
         let fqn = identity.fqn();
         let wildcard = format!("org:{}/*", identity.org_id);
-        let cfg = {
+        let wildcard_agent = format!("org:{}/agent:*", identity.org_id);
+        let (cfg, matched_wildcard_key) = {
             let cfgs = self.dlp_configs.read().await;
-            cfgs.get(&fqn).or_else(|| cfgs.get(&wildcard)).cloned()
+            if let Some(exact) = cfgs.get(&fqn) {
+                (Some(exact.clone()), None)
+            } else if let Some(wc) = cfgs.get(&wildcard) {
+                (Some(wc.clone()), Some(wildcard))
+            } else if let Some(wc) = cfgs.get(&wildcard_agent) {
+                (Some(wc.clone()), Some(wildcard_agent))
+            } else {
+                (None, None)
+            }
         };
-        let table = {
+        let mut table = {
             let tables = self.pseudonym_tables.read().await;
             tables.get(&fqn).cloned()
         };
-        let breaker = {
+        if table.is_none()
+            && matched_wildcard_key.is_some()
+            && cfg
+                .as_ref()
+                .is_some_and(|c| c.pseudonym_mode == PseudonymMode::Pseudonymize)
+        {
+            let mut tables = self.pseudonym_tables.write().await;
+            table = Some(
+                tables
+                    .entry(fqn.clone())
+                    .or_insert_with(|| Arc::new(PseudonymSessionTable::new()))
+                    .clone(),
+            );
+        }
+        let mut breaker = {
             let breakers = self.breakers.read().await;
             breakers.get(&fqn).cloned()
         };
+        if breaker.is_none() {
+            if let Some(ref wc_key) = matched_wildcard_key {
+                let wildcard_breaker = {
+                    let breakers = self.breakers.read().await;
+                    breakers.get(wc_key).cloned()
+                };
+                let needs_breaker = wildcard_breaker.is_some()
+                    || cfg.as_ref().is_some_and(|c| {
+                        c.budget.is_some() || c.pseudonym_mode == PseudonymMode::Pseudonymize
+                    });
+                if needs_breaker {
+                    let (shared_pool, soft_cap_bps) = wildcard_breaker
+                        .as_ref()
+                        .map(|b| b.shared_pool_and_cap())
+                        .unwrap_or((None, None));
+                    let eff_policy = cfg
+                        .as_ref()
+                        .and_then(|c| c.budget.clone())
+                        .unwrap_or(BudgetPolicy {
+                            max_tokens: None,
+                            max_cost_micro_usd: None,
+                            max_requests: None,
+                            max_identical_loop_streak: 0,
+                        });
+                    let mut breakers = self.breakers.write().await;
+                    breaker = Some(
+                        breakers
+                            .entry(fqn)
+                            .or_insert_with(|| {
+                                Arc::new(SessionBreakerState::new(
+                                    &identity.org_id,
+                                    &identity.agent_id,
+                                    eff_policy,
+                                    shared_pool,
+                                    soft_cap_bps,
+                                ))
+                            })
+                            .clone(),
+                    );
+                }
+            }
+        }
         (cfg, table, breaker)
     }
 
@@ -711,16 +790,18 @@ impl AegisEgressGateway {
     /// domain-fronting secret exfiltration and loopback SSRF.
     fn resolve_upstream_addr(raw_target: &str, headers: &HashMap<String, String>) -> String {
         #[cfg(test)]
-        if let Some(up) = headers
-            .get("X-Aegis-Upstream")
-            .or_else(|| headers.get("x-aegis-upstream"))
-        {
+        if let Some(up) = header_ci(headers, "X-Aegis-Upstream") {
             let trimmed = up.trim();
             if trimmed.starts_with("127.0.0.1:") || trimmed.starts_with("localhost:") {
                 return trimmed.to_string();
             }
         }
-        if let Some(rest) = raw_target.trim().strip_prefix("http://") {
+        let trimmed_target = raw_target.trim();
+        if trimmed_target
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        {
+            let rest = &trimmed_target[7..];
             let authority = rest.split('/').next().unwrap_or("localhost:80");
             return if authority.contains(':') {
                 authority.to_string()
@@ -728,9 +809,7 @@ impl AegisEgressGateway {
                 format!("{authority}:80")
             };
         }
-        let host = headers
-            .get("Host")
-            .or_else(|| headers.get("host"))
+        let host = header_ci(headers, "Host")
             .map(|h| h.trim())
             .filter(|h| !h.is_empty())
             .unwrap_or("localhost:80");
@@ -774,12 +853,23 @@ impl AegisEgressGateway {
     fn local_mcp_broker_route(raw_target: &str) -> Option<String> {
         let origin = Self::extract_origin_path_and_query(raw_target);
         let (path_only, query_suffix) = match origin.split_once('?') {
-            Some((p, q)) => (p, format!("?{q}")),
+            Some((p, q)) => {
+                if q.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    return None;
+                }
+                (p, format!("?{q}"))
+            }
             None => (origin.as_str(), String::new()),
         };
         let rest = path_only.strip_prefix("/__aegis/mcp/")?;
-        let trimmed = rest.trim_matches('/');
-        if trimmed.is_empty() || trimmed.contains('/') {
+        let trimmed = rest.strip_suffix('/').unwrap_or(rest);
+        if trimmed.is_empty()
+            || trimmed.contains("..")
+            || trimmed.contains('%')
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
             return None;
         }
         if trimmed == "_kernel" {
@@ -800,6 +890,12 @@ impl AegisEgressGateway {
     where
         B: AsyncRead + AsyncWrite + Unpin,
     {
+        if !matches!(
+            method,
+            "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS"
+        ) {
+            bail!("unsupported HTTP method '{method}' for local MCP broker");
+        }
         let mut head = format!(
             "{method} {broker_path} HTTP/1.1\r\nHost: aegis-session-broker\r\nConnection: close\r\n"
         );
@@ -819,12 +915,21 @@ impl AegisEgressGateway {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
         head.push_str(&format!("Content-Length: {}\r\n\r\n", req_body.len()));
-        broker_stream.write_all(head.as_bytes()).await?;
-        if !req_body.is_empty() {
-            broker_stream.write_all(req_body).await?;
-        }
-        broker_stream.flush().await?;
-        let _ = tokio::io::copy(broker_stream, client_stream).await?;
+        tokio::time::timeout(UPSTREAM_WRITE_TIMEOUT, async {
+            broker_stream.write_all(head.as_bytes()).await?;
+            if !req_body.is_empty() {
+                broker_stream.write_all(req_body).await?;
+            }
+            broker_stream.flush().await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("local MCP broker write timed out"))??;
+        let _ = tokio::time::timeout(
+            UPSTREAM_IDLE_READ_TIMEOUT,
+            tokio::io::copy(broker_stream, client_stream),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("local MCP broker response timed out"))??;
         let _ = client_stream.flush().await;
         Ok(())
     }
@@ -854,7 +959,13 @@ impl AegisEgressGateway {
         upstream_addr: &str,
         allow_override_local: bool,
     ) -> anyhow::Result<Vec<SocketAddr>> {
-        let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host(upstream_addr).await?.collect();
+        let mut addrs: Vec<SocketAddr> = tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            tokio::net::lookup_host(upstream_addr),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("DNS lookup timed out for '{upstream_addr}'"))??
+        .collect();
         if !allow_override_local {
             addrs.retain(|a| !is_forbidden_outbound_ip(a.ip()));
         }
@@ -871,7 +982,18 @@ impl AegisEgressGateway {
         upstream_addr: &str,
         allow_override_local: bool,
     ) -> std::io::Result<TcpStream> {
-        let addrs: Vec<SocketAddr> = match tokio::net::lookup_host(upstream_addr).await {
+        let lookup_res = tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            tokio::net::lookup_host(upstream_addr),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("DNS lookup timed out for {upstream_addr}"),
+            )
+        })?;
+        let addrs: Vec<SocketAddr> = match lookup_res {
             Ok(iter) => {
                 let mut v: Vec<SocketAddr> = iter
                     .filter(|a| allow_override_local || !is_forbidden_outbound_ip(a.ip()))
@@ -891,12 +1013,18 @@ impl AegisEgressGateway {
         };
         let mut last_err = None;
         for addr in addrs {
-            match TcpStream::connect(addr).await {
-                Ok(tcp) => {
+            match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => {
                     let _ = tcp.set_nodelay(true);
                     return Ok(tcp);
                 }
-                Err(err) => last_err = Some(err),
+                Ok(Err(err)) => last_err = Some(err),
+                Err(_) => {
+                    last_err = Some(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("TCP connect timed out for {addr}"),
+                    ));
+                }
             }
         }
         Err(last_err.unwrap_or_else(|| {
@@ -951,13 +1079,17 @@ impl AegisEgressGateway {
 
         for attempt in 0..max_attempts {
             let addr = addrs[attempt % addrs.len()];
-            let tcp = match TcpStream::connect(addr).await {
-                Ok(s) => {
+            let tcp = match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => {
                     let _ = s.set_nodelay(true);
                     s
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     last_err = Some(err.into());
+                    continue;
+                }
+                Err(_) => {
+                    last_err = Some(anyhow::anyhow!("upstream TCP connect to {addr} timed out"));
                     continue;
                 }
             };
@@ -966,10 +1098,14 @@ impl AegisEgressGateway {
                     anyhow::anyhow!("invalid TLS server name '{server_name}': {err}")
                 })?;
                 let connector = TlsConnector::from(self.tls_config.clone());
-                match connector.connect(name, tcp).await {
-                    Ok(tls) => Box::new(tls),
-                    Err(err) => {
+                match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connector.connect(name, tcp)).await {
+                    Ok(Ok(tls)) => Box::new(tls),
+                    Ok(Err(err)) => {
                         last_err = Some(err.into());
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = Some(anyhow::anyhow!("upstream TLS handshake to {domain} timed out"));
                         continue;
                     }
                 }
@@ -982,36 +1118,46 @@ impl AegisEgressGateway {
             // can return `ConnectionReset` / `BrokenPipe` even though the HTTP error response is
             // already buffered and readable on `upstream`. Always attempt to read the response
             // before treating a write error as fatal.
-            let write_res: std::io::Result<()> = async {
-                if !body.is_empty() && body.len() <= 256 * 1024 {
-                    let mut combined = Vec::with_capacity(request.len() + body.len());
-                    combined.extend_from_slice(request.as_bytes());
-                    combined.extend_from_slice(body);
-                    upstream.write_all(&combined).await?;
-                } else {
-                    upstream.write_all(request.as_bytes()).await?;
-                    if !body.is_empty() {
-                        upstream.write_all(body).await?;
+            let write_res: std::io::Result<()> = match tokio::time::timeout(
+                UPSTREAM_WRITE_TIMEOUT,
+                async {
+                    if !body.is_empty() && body.len() <= 256 * 1024 {
+                        let mut combined = Vec::with_capacity(request.len() + body.len());
+                        combined.extend_from_slice(request.as_bytes());
+                        combined.extend_from_slice(body);
+                        upstream.write_all(&combined).await?;
+                    } else {
+                        upstream.write_all(request.as_bytes()).await?;
+                        if !body.is_empty() {
+                            upstream.write_all(body).await?;
+                        }
                     }
-                }
-                upstream.flush().await
-            }
-            .await;
+                    upstream.flush().await
+                },
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream write timed out",
+                )),
+            };
 
             let mut buf = [0u8; 8192];
             let mut wrote_any = false;
             let mut read_err: Option<std::io::Error> = None;
             loop {
-                match upstream.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
+                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut buf)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
                         wrote_any = true;
                         if client.write_all(&buf[..n]).await.is_err() {
                             break;
                         }
                         let _ = client.flush().await;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         // HTTPS upstreams (e.g., Cloudflare / api.anthropic.com) frequently close
                         // the TCP connection at the end of a `Connection: close` response without
                         // sending a TLS `close_notify` alert, which `rustls 0.23` surfaces as
@@ -1022,6 +1168,15 @@ impl AegisEgressGateway {
                             break;
                         }
                         read_err = Some(err);
+                        break;
+                    }
+                    Err(_) => {
+                        if !wrote_any {
+                            read_err = Some(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "upstream read timed out",
+                            ));
+                        }
                         break;
                     }
                 }
@@ -1085,13 +1240,17 @@ impl AegisEgressGateway {
 
         for attempt in 0..max_attempts {
             let addr = addrs[attempt % addrs.len()];
-            let tcp = match TcpStream::connect(addr).await {
-                Ok(s) => {
+            let tcp = match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => {
                     let _ = s.set_nodelay(true);
                     s
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     last_err = Some(err.into());
+                    continue;
+                }
+                Err(_) => {
+                    last_err = Some(anyhow::anyhow!("upstream TCP connect to {addr} timed out"));
                     continue;
                 }
             };
@@ -1100,10 +1259,14 @@ impl AegisEgressGateway {
                     anyhow::anyhow!("invalid TLS server name '{server_name}': {err}")
                 })?;
                 let connector = TlsConnector::from(self.tls_config.clone());
-                match connector.connect(name, tcp).await {
-                    Ok(tls) => Box::new(tls),
-                    Err(err) => {
+                match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connector.connect(name, tcp)).await {
+                    Ok(Ok(tls)) => Box::new(tls),
+                    Ok(Err(err)) => {
                         last_err = Some(err.into());
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = Some(anyhow::anyhow!("upstream TLS handshake to {domain} timed out"));
                         continue;
                     }
                 }
@@ -1111,21 +1274,31 @@ impl AegisEgressGateway {
                 Box::new(tcp)
             };
 
-            let write_res: std::io::Result<()> = async {
-                if !body.is_empty() && body.len() <= 256 * 1024 {
-                    let mut combined = Vec::with_capacity(request.len() + body.len());
-                    combined.extend_from_slice(request.as_bytes());
-                    combined.extend_from_slice(body);
-                    upstream.write_all(&combined).await?;
-                } else {
-                    upstream.write_all(request.as_bytes()).await?;
-                    if !body.is_empty() {
-                        upstream.write_all(body).await?;
+            let write_res: std::io::Result<()> = match tokio::time::timeout(
+                UPSTREAM_WRITE_TIMEOUT,
+                async {
+                    if !body.is_empty() && body.len() <= 256 * 1024 {
+                        let mut combined = Vec::with_capacity(request.len() + body.len());
+                        combined.extend_from_slice(request.as_bytes());
+                        combined.extend_from_slice(body);
+                        upstream.write_all(&combined).await?;
+                    } else {
+                        upstream.write_all(request.as_bytes()).await?;
+                        if !body.is_empty() {
+                            upstream.write_all(body).await?;
+                        }
                     }
-                }
-                upstream.flush().await
-            }
-            .await;
+                    upstream.flush().await
+                },
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream write timed out",
+                )),
+            };
 
             // Read upstream HTTP status line and response headers before committing bytes to client.
             let mut resp_buf: Vec<u8> = Vec::new();
@@ -1133,9 +1306,9 @@ impl AegisEgressGateway {
             let mut hdr_bounds: Option<(usize, usize)> = None;
             let mut header_read_err: Option<std::io::Error> = None;
             loop {
-                match upstream.read(&mut tmp).await {
-                    Ok(0) => break,
-                    Ok(n) => {
+                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
                         resp_buf.extend_from_slice(&tmp[..n]);
                         if let Some(bounds) = find_http_header_end(&resp_buf) {
                             hdr_bounds = Some(bounds);
@@ -1145,8 +1318,15 @@ impl AegisEgressGateway {
                             break;
                         }
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         header_read_err = Some(err);
+                        break;
+                    }
+                    Err(_) => {
+                        header_read_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream header read timed out",
+                        ));
                         break;
                     }
                 }
@@ -1229,9 +1409,9 @@ impl AegisEgressGateway {
                     if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
                         break;
                     }
-                    match upstream.read(&mut tmp).await {
-                        Ok(0) => break,
-                        Ok(n) => {
+                    match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
                             let plain = if let Some(ref mut dec) = chunk_dec {
                                 dec.push(&tmp[..n]).unwrap_or_default()
                             } else {
@@ -1254,7 +1434,7 @@ impl AegisEgressGateway {
                                 }
                             }
                         }
-                        Err(_) => break,
+                        Ok(Err(_)) | Err(_) => break,
                     }
                 }
 
@@ -1300,9 +1480,9 @@ impl AegisEgressGateway {
                     if decoded_body.len() >= MAX_PROXY_BODY_BYTES {
                         break;
                     }
-                    match upstream.read(&mut tmp).await {
-                        Ok(0) => break,
-                        Ok(n) => {
+                    match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
                             if let Some(ref mut dec) = chunk_dec {
                                 if let Ok(part) = dec.push(&tmp[..n]) {
                                     decoded_body.extend_from_slice(&part);
@@ -1311,7 +1491,7 @@ impl AegisEgressGateway {
                                 decoded_body.extend_from_slice(&tmp[..n]);
                             }
                         }
-                        Err(_) => break,
+                        Ok(Err(_)) | Err(_) => break,
                     }
                 }
 
@@ -1358,16 +1538,16 @@ impl AegisEgressGateway {
             let _ = client.flush().await;
 
             loop {
-                match upstream.read(&mut tmp).await {
-                    Ok(0) => break,
-                    Ok(n) => {
+                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
                         tap.push_wire_bytes(&tmp[..n]);
                         if client.write_all(&tmp[..n]).await.is_err() {
                             break;
                         }
                         let _ = client.flush().await;
                     }
-                    Err(_) => break,
+                    Ok(Err(_)) | Err(_) => break,
                 }
             }
             return Ok(tap.finish());
@@ -1509,8 +1689,32 @@ impl AegisEgressGateway {
                             }
                         };
                     let parts: Vec<&str> = request_line.split_whitespace().collect();
-                    let method = parts.first().copied().unwrap_or("GET").to_string();
+                    let method = parts.first().copied().unwrap_or("").to_string();
                     let raw_target = parts.get(1).copied().unwrap_or("/").to_string();
+                    if parts.len() < 2
+                        || !matches!(
+                            method.as_str(),
+                            "GET"
+                                | "POST"
+                                | "PUT"
+                                | "DELETE"
+                                | "PATCH"
+                                | "HEAD"
+                                | "OPTIONS"
+                                | "CONNECT"
+                        )
+                    {
+                        write_proxy_json_error(
+                            reader.get_mut(),
+                            "HTTP/1.1 400 Bad Request",
+                            json!({
+                                "egress": "invalid_http_method",
+                                "method": method
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
 
                     let mut headers: HashMap<String, String> = HashMap::new();
                     let mut seen_content_length: Option<usize> = None;
@@ -1881,19 +2085,48 @@ impl AegisEgressGateway {
                     let identity = if let Some(pinned) = bound_id {
                         pinned
                     } else {
-                        let org_id = headers
-                            .get("X-Aegis-Org")
-                            .cloned()
+                        let org_id = header_ci(&headers, "X-Aegis-Org")
+                            .map(str::to_string)
                             .unwrap_or_else(|| "default-org".to_string());
-                        let agent_id = headers
-                            .get("X-Aegis-Agent")
-                            .cloned()
+                        let agent_id = header_ci(&headers, "X-Aegis-Agent")
+                            .map(str::to_string)
                             .unwrap_or_else(|| "sandbox-agent".to_string());
                         AgentIdentity::new(org_id, agent_id, "Sandboxed Process")
                     };
 
-                    // Internal local MCP broker relay (`/ __aegis/mcp/_kernel` and `/__aegis/mcp/<server_id>`).
-                    if let Some(broker_path) = Self::local_mcp_broker_route(&raw_target) {
+                    // Internal local MCP broker relay (`/__aegis/mcp/_kernel` and `/__aegis/mcp/<server_id>`).
+                    let mcp_origin = Self::extract_origin_path_and_query(&raw_target);
+                    let mcp_origin_path = mcp_origin.split('?').next().unwrap_or(mcp_origin.as_str());
+                    if mcp_origin_path == "/__aegis/mcp" || mcp_origin_path.starts_with("/__aegis/mcp/") {
+                        if !matches!(
+                            method.as_str(),
+                            "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS"
+                        ) {
+                            let b = json!({
+                                "egress": "invalid_mcp_method",
+                                "method": method
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                                b.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        let Some(broker_path) = Self::local_mcp_broker_route(&raw_target) else {
+                            let b = json!({
+                                "egress": "invalid_mcp_broker_route",
+                                "target": raw_target
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                                b.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        };
                         let endpoint_opt = gw_conn.local_mcp_broker_endpoint.read().await.clone();
                         let Some(endpoint) = endpoint_opt else {
                             let b = json!({ "error": "Local MCP broker relay is not active in this session" })
@@ -1906,8 +2139,13 @@ impl AegisEgressGateway {
                             return;
                         };
                         let relay_res = if let Some(tcp_addr) = endpoint.strip_prefix("tcp://") {
-                            match TcpStream::connect(tcp_addr).await {
-                                Ok(mut bs) => {
+                            match tokio::time::timeout(
+                                UPSTREAM_CONNECT_TIMEOUT,
+                                TcpStream::connect(tcp_addr),
+                            )
+                            .await
+                            {
+                                Ok(Ok(mut bs)) => {
                                     Self::relay_to_local_broker_stream(
                                         &mut bs,
                                         &mut stream,
@@ -1918,13 +2156,19 @@ impl AegisEgressGateway {
                                     )
                                     .await
                                 }
-                                Err(e) => Err(e.into()),
+                                Ok(Err(e)) => Err(e.into()),
+                                Err(_) => Err(anyhow::anyhow!("Local MCP broker TCP connect timed out")),
                             }
                         } else {
                             #[cfg(unix)]
                             {
-                                match tokio::net::UnixStream::connect(&endpoint).await {
-                                    Ok(mut bs) => {
+                                match tokio::time::timeout(
+                                    UPSTREAM_CONNECT_TIMEOUT,
+                                    tokio::net::UnixStream::connect(&endpoint),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(mut bs)) => {
                                         Self::relay_to_local_broker_stream(
                                             &mut bs,
                                             &mut stream,
@@ -1935,7 +2179,8 @@ impl AegisEgressGateway {
                                         )
                                         .await
                                     }
-                                    Err(e) => Err(e.into()),
+                                    Ok(Err(e)) => Err(e.into()),
+                                    Err(_) => Err(anyhow::anyhow!("Local MCP broker Unix connect timed out")),
                                 }
                             }
                             #[cfg(not(unix))]
@@ -1960,8 +2205,7 @@ impl AegisEgressGateway {
                     // real provider. This is the path that produces `net.request` semantics.
                     if let Some((domain, upstream_path)) = Self::base_url_route(&raw_target) {
                         let mut route_headers = headers.clone();
-                        route_headers.remove("Host");
-                        route_headers.remove("host");
+                        route_headers.retain(|k, _| !k.eq_ignore_ascii_case("host"));
                         let spec = OutboundRequestSpec {
                             target_domain: domain.to_string(),
                             method: method.clone(),
@@ -2179,11 +2423,7 @@ impl AegisEgressGateway {
                         let (parsed_host, parsed_port) = if !raw_target.trim().is_empty() && raw_target != "/" {
                             Self::split_host_and_port(&raw_target, 443)
                         } else {
-                            let host_hdr = headers
-                                .get("Host")
-                                .or_else(|| headers.get("host"))
-                                .map(|s| s.as_str())
-                                .unwrap_or("localhost");
+                            let host_hdr = header_ci(&headers, "Host").unwrap_or("localhost");
                             Self::split_host_and_port(host_hdr, 443)
                         };
                         let connect_spec = OutboundRequestSpec {
@@ -2203,9 +2443,7 @@ impl AegisEgressGateway {
                                     format!("{}:{}", parsed_host, parsed_port)
                                 };
                                 #[cfg(test)]
-                                let test_up = headers
-                                    .get("X-Aegis-Upstream")
-                                    .or_else(|| headers.get("x-aegis-upstream"))
+                                let test_up = header_ci(&headers, "X-Aegis-Upstream")
                                     .map(|s| s.trim().to_string())
                                     .filter(|s| {
                                         s.starts_with("127.0.0.1:") || s.starts_with("localhost:")
@@ -2325,16 +2563,30 @@ impl AegisEgressGateway {
                         return;
                     }
 
-                    let host_hdr_raw = headers
-                        .get("Host")
-                        .or_else(|| headers.get("host"))
-                        .map(|s| s.as_str())
-                        .unwrap_or("localhost");
-                    let (host_hdr_domain, _) = Self::split_host_and_port(host_hdr_raw, 80);
-                    let uri_domain = raw_target
+                    if raw_target
                         .trim()
-                        .strip_prefix("http://")
-                        .or_else(|| raw_target.trim().strip_prefix("https://"))
+                        .get(..8)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                    {
+                        write_proxy_json_error(
+                            &mut stream,
+                            "HTTP/1.1 400 Bad Request",
+                            json!({
+                                "egress": "https_forward_proxy_unsupported",
+                                "reason": "Absolute https:// URIs are rejected on the plaintext forward-proxy path; use CONNECT tunneling or /__aegis/base/<provider>"
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
+
+                    let host_hdr_raw = header_ci(&headers, "Host").unwrap_or("localhost");
+                    let (host_hdr_domain, _) = Self::split_host_and_port(host_hdr_raw, 80);
+                    let trimmed_target = raw_target.trim();
+                    let uri_domain = trimmed_target
+                        .get(..7)
+                        .filter(|s| s.eq_ignore_ascii_case("http://"))
+                        .map(|_| &trimmed_target[7..])
                         .and_then(|rest| rest.split('/').next())
                         .map(|auth| Self::split_host_and_port(auth, 80).0)
                         .filter(|d| !d.is_empty());
@@ -2361,16 +2613,13 @@ impl AegisEgressGateway {
                         .await
                         .get(&target_domain)
                         .cloned();
-                    let has_test_upstream_hdr = cfg!(test)
-                        && (headers.contains_key("X-Aegis-Upstream")
-                            || headers.contains_key("x-aegis-upstream"));
+                    let has_test_upstream_hdr =
+                        cfg!(test) && has_header_ci(&headers, "X-Aegis-Upstream");
                     let allow_override_local = upstream_override.is_some() || has_test_upstream_hdr;
                     let should_forward_upstream = upstream_override.is_some()
                         || (cfg!(test)
                             && (has_test_upstream_hdr
-                                || headers
-                                    .get("X-Aegis-Forward")
-                                    .or_else(|| headers.get("x-aegis-forward"))
+                                || header_ci(&headers, "X-Aegis-Forward")
                                     .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))));
                     let upstream_addr = upstream_override
                         .map(|(addr, _)| addr)
@@ -2431,11 +2680,18 @@ impl AegisEgressGateway {
                                             out_req.push_str("Content-Length: 0\r\n");
                                         }
                                         out_req.push_str("Connection: close\r\n\r\n");
-                                        let mut write_ok =
-                                            upstream.write_all(out_req.as_bytes()).await.is_ok();
-                                        if write_ok && !req_body.is_empty() {
-                                            write_ok = upstream.write_all(&req_body).await.is_ok();
-                                        }
+                                        let write_ok = tokio::time::timeout(
+                                            UPSTREAM_WRITE_TIMEOUT,
+                                            async {
+                                                upstream.write_all(out_req.as_bytes()).await?;
+                                                if !req_body.is_empty() {
+                                                    upstream.write_all(&req_body).await?;
+                                                }
+                                                upstream.flush().await
+                                            },
+                                        )
+                                        .await
+                                        .is_ok_and(|r| r.is_ok());
                                         if write_ok {
                                             // Stream the upstream response directly instead of
                                             // buffering it in memory. This keeps large/model
@@ -2443,15 +2699,20 @@ impl AegisEgressGateway {
                                             let mut buf = [0u8; 8192];
                                             let mut copied = 0usize;
                                             loop {
-                                                match upstream.read(&mut buf).await {
-                                                    Ok(0) => break,
-                                                    Ok(n) => {
+                                                match tokio::time::timeout(
+                                                    UPSTREAM_IDLE_READ_TIMEOUT,
+                                                    upstream.read(&mut buf),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(Ok(0)) => break,
+                                                    Ok(Ok(n)) => {
                                                         if stream.write_all(&buf[..n]).await.is_err() {
                                                             return;
                                                         }
                                                         copied += n;
                                                     }
-                                                    Err(_) => break,
+                                                    Ok(Err(_)) | Err(_) => break,
                                                 }
                                             }
                                             if copied > 0 {
@@ -3988,5 +4249,122 @@ Connection: close\r\n\r\n";
         assert!(s2.contains("truncated_request_body"), "{s2}");
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn hardening_rejects_https_forward_uri_validates_mcp_route_and_wildcard_dlp() {
+        let gw = Arc::new(AegisEgressGateway::new());
+        gw.allow_domains("acme", vec!["api.github.com".to_string()])
+            .await;
+        gw.register_secret(SecretVaultEntry {
+            org_id: "acme".to_string(),
+            placeholder: "$AOS_SECRET_GH".to_string(),
+            real_secret_value: "ghp_NeverSendOverCleartext".to_string(),
+            allowed_domains: vec!["api.github.com".to_string()],
+        })
+        .await;
+
+        // 1. Wildcard DLP config lazily creates per-agent pseudonym table + breaker.
+        let wildcard_id = AgentIdentity::new("acme", "*", "Wildcard");
+        gw.set_dlp_config_for_agent(
+            &wildcard_id,
+            DlpGatewayConfig {
+                pseudonym_mode: PseudonymMode::Pseudonymize,
+                custom_patterns: Vec::new(),
+                budget: Some(BudgetPolicy {
+                    max_tokens: Some(10_000),
+                    max_cost_micro_usd: Some(50_000),
+                    max_requests: Some(5),
+                    max_identical_loop_streak: 0,
+                }),
+            },
+            None,
+            None,
+        )
+        .await;
+        let concrete_id = AgentIdentity::new("acme", "worker-42", "Engineer");
+        let (cfg, tbl, brk) = gw.resolve_agent_stage1_handles(&concrete_id).await;
+        assert!(cfg.is_some());
+        assert!(tbl.is_some());
+        assert!(brk.is_some());
+
+        // 2. local_mcp_broker_route strictly accepts [A-Za-z0-9._-]+ without .. or %.
+        assert_eq!(
+            AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/_kernel").as_deref(),
+            Some("/v1/mcp")
+        );
+        assert_eq!(
+            AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/heurion-macro.v1").as_deref(),
+            Some("/v1/mcp-proxy/heurion-macro.v1")
+        );
+        assert!(AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/..").is_none());
+        assert!(AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/a..b").is_none());
+        assert!(AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/%2e%2e").is_none());
+        assert!(AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/foo/bar").is_none());
+
+        // 3. Proxy rejects `https://` forward-proxy URI with 400 and supports lowercase `x-aegis-*` + `host`.
+        let mut bound = None;
+        for cand in phase3_loopback_bind_candidates() {
+            if let Ok(res) = gw.clone().start_local_proxy_abortable(&cand, None).await {
+                bound = Some(res);
+                break;
+            }
+        }
+        let (proxy_addr, handle) = bound.expect("bind local test proxy");
+        let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+        c1.write_all(
+            b"GET https://api.github.com/user HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: Bearer $AOS_SECRET_GH\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        let s1 = String::from_utf8_lossy(&r1);
+        assert!(s1.contains("HTTP/1.1 400 Bad Request"), "{s1}");
+        assert!(s1.contains("https_forward_proxy_unsupported"), "{s1}");
+
+        // Invalid MCP route & invalid HTTP method are rejected before fallthrough.
+        let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+        c2.write_all(b"GET /__aegis/mcp/%2e%2e HTTP/1.1\r\nhost: localhost\r\nx-aegis-org: acme\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        let s2 = String::from_utf8_lossy(&r2);
+        assert!(s2.contains("HTTP/1.1 400 Bad Request"), "{s2}");
+
+        // Lowercase `host` and `x-aegis-org` headers resolve allowlist + secret properly.
+        let mut c3 = TcpStream::connect(proxy_addr).await.unwrap();
+        c3.write_all(
+            b"GET http://api.github.com/user HTTP/1.1\r\nhost: api.github.com\r\nx-aegis-org: acme\r\nx-aegis-agent: worker-42\r\nauthorization: Bearer $AOS_SECRET_GH\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut r3 = Vec::new();
+        c3.read_to_end(&mut r3).await.unwrap();
+        let s3 = String::from_utf8_lossy(&r3);
+        assert!(s3.contains("HTTP/1.1 200 OK"), "{s3}");
+
+        handle.abort();
+    }
+
+    #[test]
+    fn dlp_redacts_pem_variants_standalone_bearer_and_dsn_credentials() {
+        let sample = concat!(
+            "pg=postgres://admin:s3cr3tDbPass@db.internal:5432/app\n",
+            "redis=redis://:cachePass123@cache.internal:6379/0\n",
+            "basic=Authorization: Basic dXNlcjpzZWNyZXQ=\n",
+            "bearer=X-Auth: Bearer mySecretTok99\n",
+            "pgp=-----BEGIN PGP PRIVATE KEY BLOCK-----\\nABC\\n-----END PGP PRIVATE KEY BLOCK-----\n",
+        );
+        let (redacted, hits) = redact_dlp_secrets(sample);
+        assert!(hits.contains(&"DLP:URL_USERINFO_SECRET"), "{hits:?}");
+        assert!(hits.contains(&"DLP:AUTH_HEADER_TOKEN"), "{hits:?}");
+        assert!(hits.contains(&"DLP:PEM_PRIVATE_KEY"), "{hits:?}");
+        assert!(!redacted.contains("s3cr3tDbPass"), "{redacted}");
+        assert!(!redacted.contains("cachePass123"), "{redacted}");
+        assert!(!redacted.contains("dXNlcjpzZWNyZXQ="), "{redacted}");
+        assert!(!redacted.contains("mySecretTok99"), "{redacted}");
+        assert!(!redacted.contains("PGP PRIVATE KEY BLOCK"), "{redacted}");
     }
 }

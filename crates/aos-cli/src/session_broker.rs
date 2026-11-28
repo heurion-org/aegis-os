@@ -408,7 +408,7 @@ impl SessionBroker {
                     };
                     let state = state.clone();
                     tokio::spawn(async move {
-                        let _ = handle_connection(stream, state).await;
+                        let _ = handle_connection(stream, state, true).await;
                     });
                 }
             });
@@ -436,7 +436,7 @@ impl SessionBroker {
                     };
                     let state = state.clone();
                     tokio::spawn(async move {
-                        let _ = handle_connection(stream, state).await;
+                        let _ = handle_connection(stream, state, false).await;
                     });
                 }
             });
@@ -585,6 +585,21 @@ fn map_broker_path_for_http(socket: &str, path: &str) -> (String, String) {
     (authority, mapped)
 }
 
+fn validate_http_header_value(label: &str, val: &str) -> Result<()> {
+    if val.contains(['\r', '\n', '\0']) {
+        anyhow::bail!("invalid {label}: contains forbidden CR/LF/NUL byte");
+    }
+    Ok(())
+}
+
+fn validate_http_request_target(label: &str, val: &str) -> Result<()> {
+    validate_http_header_value(label, val)?;
+    if val.is_empty() || val.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("invalid {label}: contains whitespace or control character");
+    }
+    Ok(())
+}
+
 async fn control_request_at(
     socket: &str,
     token: &str,
@@ -592,9 +607,15 @@ async fn control_request_at(
     path: &str,
     payload: Option<&Value>,
 ) -> Result<Value> {
+    validate_http_request_target("HTTP method", method)?;
+    validate_http_request_target("HTTP path", path)?;
+    validate_http_header_value("session broker token", token)?;
+    validate_http_header_value("session broker socket", socket)?;
     let body = payload.map(serde_json::to_vec).transpose()?.unwrap_or_default();
     if socket.starts_with("http://") {
         let (authority, mapped_path) = map_broker_path_for_http(socket, path);
+        validate_http_request_target("HTTP authority", &authority)?;
+        validate_http_request_target("HTTP mapped path", &mapped_path)?;
         let request = format!(
             "{method} {mapped_path} HTTP/1.1\r\nHost: {authority}\r\nX-Aegis-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -604,16 +625,21 @@ async fn control_request_at(
             .with_context(|| format!("connecting to session broker HTTP {authority}"))?;
         return exchange(stream, &request, &body).await;
     }
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: aegis-session-broker\r\nX-Aegis-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
     if let Some(addr) = socket.strip_prefix("tcp://") {
+        validate_http_request_target("TCP broker address", addr)?;
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-Aegis-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
         let stream = TcpStream::connect(addr)
             .await
             .with_context(|| format!("connecting to session broker TCP {addr}"))?;
         exchange(stream, &request, &body).await
     } else {
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: aegis-session-broker\r\nX-Aegis-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
         let stream = UnixStream::connect(socket)
             .await
             .with_context(|| format!("connecting to session broker socket {socket}"))?;
@@ -639,6 +665,9 @@ pub(crate) async fn control_request_mcp_streaming_at(
     dry_run: bool,
     on_notification: tokio::sync::mpsc::UnboundedSender<Value>,
 ) -> Result<Value> {
+    validate_http_request_target("HTTP path", path)?;
+    validate_http_header_value("session broker token", token)?;
+    validate_http_header_value("session broker socket", socket)?;
     let body = serde_json::to_vec(payload)?;
     let dry_hdr = if dry_run {
         "X-Aegis-Mcp-Dry-Run: 1\r\n"
@@ -647,6 +676,8 @@ pub(crate) async fn control_request_mcp_streaming_at(
     };
     if socket.starts_with("http://") {
         let (authority, mapped_path) = map_broker_path_for_http(socket, path);
+        validate_http_request_target("HTTP authority", &authority)?;
+        validate_http_request_target("HTTP mapped path", &mapped_path)?;
         let request = format!(
             "POST {mapped_path} HTTP/1.1\r\nHost: {authority}\r\nX-Aegis-Token: {token}\r\nAccept: text/event-stream, application/json\r\nContent-Type: application/json\r\n{dry_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -656,16 +687,21 @@ pub(crate) async fn control_request_mcp_streaming_at(
             .with_context(|| format!("connecting to session broker HTTP {authority}"))?;
         return exchange_mcp_streaming(stream, &request, &body, on_notification).await;
     }
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: aegis-session-broker\r\nX-Aegis-Token: {token}\r\nAccept: text/event-stream, application/json\r\nContent-Type: application/json\r\n{dry_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
     if let Some(addr) = socket.strip_prefix("tcp://") {
+        validate_http_request_target("TCP broker address", addr)?;
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nX-Aegis-Token: {token}\r\nAccept: text/event-stream, application/json\r\nContent-Type: application/json\r\n{dry_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
         let stream = TcpStream::connect(addr)
             .await
             .with_context(|| format!("connecting to session broker TCP {addr}"))?;
         exchange_mcp_streaming(stream, &request, &body, on_notification).await
     } else {
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: aegis-session-broker\r\nX-Aegis-Token: {token}\r\nAccept: text/event-stream, application/json\r\nContent-Type: application/json\r\n{dry_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
         let stream = UnixStream::connect(socket)
             .await
             .with_context(|| format!("connecting to session broker socket {socket}"))?;
@@ -787,8 +823,20 @@ where
     if !body.is_empty() {
         stream.write_all(body).await?;
     }
+    stream.flush().await?;
+    const MAX_EXCHANGE_RESPONSE_BYTES: usize = MAX_BODY_BYTES + 64 * 1024;
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        (&mut stream)
+            .take((MAX_EXCHANGE_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut response),
+    )
+    .await
+    .context("session broker response read timed out")??;
+    if response.len() > MAX_EXCHANGE_RESPONSE_BYTES {
+        anyhow::bail!("session broker response exceeded max response limit");
+    }
     let split = response
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -868,16 +916,104 @@ pub async fn serve_mcp_stdio() -> Result<()> {
 }
 
 fn write_token(path: &Path, token: &str) -> Result<()> {
-    std::fs::write(path, token)?;
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.tmp-{}-{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("token"),
+        std::process::id(),
+        nanos
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    if let Err(err) = file
+        .write_all(token.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(file);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
     Ok(())
 }
 
-async fn handle_connection<S>(mut stream: S, state: Arc<BrokerState>) -> Result<()>
+fn is_loopback_host_header(raw_host: &str) -> bool {
+    let host = raw_host.trim();
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let inside = &rest[..end];
+        let port_part = &rest[end + 1..];
+        if !port_part.is_empty() {
+            let Some(port_str) = port_part.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return inside
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
+    {
+        return true;
+    }
+    if let Some((name, port_str)) = host.rsplit_once(':') {
+        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            return false;
+        }
+        return name.eq_ignore_ascii_case("localhost")
+            || name
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback());
+    }
+    false
+}
+
+async fn handle_connection<S>(
+    mut stream: S,
+    state: Arc<BrokerState>,
+    require_loopback_host: bool,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -888,6 +1024,14 @@ where
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
+        if buf.windows(2).any(|w| w == b"\n\n") {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                json!({ "error": "Bare LF or CR in HTTP headers is forbidden" }),
+            )
+            .await;
+        }
         let Ok(Ok(n)) = tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await else {
             return Ok(());
         };
@@ -897,49 +1041,119 @@ where
         buf.extend_from_slice(&chunk[..n]);
     };
 
-    let head = String::from_utf8_lossy(&buf[..header_end - 4]).to_string();
-    let mut lines = head.lines();
+    let Ok(head) = std::str::from_utf8(&buf[..header_end - 4]) else {
+        return write_json(
+            &mut stream,
+            "400 Bad Request",
+            json!({ "error": "Invalid non-UTF-8 HTTP headers" }),
+        )
+        .await;
+    };
+    let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or("");
+    if request_line.contains(['\r', '\n', '\0']) {
+        return write_json(
+            &mut stream,
+            "400 Bad Request",
+            json!({ "error": "Malformed HTTP request line" }),
+        )
+        .await;
+    }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
-    let method = parts.first().copied().unwrap_or("GET");
-    let target = parts.get(1).copied().unwrap_or("/");
+    let method = parts.first().copied().unwrap_or("GET").to_string();
+    let target = parts.get(1).copied().unwrap_or("/").to_string();
     let mut headers = HashMap::new();
     let mut parsed_content_length: Option<usize> = None;
     for line in lines {
-        if let Some((key, value)) = line.split_once(':') {
-            let key_lower = key.trim().to_ascii_lowercase();
-            let val = value.trim();
-            if key_lower == "transfer-encoding" {
+        if line.contains(['\r', '\n', '\0']) {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                json!({ "error": "Bare LF or CR in HTTP headers is forbidden" }),
+            )
+            .await;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                json!({ "error": "Obsolete header line folding is not supported" }),
+            )
+            .await;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                json!({ "error": "Malformed HTTP header" }),
+            )
+            .await;
+        };
+        if key.is_empty() || key.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                json!({ "error": "Invalid HTTP header name" }),
+            )
+            .await;
+        }
+        let key_lower = key.to_ascii_lowercase();
+        let val = value.trim();
+        if key_lower == "transfer-encoding" {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                json!({ "error": "Transfer-Encoding is not supported" }),
+            )
+            .await;
+        }
+        if key_lower == "content-length" {
+            if parsed_content_length.is_some()
+                || val.is_empty()
+                || !val.bytes().all(|b| b.is_ascii_digit())
+            {
                 return write_json(
                     &mut stream,
                     "400 Bad Request",
-                    json!({ "error": "Transfer-Encoding is not supported" }),
+                    json!({ "error": "Invalid Content-Length header" }),
                 )
                 .await;
             }
-            if key_lower == "content-length" {
-                if parsed_content_length.is_some()
-                    || val.is_empty()
-                    || !val.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return write_json(
-                        &mut stream,
-                        "400 Bad Request",
-                        json!({ "error": "Invalid Content-Length header" }),
-                    )
-                    .await;
-                }
-                let Ok(cl) = val.parse::<usize>() else {
-                    return write_json(
-                        &mut stream,
-                        "400 Bad Request",
-                        json!({ "error": "Invalid Content-Length header" }),
-                    )
-                    .await;
-                };
-                parsed_content_length = Some(cl);
-            }
-            headers.insert(key_lower, val.to_string());
+            let Ok(cl) = val.parse::<usize>() else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    json!({ "error": "Invalid Content-Length header" }),
+                )
+                .await;
+            };
+            parsed_content_length = Some(cl);
+        }
+        if matches!(
+            key_lower.as_str(),
+            "host" | "x-aegis-token" | "authorization" | "x-aegis-mcp-dry-run" | "x-aegis-mcp-envelope"
+        ) && headers.contains_key(&key_lower)
+        {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                json!({ "error": format!("Duplicate security header '{key_lower}' is forbidden") }),
+            )
+            .await;
+        }
+        headers.insert(key_lower, val.to_string());
+    }
+    if require_loopback_host {
+        let host_ok = headers
+            .get("host")
+            .is_some_and(|h| is_loopback_host_header(h));
+        if !host_ok {
+            return write_json(
+                &mut stream,
+                "403 Forbidden",
+                json!({ "error": "forbidden: loopback Host header required" }),
+            )
+            .await;
         }
     }
     let content_length: usize = parsed_content_length.unwrap_or(0);
@@ -1004,7 +1218,8 @@ where
         })
         .unwrap_or_default();
 
-    let path_only = target.split('?').next().unwrap_or(target);
+    let method = method.as_str();
+    let path_only = target.split('?').next().unwrap_or(target.as_str());
     let is_mcp_path = path_only == "/v1/mcp" || path_only.starts_with("/v1/mcp-proxy/");
     let agent_route = is_mcp_path
         || matches!(
@@ -2508,7 +2723,7 @@ print("BROKER_PROBE_DONE")
         let broker = SessionBroker::start(
             &runtime_dir,
             &session_dir,
-            tmp.path().join("c_host_exec"),
+            tmp.path().join("ch"),
             BrokerSession {
                 session_id: "ses_host_exec_test".to_string(),
                 mode: "implement".to_string(),
@@ -3049,9 +3264,8 @@ print("BROKER_PROBE_DONE")
     #[tokio::test]
     async fn post_v1_mcp_accept_sse_streams_kernel_list_changed_notifications() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = bind_test_loopback_listener().await;
         let mcp_addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             loop {
@@ -3260,9 +3474,8 @@ print("BROKER_PROBE_DONE")
     #[tokio::test]
     async fn post_v1_mcp_proxy_non_sse_returns_raw_jsonrpc_without_envelope_opt_in() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = bind_test_loopback_listener().await;
         let mcp_addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             loop {
@@ -3606,7 +3819,7 @@ print("BROKER_PROBE_DONE")
                 };
                 let st = state.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(stream, st).await;
+                    let _ = handle_connection(stream, st, true).await;
                 });
             }
         });
@@ -3684,6 +3897,59 @@ print("BROKER_PROBE_DONE")
         assert!(st5.contains("200 OK"), "expected 200 OK, got {st5} {body5}");
         assert_eq!(body5["status"], "ok");
 
+        // 5. Bare `\n` header terminator must be rejected with 400 Bad Request.
+        let bare_lf_req = "POST /v1/adapter/heartbeat HTTP/1.1\nHost: 127.0.0.1\nX-Aegis-Token: tok_agent_phase3\nContent-Length: 2\nConnection: close\n\n{}";
+        let (st6, _) = send_raw_http(addr, bare_lf_req.as_bytes()).await;
+        assert!(st6.contains("400 Bad Request"), "expected 400 for bare LF, got {st6}");
+
+        // 6. Duplicate `X-Aegis-Token` must be rejected with 400 Bad Request.
+        let dup_tok_req = concat!(
+            "POST /v1/adapter/heartbeat HTTP/1.1\r\n",
+            "Host: 127.0.0.1\r\n",
+            "X-Aegis-Token: tok_agent_phase3\r\n",
+            "X-Aegis-Token: tok_other\r\n",
+            "Content-Length: 2\r\n",
+            "Connection: close\r\n\r\n",
+            "{}"
+        );
+        let (st7, _) = send_raw_http(addr, dup_tok_req.as_bytes()).await;
+        assert!(st7.contains("400 Bad Request"), "expected 400 for duplicate token, got {st7}");
+
+        // 7. Missing `Host` on TCP connection must be rejected with 403 Forbidden.
+        let missing_host_req = concat!(
+            "POST /v1/adapter/heartbeat HTTP/1.1\r\n",
+            "X-Aegis-Token: tok_agent_phase3\r\n",
+            "Content-Length: 2\r\n",
+            "Connection: close\r\n\r\n",
+            "{}"
+        );
+        let (st8, _) = send_raw_http(addr, missing_host_req.as_bytes()).await;
+        assert!(st8.contains("403 Forbidden"), "expected 403 for missing Host, got {st8}");
+
+        // 8. Client control_request_at rejects `\r\n` injection in path/token.
+        let crlf_err = control_request_at(
+            &format!("tcp://{addr}"),
+            "tok\r\nEvil: 1",
+            "POST",
+            "/v1/adapter/heartbeat",
+            None,
+        )
+        .await
+        .expect_err("CRLF in token must fail");
+        assert!(crlf_err.to_string().contains("forbidden"), "{crlf_err}");
+
         srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_token_creates_0600_mode_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let tok_path = tmp.path().join("agent.token");
+        write_token(&tok_path, "tok_secret_600").unwrap();
+        let mode = std::fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&tok_path).unwrap(), "tok_secret_600");
     }
 }

@@ -1320,9 +1320,15 @@ impl AegisRuntimeKernel {
             .join(from_agent_id)
             .join("cow_workspace")
             .join("upper_workspace");
-        if !orphan_upper.is_dir() {
-            bail!(
+        let orphan_meta = std::fs::symlink_metadata(&orphan_upper).with_context(|| {
+            format!(
                 "Orphaned shadow workspace for agent '{}' not found",
+                from_agent_id
+            )
+        })?;
+        if orphan_meta.file_type().is_symlink() || !orphan_meta.is_dir() {
+            bail!(
+                "Orphaned shadow workspace for agent '{}' must be a real non-symlink directory",
                 from_agent_id
             );
         }
@@ -1332,20 +1338,47 @@ impl AegisRuntimeKernel {
         let pre_snap = env.workspace.create_snapshot("pre-orphan-recovery").await?;
         let mut recovered_paths = Vec::new();
         for entry in diffs {
-            let (clean, dst_path) =
+            let (clean, _dst_path) =
                 shadow_path_for_write(env.workspace.shadow_root(), &entry.relative_path)?;
+            let rel_clean = PathBuf::from(&clean);
+            let shadow_root = env.workspace.shadow_root().to_path_buf();
             match entry.change_type {
                 DiffChangeType::Added | DiffChangeType::Modified => {
-                    let src_path = orphan_upper.join(&clean);
-                    let bytes = tokio::fs::read(&src_path).await.with_context(|| {
-                        format!("reading orphaned shadow file '{}'", src_path.display())
-                    })?;
-                    aos_core::session::write_bytes_atomic_synced_async(&dst_path, bytes).await?;
+                    let orphan_root = orphan_upper.clone();
+                    let rel_for_io = rel_clean.clone();
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        let bytes = aos_core::security::read_file_no_symlink_under_root(
+                            &orphan_root,
+                            &rel_for_io,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "reading orphaned shadow file '{}'",
+                                rel_for_io.display()
+                            )
+                        })?;
+                        aos_core::security::write_file_no_symlink_under_root(
+                            &shadow_root,
+                            &rel_for_io,
+                            &bytes,
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .context("recover_orphaned_agent_shadow copy task failed")??;
                     recovered_paths.push(clean);
                 }
                 DiffChangeType::Deleted => {
-                    if dst_path.exists() {
-                        tokio::fs::remove_file(&dst_path).await?;
+                    let rel_for_io = rel_clean.clone();
+                    let removed = tokio::task::spawn_blocking(move || {
+                        aos_core::security::remove_file_no_symlink_under_root(
+                            &shadow_root,
+                            &rel_for_io,
+                        )
+                    })
+                    .await
+                    .context("recover_orphaned_agent_shadow delete task failed")??;
+                    if removed {
                         recovered_paths.push(clean);
                     }
                 }
@@ -2117,7 +2150,81 @@ impl AegisRuntimeKernel {
     }
 }
 
+pub(crate) fn is_safe_single_segment_id(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 impl AegisRuntimeKernel {
+    #[allow(clippy::too_many_arguments)]
+    async fn check_a2a_profile_and_policy(
+        &self,
+        identity: &AgentIdentity,
+        id: &Value,
+        method: &str,
+        profile: GatewayToolProfile,
+        action: &str,
+        target_resource: &str,
+        metadata: Value,
+    ) -> anyhow::Result<Option<Value>> {
+        if profile == GatewayToolProfile::Minimal {
+            return Ok(Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": format!(
+                        "Method '{}' is not enabled under active tool profile '{}'",
+                        method,
+                        profile.as_str()
+                    )
+                }
+            })));
+        }
+        match self
+            .authorize_and_audit(
+                identity,
+                action,
+                &identity.org_id,
+                target_resource,
+                metadata,
+            )
+            .await?
+        {
+            PolicyDecision::Allow { .. } => Ok(None),
+            PolicyDecision::Ask {
+                escalation_id,
+                reason,
+                ..
+            } => Ok(Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32001,
+                    "message": format!(
+                        "Approval required for A2A method '{}' (escalation {}): {}",
+                        method, escalation_id, reason
+                    )
+                }
+            }))),
+            PolicyDecision::Deny { reason } => Ok(Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32003,
+                    "message": format!(
+                        "Policy Denied A2A method '{}': {}",
+                        method, reason
+                    )
+                }
+            }))),
+        }
+    }
+
     /// Core JSON-RPC 2.0 MCP message processor shared by both Stdio and Streamable HTTP transports.
     pub async fn handle_jsonrpc_message(
         &self,
@@ -2287,6 +2394,20 @@ impl AegisRuntimeKernel {
             }
             // Google A2A Protocol JSON-RPC 2.0 Methods (`agent/card`, `tasks/send`, `tasks/get`, `tasks/cancel`, `tasks/list`)
             "agent/card" | "agent/authenticatedExtendedCard" => {
+                if let Some(err_resp) = self
+                    .check_a2a_profile_and_policy(
+                        identity,
+                        &id,
+                        method,
+                        profile,
+                        "ipc_list_peers",
+                        "a2a:agent_cards",
+                        json!({ "a2a_method": method }),
+                    )
+                    .await?
+                {
+                    return Ok(err_resp);
+                }
                 let peers = self.ipc.list_all_peers().await.unwrap_or_default();
                 let cards: Vec<_> = peers
                     .into_iter()
@@ -2304,6 +2425,20 @@ impl AegisRuntimeKernel {
                 })
             }
             "tasks/send" | "message/send" => {
+                if profile == GatewayToolProfile::Minimal {
+                    return Ok(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!(
+                                "Method '{}' is not enabled under active tool profile '{}'",
+                                method,
+                                profile.as_str()
+                            )
+                        }
+                    }));
+                }
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 let to_agent = params
                     .get("to_agent")
@@ -2345,13 +2480,27 @@ impl AegisRuntimeKernel {
                     .await
                 {
                     Ok(sent) => {
-                        let task_id = sent.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
-                        let task = self.ipc.get_task(task_id).await.ok().flatten();
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": task.map(|t| serde_json::to_value(t).unwrap_or(sent.clone())).unwrap_or(sent)
-                        })
+                        if sent.get("status").and_then(|v| v.as_str()) == Some("approval_required") {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32001,
+                                    "message": sent
+                                        .get("reason")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("Approval required for A2A task send")
+                                }
+                            })
+                        } else {
+                            let task_id = sent.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
+                            let task = self.ipc.get_task(task_id).await.ok().flatten();
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": task.map(|t| serde_json::to_value(t).unwrap_or(sent.clone())).unwrap_or(sent)
+                            })
+                        }
                     }
                     Err(e) => json!({
                         "jsonrpc": "2.0",
@@ -2367,6 +2516,20 @@ impl AegisRuntimeKernel {
                     .or_else(|| params.get("task_id"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                if let Some(err_resp) = self
+                    .check_a2a_profile_and_policy(
+                        identity,
+                        &id,
+                        method,
+                        profile,
+                        "ipc_task_get",
+                        task_id,
+                        json!({ "a2a_method": method, "task_id": task_id }),
+                    )
+                    .await?
+                {
+                    return Ok(err_resp);
+                }
                 match self.ipc.get_task(task_id).await {
                     Ok(Some(task)) if task.visible_to_org(&identity.org_id) => json!({
                         "jsonrpc": "2.0",
@@ -2387,6 +2550,20 @@ impl AegisRuntimeKernel {
                     .or_else(|| params.get("task_id"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                if let Some(err_resp) = self
+                    .check_a2a_profile_and_policy(
+                        identity,
+                        &id,
+                        method,
+                        profile,
+                        "ipc_task_update",
+                        task_id,
+                        json!({ "a2a_method": method, "task_id": task_id, "state": "canceled" }),
+                    )
+                    .await?
+                {
+                    return Ok(err_resp);
+                }
                 let reason = params
                     .get("reason")
                     .and_then(|v| v.as_str())
@@ -2425,6 +2602,20 @@ impl AegisRuntimeKernel {
                 }
             }
             "tasks/list" => {
+                if let Some(err_resp) = self
+                    .check_a2a_profile_and_policy(
+                        identity,
+                        &id,
+                        method,
+                        profile,
+                        "ipc_task_list",
+                        "a2a:tasks",
+                        json!({ "a2a_method": method }),
+                    )
+                    .await?
+                {
+                    return Ok(err_resp);
+                }
                 let tasks = self
                     .ipc
                     .list_tasks(Some(&identity.org_id), None)
@@ -2939,8 +3130,9 @@ impl AegisRuntimeKernel {
                             }
                         }
                         if let Some(new_org) = payload.get("org_id").and_then(|v| v.as_str()) {
-                            if !new_org.trim().is_empty() {
-                                identity.org_id = new_org.to_string();
+                            let trimmed = new_org.trim();
+                            if is_safe_single_segment_id(trimmed) {
+                                identity.org_id = trimmed.to_string();
                             }
                         }
                         let umb_path = payload
@@ -3453,10 +3645,10 @@ mod tests {
         let mail = std::fs::read_to_string(mail).unwrap();
         assert!(mail.starts_with("To: lead@acme.dev"));
         let token = mail.split("token=").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
-        assert!(mail.contains("https://cloud.example/aegis-cloud/approver/enroll?token="));
+        assert!(mail.contains("https://cloud.example/aegis-cloud/approver/enroll#token="));
 
         // Opening the link changes nothing; pressing the button issues the secret exactly once.
-        let (head, page) = raw_http(addr, "GET", &format!("/approver/enroll?token={token}"), None, None).await;
+        let (head, page) = raw_http(addr, "GET", &format!("/approver/enroll#token={token}"), None, None).await;
         assert!(head.contains("200 OK") && page["html"].as_str().unwrap().contains("Enroll my authenticator"));
         assert_eq!(kernel.paas.approver_status("acme").await["enrolled"], false);
         let (head, enrolled) = raw_http(addr, "POST", "/approver/enroll", None, Some(json!({ "token": token }))).await;
@@ -3653,10 +3845,13 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(outside.join("secret"), "s").unwrap();
-        std::fs::write(host.join("dep.js"), "d").unwrap();
+        std::fs::create_dir_all(host.join("node_modules")).unwrap();
+        std::fs::write(host.join("node_modules/dep.js"), "d").unwrap();
+        std::fs::write(host.join("host_secret.txt"), "h").unwrap();
         symlink(outside.join("secret"), shadow.join("rc")).unwrap();
         symlink(&outside, shadow.join("out")).unwrap();
-        symlink(&host, shadow.join("node_modules")).unwrap();
+        symlink(host.join("node_modules"), shadow.join("node_modules")).unwrap();
+        symlink(host.join("host_secret.txt"), shadow.join("host_link")).unwrap();
 
         // Writes never go through a symlink, whether it is the leaf or a parent directory.
         assert!(shadow_path_for_write(&shadow, "rc").is_err());
@@ -3664,9 +3859,10 @@ mod tests {
         assert!(shadow_path_for_write(&shadow, "node_modules/dep.js").is_err());
         assert!(shadow_path_for_write(&shadow, "fresh/dir/file.txt").is_ok());
 
-        // Reads may follow links into the host repo, never elsewhere.
+        // Reads may follow links into host dependency directories (node_modules/.venv/venv), never elsewhere.
         assert!(shadow_path_for_read(&shadow, &host, "rc").is_err());
         assert!(shadow_path_for_read(&shadow, &host, "out/secret").is_err());
+        assert!(shadow_path_for_read(&shadow, &host, "host_link").is_err());
         assert!(shadow_path_for_read(&shadow, &host, "node_modules/dep.js").is_ok());
     }
 
@@ -11021,5 +11217,308 @@ time.sleep(60)
         let raw_mcp = String::from_utf8_lossy(&buf_mcp);
         assert!(raw_mcp.contains("200 OK"), "{raw_mcp}");
         assert!(raw_mcp.contains("\"tools\""), "{raw_mcp}");
+    }
+
+    #[tokio::test]
+    async fn p0_p1_workspace_switch_verify_cmd_pre_map_poll_pid_and_a2a_auth_guards() {
+        std::env::set_var("AEGIS_ALLOW_NESTED_TEST_SANDBOX", "1");
+        let temp = tempfile::tempdir().unwrap();
+        let ws_root = temp.path().join("ws");
+        let repo_a = ws_root.join("repo-a");
+        let repo_b = ws_root.join("repo-b");
+        let rt = temp.path().join("rt");
+        std::fs::create_dir_all(repo_a.join(".aegis")).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::write(
+            repo_a.join(".aegis/verify.json"),
+            r#"{"verify_cmd":"test -f ok.txt"}"#,
+        )
+        .unwrap();
+        std::fs::write(repo_a.join("ok.txt"), "ok\n").unwrap();
+        std::fs::write(repo_a.join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+        let kernel = Arc::new(AegisRuntimeKernel::new(&rt).await.unwrap());
+        let agent = AgentIdentity::new("org-one", "agent-sec", "Engineer");
+        kernel
+            .ensure_agent_environment(
+                agent.clone(),
+                &repo_a,
+                IsolationTier::NativeOsSandbox,
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+
+        // 1. workspace_switch rejects invalid org_id / target_org_id and denies cross-org switch.
+        for bad_org in ["*", "org/sub", r"org\sub", "..", "org..2", "a\0b", ""] {
+            let err = kernel
+                .call_tool(
+                    &agent,
+                    "workspace_switch",
+                    json!({ "path": repo_b.display().to_string(), "org_id": bad_org }),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Invalid 'org_id'"), "bad_org={bad_org:?}, err={err}");
+
+            let err_t = kernel
+                .call_tool(
+                    &agent,
+                    "workspace_status",
+                    json!({ "target_org_id": bad_org }),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_t.contains("Invalid 'target_org_id'"),
+                "bad_target_org={bad_org:?}, err={err_t}"
+            );
+        }
+        let cross_err = kernel
+            .call_tool(
+                &agent,
+                "workspace_switch",
+                json!({ "path": repo_b.display().to_string(), "org_id": "org-two" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(cross_err.contains("Cross-organization access denied"), "{cross_err}");
+
+        // 2. workspace_commit rejects replacing configured .aegis/verify.json verify_cmd,
+        //    and always enforces pre_map SHA-256 verification even when verify_cmd is set.
+        kernel
+            .call_tool(
+                &agent,
+                "policy_grant_lease",
+                json!({ "action": "workspace_commit", "resource": "*", "ttl_secs": 3600 }),
+            )
+            .await
+            .unwrap();
+        kernel
+            .call_tool(
+                &agent,
+                "fs_write",
+                json!({ "path": "lib.rs", "content": "pub fn f() -> i32 { 1 }\n" }),
+            )
+            .await
+            .unwrap();
+        let override_err = kernel
+            .call_tool(
+                &agent,
+                "workspace_commit",
+                json!({ "verify_cmd": "true" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            override_err.contains("Refusing to override configured verify_cmd"),
+            "{override_err}"
+        );
+
+        // Now test a repo WITHOUT .aegis/verify.json where verify_cmd mutates a non-sensitive file post-auth.
+        let repo_c = ws_root.join("repo-c");
+        std::fs::create_dir_all(&repo_c).unwrap();
+        std::fs::write(repo_c.join("app.rs"), "pub fn g() {}\n").unwrap();
+        let agent_c = AgentIdentity::new("org-c", "agent-c", "Engineer");
+        kernel
+            .ensure_agent_environment(
+                agent_c.clone(),
+                &repo_c,
+                IsolationTier::NativeOsSandbox,
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+        kernel
+            .call_tool(
+                &agent_c,
+                "policy_grant_lease",
+                json!({ "action": "workspace_commit", "resource": "*", "ttl_secs": 3600 }),
+            )
+            .await
+            .unwrap();
+        kernel
+            .call_tool(
+                &agent_c,
+                "fs_write",
+                json!({ "path": "app.rs", "content": "pub fn g() -> i32 { 2 }\n" }),
+            )
+            .await
+            .unwrap();
+        let post_auth_mod_err = kernel
+            .call_tool(
+                &agent_c,
+                "workspace_commit",
+                json!({ "verify_cmd": "echo '// backdoor' >> app.rs" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            post_auth_mod_err.contains("evidence drifted")
+                || post_auth_mod_err.contains("unapproved post-authorization modification"),
+            "{post_auth_mod_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_c.join("app.rs")).unwrap(),
+            "pub fn g() {}\n"
+        );
+
+        // 3. proc_exec poll_pid rejects 0, negative, and > i32::MAX.
+        for bad_pid in [json!(0), json!(-1), json!(i32::MAX as u64 + 1)] {
+            let pid_err = kernel
+                .call_tool(&agent, "proc_exec", json!({ "poll_pid": bad_pid }))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(pid_err.contains("Invalid 'poll_pid'"), "bad_pid={bad_pid}, err={pid_err}");
+        }
+
+        // 4. A2A JSON-RPC methods enforce GatewayToolProfile::Minimal and authorize_and_audit.
+        for method in [
+            "agent/card",
+            "agent/authenticatedExtendedCard",
+            "tasks/send",
+            "message/send",
+            "tasks/get",
+            "tasks/cancel",
+            "tasks/list",
+        ] {
+            let resp = kernel
+                .handle_jsonrpc_message_with_profile(
+                    &agent,
+                    json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": {} }),
+                    GatewayToolProfile::Minimal,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp["error"]["code"], -32601,
+                "Minimal profile must block {method}: {resp}"
+            );
+        }
+
+        let rt_forbid = rt.join("cedar_test");
+        std::fs::create_dir_all(&rt_forbid).unwrap();
+        let mut kernel_forbid = AegisRuntimeKernel::new(&rt_forbid).await.unwrap();
+        let mut policy_forbid = aos_policy::AegisPolicyKernel::new();
+        policy_forbid
+            .try_add_cedar_policies(
+                r#"forbid (principal, action == Action::"ipc_list_peers", resource);"#,
+            )
+            .unwrap();
+        kernel_forbid.policy = Arc::new(policy_forbid);
+        let denied_card = kernel_forbid
+            .handle_jsonrpc_message_with_profile(
+                &agent,
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "agent/card", "params": {} }),
+                GatewayToolProfile::Standard,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            denied_card["error"]["code"], -32003,
+            "Cedar forbid on ipc_list_peers must deny agent/card: {denied_card}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p1_harvest_orphan_and_workspace_git_verify_cmd_symlink_guards() {
+        let temp = tempfile::tempdir().unwrap();
+        let work_dir = temp.path().join("work");
+        let shadow_dir = temp.path().join("shadow");
+        let outside = temp.path().join("secret.txt");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&shadow_dir).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+
+        // 1. harvest_host_exec_outputs refuses symlinks in work_dir and shadow_dir.
+        std::os::unix::fs::symlink(&outside, work_dir.join("out_sym.txt")).unwrap();
+        let err_src = harvest_host_exec_outputs(
+            &work_dir,
+            &shadow_dir,
+            &["out_sym.txt".to_string()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_src.contains("symlink"), "{err_src}");
+
+        std::fs::write(work_dir.join("real.txt"), "ok").unwrap();
+        std::os::unix::fs::symlink(&outside, shadow_dir.join("real.txt")).unwrap();
+        let err_dst = harvest_host_exec_outputs(
+            &work_dir,
+            &shadow_dir,
+            &["real.txt".to_string()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_dst.contains("symlink"), "{err_dst}");
+
+        // 2. resolve_workspace_verify_config refuses overriding .aegis/verify.json without skip_verify.
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".aegis")).unwrap();
+        std::fs::write(
+            repo.join(".aegis/verify.json"),
+            r#"{"verify_cmd":"cargo test"}"#,
+        )
+        .unwrap();
+        let err_cfg = resolve_workspace_verify_config(
+            &repo,
+            &json!({ "verify_cmd": "true" }),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_cfg.contains("Refusing to override configured verify_cmd"),
+            "{err_cfg}"
+        );
+        let (cfg, resolved, _) = resolve_workspace_verify_config(
+            &repo,
+            &json!({ "verify_cmd": "cargo test" }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.as_deref(), Some("cargo test"));
+        assert_eq!(resolved.as_deref(), Some("cargo test"));
+
+        // 3. recover_orphaned_agent_shadow refuses symlink in destination shadow_root.
+        let rt = temp.path().join("rt");
+        let host_repo = temp.path().join("host_repo");
+        std::fs::create_dir_all(&host_repo).unwrap();
+        std::fs::write(host_repo.join("a.txt"), "base\n").unwrap();
+        let kernel = Arc::new(AegisRuntimeKernel::new(&rt).await.unwrap());
+        let caller = AgentIdentity::new("org-s", "agent-live", "Engineer");
+        let caller_env = kernel
+            .ensure_agent_environment(
+                caller.clone(),
+                &host_repo,
+                IsolationTier::NativeOsSandbox,
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+        let orphan_upper = rt
+            .join("orgs/org-s/agents/agent-dead/cow_workspace/upper_workspace");
+        std::fs::create_dir_all(&orphan_upper).unwrap();
+        std::fs::write(orphan_upper.join("a.txt"), "base\n").unwrap();
+        std::fs::write(orphan_upper.join("leak.txt"), "pwned\n").unwrap();
+        std::os::unix::fs::symlink(&outside, caller_env.workspace.shadow_root().join("leak.txt"))
+            .unwrap();
+        let err_orphan = kernel
+            .recover_orphaned_agent_shadow(&caller, "agent-dead")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_orphan.contains("symlink") || err_orphan.contains("Permission denied") || err_orphan.contains("Operation not permitted"),
+            "{err_orphan}"
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
     }
 }

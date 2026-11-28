@@ -57,7 +57,7 @@ pub(crate) fn resolve_workspace_verify_config(
     host_root: &Path,
     args: &Value,
     skip_verify: bool,
-) -> (Option<String>, Option<String>, Option<u64>) {
+) -> anyhow::Result<(Option<String>, Option<String>, Option<u64>)> {
     let host_verify_cfg: Option<Value> = std::fs::read(host_root.join(".aegis/verify.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -73,14 +73,28 @@ pub(crate) fn resolve_workspace_verify_config(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         });
+    let arg_verify_cmd = args
+        .get("verify_cmd")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if !skip_verify {
+        if let (Some(cfg), Some(arg)) =
+            (configured_verify_cmd.as_deref(), arg_verify_cmd.as_deref())
+        {
+            if arg != cfg {
+                bail!(
+                    "Refusing to override configured verify_cmd '{}' with '{}'; pass skip_verify=true to request human approval to bypass the configured verification gate",
+                    cfg,
+                    arg
+                );
+            }
+        }
+    }
     let verify_cmd = if skip_verify {
         None
     } else {
-        args.get("verify_cmd")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| configured_verify_cmd.clone())
+        configured_verify_cmd.clone().or(arg_verify_cmd)
     };
     let timeout_ms = args
         .get("verify_timeout_ms")
@@ -92,7 +106,7 @@ pub(crate) fn resolve_workspace_verify_config(
                 .and_then(|v| v.as_u64())
         })
         .or(Some(30_000));
-    (configured_verify_cmd, verify_cmd, timeout_ms)
+    Ok((configured_verify_cmd, verify_cmd, timeout_ms))
 }
 
 pub(crate) fn validate_repo_relative_paths(raw_paths: Vec<String>, context_name: &str) -> anyhow::Result<Vec<String>> {

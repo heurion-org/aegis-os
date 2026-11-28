@@ -1,9 +1,9 @@
 use super::*;
 
-pub(super) async fn dashboard(Extension(ctx): Extension<AuthContext>) -> Response {
+pub(super) async fn dashboard(Extension(_ctx): Extension<AuthContext>) -> Response {
     html_response(
         StatusCode::OK,
-        paas::render_dashboard_html(&ctx.bound_ws_path),
+        paas::render_dashboard_html(Path::new("")),
     )
 }
 
@@ -47,7 +47,10 @@ pub(super) async fn get_release(
     json_response(StatusCode::NOT_FOUND, json!({ "error": "Not found" }))
 }
 
-pub(super) async fn agent_card(State(state): State<DaemonState>) -> Response {
+pub(super) async fn agent_card(
+    State(state): State<DaemonState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Response {
     let base_url = format!("http://{}", state.local_addr);
     let all_peers = state
         .kernel
@@ -55,9 +58,31 @@ pub(super) async fn agent_card(State(state): State<DaemonState>) -> Response {
         .list_all_peers()
         .await
         .unwrap_or_default();
-    let cards: Vec<_> = all_peers
+    let visible_peers: Vec<_> = if ctx.auth_mode == DaemonAuth::Disabled || ctx.is_operator {
+        all_peers.into_iter().filter(|p| p.online).collect()
+    } else if let Some(ref own_org) = ctx.key_org {
+        all_peers
+            .into_iter()
+            .filter(|p| p.online && p.org_id == *own_org)
+            .collect()
+    } else if ctx.scoped_ticket.is_some() {
+        Vec::new()
+    } else {
+        // Unauthenticated under DaemonAuth::Required: never expose cross-tenant or PaaS-hosted
+        // private peer IDs when tenant keys or workspaces exist or multiple orgs are registered.
+        let has_tenants = !state.kernel.paas.list_api_keys(None).await.is_empty()
+            || !state.kernel.paas.list_workspaces(None).await.is_empty();
+        let online: Vec<_> = all_peers.into_iter().filter(|p| p.online).collect();
+        let distinct_orgs: std::collections::HashSet<&str> =
+            online.iter().map(|p| p.org_id.as_str()).collect();
+        if !has_tenants && distinct_orgs.len() <= 1 {
+            online
+        } else {
+            Vec::new()
+        }
+    };
+    let cards: Vec<_> = visible_peers
         .iter()
-        .filter(|p| p.online)
         .map(|p| p.to_agent_card(&base_url))
         .collect();
     let skills: Vec<_> = cards.iter().flat_map(|c| c.skills.clone()).collect();

@@ -72,6 +72,9 @@ pub struct StagedWrite {
     pub reviewed_by: Option<String>,
 }
 
+const MAX_MARKDOWN_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LIST_PAYLOADS: i64 = 500;
+
 pub struct SqliteMemoryStore {
     conn: Connection,
 }
@@ -419,9 +422,9 @@ impl SqliteMemoryStore {
     pub fn list_payloads(&self) -> anyhow::Result<Vec<PayloadMeta>> {
         let mut stmt = self.conn.prepare(
             "SELECT payload_id, session_id, agent_id, envelope, created_at
-             FROM payloads ORDER BY created_at DESC",
+             FROM payloads ORDER BY created_at DESC LIMIT ?",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![MAX_LIST_PAYLOADS], |row| {
             let envelope: String = row.get(3)?;
             let value: Value = serde_json::from_str(&envelope).unwrap_or(Value::Null);
             Ok(PayloadMeta {
@@ -510,7 +513,18 @@ impl SqliteMemoryStore {
             };
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if path.is_dir() {
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    result.errors.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() {
+                result.skipped += 1;
+                continue;
+            }
+            if meta.is_dir() {
                 if name.starts_with('.') || name == "node_modules" {
                     result.skipped += 1;
                     continue;
@@ -518,7 +532,11 @@ impl SqliteMemoryStore {
                 self.walk_markdown(root, &path, base_tag, result)?;
                 continue;
             }
-            if path.extension().and_then(|value| value.to_str()) != Some("md") {
+            if !meta.is_file() || path.extension().and_then(|value| value.to_str()) != Some("md") {
+                result.skipped += 1;
+                continue;
+            }
+            if meta.len() > MAX_MARKDOWN_FILE_BYTES {
                 result.skipped += 1;
                 continue;
             }
@@ -531,6 +549,17 @@ impl SqliteMemoryStore {
     }
 
     fn import_markdown_file(&self, root: &Path, path: &Path, base_tag: &str) -> anyhow::Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to import symlink {}", path.display());
+        }
+        if meta.len() > MAX_MARKDOWN_FILE_BYTES {
+            anyhow::bail!(
+                "markdown file {} exceeds {} byte limit",
+                path.display(),
+                MAX_MARKDOWN_FILE_BYTES
+            );
+        }
         let relative = path.strip_prefix(root).unwrap_or(path);
         let content = std::fs::read_to_string(path)?;
         let mut tags = vec![base_tag.to_string()];
@@ -789,5 +818,31 @@ mod tests {
         assert_eq!(plan.sensitivity, Sensitivity::High);
         assert_eq!(plan.value["title"], "Plan");
         assert!(store.get("note..obsidian.x").unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_markdown_skips_symlinks_and_oversized_files() {
+        let outer = tempfile::tempdir().unwrap();
+        let notes_dir = outer.path().join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        let target = outer.path().join("outside.txt");
+        std::fs::write(&target, "secret").unwrap();
+        std::os::unix::fs::symlink(&target, notes_dir.join("link.md")).unwrap();
+
+        let big = notes_dir.join("huge.md");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_MARKDOWN_FILE_BYTES + 1).unwrap();
+
+        let ok = notes_dir.join("ok.md");
+        std::fs::write(&ok, "# Ok\nhello").unwrap();
+
+        let store = SqliteMemoryStore::in_memory().unwrap();
+        let result = store.import_markdown_dir(&notes_dir, "notes").unwrap();
+        assert_eq!(result.imported, 1);
+        assert_eq!(result.skipped, 2);
+        assert!(store.get("note.link").unwrap().is_none());
+        assert!(store.get("note.huge").unwrap().is_none());
+        assert!(store.get("note.ok").unwrap().is_some());
     }
 }

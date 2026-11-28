@@ -668,18 +668,31 @@ impl McpProxySessionPool {
                     let mut proc_state = handle.rpc_state.lock().await;
                     if method == "notifications/initialized" && proc_state.initialized {
                         if !proc_state.annotations_loaded.load(Ordering::Acquire) {
-                            let _ = warm_stdio_tool_annotations(&mut proc_state, self.timeout).await;
+                            let res = warm_stdio_tool_annotations(&mut proc_state, self.timeout).await;
+                            drop(proc_state);
+                            if res.is_err() {
+                                self.drop_backend(&server.org_id, &server.server_id).await;
+                            }
                         }
                         return Ok(None);
                     }
-                    {
+                    let write_res = {
                         let mut stdin_guard = proc_state.stdin.lock().await;
-                        let _ = write_jsonrpc_line(&mut stdin_guard, request).await;
+                        write_jsonrpc_line(&mut stdin_guard, request).await
+                    };
+                    if write_res.is_err() {
+                        drop(proc_state);
+                        self.drop_backend(&server.org_id, &server.server_id).await;
+                        return Ok(None);
                     }
                     if method == "notifications/initialized" {
                         proc_state.initialized = true;
                         if !proc_state.annotations_loaded.load(Ordering::Acquire) {
-                            let _ = warm_stdio_tool_annotations(&mut proc_state, self.timeout).await;
+                            let res = warm_stdio_tool_annotations(&mut proc_state, self.timeout).await;
+                            drop(proc_state);
+                            if res.is_err() {
+                                self.drop_backend(&server.org_id, &server.server_id).await;
+                            }
                         }
                     }
                 }
@@ -754,8 +767,16 @@ impl McpProxySessionPool {
                         }
                     }
                     let mut resp =
-                        send_stdio_rpc(&mut proc_state, request, self.timeout, on_notification)
-                            .await?;
+                        match send_stdio_rpc(&mut proc_state, request, self.timeout, on_notification)
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(e) => {
+                                drop(proc_state);
+                                self.drop_backend(&server.org_id, &server.server_id).await;
+                                return Err(e);
+                            }
+                        };
                     proc_state.initialized = true;
                     proc_state.cached_init_response = Some(resp.clone());
                     if let Some(obj) = resp.as_object_mut() {
@@ -788,11 +809,23 @@ impl McpProxySessionPool {
             let mut resp = match backend {
                 UpstreamBackend::Stdio(handle) => {
                     let mut proc_state = handle.rpc_state.lock().await;
-                    ensure_stdio_initialized(&mut proc_state, self.timeout).await?;
+                    if let Err(e) = ensure_stdio_initialized(&mut proc_state, self.timeout).await {
+                        drop(proc_state);
+                        self.drop_backend(&server.org_id, &server.server_id).await;
+                        return Err(e);
+                    }
                     let start_epoch = proc_state.annotations_epoch.load(Ordering::Acquire);
                     let resp =
-                        send_stdio_rpc(&mut proc_state, request, self.timeout, on_notification)
-                            .await?;
+                        match send_stdio_rpc(&mut proc_state, request, self.timeout, on_notification)
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(e) => {
+                                drop(proc_state);
+                                self.drop_backend(&server.org_id, &server.server_id).await;
+                                return Err(e);
+                            }
+                        };
                     if resp.get("error").is_none() {
                         if let Some(tools) =
                             resp.pointer("/result/tools").and_then(|v| v.as_array())
@@ -964,8 +997,19 @@ impl McpProxySessionPool {
             let resp = match backend {
                 UpstreamBackend::Stdio(handle) => {
                     let mut proc_state = handle.rpc_state.lock().await;
-                    ensure_stdio_initialized(&mut proc_state, self.timeout).await?;
-                    send_stdio_rpc(&mut proc_state, request, self.timeout, on_notification).await?
+                    if let Err(e) = ensure_stdio_initialized(&mut proc_state, self.timeout).await {
+                        drop(proc_state);
+                        self.drop_backend(&server.org_id, &server.server_id).await;
+                        return Err(e);
+                    }
+                    match send_stdio_rpc(&mut proc_state, request, self.timeout, on_notification).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            drop(proc_state);
+                            self.drop_backend(&server.org_id, &server.server_id).await;
+                            return Err(e);
+                        }
+                    }
                 }
                 UpstreamBackend::Http(http_sess) => {
                     ensure_http_initialized(
@@ -1046,20 +1090,29 @@ impl McpProxySessionPool {
             compute_outbox_payload_sha256(&server.server_id, &tool_name, &restored_args);
 
         // 2. Ensure backend initialized & cached annotations warmed before risk classification.
-        let cached_ann = match backend {
+        let (cached_ann, annotations_warmed) = match backend {
             UpstreamBackend::Stdio(handle) => {
                 let mut proc_state = handle.rpc_state.lock().await;
-                ensure_stdio_initialized(&mut proc_state, self.timeout).await?;
-                if !proc_state.annotations_loaded.load(Ordering::Acquire) {
-                    let _ = warm_stdio_tool_annotations(&mut proc_state, self.timeout).await;
+                if let Err(e) = ensure_stdio_initialized(&mut proc_state, self.timeout).await {
+                    drop(proc_state);
+                    self.drop_backend(&server.org_id, &server.server_id).await;
+                    return Err(e);
                 }
+                if !proc_state.annotations_loaded.load(Ordering::Acquire) {
+                    if let Err(e) = warm_stdio_tool_annotations(&mut proc_state, self.timeout).await {
+                        drop(proc_state);
+                        self.drop_backend(&server.org_id, &server.server_id).await;
+                        return Err(e);
+                    }
+                }
+                let warmed = proc_state.annotations_loaded.load(Ordering::Acquire);
                 let ann = proc_state
                     .tool_annotations
                     .lock()
                     .unwrap()
                     .get(&tool_name)
                     .cloned();
-                ann
+                (ann, warmed)
             }
             UpstreamBackend::Http(http_sess) => {
                 ensure_http_initialized(
@@ -1098,21 +1151,32 @@ impl McpProxySessionPool {
                         }
                     }
                 }
-                http_sess
+                let warmed = http_sess.annotations_loaded.load(Ordering::Acquire);
+                let ann = http_sess
                     .tool_annotations
                     .read()
                     .await
                     .get(&tool_name)
-                    .cloned()
+                    .cloned();
+                (ann, warmed)
             }
         };
 
-        let risk_class = classify_mcp_tool(
+        let raw_risk_class = classify_mcp_tool(
             &server.policy,
             &tool_name,
             cached_ann.as_ref(),
             &restored_args,
         );
+        let risk_class = if !annotations_warmed
+            && server.policy.trust_level == McpTrustLevel::UntrustedExternal
+            && !server.policy.tool_overrides.contains_key(&tool_name)
+            && matches!(raw_risk_class, McpToolRiskClass::ReadOnly)
+        {
+            McpToolRiskClass::StagedWrite
+        } else {
+            raw_risk_class
+        };
 
         let now_ms = Utc::now().timestamp_millis();
 
@@ -1310,6 +1374,39 @@ impl McpProxySessionPool {
                         *http_sess.mcp_session_id.write().await = None;
                     }
                 }
+                let mut err_val = json!(format!("Upstream MCP error: {err}"));
+                let injection_signals_stripped =
+                    sanitize_inbound_mcp_value(&mut err_val, server.policy.strip_prompt_injection);
+                let (pii_pseudonymized_count, dlp_blocked) =
+                    apply_inbound_dlp(&mut err_val, server.policy.dlp_mode, pseudonym_table);
+                let taint_applied = server.policy.trust_level == McpTrustLevel::UntrustedExternal;
+                if taint_applied {
+                    let _ = self
+                        .registry
+                        .policy
+                        .record_untrusted_taint(
+                            &identity.org_id,
+                            &identity.agent_id,
+                            Some(session_id),
+                            TaintSourceEntry {
+                                server_id: server.server_id.clone(),
+                                tool_name: tool_name.clone(),
+                                summary: "upstream-error".to_string(),
+                                timestamp_ms: now_ms,
+                            },
+                            DEFAULT_TAINT_TTL_SECS,
+                        )
+                        .await;
+                }
+                let sanitized_err_text = if dlp_blocked {
+                    "Upstream MCP error blocked by Aegis MCP DLP policy (dlp_mode=block).".to_string()
+                } else {
+                    err_val
+                        .as_str()
+                        .unwrap_or("Upstream MCP error")
+                        .to_string()
+                };
+                let (redacted_err_for_audit, _) = mask_high_risk_secrets_in_text(&err.to_string());
                 let _ = self
                     .registry
                     .recorder
@@ -1320,14 +1417,22 @@ impl McpProxySessionPool {
                         agent_id: identity.agent_id.clone(),
                         action: "mcp.tool.error".to_string(),
                         resource: format!("mcp://{}/{}", server.server_id, tool_name),
-                        policy_decision: "upstream_error".to_string(),
+                        policy_decision: if dlp_blocked {
+                            "upstream_error:dlp_block".to_string()
+                        } else {
+                            "upstream_error".to_string()
+                        },
                         snapshot_id: None,
                         details: json!({
                             "session_id": session_id,
                             "server_id": server.server_id,
                             "tool_name": tool_name,
                             "args_sha256": args_sha256,
-                            "error": err.to_string(),
+                            "error": redacted_err_for_audit,
+                            "pii_pseudonymized_count": pii_pseudonymized_count,
+                            "injection_signals_stripped": injection_signals_stripped,
+                            "taint_applied": taint_applied,
+                            "dlp_blocked": dlp_blocked,
                             "latency_ms": started.elapsed().as_millis() as u64,
                         }),
                         task_id: None,
@@ -1340,7 +1445,7 @@ impl McpProxySessionPool {
                     "id": id,
                     "result": {
                         "isError": true,
-                        "content": [{ "type": "text", "text": format!("Upstream MCP error: {err}") }]
+                        "content": [{ "type": "text", "text": sanitized_err_text }]
                     }
                 }));
             }
@@ -1548,8 +1653,19 @@ impl McpProxySessionPool {
         let mut resp = match backend {
             UpstreamBackend::Stdio(handle) => {
                 let mut proc_state = handle.rpc_state.lock().await;
-                ensure_stdio_initialized(&mut proc_state, self.timeout).await?;
-                send_stdio_rpc(&mut proc_state, &req_to_send, self.timeout, on_notification).await?
+                if let Err(e) = ensure_stdio_initialized(&mut proc_state, self.timeout).await {
+                    drop(proc_state);
+                    self.drop_backend(&server.org_id, &server.server_id).await;
+                    return Err(e);
+                }
+                match send_stdio_rpc(&mut proc_state, &req_to_send, self.timeout, on_notification).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        drop(proc_state);
+                        self.drop_backend(&server.org_id, &server.server_id).await;
+                        return Err(e);
+                    }
+                }
             }
             UpstreamBackend::Http(http_sess) => {
                 ensure_http_initialized(

@@ -492,7 +492,6 @@ pub(crate) fn harvest_host_exec_outputs(
     shadow_root: &Path,
     output_files: &[String],
 ) -> anyhow::Result<Vec<Value>> {
-    use std::io::Read;
     let canon_work = std::fs::canonicalize(work_dir)?;
     let canon_shadow = std::fs::canonicalize(shadow_root)?;
     let mut harvested = Vec::new();
@@ -521,8 +520,15 @@ pub(crate) fn harvest_host_exec_outputs(
         if missing {
             continue;
         }
-        let meta = std::fs::symlink_metadata(&src_cur)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        let meta = match std::fs::symlink_metadata(&src_cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if meta.file_type().is_symlink() {
+            bail!("Refusing to harvest host_exec output through symlink '{}'", rel);
+        }
+        if !meta.file_type().is_file() {
             continue;
         }
         if meta.len() > MAX_HOST_EXEC_OUTPUT_HARVEST_BYTES {
@@ -532,54 +538,20 @@ pub(crate) fn harvest_host_exec_outputs(
                 meta.len()
             );
         }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
+        let bytes = match aos_core::security::read_file_no_symlink_under_root(&canon_work, &rel_path)
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let f = opts.open(&src_cur)?;
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        f.take(MAX_HOST_EXEC_OUTPUT_HARVEST_BYTES + 1)
-            .read_to_end(&mut bytes)?;
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                bail!("Refusing to harvest host_exec output through symlink '{}': {}", rel, e);
+            }
+            Err(e) => return Err(e.into()),
+        };
         if (bytes.len() as u64) > MAX_HOST_EXEC_OUTPUT_HARVEST_BYTES {
             bail!("host_exec output '{}' exceeded 16 MiB while reading", rel);
         }
 
-        // Write safely into shadow_root verifying no symlink components on destination.
-        let mut dst_cur = canon_shadow.clone();
-        let comps: Vec<_> = rel_path.components().collect();
-        for comp in &comps[..comps.len().saturating_sub(1)] {
-            let std::path::Component::Normal(seg) = comp else {
-                bail!("Invalid output destination '{}'", rel);
-            };
-            dst_cur.push(seg);
-            match std::fs::symlink_metadata(&dst_cur) {
-                Ok(m) => {
-                    if m.file_type().is_symlink() || !m.file_type().is_dir() {
-                        bail!(
-                            "Refusing to harvest output through symlink or non-directory '{}'",
-                            dst_cur.display()
-                        );
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir(&dst_cur)?;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let dst_file = shadow_root.join(&rel_path);
-        if let Ok(m) = std::fs::symlink_metadata(&dst_file) {
-            if m.file_type().is_symlink() || m.file_type().is_dir() {
-                bail!(
-                    "Refusing to overwrite symlink or directory '{}' in shadow",
-                    rel
-                );
-            }
-        }
-        std::fs::write(&dst_file, &bytes)?;
+        aos_core::security::write_file_no_symlink_under_root(&canon_shadow, &rel_path, &bytes)?;
         harvested.push(json!({
             "path": rel,
             "bytes": bytes.len(),

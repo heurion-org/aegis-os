@@ -382,18 +382,20 @@ async fn require_human_token(
     req: Request,
     next: Next,
 ) -> Response {
-    if let Some(host_val) = req.headers().get(header::HOST) {
-        let is_loopback = host_val
+    let mut host_headers = req.headers().get_all(header::HOST).iter();
+    let host_ok = match (host_headers.next(), host_headers.next()) {
+        (Some(host_val), None) => host_val
             .to_str()
             .ok()
-            .is_some_and(is_loopback_host_header);
-        if !is_loopback {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "forbidden: loopback Host header required" })),
-            )
-                .into_response();
-        }
+            .is_some_and(is_loopback_host_header),
+        _ => false,
+    };
+    if !host_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden: loopback Host header required" })),
+        )
+            .into_response();
     }
     let auth = req
         .headers()
@@ -3808,6 +3810,38 @@ echo "Second streamed chunk"
         assert!(
             resp_str.contains("loopback Host header required"),
             "expected loopback Host error message, got:\n{resp_str}"
+        );
+
+        // 4. Missing Host header with valid Bearer human_token -> 403 Forbidden.
+        let mut s_no_host = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req_no_host = "GET /v1/health HTTP/1.1\r\nAuthorization: Bearer aht_phase3_token\r\nConnection: close\r\n\r\n";
+        s_no_host.write_all(req_no_host.as_bytes()).await.unwrap();
+        s_no_host.flush().await.unwrap();
+        let mut resp_no_host = Vec::new();
+        s_no_host.read_to_end(&mut resp_no_host).await.unwrap();
+        let resp_no_host_str = String::from_utf8_lossy(&resp_no_host);
+        assert!(
+            resp_no_host_str.starts_with("HTTP/1.1 403"),
+            "expected 403 Forbidden for missing Host, got:\n{resp_no_host_str}"
+        );
+
+        // 5. Duplicate Host header with valid Bearer human_token -> 403 Forbidden.
+        let mut s_dup_host = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req_dup_host = format!(
+            "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example.com\r\nAuthorization: Bearer aht_phase3_token\r\nConnection: close\r\n\r\n"
+        );
+        s_dup_host.write_all(req_dup_host.as_bytes()).await.unwrap();
+        s_dup_host.flush().await.unwrap();
+        let mut resp_dup_host = Vec::new();
+        s_dup_host.read_to_end(&mut resp_dup_host).await.unwrap();
+        let resp_dup_host_str = String::from_utf8_lossy(&resp_dup_host);
+        assert!(
+            resp_dup_host_str.starts_with("HTTP/1.1 403"),
+            "expected 403 Forbidden for duplicate Host, got:\n{resp_dup_host_str}"
         );
 
         srv.abort();

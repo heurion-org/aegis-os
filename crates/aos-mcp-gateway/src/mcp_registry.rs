@@ -261,10 +261,18 @@ pub fn validate_package_identifier<'a>(
     if clean_id.contains("..") || clean_id.contains("://") {
         bail!("Refusing path traversal or embedded URL in package identifier '{clean_id}'");
     }
-    if matches!(kind.as_str(), "npm" | "pypi")
-        && (clean_id.contains("git+") || clean_id.contains("file:") || clean_id.contains("ssh:"))
-    {
-        bail!("Refusing VCS/file URL specifier in package identifier '{clean_id}'");
+    if matches!(kind.as_str(), "npm" | "pypi") {
+        let lower_id = clean_id.to_ascii_lowercase();
+        if lower_id.contains("git+")
+            || lower_id.contains("file:")
+            || lower_id.contains("ssh:")
+            || lower_id.contains("github:")
+            || lower_id.contains("gitlab:")
+            || lower_id.contains("bitbucket:")
+            || lower_id.contains("gist:")
+        {
+            bail!("Refusing VCS/file/repo-shorthand specifier in package identifier '{clean_id}'");
+        }
     }
     Ok(clean_id)
 }
@@ -2276,7 +2284,12 @@ mod tests {
         assert!(infer_package_command("npm", "--eval=evil", None, false).is_err());
         assert!(infer_package_command("npm", "pkg;rm -rf /", None, false).is_err());
         assert!(infer_package_command("npm", "git+https://evil.example/repo", None, false).is_err());
+        assert!(infer_package_command("npm", "github:evil/repo", None, false).is_err());
+        assert!(infer_package_command("npm", "gitlab:evil/repo", None, false).is_err());
+        assert!(infer_package_command("npm", "bitbucket:evil/repo", None, false).is_err());
+        assert!(infer_package_command("npm", "gist:123456", None, false).is_err());
         assert!(infer_package_command("pypi", "file:/etc/passwd", None, false).is_err());
+        assert!(infer_package_command("pypi", "github:evil/pypkg", None, false).is_err());
         assert!(infer_package_command("oci", "../escape:latest", None, false).is_err());
     }
 

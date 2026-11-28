@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::auth::{IssueClaims, TokenIssuer};
-use crate::auth_store::AuthStore;
+use crate::auth_store::{ApproveConsentOutcome, AuthStore};
 
 pub struct ServerConfig {
     pub listen: String,
@@ -282,6 +282,43 @@ fn item_allowed(scope: &MemoryScope, item: &aos_memory_store::MemoryItem) -> boo
     })
 }
 
+fn parse_requested_profile(body: &Value) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    let Some(raw) = body.get("profile") else {
+        return Ok(None);
+    };
+    let Some(p) = raw.as_str() else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "profile must be 'local' or 'remote'",
+        ));
+    };
+    let normalized = p.trim().to_ascii_lowercase();
+    if normalized == "local" || normalized == "remote" {
+        Ok(Some(normalized))
+    } else {
+        Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "profile must be 'local' or 'remote'",
+        ))
+    }
+}
+
+fn parse_requested_audience(body: &Value) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    let Some(raw) = body.get("audience") else {
+        return Ok(None);
+    };
+    let Some(aud) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "audience must be a non-empty string",
+        ));
+    };
+    Ok(Some(aud.to_string()))
+}
+
 async fn create_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -301,6 +338,8 @@ async fn create_session(
     }
     let agent_name = body.get("agent_name").and_then(|value| value.as_str());
     let task_id = body.get("task_id").and_then(|value| value.as_str());
+    let profile = parse_requested_profile(&body)?.unwrap_or_else(|| "local".to_string());
+    let audience = parse_requested_audience(&body)?;
     let requested: MemoryScopes =
         serde_json::from_value(body.get("requested_scopes").cloned().unwrap_or_else(|| {
             json!({
@@ -321,11 +360,17 @@ async fn create_session(
         .unwrap_or(30)
         .clamp(1, 1440);
 
-    let session = state
-        .auth
-        .lock()
-        .unwrap_or_else(|value| value.into_inner())
+    let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
+    let session = auth
         .create_session(agent_id, agent_name, &requested, duration, task_id)
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "STORE_ERROR",
+                &error.to_string(),
+            )
+        })?;
+    auth.set_session_profile(&session.session_id, &profile, audience.as_deref())
         .map_err(|error| {
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -336,7 +381,8 @@ async fn create_session(
     Ok(Json(json!({
         "session_id": session.session_id,
         "status": session.status,
-        "expires_at": session.expires_at
+        "expires_at": session.expires_at,
+        "profile": profile
     })))
 }
 
@@ -347,6 +393,8 @@ async fn grant_session(
     Json(body): Json<Value>,
 ) -> ApiResult {
     check_admin(&state, &headers)?;
+    let requested_profile = parse_requested_profile(&body)?;
+    let requested_audience = parse_requested_audience(&body)?;
     let granted: MemoryScopes =
         serde_json::from_value(body.get("granted_scopes").cloned().ok_or_else(|| {
             api_error(
@@ -362,10 +410,8 @@ async fn grant_session(
                 "invalid granted_scopes",
             )
         })?;
-    let session = state
-        .auth
-        .lock()
-        .unwrap_or_else(|value| value.into_inner())
+    let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
+    let session = auth
         .get_session(&id)
         .map_err(|error| {
             api_error(
@@ -388,6 +434,17 @@ async fn grant_session(
             "session is not in created state",
         ));
     }
+    let (stored_profile, stored_audience) = auth.get_session_profile(&id).map_err(|error| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "STORE_ERROR",
+            &error.to_string(),
+        )
+    })?;
+    let profile = requested_profile.unwrap_or(stored_profile);
+    let audience = requested_audience
+        .or(stored_audience)
+        .unwrap_or_else(|| state.public_url.clone());
     let expires_at_ms = chrono::DateTime::parse_from_rfc3339(&session.expires_at)
         .map(|value| value.timestamp_millis())
         .unwrap_or_else(|_| Utc::now().timestamp_millis() + 30 * 60 * 1000);
@@ -398,8 +455,8 @@ async fn grant_session(
             agent_id: session.agent_id.clone(),
             expires_at_ms,
             scopes: granted.clone(),
-            profile: "local".to_string(),
-            audience: state.public_url.clone(),
+            profile: profile.clone(),
+            audience,
         })
         .map_err(|error| {
             api_error(
@@ -409,10 +466,7 @@ async fn grant_session(
             )
         })?;
     let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
-    let updated = state
-        .auth
-        .lock()
-        .unwrap_or_else(|value| value.into_inner())
+    let updated = auth
         .grant_session(&id, &granted, &token_hash)
         .map_err(|error| {
             api_error(
@@ -432,7 +486,8 @@ async fn grant_session(
         "token": token,
         "token_type": "Bearer",
         "session_id": session.session_id,
-        "expires_at": session.expires_at
+        "expires_at": session.expires_at,
+        "profile": profile
     })))
 }
 
@@ -556,9 +611,7 @@ async fn validate_token(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    if !state.bridge_token.is_empty() || !state.admin_token.is_empty() {
-        check_bridge(&state, &headers).or_else(|_| check_admin(&state, &headers))?;
-    }
+    check_bridge(&state, &headers).or_else(|_| check_admin(&state, &headers))?;
     let token = body
         .get("token")
         .and_then(|value| value.as_str())
@@ -629,10 +682,20 @@ async fn create_consent(
         .clamp(1, 1440);
     let agent_name = body.get("agent_name").and_then(|value| value.as_str());
     let task_id = body.get("task_id").and_then(|value| value.as_str());
+    let profile = parse_requested_profile(&body)?.unwrap_or_else(|| "local".to_string());
+    let audience = parse_requested_audience(&body)?;
 
     let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
     let session = auth
         .create_session(agent_id, agent_name, &requested, duration, task_id)
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "STORE_ERROR",
+                &error.to_string(),
+            )
+        })?;
+    auth.set_session_profile(&session.session_id, &profile, audience.as_deref())
         .map_err(|error| {
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -647,11 +710,20 @@ async fn create_consent(
             &error.to_string(),
         )
     })?;
+    auth.set_consent_profile(&consent.request_id, &profile, audience.as_deref())
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "STORE_ERROR",
+                &error.to_string(),
+            )
+        })?;
     Ok(Json(json!({
         "request_id": consent.request_id,
         "status": consent.status,
         "expires_at": consent.expires_at,
-        "approval_required": true
+        "approval_required": true,
+        "profile": profile
     })))
 }
 
@@ -722,6 +794,8 @@ async fn approve_consent(
     Json(body): Json<Value>,
 ) -> ApiResult {
     check_admin(&state, &headers)?;
+    let requested_profile = parse_requested_profile(&body)?;
+    let requested_audience = parse_requested_audience(&body)?;
     let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
     let consent = auth
         .get_consent(&id)
@@ -775,6 +849,17 @@ async fn approve_consent(
                 "session not found",
             )
         })?;
+    let (stored_profile, stored_audience) = auth.get_consent_profile(&id).map_err(|error| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "STORE_ERROR",
+            &error.to_string(),
+        )
+    })?;
+    let profile = requested_profile.unwrap_or(stored_profile);
+    let audience = requested_audience
+        .or(stored_audience)
+        .unwrap_or_else(|| state.public_url.clone());
     let expires_at_ms = chrono::DateTime::parse_from_rfc3339(&session.expires_at)
         .map(|value| value.timestamp_millis())
         .unwrap_or_else(|_| Utc::now().timestamp_millis() + 30 * 60 * 1000);
@@ -785,8 +870,8 @@ async fn approve_consent(
             agent_id: session.agent_id.clone(),
             expires_at_ms,
             scopes: granted.clone(),
-            profile: "local".to_string(),
-            audience: state.public_url.clone(),
+            profile: profile.clone(),
+            audience,
         })
         .map_err(|error| {
             api_error(
@@ -796,30 +881,31 @@ async fn approve_consent(
             )
         })?;
     let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
-    let granted_ok = auth
-        .grant_session(&session.session_id, &granted, &token_hash)
+    match auth
+        .approve_consent_and_grant_session(&id, &session.session_id, &granted, &token_hash, &token)
         .map_err(|error| {
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "STORE_ERROR",
                 &error.to_string(),
             )
-        })?;
-    if !granted_ok {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "SESSION_CONFLICT",
-            "session is no longer in 'created' state",
-        ));
+        })? {
+        ApproveConsentOutcome::Approved => {}
+        ApproveConsentOutcome::SessionConflict => {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "SESSION_CONFLICT",
+                "session is no longer in 'created' state",
+            ));
+        }
+        ApproveConsentOutcome::ConsentNotPending => {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "REQUEST_NOT_PENDING",
+                "consent request is no longer pending",
+            ));
+        }
     }
-    auth.approve_consent(&id, &granted, &token)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?;
     let _ = auth.log_audit(
         &session.session_id,
         &session.agent_id,
@@ -828,7 +914,7 @@ async fn approve_consent(
         "allow",
         "user approved the consent request",
     );
-    Ok(Json(json!({ "request_id": id, "status": "approved" })))
+    Ok(Json(json!({ "request_id": id, "status": "approved", "profile": profile })))
 }
 
 async fn deny_consent(
@@ -1052,12 +1138,13 @@ async fn stage_write(
         ));
     }
     let key_allowed = scope.keys.iter().any(|granted| granted == &key);
-    let tag_allowed = tags.iter().any(|tag| {
-        scope
-            .tags
-            .iter()
-            .any(|granted| aos_memory::tag_hierarchy_matches(granted, tag))
-    });
+    let tag_allowed = !tags.is_empty()
+        && tags.iter().all(|tag| {
+            scope
+                .tags
+                .iter()
+                .any(|granted| aos_memory::tag_hierarchy_matches(granted, tag))
+        });
     if !key_allowed && !tag_allowed {
         return Err(api_error(
             StatusCode::FORBIDDEN,
@@ -1296,8 +1383,12 @@ async fn get_payload(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let claims = claims_from_headers(&state, &headers).ok();
     let admin = check_admin(&state, &headers).is_ok();
+    let claims = if admin {
+        None
+    } else {
+        Some(claims_from_headers(&state, &headers)?)
+    };
     let store = state
         .store
         .lock()
@@ -1487,5 +1578,108 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-aegis-task-token", token.parse().unwrap());
         assert!(!check_task_revoke(&headers, task_id));
+    }
+
+    #[tokio::test]
+    async fn validate_token_fails_closed_when_tokens_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = build_state(ServerConfig {
+            listen: "127.0.0.1:0".to_string(),
+            store_path: dir.path().join("mem.db"),
+            auth_db_path: dir.path().join("auth.db"),
+            secrets_dir: dir.path().join("secrets"),
+            admin_token: String::new(),
+            bridge_token: String::new(),
+            public_url: "http://127.0.0.1:0".to_string(),
+        })
+        .unwrap();
+        let res = validate_token(
+            State(state),
+            HeaderMap::new(),
+            Json(json!({ "token": "anything" })),
+        )
+        .await;
+        assert!(matches!(res, Err((StatusCode::UNAUTHORIZED, _))));
+    }
+
+    #[tokio::test]
+    async fn stage_write_requires_all_tags_and_get_payload_requires_auth_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = build_state(ServerConfig {
+            listen: "127.0.0.1:0".to_string(),
+            store_path: dir.path().join("mem.db"),
+            auth_db_path: dir.path().join("auth.db"),
+            secrets_dir: dir.path().join("secrets"),
+            admin_token: "adm-tok".to_string(),
+            bridge_token: "br-tok".to_string(),
+            public_url: "http://127.0.0.1:8080".to_string(),
+        })
+        .unwrap();
+
+        // Unauthenticated get_payload must return 401 BEFORE existence check (not 404 or 403).
+        let unauth_payload = get_payload(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("missing-payload-id".to_string()),
+        )
+        .await;
+        assert!(matches!(unauth_payload, Err((StatusCode::UNAUTHORIZED, _))));
+
+        // Create & grant session with `profile: "remote"` and write tag `scratch`.
+        let mut adm_hdrs = HeaderMap::new();
+        adm_hdrs.insert("x-uomp-admin-token", "adm-tok".parse().unwrap());
+        let Json(created) = create_session(
+            State(state.clone()),
+            adm_hdrs.clone(),
+            Json(json!({
+                "agent_id": "agent-1",
+                "profile": "remote",
+                "audience": "https://gw.example",
+                "requested_scopes": {
+                    "read": { "tags": ["scratch"], "keys": [], "denyTags": [], "denyKeys": [] },
+                    "write": { "tags": ["scratch"], "keys": [], "denyTags": [], "denyKeys": [] }
+                }
+            })),
+        )
+        .await
+        .unwrap();
+        let sid = created["session_id"].as_str().unwrap().to_string();
+        assert_eq!(created["profile"], "remote");
+
+        let Json(granted) = grant_session(
+            State(state.clone()),
+            adm_hdrs,
+            Path(sid),
+            Json(json!({
+                "granted_scopes": {
+                    "read": { "tags": ["scratch"], "keys": [], "denyTags": [], "denyKeys": [] },
+                    "write": { "tags": ["scratch"], "keys": [], "denyTags": [], "denyKeys": [] }
+                }
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(granted["profile"], "remote");
+        let tok = granted["token"].as_str().unwrap();
+        let claims = state.issuer.verify(tok).unwrap();
+        assert_eq!(claims.profile, "remote");
+        assert_eq!(claims.audience, "https://gw.example");
+
+        // stage_write with ["scratch", "secrets"] must be rejected because "secrets" is uncovered.
+        let mut agent_hdrs = HeaderMap::new();
+        agent_hdrs.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+        agent_hdrs.insert("x-uomp-bridge-token", "br-tok".parse().unwrap());
+        let res = stage_write(
+            State(state),
+            agent_hdrs,
+            Path("k1".to_string()),
+            Json(json!({
+                "value": { "x": 1 },
+                "tags": ["scratch", "secrets"],
+                "sensitivity": "low"
+            })),
+        )
+        .await;
+        assert!(matches!(res, Err((StatusCode::FORBIDDEN, _))));
     }
 }

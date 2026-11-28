@@ -19,12 +19,17 @@ use aos_core::{
     ExecOutput, ExecSpec, IsolationTier, SandboxConfig, SandboxDriver, SandboxInstance,
 };
 use aos_guest_init::{
-    GuestBootConfig, GuestPtyClientFrame, GuestPtyServerFrame, GuestRpcRequest, GuestRpcResponse,
-    DEFAULT_GUEST_PROXY_PORT,
+    read_bounded_line, GuestBootConfig, GuestPtyClientFrame, GuestPtyServerFrame, GuestRpcRequest,
+    GuestRpcResponse, DEFAULT_GUEST_PROXY_PORT, MAX_RPC_LINE_BYTES,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
-use cloud_hv::{build_cloud_hypervisor_args, build_virtiofsd_args, cloud_hv_api_put, CloudHvLaunchSpec, CloudHvMountSpec};
+use cloud_hv::{
+    cloud_hv_api_put, try_build_cloud_hypervisor_args, try_build_virtiofsd_args,
+    CloudHvLaunchSpec, CloudHvMountSpec,
+};
+#[cfg(test)]
+use cloud_hv::{build_cloud_hypervisor_args, build_virtiofsd_args};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -33,10 +38,14 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use uuid::Uuid;
-use vfkit::{build_vfkit_args, vfkit_set_vm_state, VfkitFlavor, VfkitLaunchSpec, VfkitMountSpec};
+#[cfg(test)]
+use vfkit::build_vfkit_args;
+use vfkit::{
+    try_build_vfkit_args, vfkit_set_vm_state, VfkitFlavor, VfkitLaunchSpec, VfkitMountSpec,
+};
 use vsock_proto::{
     egress_host_socket_path, open_guest_control_stream, send_guest_rpc, VsockTransportMode,
 };
@@ -524,7 +533,7 @@ impl MicroVmSandboxInstance {
                 } else {
                     VfkitFlavor::Vfkit
                 };
-                let args = build_vfkit_args(&VfkitLaunchSpec {
+                let args = try_build_vfkit_args(&VfkitLaunchSpec {
                     flavor,
                     cpus,
                     memory_mb,
@@ -553,7 +562,7 @@ impl MicroVmSandboxInstance {
                             mount_tag: "aegis_pub".to_string(),
                         },
                     ],
-                });
+                })?;
                 let mut cmd = Command::new(&vmm_path);
                 cmd.args(&args)
                     .stdin(Stdio::null())
@@ -576,7 +585,7 @@ impl MicroVmSandboxInstance {
                     ("aegis_pub", &config.org_agent_pub_dir),
                 ] {
                     let fs_sock = sock_dir.join(format!("fs_{tag}.s"));
-                    let vargs = build_virtiofsd_args(&fs_sock, dir);
+                    let vargs = try_build_virtiofsd_args(&fs_sock, dir)?;
                     let mut vcmd = Command::new(&virtiofsd);
                     vcmd.args(&vargs)
                         .stdin(Stdio::null())
@@ -603,7 +612,7 @@ impl MicroVmSandboxInstance {
                 }
 
                 let api_sock = sock_dir.join("api.s");
-                let ch_args = build_cloud_hypervisor_args(&CloudHvLaunchSpec {
+                let ch_args = try_build_cloud_hypervisor_args(&CloudHvLaunchSpec {
                     cpus,
                     memory_mb,
                     kernel: images.kernel_path.clone(),
@@ -614,7 +623,7 @@ impl MicroVmSandboxInstance {
                     vsock_mux_sock: mux_sock.clone(),
                     vsock_cid: 3,
                     fs_mounts,
-                });
+                })?;
                 let mut cmd = Command::new(&vmm_path);
                 cmd.args(&ch_args)
                     .stdin(Stdio::null())
@@ -784,13 +793,15 @@ impl MicroVmSandboxInstance {
         wr.flush().await?;
 
         let mut reader = BufReader::new(rd);
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
-            .await
-            .context("MicroVM timed out waiting for PTY session startup")??;
-        if n == 0 {
+        let Some(line) = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES),
+        )
+        .await
+        .context("MicroVM timed out waiting for PTY session startup")??
+        else {
             bail!("MicroVM control stream closed before PTY session started");
-        }
+        };
         let resp: GuestRpcResponse = serde_json::from_str(line.trim())
             .with_context(|| format!("parsing guest PTY startup response: '{}'", line.trim()))?;
         match resp {
@@ -809,13 +820,10 @@ pub struct MicroVmPtyReader {
 
 impl MicroVmPtyReader {
     pub async fn next_event(&mut self) -> anyhow::Result<Option<GuestPtyServerFrame>> {
-        let mut line = String::new();
         loop {
-            line.clear();
-            let n = self.rd.read_line(&mut line).await?;
-            if n == 0 {
+            let Some(line) = read_bounded_line(&mut self.rd, MAX_RPC_LINE_BYTES).await? else {
                 return Ok(None);
-            }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1621,5 +1629,88 @@ mod tests {
 
         sbx.destroy().await.unwrap();
         mock_srv.abort();
+    }
+
+    #[test]
+    fn vmm_arg_builders_reject_delimiters_and_control_chars() {
+        let base_vfkit = VfkitLaunchSpec {
+            flavor: VfkitFlavor::Vfkit,
+            cpus: 2,
+            memory_mb: 1024,
+            kernel: PathBuf::from("/vm/vmlinuz"),
+            initrd: PathBuf::from("/vm/initrd"),
+            cmdline: "console=hvc0,115200".to_string(),
+            serial_log: PathBuf::from("/tmp/serial.log"),
+            rest_sock: PathBuf::from("/tmp/rest.s"),
+            exec_vsock_sock: PathBuf::from("/tmp/exec.s"),
+            egress_vsock_sock: PathBuf::from("/tmp/egress.s"),
+            mounts: vec![VfkitMountSpec {
+                shared_dir: PathBuf::from("/tmp/ws"),
+                mount_tag: "aegis_ws".to_string(),
+            }],
+        };
+        assert!(vfkit::try_build_vfkit_args(&base_vfkit).is_ok());
+
+        for bad in ["/tmp/ws,mountTag=evil", "/tmp/ws\nevil", "/tmp/ws\0evil"] {
+            let mut bad_vf = base_vfkit.clone();
+            bad_vf.mounts[0].shared_dir = PathBuf::from(bad);
+            assert!(vfkit::try_build_vfkit_args(&bad_vf).is_err(), "{bad:?}");
+
+            assert!(
+                cloud_hv::try_build_virtiofsd_args(Path::new("/tmp/s"), Path::new(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+
+        let mut bad_tag = base_vfkit;
+        bad_tag.mounts[0].mount_tag = "tag,extra=1".to_string();
+        assert!(vfkit::try_build_vfkit_args(&bad_tag).is_err());
+
+        let bad_chv = CloudHvLaunchSpec {
+            cpus: 1,
+            memory_mb: 512,
+            kernel: PathBuf::from("/vm/vmlinuz"),
+            initramfs: PathBuf::from("/vm/initramfs"),
+            cmdline: "console=ttyS0".to_string(),
+            api_sock: PathBuf::from("/tmp/api.s"),
+            serial_log: PathBuf::from("/tmp/s.log"),
+            vsock_mux_sock: PathBuf::from("/tmp/mux.s"),
+            vsock_cid: 3,
+            fs_mounts: vec![CloudHvMountSpec {
+                tag: "aegis_ws\n".to_string(),
+                socket: PathBuf::from("/tmp/fs.s"),
+            }],
+        };
+        assert!(cloud_hv::try_build_cloud_hypervisor_args(&bad_chv).is_err());
+    }
+
+    #[tokio::test]
+    async fn vsock_rpc_rejects_oversized_response_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exec_sock = tmp.path().join("oversized.sock");
+        let egress_sock = tmp.path().join("egress.sock");
+        let listener = UnixListener::bind(&exec_sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let huge = vec![b'a'; MAX_RPC_LINE_BYTES + 64];
+                let _ = s.write_all(&huge).await;
+                let _ = s.write_all(b"\n").await;
+            }
+        });
+        let err = send_guest_rpc(
+            &VsockTransportMode::DirectUnix {
+                exec_sock,
+                egress_sock,
+            },
+            &GuestRpcRequest::Ping {
+                auth_token: "t".to_string(),
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("byte limit"), "{err}");
     }
 }

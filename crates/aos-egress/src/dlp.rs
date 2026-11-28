@@ -292,17 +292,31 @@ pub(crate) fn find_auth_header_token_span(text: &str) -> Option<(usize, usize, S
                         {
                             Some(7usize)
                         } else if rest_bytes.len() >= 6
-                            && rest_bytes[..6].eq_ignore_ascii_case(b"token ")
+                            && (rest_bytes[..6].eq_ignore_ascii_case(b"token ")
+                                || rest_bytes[..6].eq_ignore_ascii_case(b"basic "))
                         {
                             Some(6usize)
                         } else {
                             None
                         };
                         if let Some(slen) = scheme_len {
+                            let is_basic = rest_bytes[..slen].eq_ignore_ascii_case(b"basic ");
                             let tail = &text[pos + slen..];
                             let span = dlp_token_span_bytes(tail, true);
                             let tok = &tail[..span];
-                            if is_plausible_bearer_secret(tok, &tail[span..]) {
+                            let plausible = if is_basic {
+                                tok.len() >= 8
+                                    && !tail[span..].starts_with('<')
+                                    && !tail[span..].starts_with('{')
+                                    && !tail[span..].starts_with('*')
+                                    && !tok.contains("...")
+                                    && !tok.to_ascii_uppercase().starts_with("REDACTED")
+                                    && !tok.to_ascii_uppercase().starts_with("EXAMPLE")
+                                    && !tok.to_ascii_uppercase().starts_with("YOUR_")
+                            } else {
+                                is_plausible_bearer_secret(tok, &tail[span..])
+                            };
+                            if plausible {
                                 consider(
                                     idx,
                                     pos + slen + span,
@@ -328,28 +342,44 @@ pub(crate) fn find_auth_header_token_span(text: &str) -> Option<(usize, usize, S
         }
     }
 
-    // Case B: Standalone JWT Bearer token (`Bearer eyJ...`).
-    for prefix in ["Bearer ", "bearer "] {
-        let mut from = 0usize;
-        while let Some(rel) = text[from..].find(prefix) {
-            let start = from + rel;
-            let tail = &text[start + prefix.len()..];
-            if tail.starts_with("eyJ") {
+    // Case B: Standalone `Bearer <token>` (case-insensitive prefix, JWTs or high-confidence secrets).
+    const BEARER_PREFIX: &[u8] = b"bearer ";
+    if bytes.len() > BEARER_PREFIX.len() + 8 {
+        let mut idx = 0usize;
+        while idx + BEARER_PREFIX.len() < bytes.len() {
+            let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            if boundary_ok && bytes[idx..idx + BEARER_PREFIX.len()].eq_ignore_ascii_case(BEARER_PREFIX) {
+                let tail = &text[idx + BEARER_PREFIX.len()..];
                 let span = dlp_token_span_bytes(tail, true);
                 let tok = &tail[..span];
-                if tok.contains('.')
+                let is_jwt = tok.starts_with("eyJ")
+                    && tok.contains('.')
                     && tok.len() >= 20
-                    && is_plausible_bearer_secret(tok, &tail[span..])
-                {
+                    && is_plausible_bearer_secret(tok, &tail[span..]);
+                let has_alpha_and_digit = tok.bytes().any(|b| b.is_ascii_alphabetic())
+                    && tok.bytes().any(|b| b.is_ascii_digit());
+                let has_structured_prefix = [
+                    "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_", "xox", "glpat",
+                    "ya29.", "ak_live_", "aop_",
+                ]
+                .iter()
+                .any(|p| tok.starts_with(p));
+                let is_bearer_secret = is_jwt
+                    || (is_plausible_bearer_secret(tok, &tail[span..])
+                        && (has_alpha_and_digit || has_structured_prefix));
+                if is_bearer_secret {
+                    let matched_prefix = &text[idx..idx + BEARER_PREFIX.len()];
                     consider(
-                        start,
-                        start + prefix.len() + span,
-                        format!("{prefix}[REDACTED_BY_AEGIS_DLP]"),
+                        idx,
+                        idx + BEARER_PREFIX.len() + span,
+                        format!("{matched_prefix}[REDACTED_BY_AEGIS_DLP]"),
                     );
                     break;
                 }
+                idx += BEARER_PREFIX.len();
+            } else {
+                idx += 1;
             }
-            from = start + prefix.len();
         }
     }
 
@@ -378,37 +408,47 @@ pub(crate) fn find_next_dlp_span(text: &str) -> Option<(usize, usize, String, &'
         );
     }
 
-    // 2. PEM private keys (`-----BEGIN ... PRIVATE KEY-----` ... optional `-----END ... PRIVATE KEY-----`).
+    // 2. PEM private keys (`-----BEGIN ... PRIVATE KEY ...-----` ... optional `-----END ... PRIVATE KEY ...-----`).
     let mut search_from = 0usize;
     while let Some(rel) = text[search_from..].find("-----BEGIN ") {
         let start = search_from + rel;
-        let rest = &text[start..];
-        let header_line_end = rest.find('\n').unwrap_or(rest.len());
-        let header_line = &rest[..header_line_end];
-        let pk_marker = "PRIVATE KEY-----";
-        if let Some(pk_pos) = header_line.find(pk_marker) {
-            let min_end = start + pk_pos + pk_marker.len();
-            let full_end = if let Some(end_rel) = text[min_end..].find("-----END ") {
-                let end_start = min_end + end_rel;
-                let end_rest = &text[end_start..];
-                let end_line_end = end_rest.find('\n').unwrap_or(end_rest.len());
-                if let Some(end_pk_pos) = end_rest[..end_line_end].find(pk_marker) {
-                    end_start + end_pk_pos + pk_marker.len()
-                } else {
-                    min_end
+        let label_start = start + "-----BEGIN ".len();
+        let rest = &text[label_start..];
+        if let Some(close_rel) = rest.find("-----").filter(|&p| p <= 96) {
+            let label = &rest[..close_rel];
+            if !label.chars().any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
+                && label.contains("PRIVATE KEY")
+            {
+                let min_end = label_start + close_rel + "-----".len();
+                let mut full_end = min_end;
+                let mut end_search = min_end;
+                while let Some(end_rel) = text[end_search..].find("-----END ") {
+                    let end_start = end_search + end_rel;
+                    let end_label_start = end_start + "-----END ".len();
+                    let end_rest = &text[end_label_start..];
+                    if let Some(end_close_rel) = end_rest.find("-----").filter(|&p| p <= 96) {
+                        let end_label = &end_rest[..end_close_rel];
+                        if !end_label
+                            .chars()
+                            .any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
+                            && end_label.contains("PRIVATE KEY")
+                        {
+                            full_end = end_label_start + end_close_rel + "-----".len();
+                            break;
+                        }
+                    }
+                    end_search = end_label_start;
                 }
-            } else {
-                min_end
-            };
-            consider(
-                start,
-                full_end,
-                "[REDACTED_BY_AEGIS_DLP:PEM_PRIVATE_KEY]".to_string(),
-                "DLP:PEM_PRIVATE_KEY",
-            );
-            break;
+                consider(
+                    start,
+                    full_end,
+                    "[REDACTED_BY_AEGIS_DLP:PEM_PRIVATE_KEY]".to_string(),
+                    "DLP:PEM_PRIVATE_KEY",
+                );
+                break;
+            }
         }
-        search_from = start + "-----BEGIN ".len();
+        search_from = label_start;
     }
 
     // 3. AWS Access Key IDs (`AKIA` + >=12 uppercase/digits).
@@ -463,21 +503,43 @@ pub(crate) fn find_next_dlp_span(text: &str) -> Option<(usize, usize, String, &'
         consider(start, end, repl, "DLP:AUTH_HEADER_TOKEN");
     }
 
-    // 6. HTTP(S) URL embedded userinfo secrets (`https://user:secret@host`).
-    for scheme in ["https://", "http://"] {
-        let mut from = 0usize;
-        while let Some(rel) = text[from..].find(scheme) {
-            let start = from + rel;
-            let after_scheme = start + scheme.len();
+    // 6. URL / DSN embedded userinfo secrets (`https://user:secret@host`, `postgres://user:pass@host`, `redis://:pass@host`).
+    let mut dsn_from = 0usize;
+    while let Some(rel) = text[dsn_from..].find("://") {
+        let sep = dsn_from + rel;
+        let before = &text.as_bytes()[..sep];
+        let mut scheme_start = sep;
+        while scheme_start > 0 && sep - scheme_start < 32 {
+            let b = before[scheme_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let scheme_len = sep - scheme_start;
+        let valid_scheme = scheme_len >= 2
+            && before[scheme_start].is_ascii_alphabetic()
+            && (scheme_start == 0 || !before[scheme_start - 1].is_ascii_alphanumeric());
+        let after_scheme = sep + 3;
+        if valid_scheme {
             let tail = &text[after_scheme..];
             let authority_end = tail
-                .find(|c: char| matches!(c, '/' | '?' | '#' | '\'' | '"') || c.is_whitespace())
+                .find(|c: char| {
+                    matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>' | ')') || c.is_whitespace()
+                })
                 .unwrap_or(tail.len());
             let authority = &tail[..authority_end];
-            if let Some(at_pos) = authority.find('@') {
+            if let Some(at_pos) = authority.rfind('@') {
                 let userinfo = &authority[..at_pos];
                 if let Some((_user, secret)) = userinfo.split_once(':') {
-                    if secret.len() >= 8 {
+                    let is_placeholder = secret.starts_with('<')
+                        || secret.starts_with('{')
+                        || secret.contains('*')
+                        || secret.contains("...")
+                        || secret.eq_ignore_ascii_case("REDACTED")
+                        || secret.eq_ignore_ascii_case("EXAMPLE");
+                    if secret.len() >= 6 && !is_placeholder {
                         consider(
                             after_scheme,
                             after_scheme + at_pos + 1,
@@ -488,8 +550,8 @@ pub(crate) fn find_next_dlp_span(text: &str) -> Option<(usize, usize, String, &'
                     }
                 }
             }
-            from = after_scheme;
         }
+        dsn_from = after_scheme;
     }
 
     best

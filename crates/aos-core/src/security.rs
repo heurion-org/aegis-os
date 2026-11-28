@@ -47,13 +47,23 @@ pub fn is_forbidden_outbound_ip(ip: IpAddr) -> bool {
                 return is_forbidden_outbound_ip(IpAddr::V4(v4));
             }
             let segs = v6.segments();
+            // IPv4-compatible IPv6 (::/96), NAT64 (64:ff9b::/96, 64:ff9b:1::/48),
+            // discard-only (100::/64), Teredo (2001::/32), benchmarking (2001:2::/48),
+            // documentation (2001:db8::/32), 6to4 (2002::/16), and site-local (fec0::/10).
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
                 || v6.is_unique_local()
-                || (segs[0] & 0xffc0) == 0xfec0
+                || segs[..6] == [0, 0, 0, 0, 0, 0]
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0])
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+                || (segs[0] == 0x2001 && segs[1] == 0x0000)
+                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
                 || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || segs[0] == 0x2002
+                || (segs[0] & 0xffc0) == 0xfec0
         }
         IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -98,58 +108,103 @@ pub fn is_git_internal_path(path: &str) -> bool {
     norm.split('/').any(|seg| seg == ".git")
 }
 
+#[cfg(unix)]
+fn fchmod_private_dir_0700(path: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        )
+    })?;
+    // SAFETY: `c_path` is NUL-terminated; O_NOFOLLOW refuses symlinks on the leaf component.
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ELOOP) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing symlink at private directory '{}'", path.display()),
+            )),
+            Some(libc::ENOTDIR) => {
+                if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing symlink at private directory '{}'", path.display()),
+                    ))
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "non-directory exists at private directory '{}'",
+                            path.display()
+                        ),
+                    ))
+                }
+            }
+            _ => Err(err),
+        };
+    }
+    // SAFETY: `raw` is a newly opened valid directory descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: `fd` refers to the opened directory inode itself (not a symlink).
+    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Creates a private directory with mode `0o700` atomically on Unix (refusing to follow a symlink
 /// at `path`).
 pub fn create_private_dir_0700(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("refusing symlink at private directory '{}'", path.display()),
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!(
-                        "non-directory exists at private directory '{}'",
-                        path.display()
-                    ),
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-            }
-            return Ok(());
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-
+    // Strip trailing slashes so POSIX `O_NOFOLLOW` inspects the leaf symlink itself.
+    let path = path.ancestors().next().unwrap_or(path);
     #[cfg(unix)]
     {
+        match fchmod_private_dir_0700(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(path)?;
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("unsafe entry created at '{}'", path.display()),
-                ));
-            }
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
+        fchmod_private_dir_0700(path)
     }
     #[cfg(not(unix))]
     {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("refusing symlink at private directory '{}'", path.display()),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "non-directory exists at private directory '{}'",
+                            path.display()
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
         std::fs::create_dir_all(path)
     }
 }
@@ -691,7 +746,19 @@ mod tests {
             "::ffff:127.0.0.1".parse().unwrap()
         ));
         assert!(is_forbidden_outbound_ip("fd00:ec2::254".parse().unwrap()));
+        // IPv4-compatible, NAT64, discard-only, Teredo, benchmarking, and 6to4
+        assert!(is_forbidden_outbound_ip("::8.8.8.8".parse().unwrap()));
+        assert!(is_forbidden_outbound_ip("64:ff9b::8.8.8.8".parse().unwrap()));
+        assert!(is_forbidden_outbound_ip("64:ff9b:1::1".parse().unwrap()));
+        assert!(is_forbidden_outbound_ip("100::1".parse().unwrap()));
+        assert!(is_forbidden_outbound_ip("2001::1".parse().unwrap()));
+        assert!(is_forbidden_outbound_ip("2001:2::1".parse().unwrap()));
+        assert!(is_forbidden_outbound_ip("2002:0808:0808::".parse().unwrap()));
+        // Public v4 and v6 remain permitted
         assert!(!is_forbidden_outbound_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!is_forbidden_outbound_ip(
+            "2606:4700:4700::1111".parse().unwrap()
+        ));
     }
 
     #[test]

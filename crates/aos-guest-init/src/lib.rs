@@ -27,8 +27,51 @@ pub const DEFAULT_GUEST_PROXY_PORT: u16 = 18080;
 pub const VMADDR_CID_HOST: u32 = 2;
 
 const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
-const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
 const TIMEOUT_TAIL_BYTES: usize = 4096;
+
+/// Reads a single newline-delimited line bounded to `max_bytes` using `.take(...)` so an
+/// untrusted peer cannot trigger unbounded memory allocation by omitting `\n`.
+pub async fn read_bounded_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> anyhow::Result<Option<String>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut raw = Vec::new();
+    let n = (&mut *reader)
+        .take(max_bytes.saturating_add(1) as u64)
+        .read_until(b'\n', &mut raw)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if raw.len() > max_bytes {
+        anyhow::bail!("RPC line exceeded {max_bytes} byte limit");
+    }
+    let s = String::from_utf8(raw).context("RPC line is not valid UTF-8")?;
+    Ok(Some(s))
+}
+
+/// Cancellation-safe bounded `read_until(b'\n', raw)` helper for `tokio::select!`.
+async fn read_bounded_line_into<R>(
+    reader: &mut R,
+    raw: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let remaining = max_bytes.saturating_add(1).saturating_sub(raw.len());
+    if remaining == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("RPC line exceeded {max_bytes} byte limit"),
+        ));
+    }
+    (&mut *reader).take(remaining as u64).read_until(b'\n', raw).await
+}
 
 fn set_fd_cloexec(fd: libc::c_int) {
     unsafe {
@@ -287,11 +330,16 @@ fn is_scrubbed_guest_env_key(k: &str) -> bool {
 
 #[cfg(unix)]
 fn signal_pgid(pgid: u32, sig: libc::c_int) {
-    if pgid > 0 {
-        unsafe {
-            libc::kill(-(pgid as libc::pid_t), sig);
-            libc::kill(pgid as libc::pid_t, sig);
-        }
+    let Ok(pid) = i32::try_from(pgid) else {
+        return;
+    };
+    if pid <= 0 {
+        return;
+    }
+    let pid = pid as libc::pid_t;
+    unsafe {
+        libc::kill(-pid, sig);
+        libc::kill(pid, sig);
     }
 }
 
@@ -424,6 +472,14 @@ impl GuestRuntimeState {
                 false,
             ),
             GuestRpcRequest::KillPgid { pgid, signal, .. } => {
+                if pgid == 0 || i32::try_from(pgid).is_err() {
+                    return (
+                        GuestRpcResponse::Error {
+                            message: format!("invalid pgid {pgid}: must be in 1..={}", i32::MAX),
+                        },
+                        false,
+                    );
+                }
                 signal_pgid(pgid, signal);
                 (
                     GuestRpcResponse::Ack {
@@ -881,7 +937,7 @@ async fn handle_exec_pty_session<R, W>(
     });
 
     let mut wait_handle = tokio::task::spawn_blocking(move || child.wait());
-    let mut line = String::new();
+    let mut raw_line = Vec::new();
     loop {
         tokio::select! {
             chunk = rx.recv() => {
@@ -906,54 +962,99 @@ async fn handle_exec_pty_session<R, W>(
                     }
                 }
             }
-            read_res = reader.read_line(&mut line) => {
+            read_res = read_bounded_line_into(reader, &mut raw_line, MAX_RPC_LINE_BYTES) => {
                 match read_res {
-                    Ok(0) | Err(_) => {
+                    Ok(0) if raw_line.is_empty() => {
                         signal_pgid(pid, libc::SIGHUP);
                         signal_pgid(pid, libc::SIGKILL);
                         break;
                     }
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            match serde_json::from_str::<GuestPtyClientFrame>(trimmed) {
-                                Ok(GuestPtyClientFrame::Stdin { data_b64 }) => {
-                                    if let Ok(bytes) = B64_STD.decode(data_b64.as_bytes()) {
-                                        let _ = (&master_writer_f).write_all(&bytes);
-                                        let _ = (&master_writer_f).flush();
+                    Err(_) => {
+                        if raw_line.len() > MAX_RPC_LINE_BYTES {
+                            let _ = write_json_line(
+                                wr,
+                                &GuestPtyServerFrame::Error {
+                                    message: "PTY client frame exceeded 8 MiB limit".to_string(),
+                                },
+                            )
+                            .await;
+                        }
+                        signal_pgid(pid, libc::SIGHUP);
+                        signal_pgid(pid, libc::SIGKILL);
+                        break;
+                    }
+                    Ok(n) => {
+                        if raw_line.len() > MAX_RPC_LINE_BYTES {
+                            let _ = write_json_line(
+                                wr,
+                                &GuestPtyServerFrame::Error {
+                                    message: "PTY client frame exceeded 8 MiB limit".to_string(),
+                                },
+                            )
+                            .await;
+                            signal_pgid(pid, libc::SIGHUP);
+                            signal_pgid(pid, libc::SIGKILL);
+                            break;
+                        }
+                        let eof_after_line = n == 0;
+                        match std::str::from_utf8(&raw_line) {
+                            Ok(line_str) => {
+                                let trimmed = line_str.trim();
+                                if !trimmed.is_empty() {
+                                    match serde_json::from_str::<GuestPtyClientFrame>(trimmed) {
+                                        Ok(GuestPtyClientFrame::Stdin { data_b64 }) => {
+                                            if let Ok(bytes) = B64_STD.decode(data_b64.as_bytes()) {
+                                                let _ = (&master_writer_f).write_all(&bytes);
+                                                let _ = (&master_writer_f).flush();
+                                            }
+                                        }
+                                        Ok(GuestPtyClientFrame::Resize { cols, rows }) => {
+                                            let ws = libc::winsize {
+                                                ws_row: rows.max(1),
+                                                ws_col: cols.max(1),
+                                                ws_xpixel: 0,
+                                                ws_ypixel: 0,
+                                            };
+                                            unsafe {
+                                                libc::ioctl(
+                                                    master_writer_f.as_raw_fd(),
+                                                    libc::TIOCSWINSZ as _,
+                                                    &ws,
+                                                );
+                                            }
+                                        }
+                                        Ok(GuestPtyClientFrame::Signal { signal }) => {
+                                            signal_pgid(pid, signal);
+                                        }
+                                        Ok(GuestPtyClientFrame::Eof) => {}
+                                        Err(err) => {
+                                            let _ = write_json_line(
+                                                wr,
+                                                &GuestPtyServerFrame::Error {
+                                                    message: format!("malformed PTY client frame: {err}"),
+                                                },
+                                            )
+                                            .await;
+                                        }
                                     }
-                                }
-                                Ok(GuestPtyClientFrame::Resize { cols, rows }) => {
-                                    let ws = libc::winsize {
-                                        ws_row: rows.max(1),
-                                        ws_col: cols.max(1),
-                                        ws_xpixel: 0,
-                                        ws_ypixel: 0,
-                                    };
-                                    unsafe {
-                                        libc::ioctl(
-                                            master_writer_f.as_raw_fd(),
-                                            libc::TIOCSWINSZ as _,
-                                            &ws,
-                                        );
-                                    }
-                                }
-                                Ok(GuestPtyClientFrame::Signal { signal }) => {
-                                    signal_pgid(pid, signal);
-                                }
-                                Ok(GuestPtyClientFrame::Eof) => {}
-                                Err(err) => {
-                                    let _ = write_json_line(
-                                        wr,
-                                        &GuestPtyServerFrame::Error {
-                                            message: format!("malformed PTY client frame: {err}"),
-                                        },
-                                    )
-                                    .await;
                                 }
                             }
+                            Err(err) => {
+                                let _ = write_json_line(
+                                    wr,
+                                    &GuestPtyServerFrame::Error {
+                                        message: format!("invalid UTF-8 in PTY client frame: {err}"),
+                                    },
+                                )
+                                .await;
+                            }
                         }
-                        line.clear();
+                        raw_line.clear();
+                        if eof_after_line {
+                            signal_pgid(pid, libc::SIGHUP);
+                            signal_pgid(pid, libc::SIGKILL);
+                            break;
+                        }
                     }
                 }
             }
@@ -969,22 +1070,18 @@ where
 {
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = BufReader::new(rd);
-    let mut line = String::new();
     loop {
-        line.clear();
-        let Ok(n) = reader.read_line(&mut line).await else {
-            break;
+        let line = match read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(err) => {
+                let err_resp = GuestRpcResponse::Error {
+                    message: format!("{err}"),
+                };
+                let _ = write_json_line(&mut wr, &err_resp).await;
+                break;
+            }
         };
-        if n == 0 {
-            break;
-        }
-        if line.len() > MAX_RPC_LINE_BYTES {
-            let err_resp = GuestRpcResponse::Error {
-                message: "RPC line exceeded 8 MiB limit".to_string(),
-            };
-            let _ = write_json_line(&mut wr, &err_resp).await;
-            break;
-        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1243,11 +1340,12 @@ pub fn bootstrap_linux_early() -> anyhow::Result<()> {
 /// Mounts the 4 host `virtio-fs` shares into the guest filesystem tree.
 #[cfg(target_os = "linux")]
 pub fn mount_linux_virtiofs_shares(cfg: &GuestBootConfig) -> anyhow::Result<()> {
-    let ro_flags = libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID;
-    mount_ignore_ebusy("aegis_ws", &cfg.ws_dest, "virtiofs", 0)?;
-    mount_ignore_ebusy("aegis_home", &cfg.home_dest, "virtiofs", 0)?;
+    let rw_flags = libc::MS_NODEV | libc::MS_NOSUID;
+    let ro_flags = libc::MS_RDONLY | rw_flags;
+    mount_ignore_ebusy("aegis_ws", &cfg.ws_dest, "virtiofs", rw_flags)?;
+    mount_ignore_ebusy("aegis_home", &cfg.home_dest, "virtiofs", rw_flags)?;
     mount_ignore_ebusy("aegis_ro", &cfg.ro_dest, "virtiofs", ro_flags)?;
-    mount_ignore_ebusy("aegis_pub", &cfg.pub_dest, "virtiofs", 0)?;
+    mount_ignore_ebusy("aegis_pub", &cfg.pub_dest, "virtiofs", rw_flags)?;
     if let Some(ref host_ro) = cfg.host_ro_dest {
         mount_ignore_ebusy("aegis_host_ro", host_ro, "virtiofs", ro_flags)?;
     }
@@ -1893,6 +1991,80 @@ mod tests {
             &exec_sock,
             &GuestRpcRequest::Shutdown {
                 auth_token: "pty-secret".to_string(),
+            },
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), guest_handle).await;
+    }
+
+    #[tokio::test]
+    async fn kill_pgid_rejects_zero_and_overflow_and_read_bounded_line_caps_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        let ro = tmp.path().join("ro");
+        let pub_dir = tmp.path().join("pub");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::create_dir_all(&pub_dir).unwrap();
+
+        let exec_sock = tmp.path().join("guard.sock");
+        let cfg = GuestBootConfig {
+            ws_dest: ws,
+            home_dest: home,
+            ro_dest: ro,
+            pub_dest: pub_dir,
+            host_ro_dest: None,
+            auth_token: "guard-tok".to_string(),
+            bridge_token: None,
+            proxy_port: 0,
+        };
+        let (_addr, guest_handle) =
+            serve_guest_unix(&exec_sock, None, "127.0.0.1:0", cfg)
+                .await
+                .unwrap();
+
+        // u32::MAX (would wrap to -1 in i32) and 0 must be rejected and never call kill(-1, ...).
+        for bad_pgid in [0u32, (i32::MAX as u32) + 1, u32::MAX] {
+            signal_pgid(bad_pgid, libc::SIGKILL);
+            let resp = roundtrip_rpc(
+                &exec_sock,
+                &GuestRpcRequest::KillPgid {
+                    auth_token: "guard-tok".to_string(),
+                    pgid: bad_pgid,
+                    signal: libc::SIGTERM,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(resp, GuestRpcResponse::Error { ref message } if message.contains("invalid pgid")),
+                "expected invalid pgid error for {bad_pgid}, got {resp:?}"
+            );
+        }
+
+        // Oversized line exceeding MAX_RPC_LINE_BYTES must fail cleanly without OOM.
+        let mut raw_stream = UnixStream::connect(&exec_sock).await.unwrap();
+        let huge = vec![b'x'; MAX_RPC_LINE_BYTES + 128];
+        raw_stream.write_all(&huge).await.unwrap();
+        raw_stream.write_all(b"\n").await.unwrap();
+        raw_stream.flush().await.unwrap();
+        let mut reader = BufReader::new(raw_stream);
+        let resp_line = read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES)
+            .await
+            .unwrap()
+            .expect("expected error JSON line");
+        let resp: GuestRpcResponse = serde_json::from_str(resp_line.trim()).unwrap();
+        assert!(
+            matches!(resp, GuestRpcResponse::Error { ref message } if message.contains("byte limit")),
+            "got {resp:?}"
+        );
+
+        let _ = roundtrip_rpc(
+            &exec_sock,
+            &GuestRpcRequest::Shutdown {
+                auth_token: "guard-tok".to_string(),
             },
         )
         .await;

@@ -332,7 +332,17 @@ impl DomainProfile {
                 Ok(meta) if !meta.file_type().is_file() => continue,
                 Ok(_) => {}
             }
-            let bytes = std::fs::read(&full)
+            let rel_path = std::path::Path::new(rel);
+            let mut norm_rel = std::path::PathBuf::new();
+            for comp in rel_path.components() {
+                if let std::path::Component::Normal(seg) = comp {
+                    norm_rel.push(seg);
+                }
+            }
+            if norm_rel.as_os_str().is_empty() {
+                continue;
+            }
+            let bytes = crate::security::read_file_no_symlink_under_root(shadow_root, &norm_rel)
                 .map_err(|e| format!("DomainProfile({:?}): failed reading '{rel}': {e}", self.domain))?;
             total_bytes = total_bytes.saturating_add(bytes.len() as u64);
             if total_bytes > max_total_bytes {

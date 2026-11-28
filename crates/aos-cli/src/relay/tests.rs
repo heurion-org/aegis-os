@@ -340,3 +340,37 @@ async fn test_e2e_pty_hub_relay_attach_observe_and_revoke() {
     relay_host.shutdown().await;
     hub.shutdown();
 }
+
+#[tokio::test]
+async fn test_pair_claim_enforces_https_for_non_loopback_endpoint() {
+    use super::device::PairingQrPayload;
+    let rt = tempfile::tempdir().unwrap();
+    let payload = PairingQrPayload {
+        endpoint: "http://evil.example.com".to_string(),
+        org_id: "org1".to_string(),
+        pair_id: "pair_1234".to_string(),
+        host_device_id: "dev_host".to_string(),
+        host_fp: "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF".to_string(),
+        pair_nonce: "nonce-123".to_string(),
+        handoff_sync_key_b64: None,
+    };
+    let code = encode_pair_code(&payload).unwrap();
+    let err = pair_claim_code(rt.path(), &code, Some("laptop"))
+        .await
+        .expect_err("non-loopback http:// endpoint must be rejected");
+    assert!(
+        err.to_string().contains("INSECURE_ENDPOINT"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[test]
+fn test_handoff_excludes_case_insensitive_git_and_unsafe_paths() {
+    use super::handoff::should_exclude_handoff_path;
+    assert!(should_exclude_handoff_path(".GIT/config").is_some());
+    assert!(should_exclude_handoff_path("sub/.Git/hooks/pre-commit").is_some());
+    assert!(should_exclude_handoff_path("/etc/passwd").is_some());
+    assert!(should_exclude_handoff_path("dir\\file.txt").is_some());
+    assert!(should_exclude_handoff_path(".ENV.local").is_some());
+}

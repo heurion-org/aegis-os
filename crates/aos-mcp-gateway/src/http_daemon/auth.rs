@@ -116,9 +116,8 @@ pub(crate) struct AuthContext {
     pub agent_id: String,
     pub role: String,
     pub bound_ws_id: Option<String>,
-    pub bound_ws_path: PathBuf,
+    pub bound_ws_path: Option<PathBuf>,
     pub is_operator: bool,
-    pub has_raw_auth: bool,
     pub key_org: Option<String>,
     pub scoped_ticket: Option<paas::ScopedEscalationTicket>,
     pub auth_mode: DaemonAuth,
@@ -271,7 +270,7 @@ pub(super) async fn guard_and_auth_middleware(
         .cloned()
         .unwrap_or_else(|| "Remote MCP Agent".to_string());
     let mut bound_ws_id = headers.get("x-aegis-workspace").cloned();
-    let mut bound_ws_path = state.default_workspace.clone();
+    let mut bound_ws_path: Option<PathBuf> = None;
 
     let raw_auth = headers
         .get("authorization")
@@ -296,11 +295,13 @@ pub(super) async fn guard_and_auth_middleware(
 
     let mut key_org: Option<String> = None;
     let mut scoped_ticket: Option<paas::ScopedEscalationTicket> = None;
+    let mut workspace_mismatch: Option<String> = None;
     let mut auth_failed = false;
     if is_operator {
+        bound_ws_path = Some(state.default_workspace.clone());
         if let Some(ref ws_id) = bound_ws_id {
             if let Some(ws_rec) = k.paas.get_workspace(&org_id, ws_id).await {
-                bound_ws_path = ws_rec.host_repo_path;
+                bound_ws_path = Some(ws_rec.host_repo_path);
             }
         }
     } else if let Some(ref token_hdr) = raw_auth {
@@ -320,12 +321,30 @@ pub(super) async fn guard_and_auth_middleware(
             if !headers.contains_key("x-aegis-role") {
                 role = key_rec.role;
             }
-            if let Some(ref ws_id) = key_rec.workspace_id {
-                bound_ws_id = Some(ws_id.clone());
-            }
-            if let Some(ref ws_id) = bound_ws_id {
-                if let Some(ws_rec) = k.paas.get_workspace(&org_id, ws_id).await {
-                    bound_ws_path = ws_rec.host_repo_path;
+            if let Some(ref key_ws_id) = key_rec.workspace_id {
+                if let Some(hdr_ws) = bound_ws_id.as_deref() {
+                    if hdr_ws.trim() != key_ws_id.trim() {
+                        workspace_mismatch = Some(format!(
+                            "API key is bound to workspace '{}' and cannot access workspace '{}'",
+                            key_ws_id,
+                            hdr_ws.trim()
+                        ));
+                    }
+                }
+                bound_ws_id = Some(key_ws_id.clone());
+                if let Some(ws_rec) = k.paas.get_workspace(&org_id, key_ws_id).await {
+                    bound_ws_path = Some(ws_rec.host_repo_path);
+                }
+            } else if let Some(ref ws_id) = bound_ws_id {
+                if let Some(ws_rec) = k.paas.get_workspace(&org_id, ws_id.trim()).await {
+                    bound_ws_id = Some(ws_rec.workspace_id);
+                    bound_ws_path = Some(ws_rec.host_repo_path);
+                }
+            } else {
+                let org_workspaces = k.paas.list_workspaces(Some(&org_id)).await;
+                if org_workspaces.len() == 1 {
+                    bound_ws_id = Some(org_workspaces[0].workspace_id.clone());
+                    bound_ws_path = Some(org_workspaces[0].host_repo_path.clone());
                 }
             }
         } else {
@@ -335,9 +354,12 @@ pub(super) async fn guard_and_auth_middleware(
         if !is_public_route(&method, &full_target) {
             auth_failed = true;
         }
-    } else if let Some(ref ws_id) = bound_ws_id {
-        if let Some(ws_rec) = k.paas.get_workspace(&org_id, ws_id).await {
-            bound_ws_path = ws_rec.host_repo_path;
+    } else {
+        bound_ws_path = Some(state.default_workspace.clone());
+        if let Some(ref ws_id) = bound_ws_id {
+            if let Some(ws_rec) = k.paas.get_workspace(&org_id, ws_id).await {
+                bound_ws_path = Some(ws_rec.host_repo_path);
+            }
         }
     }
 
@@ -350,8 +372,7 @@ pub(super) async fn guard_and_auth_middleware(
                 || req_path.starts_with("/api/status")
                 || req_path.starts_with("/v1/approvals/diff")
                 || req_path == "/v1/approver"))
-            || (method == "POST"
-                && (req_path == "/v1/approver/email" || req_path == "/v1/approvals/decide"));
+            || (method == "POST" && req_path == "/v1/approvals/decide");
         if !allowed_route {
             Some("Scoped escalation ticket is restricted to inspecting and deciding its bound escalation".to_string())
         } else if let Some(req_o) = requested_orgs(&full_target, &body_str)
@@ -392,12 +413,15 @@ pub(super) async fn guard_and_auth_middleware(
     } else if is_operator_only_route(&method, &full_target) && !is_operator {
         Some("This endpoint is reserved for the operator (Authorization: Bearer <operator token> or X-Aegis-Admin-Secret); tenant/agent API keys cannot use it.".to_string())
     } else {
-        key_org.as_deref().and_then(|own| {
-            requested_orgs(&full_target, &body_str)
-                .into_iter()
-                .find(|req| req != own)
-                .map(|req| format!("API key for org '{}' cannot access org '{}'", own, req))
-        })
+        key_org
+            .as_deref()
+            .and_then(|own| {
+                requested_orgs(&full_target, &body_str)
+                    .into_iter()
+                    .find(|req| req != own)
+                    .map(|req| format!("API key for org '{}' cannot access org '{}'", own, req))
+            })
+            .or(workspace_mismatch)
     };
 
     let host_exec_locked: Option<&'static str> = if auth_failed
@@ -413,7 +437,14 @@ pub(super) async fn guard_and_auth_middleware(
         || (method == "POST" && req_path.starts_with("/v1/leases/revoke"))
         || (is_operator
             && method == "POST"
-            && (req_path.starts_with("/mcp") || req_path.starts_with("/v1/mcp")))
+            && (req_path == "/mcp"
+                || req_path == "/v1/mcp"
+                || req_path == "/a2a"
+                || req_path == "/v1/a2a"
+                || req_path.starts_with("/mcp/")
+                || req_path.starts_with("/v1/mcp/")
+                || req_path.starts_with("/a2a/")
+                || req_path.starts_with("/v1/a2a/")))
     {
         Some("Control-plane mutations are locked while an unsandboxed host_exec process is active")
     } else {
@@ -451,7 +482,6 @@ pub(super) async fn guard_and_auth_middleware(
         bound_ws_id,
         bound_ws_path,
         is_operator,
-        has_raw_auth: raw_auth.is_some(),
         key_org,
         scoped_ticket,
         auth_mode,

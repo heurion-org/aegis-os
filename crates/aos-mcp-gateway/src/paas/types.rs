@@ -447,6 +447,8 @@ pub(crate) struct PersistedPaasState {
     pub(super) telemetry_devices: std::collections::BTreeMap<String, TelemetryDeviceRecord>,
     #[serde(default)]
     pub(super) friction_aggregates: FrictionAggregateState,
+    #[serde(default)]
+    pub(super) processed_webhook_ids: Vec<String>,
     #[serde(default = "default_ticket_signing_secret")]
     pub(super) ticket_signing_secret: String,
 }

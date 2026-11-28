@@ -227,7 +227,8 @@ pub fn tag_hierarchy_matches(granted: &str, tag: &str) -> bool {
 }
 
 /// Project allowed JSON object fields according to a [`MemoryScope`].
-/// If `value` is not a JSON object or no field restriction is configured, returns `value.clone()`.
+/// If no field restriction is configured, returns `value.clone()`.
+/// If field restrictions are configured on a non-object value, returns `Value::Null`.
 pub fn project_json_fields(
     key: &str,
     value: &serde_json::Value,
@@ -239,8 +240,11 @@ pub fn project_json_fields(
         .filter(|fields| !fields.is_empty())
         .map(Vec::as_slice)
         .or((!scope.allowed_fields.is_empty()).then_some(scope.allowed_fields.as_slice()));
-    let (Some(allowed), Some(obj)) = (allowed, value.as_object()) else {
+    let Some(allowed) = allowed else {
         return value.clone();
+    };
+    let Some(obj) = value.as_object() else {
+        return serde_json::Value::Null;
     };
     let filtered: serde_json::Map<String, serde_json::Value> = obj
         .iter()
@@ -573,6 +577,23 @@ mod tests {
         .expect("item should be visible");
         assert!(filtered.fields.contains_key("title"));
         assert!(!filtered.fields.contains_key("body"));
+
+        assert_eq!(
+            project_json_fields(
+                "note.projects.plan",
+                &serde_json::json!("raw-secret-string"),
+                &granted
+            ),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            project_json_fields(
+                "note.projects.plan",
+                &serde_json::json!(["a", "b"]),
+                &granted
+            ),
+            serde_json::Value::Null
+        );
     }
 
     #[test]

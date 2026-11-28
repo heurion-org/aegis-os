@@ -356,18 +356,19 @@ impl CoWWorkspace {
                 }
             }
 
-            // The agent never touched this file (same fingerprint as its baseline copy).
-            if let Some(base_path) = base_files.get(rel) {
-                if Self::same_fingerprint(shadow_path, base_path) {
-                    continue;
-                }
-            }
             let rel_path = Path::new(rel);
             let _ = Self::ensure_no_symlink_components(src_root, rel_path)?;
             let _ = Self::ensure_no_symlink_components(&self.baseline_root, rel_path)?;
             let _ = Self::ensure_no_symlink_components(&self.shadow_root, rel_path)?;
             let host_dst = Self::ensure_no_symlink_components(&self.host_source_root, rel_path)?;
-            let shadow_bytes = tokio::fs::read(shadow_path).await?;
+            let shadow_bytes = {
+                let root = src_root.to_path_buf();
+                let rel_owned = rel_path.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    aos_core::security::read_file_no_symlink_under_root(&root, &rel_owned)
+                })
+                .await??
+            };
 
             match base_files.get(rel) {
                 None => {
@@ -490,7 +491,10 @@ impl CoWWorkspace {
                         continue;
                     }
                 }
-                let host_dst = self.host_source_root.join(rel);
+                let rel_path = Path::new(rel);
+                let host_dst =
+                    Self::ensure_no_symlink_components(&self.host_source_root, rel_path)?;
+                let _ = Self::ensure_no_symlink_components(&self.baseline_root, rel_path)?;
                 if host_dst.exists() && !aos_core::ablated("merge") {
                     let host_bytes = tokio::fs::read(&host_dst).await?;
                     let base_bytes = tokio::fs::read(base_path).await?;
@@ -514,12 +518,18 @@ impl CoWWorkspace {
         // (Skipped for frozen staging: verification already ran, and the live shadow is untrusted.)
         for action in staged_actions.iter().filter(|_| refresh_first) {
             if let StagedCommitAction::WriteMerged {
+                rel,
                 shadow_path,
                 merged_content,
-                ..
             } = action
             {
-                tokio::fs::write(shadow_path, merged_content).await?;
+                let root = self.shadow_root.clone();
+                let rel_owned = PathBuf::from(rel);
+                let bytes = merged_content.as_bytes().to_vec();
+                tokio::task::spawn_blocking(move || {
+                    aos_core::security::write_file_no_symlink_under_root(&root, &rel_owned, &bytes)
+                })
+                .await??;
                 Self::touch_mtime(shadow_path);
             }
         }
@@ -658,16 +668,10 @@ impl CoWWorkspace {
             .collect();
 
         let mut diffs = Vec::new();
-        let fast_meta_skip = current_files.len() > 500;
 
         for (rel, cur_path) in &current_files {
             if let Some(allow) = filter_paths {
                 if !allow.iter().any(|p| p == rel) {
-                    continue;
-                }
-            }
-            if let Some(base_path) = base_files.get(rel) {
-                if fast_meta_skip && Self::same_fingerprint(base_path, cur_path) {
                     continue;
                 }
             }

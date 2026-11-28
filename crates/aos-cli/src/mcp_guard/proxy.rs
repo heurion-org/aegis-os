@@ -1,10 +1,28 @@
 use super::*;
 
+pub(super) fn validate_mcp_server_id(server_id: &str) -> anyhow::Result<()> {
+    if server_id.is_empty()
+        || server_id == "."
+        || server_id == ".."
+        || server_id.contains("..")
+        || !server_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        bail!(
+            "Invalid MCP server_id '{}': must match [A-Za-z0-9._-]+",
+            server_id
+        );
+    }
+    Ok(())
+}
+
 pub(super) async fn run_mcp_stdio_proxy(
     server_id: &str,
     identity: &AgentIdentity,
     runtime_dir: &Path,
 ) -> anyhow::Result<()> {
+    validate_mcp_server_id(server_id)?;
     let has_broker = crate::session_broker::has_broker_credentials();
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -212,4 +230,21 @@ pub(super) async fn run_mcp_stdio_proxy(
         stdout.flush().await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_mcp_server_id;
+
+    #[test]
+    fn validate_mcp_server_id_enforces_safe_charset() {
+        assert!(validate_mcp_server_id("github-mcp_1.0").is_ok());
+        assert!(validate_mcp_server_id("").is_err());
+        assert!(validate_mcp_server_id(".").is_err());
+        assert!(validate_mcp_server_id("..").is_err());
+        assert!(validate_mcp_server_id("../evil").is_err());
+        assert!(validate_mcp_server_id("foo/bar").is_err());
+        assert!(validate_mcp_server_id("foo..bar").is_err());
+        assert!(validate_mcp_server_id("foo bar").is_err());
+    }
 }

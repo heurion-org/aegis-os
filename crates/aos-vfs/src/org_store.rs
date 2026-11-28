@@ -62,6 +62,28 @@ impl OrgCasAndKvStore {
         let safe_org = crate::vault::sanitize_and_validate_org_id(org_id)?;
         Ok(self.storage_root.join(safe_org).join("cas"))
     }
+
+    fn validated_kv_composite_key(
+        org_id: &str,
+        namespace: &str,
+        key: &str,
+    ) -> anyhow::Result<String> {
+        let safe_org = crate::vault::sanitize_and_validate_org_id(org_id)?;
+        if namespace.is_empty()
+            || key.is_empty()
+            || namespace.contains("::")
+            || key.contains("::")
+            || namespace.contains('\0')
+            || key.contains('\0')
+        {
+            bail!(
+                "Invalid KV namespace/key ('{}'/'{}'): must be non-empty and must not contain '::' or NUL",
+                namespace,
+                key
+            );
+        }
+        Ok(format!("{}::{}::{}", safe_org, namespace, key))
+    }
 }
 
 #[async_trait]
@@ -173,11 +195,12 @@ impl OrgSharedStorage for OrgCasAndKvStore {
     }
 
     async fn list_artifacts(&self, org_id: &str) -> anyhow::Result<Vec<ArtifactMeta>> {
+        let safe_org = crate::vault::sanitize_and_validate_org_id(org_id)?;
         let _guard = self.state_mutex.lock().await;
         let _file_lock = aos_core::session::acquire_file_lock(&self.index_file).await?;
         self.reload_from_disk().await;
         let org_artifacts = self.artifacts.read().await;
-        Ok(org_artifacts.get(org_id).cloned().unwrap_or_default())
+        Ok(org_artifacts.get(&safe_org).cloned().unwrap_or_default())
     }
 
     async fn kv_put(
@@ -188,10 +211,11 @@ impl OrgSharedStorage for OrgCasAndKvStore {
         value: serde_json::Value,
         expected_version: Option<u64>,
     ) -> anyhow::Result<OrgKvEntry> {
+        let composite_key =
+            Self::validated_kv_composite_key(&identity.org_id, namespace, key)?;
         let _guard = self.state_mutex.lock().await;
         let _file_lock = aos_core::session::acquire_file_lock(&self.index_file).await?;
         self.reload_from_disk().await;
-        let composite_key = format!("{}::{}::{}", identity.org_id, namespace, key);
         let entry = {
             let mut store = self.kv_store.write().await;
             let next_version = match store.get(&composite_key) {
@@ -246,11 +270,40 @@ impl OrgSharedStorage for OrgCasAndKvStore {
         namespace: &str,
         key: &str,
     ) -> anyhow::Result<Option<OrgKvEntry>> {
+        let composite_key = Self::validated_kv_composite_key(org_id, namespace, key)?;
         let _guard = self.state_mutex.lock().await;
         let _file_lock = aos_core::session::acquire_file_lock(&self.index_file).await?;
         self.reload_from_disk().await;
-        let composite_key = format!("{}::{}::{}", org_id, namespace, key);
         let store = self.kv_store.read().await;
         Ok(store.get(&composite_key).cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn kv_validates_org_id_and_rejects_separator_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = OrgCasAndKvStore::new(tmp.path()).await.unwrap();
+        let bad_org = AgentIdentity::new("../evil", "a1", "Dev");
+        assert!(store
+            .kv_put(&bad_org, "ns", "k", serde_json::json!(1), None)
+            .await
+            .is_err());
+        assert!(store.kv_get("../evil", "ns", "k").await.is_err());
+
+        let good_org = AgentIdentity::new("acme", "a1", "Dev");
+        assert!(store
+            .kv_put(&good_org, "ns::sub", "k", serde_json::json!(1), None)
+            .await
+            .is_err());
+        assert!(store
+            .kv_put(&good_org, "ns", "k::sub", serde_json::json!(1), None)
+            .await
+            .is_err());
+        assert!(store.kv_get("acme", "ns::sub", "k").await.is_err());
+        assert!(store.kv_get("acme", "ns", "k::sub").await.is_err());
     }
 }

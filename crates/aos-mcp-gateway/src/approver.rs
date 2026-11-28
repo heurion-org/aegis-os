@@ -366,11 +366,17 @@ pub const ENROLL_PAGE_HTML: &str = r##"<!doctype html>
   <p id="msg"></p>
 </div></main>
 <script>
+  const qs = new URLSearchParams(location.search);
+  const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const enrollToken = hashParams.get('token') || qs.get('token') || '';
+  if (hashParams.get('token') || qs.get('token')) {
+    history.replaceState(null, '', location.pathname);
+  }
   async function enroll() {
     const btn = document.getElementById('go');
     const msg = document.getElementById('msg');
     btn.disabled = true;
-    const token = new URLSearchParams(location.search).get('token') || '';
+    const token = enrollToken;
     try {
       const res = await fetch(location.pathname, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
       const data = await res.json();

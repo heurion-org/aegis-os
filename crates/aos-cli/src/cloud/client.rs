@@ -109,10 +109,20 @@ pub(crate) fn save_store(runtime_dir: &Path, store: &CloudBindingsStore) -> anyh
     aos_core::session::write_json_pretty_atomic_sync(&p, store)
 }
 
+pub(super) fn redact_binding_api_key(binding: &mut CloudWorkspaceBinding) {
+    if !binding.api_key.is_empty() {
+        let prefix: String = binding.api_key.chars().take(12).collect();
+        binding.api_key = format!("{prefix}...[REDACTED_LOCAL_ONLY]");
+    }
+}
+
 pub(super) fn local_workspace_path_for_write(root: &Path, rel: &str) -> anyhow::Result<(String, PathBuf)> {
     use std::path::Component;
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        bail!("Invalid or non-relative workspace path: '{}'", rel);
+    }
     let mut rel_path = PathBuf::new();
-    for comp in Path::new(rel.trim_start_matches('/')).components() {
+    for comp in Path::new(rel).components() {
         match comp {
             Component::Normal(c) => rel_path.push(c),
             Component::CurDir => {}
@@ -122,12 +132,12 @@ pub(super) fn local_workspace_path_for_write(root: &Path, rel: &str) -> anyhow::
     if rel_path.as_os_str().is_empty() {
         bail!("Empty relative path is forbidden");
     }
-    if rel_path
-        .components()
-        .next()
-        .is_some_and(|c| c.as_os_str() == ".git")
-    {
-        bail!("Refusing to write inside .git directory");
+    let clean = rel_path.to_string_lossy().into_owned();
+    if aos_core::security::is_git_internal_path(&clean) {
+        bail!("Refusing to write inside .git directory: '{}'", rel);
+    }
+    if aos_core::security::is_dotenv_secret_path(&clean) {
+        bail!("Refusing to write dotenv secret file: '{}'", rel);
     }
     let mut cur = root.to_path_buf();
     for comp in rel_path.components() {
@@ -142,7 +152,7 @@ pub(super) fn local_workspace_path_for_write(root: &Path, rel: &str) -> anyhow::
         }
     }
     let full = root.join(&rel_path);
-    Ok((rel_path.to_string_lossy().into_owned(), full))
+    Ok((clean, full))
 }
 
 /// Checks if `workspace` has an active Cloud Sandbox binding (or `AOS_CLOUD_ENDPOINT` override).
@@ -495,68 +505,43 @@ pub async fn sync_up_files_chunked(
     Ok(last_resp)
 }
 
-/// Collects text source files from `workspace` while excluding `.git`, `target`, `dist`, `build`, `node_modules`,
-/// `.agents`, hidden runtime directories, and binary files.
-pub async fn collect_local_source_bundle(workspace: &Path) -> anyhow::Result<Vec<SourceFileEntry>> {
-    let mut entries = Vec::new();
-    let mut stack = vec![workspace.to_path_buf()];
+fn is_excluded_bundle_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | "node_modules"
+            | ".agents"
+            | ".agent"
+            | ".aegis_baseline"
+    ) || name.starts_with(".DS_Store")
+}
 
-    while let Some(dir) = stack.pop() {
-        let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
-            continue;
-        };
-        while let Ok(Some(entry)) = rd.next_entry().await {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".git"
-                || name == "target"
-                || name == "dist"
-                || name == "build"
-                || name == ".next"
-                || name == ".venv"
-                || name == "venv"
-                || name == "__pycache__"
-                || name == "node_modules"
-                || name == ".agents"
-                || name == ".agent"
-                || name == ".aegis_baseline"
-                || name.starts_with(".DS_Store")
-            {
-                continue;
-            }
-            let Ok(ft) = entry.file_type().await else {
-                continue;
-            };
-            if ft.is_dir() {
-                stack.push(path);
-            } else if ft.is_file() {
-                let Ok(meta) = entry.metadata().await else {
-                    continue;
-                };
-                if meta.len() > 512 * 1024 {
-                    continue;
-                }
-                let Ok(raw) = tokio::fs::read(&path).await else {
-                    continue;
-                };
-                if raw.iter().take(4096).any(|&b| b == 0) {
-                    continue;
-                }
-                let Ok(content) = String::from_utf8(raw) else {
-                    continue;
-                };
-                if let Ok(rel) = path.strip_prefix(workspace) {
-                    entries.push(SourceFileEntry {
-                        path: rel.to_string_lossy().to_string(),
-                        content,
-                        deleted: false,
-                    });
-                }
-            }
-        }
+fn is_excluded_secret_bundle_file(rel: &str, file_name: &str) -> bool {
+    if aos_core::security::is_dotenv_secret_path(rel)
+        || aos_core::security::is_git_internal_path(rel)
+    {
+        return true;
     }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower == "id_rsa"
+        || lower == "id_ed25519"
+}
+
+/// Collects text source files from `workspace` while excluding `.git`, `target`, `dist`, `build`, `node_modules`,
+/// `.agents`, hidden runtime directories, secret files (`.env*`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `*.p12`, `*.pfx`), and binary files.
+pub async fn collect_local_source_bundle(workspace: &Path) -> anyhow::Result<Vec<SourceFileEntry>> {
+    collect_local_source_files_inner(workspace, None).await
 }
 
 /// Collects text source files from `workspace` whose modification time is strictly newer than `since_ms`.
@@ -568,6 +553,13 @@ pub async fn collect_local_source_files_modified_since(
     if since_ms <= 0 {
         return Ok(Vec::new());
     }
+    collect_local_source_files_inner(workspace, Some(since_ms)).await
+}
+
+async fn collect_local_source_files_inner(
+    workspace: &Path,
+    since_ms: Option<i64>,
+) -> anyhow::Result<Vec<SourceFileEntry>> {
     let mut entries = Vec::new();
     let mut stack = vec![workspace.to_path_buf()];
 
@@ -578,20 +570,7 @@ pub async fn collect_local_source_files_modified_since(
         while let Ok(Some(entry)) = rd.next_entry().await {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".git"
-                || name == "target"
-                || name == "dist"
-                || name == "build"
-                || name == ".next"
-                || name == ".venv"
-                || name == "venv"
-                || name == "__pycache__"
-                || name == "node_modules"
-                || name == ".agents"
-                || name == ".agent"
-                || name == ".aegis_baseline"
-                || name.starts_with(".DS_Store")
-            {
+            if is_excluded_bundle_dir_name(&name) {
                 continue;
             }
             let Ok(ft) = entry.file_type().await else {
@@ -600,20 +579,29 @@ pub async fn collect_local_source_files_modified_since(
             if ft.is_dir() {
                 stack.push(path);
             } else if ft.is_file() {
+                let Ok(rel) = path.strip_prefix(workspace) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().to_string();
+                if is_excluded_secret_bundle_file(&rel_str, &name) {
+                    continue;
+                }
                 let Ok(meta) = entry.metadata().await else {
                     continue;
                 };
                 if meta.len() > 512 * 1024 {
                     continue;
                 }
-                let mtime_ms = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                if mtime_ms <= since_ms {
-                    continue;
+                if let Some(min_ms) = since_ms {
+                    let mtime_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    if mtime_ms <= min_ms {
+                        continue;
+                    }
                 }
                 let Ok(raw) = tokio::fs::read(&path).await else {
                     continue;
@@ -624,13 +612,11 @@ pub async fn collect_local_source_files_modified_since(
                 let Ok(content) = String::from_utf8(raw) else {
                     continue;
                 };
-                if let Ok(rel) = path.strip_prefix(workspace) {
-                    entries.push(SourceFileEntry {
-                        path: rel.to_string_lossy().to_string(),
-                        content,
-                        deleted: false,
-                    });
-                }
+                entries.push(SourceFileEntry {
+                    path: rel_str,
+                    content,
+                    deleted: false,
+                });
             }
         }
     }
@@ -821,4 +807,65 @@ pub(super) fn normalize_approver_code(raw: &str) -> anyhow::Result<String> {
         bail!("Expected a 6-digit code");
     }
     Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_binding_api_key_masks_secret() {
+        let mut b = CloudWorkspaceBinding {
+            local_workspace: "/tmp/ws".to_string(),
+            endpoint: "https://heurion.org/aegis-cloud".to_string(),
+            api_key: "ak_live_supersecret".to_string(),
+            org_id: "org-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            default_agent_id: "agent-1".to_string(),
+            enabled: true,
+            updated_at_ms: 1,
+        };
+        redact_binding_api_key(&mut b);
+        assert_eq!(b.api_key, "ak_live_supe...[REDACTED_LOCAL_ONLY]");
+        assert_eq!(b.workspace_id, "ws-1");
+    }
+
+    #[test]
+    fn local_workspace_path_for_write_rejects_traversal_git_and_dotenv() {
+        let root = Path::new("/tmp/ws-root");
+        assert!(local_workspace_path_for_write(root, "").is_err());
+        assert!(local_workspace_path_for_write(root, "/etc/passwd").is_err());
+        assert!(local_workspace_path_for_write(root, "sub\\file.txt").is_err());
+        assert!(local_workspace_path_for_write(root, "../escape").is_err());
+        assert!(local_workspace_path_for_write(root, ".GIT/hooks/pre-commit").is_err());
+        assert!(local_workspace_path_for_write(root, ".env").is_err());
+        assert!(local_workspace_path_for_write(root, "config/.env.production").is_err());
+        assert_eq!(
+            local_workspace_path_for_write(root, "src/main.rs").unwrap(),
+            ("src/main.rs".to_string(), root.join("src/main.rs"))
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_local_source_bundle_excludes_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("keys")).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(ws.join("keys/.env.local"), "SECRET=2\n").unwrap();
+        std::fs::write(ws.join("keys/priv.pem"), "PEM\n").unwrap();
+        std::fs::write(ws.join("keys/api.key"), "KEY\n").unwrap();
+        std::fs::write(ws.join("keys/id_rsa"), "RSA\n").unwrap();
+        std::fs::write(ws.join("keys/id_ed25519"), "ED\n").unwrap();
+        std::fs::write(ws.join("keys/cert.p12"), "P12\n").unwrap();
+        std::fs::write(ws.join("keys/cert.pfx"), "PFX\n").unwrap();
+        std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+
+        let files = collect_local_source_bundle(ws).await.unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["src/lib.rs"]);
+    }
 }

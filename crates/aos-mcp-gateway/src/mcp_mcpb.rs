@@ -224,7 +224,7 @@ pub fn extract_mcpb_zip_safely(bytes: &[u8], dest_dir: &Path) -> anyhow::Result<
         let _ = std::fs::set_permissions(dest_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let mut seen_paths = BTreeSet::<PathBuf>::new();
+    let mut seen_paths = BTreeSet::<String>::new();
     let mut total_extracted: usize = 0;
     let mut cursor = cd_offset;
 
@@ -266,10 +266,10 @@ pub fn extract_mcpb_zip_safely(bytes: &[u8], dest_dir: &Path) -> anyhow::Result<
             .with_context(|| format!("non-UTF-8 entry name in .mcpb archive (entry {idx})"))?;
         cursor = next_cursor;
 
-        // Check POSIX mode bits inside upper 16 bits when created on Unix (3).
+        // Check POSIX mode bits inside upper 16 bits when created on Unix (3) or macOS/Darwin (19).
         let creator_os = version_made_by >> 8;
         let unix_mode = (ext_attr >> 16) as u16;
-        if creator_os == 3 && (unix_mode & 0o170000) == 0o120000 {
+        if matches!(creator_os, 3 | 19) && (unix_mode & 0o170000) == 0o120000 {
             bail!("Refusing symlink entry '{raw_name}' inside .mcpb archive");
         }
 
@@ -289,7 +289,8 @@ pub fn extract_mcpb_zip_safely(bytes: &[u8], dest_dir: &Path) -> anyhow::Result<
             continue;
         }
 
-        if !seen_paths.insert(rel_path.clone()) {
+        let norm_rel_key = rel_path.to_string_lossy().to_ascii_lowercase();
+        if !seen_paths.insert(norm_rel_key) {
             bail!("Refusing duplicate entry '{raw_name}' inside .mcpb archive");
         }
 
@@ -365,7 +366,7 @@ pub fn extract_mcpb_zip_safely(bytes: &[u8], dest_dir: &Path) -> anyhow::Result<
         #[cfg(unix)]
         {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let file_mode = if creator_os == 3 && (unix_mode & 0o100) != 0 {
+            let file_mode = if matches!(creator_os, 3 | 19) && (unix_mode & 0o100) != 0 {
                 0o700
             } else {
                 0o600
@@ -394,6 +395,144 @@ pub fn extract_mcpb_zip_safely(bytes: &[u8], dest_dir: &Path) -> anyhow::Result<
 fn resolve_dirname_placeholders(input: &str, bundle_dir: &Path) -> String {
     let dir_str = bundle_dir.display().to_string();
     input.replace("${__dirname}", &dir_str)
+}
+
+fn resolve_lexically_with_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut deepest_idx = 0usize;
+    let mut probe = PathBuf::new();
+    let mut cur_resolved = PathBuf::new();
+    for (idx, comp) in components.iter().enumerate() {
+        probe.push(comp.as_os_str());
+        if let Ok(canon) = std::fs::canonicalize(&probe) {
+            cur_resolved = canon;
+            deepest_idx = idx + 1;
+        }
+    }
+    let mut out = if deepest_idx > 0 {
+        cur_resolved
+    } else {
+        PathBuf::new()
+    };
+    for comp in &components[deepest_idx..] {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.as_os_str().is_empty()
+                    || matches!(out.components().next_back(), Some(Component::ParentDir))
+                {
+                    out.push("..");
+                } else {
+                    out.pop();
+                }
+            }
+            Component::Normal(seg) => {
+                out.push(seg);
+                if let Ok(canon) = std::fs::canonicalize(&out) {
+                    out = canon;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn validate_arg_path_inside_bundle(
+    raw_arg: &str,
+    expanded_arg: &str,
+    canon_bundle_dir: &Path,
+) -> anyhow::Result<()> {
+    let is_path_like_val = |raw: &str, expanded: &str| -> bool {
+        if raw.contains("${__dirname}") {
+            return true;
+        }
+        let t = expanded.trim();
+        if t.is_empty()
+            || t.starts_with("http://")
+            || t.starts_with("https://")
+            || t.starts_with('@')
+        {
+            return false;
+        }
+        if t.starts_with('/')
+            || t.starts_with('\\')
+            || t.starts_with("~/")
+            || t.starts_with("~\\")
+            || t == "~"
+            || t.starts_with("./")
+            || t.starts_with("../")
+            || t.starts_with(".\\")
+            || t.starts_with("..\\")
+            || t == "."
+            || t == ".."
+            || (t.len() >= 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':')
+        {
+            return true;
+        }
+        let norm = t.replace('\\', "/");
+        if norm.split('/').any(|seg| seg == "..") {
+            return true;
+        }
+        if norm.contains('/') {
+            let candidate = canon_bundle_dir.join(Path::new(t));
+            if candidate.exists() {
+                return true;
+            }
+        }
+        false
+    };
+
+    let check_single = |raw_piece: &str, exp_piece: &str| -> anyhow::Result<()> {
+        if !is_path_like_val(raw_piece, exp_piece) {
+            return Ok(());
+        }
+        let t = exp_piece.trim();
+        if t.starts_with("~/") || t.starts_with("~\\") || t == "~" {
+            bail!(
+                "Refusing home-relative .mcpb argument '{}' outside bundle root '{}'",
+                raw_piece,
+                canon_bundle_dir.display()
+            );
+        }
+        if t.len() >= 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':' {
+            bail!(
+                "Refusing drive-prefixed .mcpb argument '{}' outside bundle root '{}'",
+                raw_piece,
+                canon_bundle_dir.display()
+            );
+        }
+        let p = Path::new(t);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            canon_bundle_dir.join(p)
+        };
+        let resolved = resolve_lexically_with_existing_prefix(&candidate);
+        if !resolved.starts_with(canon_bundle_dir) {
+            bail!(
+                "Refusing .mcpb argument '{}' resolving to '{}' outside bundle root '{}'",
+                raw_piece,
+                resolved.display(),
+                canon_bundle_dir.display()
+            );
+        }
+        Ok(())
+    };
+
+    check_single(raw_arg, expanded_arg)?;
+    if let (Some((_, raw_val)), Some((_, exp_val))) =
+        (raw_arg.split_once('='), expanded_arg.split_once('='))
+    {
+        if raw_arg.starts_with('-') {
+            check_single(raw_val, exp_val)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_path_inside_bundle(raw_path: &str, canon_bundle_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -551,7 +690,9 @@ pub fn parse_mcpb_manifest(
             if s.contains('\0') {
                 bail!("NUL byte in .mcpb argument");
             }
-            args.push(resolve_dirname_placeholders(s, &canon_dir));
+            let expanded = resolve_dirname_placeholders(s, &canon_dir);
+            validate_arg_path_inside_bundle(s, &expanded, &canon_dir)?;
+            args.push(expanded);
         }
         if let Some(env_obj) = cfg.get("env").and_then(|v| v.as_object()) {
             for (k, v) in env_obj {
@@ -1139,5 +1280,63 @@ mod tests {
         .await
         .unwrap();
         assert!(!spec.sha256_verified);
+    }
+
+    #[tokio::test]
+    async fn mcpb_rejects_arg_escape_case_duplicate_and_macos_creator_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_args_manifest = serde_json::json!({
+            "name": "arg-escape",
+            "server": {
+                "type": "node",
+                "mcp_config": {
+                    "command": "node",
+                    "args": ["${__dirname}/../../etc/passwd"]
+                }
+            }
+        })
+        .to_string();
+        let bad_zip = build_test_zip(&[TestZipEntry {
+            name: "manifest.json",
+            data: bad_args_manifest.as_bytes(),
+            deflate: false,
+            unix_mode: None,
+        }]);
+        let p = tmp.path().join("arg-escape.mcpb");
+        std::fs::write(&p, &bad_zip).unwrap();
+        let err = install_mcpb_archive(p.to_str().unwrap(), None, "esc", &tmp.path().join("rt"), false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("outside bundle root"), "{err}");
+
+        let dup_zip = build_test_zip(&[
+            TestZipEntry {
+                name: "manifest.json",
+                data: b"{}",
+                deflate: false,
+                unix_mode: None,
+            },
+            TestZipEntry {
+                name: "Manifest.json",
+                data: b"{}",
+                deflate: false,
+                unix_mode: None,
+            },
+        ]);
+        let err_dup = extract_mcpb_zip_safely(&dup_zip, &tmp.path().join("dup")).unwrap_err();
+        assert!(err_dup.to_string().contains("duplicate entry"), "{err_dup}");
+
+        // Flip creator_os from 3 (Unix) to 19 (macOS/Darwin) on a symlink entry.
+        let mut mac_sym_zip = build_test_zip(&[TestZipEntry {
+            name: "sym",
+            data: b"/etc/passwd",
+            deflate: false,
+            unix_mode: Some(0o120777),
+        }]);
+        let eocd_off = find_eocd_offset(&mac_sym_zip).unwrap();
+        let cd_off = read_le_u32(&mac_sym_zip, eocd_off + 16).unwrap() as usize;
+        mac_sym_zip[cd_off + 5] = 19;
+        let err_mac = extract_mcpb_zip_safely(&mac_sym_zip, &tmp.path().join("macsym")).unwrap_err();
+        assert!(err_mac.to_string().contains("symlink"), "{err_mac}");
     }
 }

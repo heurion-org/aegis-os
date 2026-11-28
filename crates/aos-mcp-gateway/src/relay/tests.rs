@@ -191,6 +191,23 @@ fn test_e2ee_crypto_roundtrip_and_negative_security() {
     assert_eq!(client_cipher.decrypt_frame(&valid_f2_host).unwrap(), b"second_msg");
 }
 
+fn register_pop_sig(key: &DeviceIdentityKey, org_id: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    let t = crypto::device_register_pop_transcript(org_id, &key.device_id(), &key.public_key_sec1());
+    B64.encode(key.sign(&t).unwrap())
+}
+
+fn claim_pop_sig(
+    key: &DeviceIdentityKey,
+    pair_id: &str,
+    pair_nonce: &str,
+    host_device_id: &str,
+) -> String {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    let t = crypto::pair_claim_transcript(pair_id, pair_nonce, host_device_id);
+    B64.encode(key.sign(&t).unwrap())
+}
+
 #[tokio::test]
 async fn test_relay_plan_quotas_and_paywall() {
     let dir = tempfile::tempdir().unwrap();
@@ -219,7 +236,8 @@ async fn test_relay_plan_quotas_and_paywall() {
             "org_id": "free_org",
             "name": "home-ws",
             "platform": "macos",
-            "pubkey_sec1_b64": host_key.public_key_b64()
+            "pubkey_sec1_b64": host_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&host_key, "free_org"),
         })),
     )
     .await;
@@ -255,8 +273,13 @@ async fn test_relay_plan_quotas_and_paywall() {
     let pro_key = pro_key_resp["api_key"].as_str().unwrap().to_string();
 
     let mut device_ids = Vec::new();
+    let mut root_key: Option<DeviceIdentityKey> = None;
     for i in 0..5 {
         let dk = DeviceIdentityKey::generate().unwrap();
+        let trust_cert = root_key.as_ref().map(|rk| {
+            DeviceTrustCert::issue(rk, "pro_org", &format!("dev-{}", i), &dk.public_key_sec1())
+                .unwrap()
+        });
         let (st, _) = http_req(
             "POST",
             addr,
@@ -265,15 +288,27 @@ async fn test_relay_plan_quotas_and_paywall() {
             Some(json!({
                 "name": format!("dev-{}", i),
                 "platform": "linux",
-                "pubkey_sec1_b64": dk.public_key_b64()
+                "pubkey_sec1_b64": dk.public_key_b64(),
+                "pop_sig_b64": register_pop_sig(&dk, "pro_org"),
+                "trust_cert": trust_cert,
             })),
         )
         .await;
         assert_eq!(st, 200);
         device_ids.push(dk.device_id());
+        if root_key.is_none() {
+            root_key = Some(dk);
+        }
     }
     // 6th device hits Pro limit (5)
     let dk6 = DeviceIdentityKey::generate().unwrap();
+    let cert6 = DeviceTrustCert::issue(
+        root_key.as_ref().unwrap(),
+        "pro_org",
+        "dev-6",
+        &dk6.public_key_sec1(),
+    )
+    .unwrap();
     let (st, body) = http_req(
         "POST",
         addr,
@@ -282,7 +317,9 @@ async fn test_relay_plan_quotas_and_paywall() {
         Some(json!({
             "name": "dev-6",
             "platform": "ios",
-            "pubkey_sec1_b64": dk6.public_key_b64()
+            "pubkey_sec1_b64": dk6.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&dk6, "pro_org"),
+            "trust_cert": cert6,
         })),
     )
     .await;
@@ -365,7 +402,8 @@ async fn test_full_duplex_ws_relay_e2ee_and_revocation() {
         Some(json!({
             "name": "home-workstation",
             "platform": "macos",
-            "pubkey_sec1_b64": host_key.public_key_b64()
+            "pubkey_sec1_b64": host_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&host_key, "org_alpha"),
         })),
     )
     .await;
@@ -400,13 +438,14 @@ async fn test_full_duplex_ws_relay_e2ee_and_revocation() {
             "pair_nonce": "wrong-nonce",
             "name": "laptop",
             "platform": "macos",
-            "pubkey_sec1_b64": client_key.public_key_b64()
+            "pubkey_sec1_b64": client_key.public_key_b64(),
+            "claim_sig_b64": claim_pop_sig(&client_key, &pair_id, "wrong-nonce", &host_key.device_id()),
         })),
     )
     .await;
     assert_eq!(st, 403);
 
-    // Valid anonymous claim
+    // Valid anonymous claim with PoP signature
     let (st, _) = http_req(
         "POST",
         addr,
@@ -417,7 +456,8 @@ async fn test_full_duplex_ws_relay_e2ee_and_revocation() {
             "pair_nonce": pair_nonce,
             "name": "laptop",
             "platform": "macos",
-            "pubkey_sec1_b64": client_key.public_key_b64()
+            "pubkey_sec1_b64": client_key.public_key_b64(),
+            "claim_sig_b64": claim_pop_sig(&client_key, &pair_id, pair_nonce, &host_key.device_id()),
         })),
     )
     .await;
@@ -650,6 +690,7 @@ async fn test_full_duplex_ws_relay_e2ee_and_revocation() {
             "name": "phone-viewer",
             "platform": "ios",
             "pubkey_sec1_b64": obs_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&obs_key, "org_alpha"),
             "trust_cert": obs_cert
         })),
     )
@@ -860,6 +901,327 @@ async fn test_mobile_app_routes_and_csp() {
     assert!(body.contains("Terminal"));
     assert!(body.contains("Diff"));
     assert!(body.contains("Approve"));
+    assert!(body.contains("totp: code"));
+    assert!(!body.contains("decision: \"approve\",\n            code,"));
+    assert!(body.contains("btn-reset-key"));
+    assert!(body.contains("Reset Key"));
+    assert!(body.contains("signPairClaim"));
+    assert!(body.contains("PAIR_ORG_MISMATCH"));
+}
+
+#[tokio::test]
+async fn test_device_register_pop_root_endorsement_and_pair_claim_pop() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = Arc::new(AegisRuntimeKernel::new(dir.path()).await.unwrap());
+    let addr = start_test_daemon(kernel.clone(), dir.path().to_path_buf()).await;
+    let op_tok = kernel.operator_token();
+
+    kernel.paas.set_tenant_plan("pop_org", PlanTier::Pro).await.unwrap();
+    let (_, key_resp) = http_req(
+        "POST",
+        addr,
+        "/v1/tenants/keys",
+        Some(&op_tok),
+        Some(json!({ "org_id": "pop_org", "agent_id": "host", "role": "Host" })),
+    )
+    .await;
+    let org_key = key_resp["api_key"].as_str().unwrap().to_string();
+
+    let host_key = DeviceIdentityKey::generate().unwrap();
+    let other_key = DeviceIdentityKey::generate().unwrap();
+
+    // Missing PoP and trust_cert rejected
+    let (st, _) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&org_key),
+        Some(json!({
+            "name": "ws",
+            "platform": "macos",
+            "pubkey_sec1_b64": host_key.public_key_b64(),
+        })),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // Wrong PoP signature rejected
+    let (st, _) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&org_key),
+        Some(json!({
+            "name": "ws",
+            "platform": "macos",
+            "pubkey_sec1_b64": host_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&other_key, "pop_org"),
+        })),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // Valid bootstrap root succeeds
+    let (st, reg_resp) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&org_key),
+        Some(json!({
+            "name": "ws",
+            "platform": "macos",
+            "pubkey_sec1_b64": host_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&host_key, "pop_org"),
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(reg_resp["device"]["is_root"], true);
+
+    // Once active root exists, unendorsed rogue device (even with self-signed cert) is rejected
+    let self_cert = DeviceTrustCert::issue(
+        &other_key,
+        "pop_org",
+        "rogue",
+        &other_key.public_key_sec1(),
+    )
+    .unwrap();
+    let (st, _) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&org_key),
+        Some(json!({
+            "name": "rogue",
+            "platform": "linux",
+            "pubkey_sec1_b64": other_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&other_key, "pop_org"),
+            "trust_cert": self_cert,
+            "is_root": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // Endorsed device succeeds as non-root by default
+    let endorsed_cert = DeviceTrustCert::issue(
+        &host_key,
+        "pop_org",
+        "laptop",
+        &other_key.public_key_sec1(),
+    )
+    .unwrap();
+    let (st, end_resp) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&org_key),
+        Some(json!({
+            "name": "laptop",
+            "platform": "macos",
+            "pubkey_sec1_b64": other_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&other_key, "pop_org"),
+            "trust_cert": endorsed_cert,
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(end_resp["device"]["is_root"], false);
+
+    // Pair claim requires valid client PoP signature
+    let pair_nonce = "secret-nonce-99";
+    let nonce_sha = hex::encode(Sha256::digest(pair_nonce.as_bytes()));
+    let (st, start_resp) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/pair/start",
+        Some(&org_key),
+        Some(json!({
+            "host_device_id": host_key.device_id(),
+            "pair_nonce_sha256": nonce_sha,
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let pair_id = start_resp["pairing"]["pair_id"].as_str().unwrap().to_string();
+
+    let client_key = DeviceIdentityKey::generate().unwrap();
+    // Missing claim_sig_b64 -> 400
+    let (st, _) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/pair/claim",
+        None,
+        Some(json!({
+            "pair_id": pair_id,
+            "pair_nonce": pair_nonce,
+            "name": "phone",
+            "platform": "ios",
+            "pubkey_sec1_b64": client_key.public_key_b64(),
+        })),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // Invalid claim_sig_b64 (signed by wrong key) -> 403
+    let (st, _) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/pair/claim",
+        None,
+        Some(json!({
+            "pair_id": pair_id,
+            "pair_nonce": pair_nonce,
+            "name": "phone",
+            "platform": "ios",
+            "pubkey_sec1_b64": client_key.public_key_b64(),
+            "claim_sig_b64": claim_pop_sig(&other_key, &pair_id, pair_nonce, &host_key.device_id()),
+        })),
+    )
+    .await;
+    assert_eq!(st, 403);
+}
+
+#[tokio::test]
+async fn test_relay_hub_terminates_displaced_peer_and_blocks_observe_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = Arc::new(AegisRuntimeKernel::new(dir.path()).await.unwrap());
+    let addr = start_test_daemon(kernel.clone(), dir.path().to_path_buf()).await;
+    let op_tok = kernel.operator_token();
+
+    kernel.paas.set_tenant_plan("hub_org", PlanTier::Pro).await.unwrap();
+    let (_, key_resp) = http_req(
+        "POST",
+        addr,
+        "/v1/tenants/keys",
+        Some(&op_tok),
+        Some(json!({ "org_id": "hub_org", "agent_id": "host", "role": "Host" })),
+    )
+    .await;
+    let api_key = key_resp["api_key"].as_str().unwrap().to_string();
+
+    let host_key = DeviceIdentityKey::generate().unwrap();
+    let (st, _) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&api_key),
+        Some(json!({
+            "name": "ws",
+            "platform": "macos",
+            "pubkey_sec1_b64": host_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&host_key, "hub_org"),
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let obs_key = DeviceIdentityKey::generate().unwrap();
+    let obs_cert =
+        DeviceTrustCert::issue(&host_key, "hub_org", "obs", &obs_key.public_key_sec1()).unwrap();
+    let (st, _) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&api_key),
+        Some(json!({
+            "name": "obs",
+            "platform": "ios",
+            "pubkey_sec1_b64": obs_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&obs_key, "hub_org"),
+            "trust_cert": obs_cert,
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, sess_resp) = http_req(
+        "POST",
+        addr,
+        "/v1/sessions",
+        Some(&api_key),
+        Some(json!({
+            "host_device_id": host_key.device_id(),
+            "host_name": "ws",
+            "agent_kind": "claude",
+            "project_name": "demo"
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let session_id = sess_resp["session"]["session_id"].as_str().unwrap().to_string();
+
+    let (_, h_tk1) = http_req(
+        "POST",
+        addr,
+        "/v1/relay/tickets",
+        Some(&api_key),
+        Some(json!({ "session_id": session_id, "device_id": host_key.device_id(), "role": "host", "mode": "interact" })),
+    )
+    .await;
+    let (mut host_ws1, _) = tokio_tungstenite::connect_async(h_tk1["ws_url"].as_str().unwrap())
+        .await
+        .unwrap();
+
+    // Displace host_ws1 with host_ws2; host_ws1 must terminate immediately
+    let (_, h_tk2) = http_req(
+        "POST",
+        addr,
+        "/v1/relay/tickets",
+        Some(&api_key),
+        Some(json!({ "session_id": session_id, "device_id": host_key.device_id(), "role": "host", "mode": "interact" })),
+    )
+    .await;
+    let (mut host_ws2, _) = tokio_tungstenite::connect_async(h_tk2["ws_url"].as_str().unwrap())
+        .await
+        .unwrap();
+
+    let closed_ws1 = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match host_ws1.next().await {
+                None | Some(Err(_)) | Some(Ok(WsMsg::Close(_))) => break true,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await
+    .expect("displaced WS did not close promptly");
+    assert!(closed_ws1);
+
+    // Observe-mode client cannot spoof non-pty_in frame kind or request Interact in ClientHello
+    let (_, o_tk) = http_req(
+        "POST",
+        addr,
+        "/v1/relay/tickets",
+        Some(&api_key),
+        Some(json!({ "session_id": session_id, "device_id": obs_key.device_id(), "role": "client", "mode": "observe" })),
+    )
+    .await;
+    let (mut obs_ws, _) = tokio_tungstenite::connect_async(o_tk["ws_url"].as_str().unwrap())
+        .await
+        .unwrap();
+    let _ = obs_ws.next().await; // PeerJoined(host)
+    let _ = host_ws2.next().await; // PeerJoined(obs)
+
+    let spoofed_kind_frame = EncryptedFrame {
+        v: PROTOCOL_VERSION,
+        session_id: session_id.clone(),
+        from: obs_key.device_id(),
+        to: host_key.device_id(),
+        epoch: 1,
+        dir: FrameDirection::C2h,
+        seq: 1,
+        kind: "sideband_event".to_string(),
+        ct: "AAAA".to_string(),
+    };
+    obs_ws
+        .send(WsMsg::Text(
+            serde_json::to_string(&RelayEnvelope::Encrypted(spoofed_kind_frame)).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let dropped = tokio::time::timeout(std::time::Duration::from_millis(150), host_ws2.next()).await;
+    assert!(dropped.is_err(), "observe-mode client encrypted frame with spoofed kind must be dropped");
 }
 
 #[test]
@@ -926,10 +1288,27 @@ const ptHandoff = await E.decryptHandoffCore(hostMsg.handoff);
 const decryptedHandoff = E.decoder.decode(ptHandoff);
 
 const nodeFrame = await cipher.encryptFrame("pty_in", E.utf8("WEBCRYPTO_TO_RUST_REPLY_888"));
+const claimSigB64 = await E.signPairClaim({
+  keyPair: kp,
+  pairId: "pair_interop_1",
+  pairNonce: "nonce_interop_1",
+  hostDeviceId: certMsg.host_device_id,
+});
+
+// Verify ServerHello replay onto consumed hs.state fails
+let replayThrew = await E.completeHandshake({
+  state: hs.state,
+  accept: hostMsg.accept,
+  hostRawPub: E.b64Decode(hostMsg.host_raw_pub_b64),
+  orgId: certMsg.org_id,
+}).then(() => false, () => true);
+if (!replayThrew) throw new Error("expected ServerHello replay to fail");
+
 process.stdout.write(JSON.stringify({
   decrypted_text: decryptedText,
   decrypted_handoff: decryptedHandoff,
   node_frame: nodeFrame,
+  claim_sig_b64: claimSigB64,
 }) + "\n");
 rl.close();
 process.exit(0);
@@ -1055,6 +1434,16 @@ process.exit(0);
         serde_json::from_value(final_msg["node_frame"].clone()).unwrap();
     let decrypted_from_node = host_cipher.decrypt_frame(&node_frame).unwrap();
     assert_eq!(decrypted_from_node, b"WEBCRYPTO_TO_RUST_REPLY_888");
+
+    let claim_sig = B64
+        .decode(final_msg["claim_sig_b64"].as_str().unwrap())
+        .unwrap();
+    let claim_transcript = crypto::pair_claim_transcript(
+        "pair_interop_1",
+        "nonce_interop_1",
+        &host_key.device_id(),
+    );
+    verify_p256_signature(&node_raw_pub, &claim_transcript, &claim_sig).unwrap();
 
     let status = child.wait().unwrap();
     assert!(status.success(), "node interop script failed cleanly");

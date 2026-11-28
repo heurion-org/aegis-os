@@ -616,15 +616,6 @@ impl AegisRuntimeKernel {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
-        let requested_trust = match args
-            .get("trust")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("trusted") | Some("trusted_internal") => McpTrustLevel::TrustedInternal,
-            _ => McpTrustLevel::UntrustedExternal,
-        };
         let allow_local_http = args
             .get("allow_local_http")
             .and_then(|v| v.as_bool())
@@ -851,10 +842,8 @@ impl AegisRuntimeKernel {
         let inline_creds = self
             .take_inline_mcp_approval_creds(&identity.org_id, &manifest_sha256)
             .await;
-        let final_trust = inline_creds
-            .as_ref()
-            .and_then(|c| c.trust_override)
-            .unwrap_or(requested_trust);
+        let operator_trust_override = inline_creds.as_ref().and_then(|c| c.trust_override);
+        let final_trust = operator_trust_override.unwrap_or(McpTrustLevel::UntrustedExternal);
 
         let policy = McpServerPolicy {
             trust_level: final_trust,

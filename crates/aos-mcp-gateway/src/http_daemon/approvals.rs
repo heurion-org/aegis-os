@@ -156,10 +156,9 @@ pub(super) async fn get_approvals_diff(
                 .join(&esc.agent_id)
                 .join("cow_workspace");
             if cow_dir.join(".initialized").exists() {
-                let compare_root = if ctx.bound_ws_path == cow_dir.join("upper_workspace") {
-                    cow_dir.join("baseline_snapshot")
-                } else {
-                    ctx.bound_ws_path.clone()
+                let compare_root = match ctx.bound_ws_path {
+                    Some(ref p) if *p != cow_dir.join("upper_workspace") => p.clone(),
+                    _ => cow_dir.join("baseline_snapshot"),
                 };
                 if let Ok(ws) = CoWWorkspace::init(&compare_root, &cow_dir).await {
                     diffs = ws.diff(None).await.unwrap_or_default();
@@ -565,7 +564,12 @@ pub(super) async fn post_approvals_simulate(
         target_resource: "/workspace".to_string(),
         metadata: json!({
             "paths": s_files,
-            "host_root": ctx.bound_ws_path.display().to_string(),
+            "host_root": ctx
+                .bound_ws_path
+                .as_deref()
+                .unwrap_or(&state.default_workspace)
+                .display()
+                .to_string(),
             "simulated": true
         }),
     };

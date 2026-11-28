@@ -428,11 +428,11 @@ async fn connect_endpoint(
     Ok(HttpStream::Tls(Box::new(tls_stream)))
 }
 
-fn validate_header_kv(k: &str, v: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_header_kv(k: &str, v: &str) -> anyhow::Result<()> {
     if k.is_empty() || k.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':') {
         bail!("Invalid HTTP header name '{}'", k);
     }
-    if v.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+    if v.chars().any(|c| c == '\0' || (c.is_control() && c != '\t')) {
         bail!("Invalid control character in HTTP header '{}' value", k);
     }
     Ok(())
@@ -888,7 +888,18 @@ pub async fn send_http_jsonrpc_streaming(
 
     let mut reader = BufReader::new(stream);
     let (status, resp_headers) = read_http_head(&mut reader, idle_timeout).await?;
-    let returned_sid = resp_headers.get("mcp-session-id").cloned();
+    let returned_sid = match resp_headers.get("mcp-session-id") {
+        Some(sid) => {
+            let trimmed = sid.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                validate_header_kv("Mcp-Session-Id", trimmed)?;
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
 
     if status == 401 {
         return Ok(HttpRpcOutcome::Unauthorized {

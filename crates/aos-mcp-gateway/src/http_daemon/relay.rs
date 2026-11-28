@@ -46,7 +46,12 @@ fn relay_error_response(err: anyhow::Error) -> Response {
             json!({ "code": "HANDOFF_SIZE_LIMIT", "error": msg }),
         );
     }
-    if msg.contains("DEVICE_REVOKED") || msg.contains("PAIR_NONCE_INVALID") {
+    if msg.contains("DEVICE_REVOKED")
+        || msg.contains("PAIR_NONCE_INVALID")
+        || msg.contains("PAIR_POP_INVALID")
+        || msg.contains("PROOF_OF_POSSESSION_REQUIRED")
+        || msg.contains("ROOT_ENDORSEMENT_REQUIRED")
+    {
         return json_response(StatusCode::FORBIDDEN, json!({ "error": msg }));
     }
     if msg.contains("not found") || msg.contains("expired") {
@@ -82,13 +87,24 @@ pub(super) async fn post_device_register(
     let trust_cert = payload
         .get("trust_cert")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let pop_sig_b64 = payload.get("pop_sig_b64").and_then(|v| v.as_str());
+    let requested_is_root = payload.get("is_root").and_then(|v| v.as_bool());
 
     let plan = state.kernel.paas.get_tenant_plan(&org_id).await;
     match state
         .kernel
         .relay
         .store
-        .register_root_device(&org_id, plan, name, platform, pubkey_sec1_b64, trust_cert)
+        .register_device_with_pop(
+            &org_id,
+            plan,
+            name,
+            platform,
+            pubkey_sec1_b64,
+            trust_cert,
+            pop_sig_b64,
+            requested_is_root,
+        )
         .await
     {
         Ok(device) => json_response(StatusCode::OK, json!({ "device": device })),
@@ -166,12 +182,25 @@ pub(super) async fn post_pair_claim(
             json!({ "error": "pubkey_sec1_b64 is required" }),
         );
     };
+    let Some(claim_sig_b64) = payload.get("claim_sig_b64").and_then(|v| v.as_str()) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "claim_sig_b64 is required" }),
+        );
+    };
 
     match state
         .kernel
         .relay
         .store
-        .claim_pairing(pair_id, pair_nonce, name, platform, pubkey_sec1_b64)
+        .claim_pairing(
+            pair_id,
+            pair_nonce,
+            name,
+            platform,
+            pubkey_sec1_b64,
+            claim_sig_b64,
+        )
         .await
     {
         Ok(pairing) => json_response(StatusCode::OK, json!({ "pairing": pairing })),
