@@ -94,6 +94,29 @@ impl PlanTier {
         }
     }
 
+    /// Maximum total workspace disk usage (in bytes) permitted per tenant organization.
+    pub fn max_workspace_disk_bytes(&self) -> u64 {
+        match self {
+            Self::Community => std::env::var("AOS_FREE_MAX_WORKSPACE_DISK_BYTES")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(512 * 1024 * 1024), // 512 MiB
+            Self::Pro => 10 * 1024 * 1024 * 1024,        // 10 GiB
+            Self::Team => 50 * 1024 * 1024 * 1024,       // 50 GiB
+            Self::Enterprise => 250 * 1024 * 1024 * 1024, // 250 GiB
+        }
+    }
+
+    /// Maximum non-deleted content payload size (in bytes) for a single `sync-up` bundle.
+    pub fn max_sync_bundle_bytes(&self) -> u64 {
+        match self {
+            Self::Community => 64 * 1024 * 1024,         // 64 MiB
+            Self::Pro => 512 * 1024 * 1024,              // 512 MiB
+            Self::Team => 2 * 1024 * 1024 * 1024,        // 2 GiB
+            Self::Enterprise => 8 * 1024 * 1024 * 1024,  // 8 GiB
+        }
+    }
+
     pub fn max_paired_devices(&self) -> usize {
         match self {
             Self::Community => 1,
@@ -333,6 +356,8 @@ pub struct TenantUsageRecord {
     #[serde(default)]
     pub cow_saved_bytes: u64,
     #[serde(default)]
+    pub total_disk_usage_bytes: u64,
+    #[serde(default)]
     pub wake_count: u64,
     #[serde(default)]
     pub quota_day_utc: String,
@@ -389,6 +414,8 @@ pub struct CloudWorkspaceRecord {
     pub hibernated_at_ms: Option<i64>,
     #[serde(default)]
     pub cow_saved_bytes: u64,
+    #[serde(default)]
+    pub disk_usage_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

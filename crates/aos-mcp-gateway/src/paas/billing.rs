@@ -29,6 +29,12 @@ impl PaasControlPlane {
                     total_syscalls: 0,
                     sandbox_exec_ms: 0,
                     cow_saved_bytes: 0,
+                    total_disk_usage_bytes: state
+                        .workspaces
+                        .iter()
+                        .filter(|w| w.org_id == org_owned)
+                        .map(|w| w.disk_usage_bytes)
+                        .sum(),
                     wake_count: 0,
                     quota_day_utc: today,
                     daily_syscalls: 0,
@@ -78,6 +84,12 @@ impl PaasControlPlane {
                     total_syscalls: syscalls_delta,
                     sandbox_exec_ms: exec_ms_delta,
                     cow_saved_bytes: cow_saved_delta,
+                    total_disk_usage_bytes: state
+                        .workspaces
+                        .iter()
+                        .filter(|w| w.org_id == org_owned)
+                        .map(|w| w.disk_usage_bytes)
+                        .sum(),
                     wake_count: 0,
                     quota_day_utc: today,
                     daily_syscalls: syscalls_delta,
@@ -137,6 +149,12 @@ impl PaasControlPlane {
                         total_syscalls: 0,
                         sandbox_exec_ms: 0,
                         cow_saved_bytes: 0,
+                        total_disk_usage_bytes: state
+                            .workspaces
+                            .iter()
+                            .filter(|w| w.org_id == org_owned)
+                            .map(|w| w.disk_usage_bytes)
+                            .sum(),
                         wake_count: 0,
                         quota_day_utc: today.clone(),
                         daily_syscalls: 0,
@@ -364,6 +382,16 @@ impl PaasControlPlane {
             Some(ref t) => (0, 0, t.active_agents.clone()),
             None => (0, 0, Vec::new()),
         };
+        let ws_disk_sum: u64 = state
+            .workspaces
+            .iter()
+            .filter(|w| w.org_id == resolved_org)
+            .map(|w| w.disk_usage_bytes)
+            .sum();
+        let total_disk_usage_bytes = tenant
+            .as_ref()
+            .map(|t| t.total_disk_usage_bytes.max(ws_disk_sum))
+            .unwrap_or(ws_disk_sum);
 
         json!({
             "found_subscription": matched_sub.is_some(),
@@ -380,6 +408,9 @@ impl PaasControlPlane {
                 "daily_syscalls_limit": tier.max_daily_syscalls(),
                 "daily_exec_ms_used": daily_ex,
                 "daily_exec_ms_limit": tier.max_daily_exec_ms(),
+                "total_disk_usage_bytes": total_disk_usage_bytes,
+                "max_workspace_disk_bytes": tier.max_workspace_disk_bytes(),
+                "max_sync_bundle_bytes": tier.max_sync_bundle_bytes(),
                 "active_agents": active_agents,
                 "active_agents_count": active_agents.len(),
                 "max_concurrent_agents": tier.max_concurrent_agents(),

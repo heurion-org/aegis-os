@@ -36,6 +36,9 @@ pub enum CloudAction {
     Pull {
         #[arg(long)]
         agent: Option<String>,
+        /// Overwrite locally modified files on conflict instead of skipping them
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
 
     /// Inspect unified code diff of a Cloud Agent's CoW workspace directly in the terminal (without pulling)

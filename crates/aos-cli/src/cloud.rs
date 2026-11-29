@@ -204,6 +204,9 @@ pub async fn handle_cloud_command(
                 &files,
             )
             .await?;
+            let (_, initial_manifest) =
+                build_incremental_sync_up_entries(&files, &SyncManifest::default());
+            save_sync_manifest(runtime_dir, &identity.org_id, &ws_id, &initial_manifest)?;
 
             let binding = CloudWorkspaceBinding {
                 local_workspace: canon_str.clone(),
@@ -282,19 +285,47 @@ pub async fn handle_cloud_command(
             let binding = resolve_active_cloud_binding(runtime_dir, &canon).context(
                 "Current directory is not bound to Aegis Cloud (run `aegis-os cloud up` first)",
             )?;
+            let prev_manifest =
+                load_sync_manifest(runtime_dir, &binding.org_id, &binding.workspace_id);
             let files = collect_local_source_bundle(&canon).await?;
-            let resp = sync_up_files_chunked(
+            let (delta_entries, next_manifest) =
+                build_incremental_sync_up_entries(&files, &prev_manifest);
+            let incremental_uploaded_count =
+                delta_entries.iter().filter(|e| !e.deleted).count();
+            let deleted_files_count = delta_entries.iter().filter(|e| e.deleted).count();
+            let mut resp = sync_up_files_chunked(
                 &binding.endpoint,
                 &binding.api_key,
                 &binding.org_id,
                 &binding.workspace_id,
-                &files,
+                &delta_entries,
             )
             .await?;
+            if resp.get("error").is_none() {
+                save_sync_manifest(
+                    runtime_dir,
+                    &binding.org_id,
+                    &binding.workspace_id,
+                    &next_manifest,
+                )?;
+            }
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert(
+                    "incremental_uploaded_count".to_string(),
+                    json!(incremental_uploaded_count),
+                );
+                obj.insert("deleted_files_count".to_string(), json!(deleted_files_count));
+            } else {
+                resp = json!({
+                    "incremental_uploaded_count": incremental_uploaded_count,
+                    "deleted_files_count": deleted_files_count,
+                    "response": resp,
+                });
+            }
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
 
-        CloudAction::Pull { agent } => {
+        CloudAction::Pull { agent, force } => {
             let binding = resolve_active_cloud_binding(runtime_dir, &canon).context(
                 "Current directory is not bound to Aegis Cloud (run `aegis-os cloud up` first)",
             )?;
@@ -324,31 +355,23 @@ pub async fn handle_cloud_command(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
 
-            let mut applied = Vec::new();
-            let mut deleted = Vec::new();
-            for entry in changed_files {
-                let Ok((clean, _local_dest)) =
-                    local_workspace_path_for_write(&canon, &entry.path)
-                else {
-                    continue;
-                };
-                if entry.deleted {
-                    if aos_core::security::remove_file_no_symlink_under_root(
-                        &canon,
-                        Path::new(&clean),
-                    )
-                    .unwrap_or(false)
-                    {
-                        deleted.push(clean);
-                    }
-                } else {
-                    aos_core::security::write_file_no_symlink_under_root(
-                        &canon,
-                        Path::new(&clean),
-                        entry.content.as_bytes(),
-                    )?;
-                    applied.push(clean);
-                }
+            let prev_manifest =
+                load_sync_manifest(runtime_dir, &binding.org_id, &binding.workspace_id);
+            let outcome =
+                apply_pull_entries_with_conflict_guard(&canon, changed_files, &prev_manifest, force)?;
+            save_sync_manifest(
+                runtime_dir,
+                &binding.org_id,
+                &binding.workspace_id,
+                &outcome.next_manifest,
+            )?;
+
+            if !outcome.conflicts.is_empty() {
+                eprintln!(
+                    "Warning: skipped {} conflicting file(s) with local modifications ({}). Inspect/resolve them or pass `--force` to overwrite.",
+                    outcome.conflicts.len(),
+                    outcome.conflicts.join(", ")
+                );
             }
 
             println!(
@@ -358,8 +381,9 @@ pub async fn handle_cloud_command(
                     "org_id": binding.org_id,
                     "workspace_id": binding.workspace_id,
                     "agent_id": target_agent,
-                    "applied_files": applied,
-                    "deleted_files": deleted,
+                    "applied_files": outcome.applied,
+                    "deleted_files": outcome.deleted,
+                    "conflicts": outcome.conflicts,
                     "skipped_binaries": resp.get("skipped_binaries").cloned().unwrap_or(json!([]))
                 }))?
             );
@@ -956,6 +980,72 @@ pub async fn handle_cloud_command(
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct PullApplyOutcome {
+    applied: Vec<String>,
+    deleted: Vec<String>,
+    conflicts: Vec<String>,
+    next_manifest: SyncManifest,
+}
+
+fn apply_pull_entries_with_conflict_guard(
+    canon: &Path,
+    changed_files: Vec<SourceFileEntry>,
+    prev_manifest: &SyncManifest,
+    force: bool,
+) -> anyhow::Result<PullApplyOutcome> {
+    let mut outcome = PullApplyOutcome {
+        next_manifest: prev_manifest.clone(),
+        ..Default::default()
+    };
+    let has_baseline = !prev_manifest.files.is_empty();
+
+    for entry in changed_files {
+        let Ok((clean, _local_dest)) = local_workspace_path_for_write(canon, &entry.path) else {
+            continue;
+        };
+        let base_hash = prev_manifest.files.get(&clean).map(|s| s.as_str());
+        let local_hash =
+            match aos_core::security::read_file_no_symlink_under_root(canon, Path::new(&clean)) {
+                Ok(bytes) => Some(compute_sha256_hex(&bytes)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
+            };
+        let remote_hash =
+            (!entry.deleted).then(|| compute_sha256_hex(entry.content.as_bytes()));
+
+        if !force
+            && has_baseline
+            && local_hash.as_deref() != base_hash
+            && local_hash != remote_hash
+        {
+            outcome.conflicts.push(clean);
+            continue;
+        }
+
+        if entry.deleted {
+            if aos_core::security::remove_file_no_symlink_under_root(canon, Path::new(&clean))
+                .unwrap_or(false)
+            {
+                outcome.deleted.push(clean.clone());
+            }
+            outcome.next_manifest.files.remove(&clean);
+        } else {
+            aos_core::security::write_file_no_symlink_under_root(
+                canon,
+                Path::new(&clean),
+                entry.content.as_bytes(),
+            )?;
+            if let Some(rh) = remote_hash {
+                outcome.next_manifest.files.insert(clean.clone(), rh);
+            }
+            outcome.applied.push(clean);
+        }
+    }
+
+    Ok(outcome)
+}
+
 /// Unified top-level `aegis-os approve` (`aos approve`) handler:
 /// - Automatically detects whether the current workspace is bound to Aegis Cloud or running in Local Mode.
 /// - If `escalation_id` is omitted, automatically selects the latest pending escalation (checking the current
@@ -1330,6 +1420,7 @@ mod tests {
         handle_cloud_command(
             CloudAction::Pull {
                 agent: Some("agy-agent".to_string()),
+                force: false,
             },
             &identity,
             &local_repo,
@@ -2017,6 +2108,347 @@ mod tests {
         assert!(
             err_key_override.to_string().contains("API key"),
             "{err_key_override}"
+        );
+    }
+
+    #[tokio::test]
+    async fn incremental_cloud_push_emits_deleted_and_skips_unchanged() {
+        let initial_files = vec![
+            SourceFileEntry {
+                path: "unchanged.rs".to_string(),
+                content: "pub fn keep() -> i32 { 1 }\n".to_string(),
+                deleted: false,
+            },
+            SourceFileEntry {
+                path: "modified.rs".to_string(),
+                content: "pub fn v() -> i32 { 1 }\n".to_string(),
+                deleted: false,
+            },
+            SourceFileEntry {
+                path: "removed.rs".to_string(),
+                content: "pub fn bye() {}\n".to_string(),
+                deleted: false,
+            },
+        ];
+        let (initial_delta, manifest_v1) =
+            build_incremental_sync_up_entries(&initial_files, &SyncManifest::default());
+        assert_eq!(initial_delta.len(), 3);
+        assert_eq!(manifest_v1.files.len(), 3);
+
+        let next_files = vec![
+            SourceFileEntry {
+                path: "unchanged.rs".to_string(),
+                content: "pub fn keep() -> i32 { 1 }\n".to_string(),
+                deleted: false,
+            },
+            SourceFileEntry {
+                path: "modified.rs".to_string(),
+                content: "pub fn v() -> i32 { 2 }\n".to_string(),
+                deleted: false,
+            },
+            SourceFileEntry {
+                path: "added.rs".to_string(),
+                content: "pub fn hi() {}\n".to_string(),
+                deleted: false,
+            },
+        ];
+        let (delta, manifest_v2) = build_incremental_sync_up_entries(&next_files, &manifest_v1);
+        assert!(
+            !delta.iter().any(|e| e.path == "unchanged.rs"),
+            "unchanged.rs must be skipped in incremental push: {delta:?}"
+        );
+        assert_eq!(
+            delta.iter().find(|e| e.path == "modified.rs").map(|e| (e.deleted, e.content.as_str())),
+            Some((false, "pub fn v() -> i32 { 2 }\n"))
+        );
+        assert_eq!(
+            delta.iter().find(|e| e.path == "added.rs").map(|e| e.deleted),
+            Some(false)
+        );
+        assert_eq!(
+            delta.iter().find(|e| e.path == "removed.rs").map(|e| (e.deleted, e.content.as_str())),
+            Some((true, ""))
+        );
+        assert!(!manifest_v2.files.contains_key("removed.rs"));
+        assert_eq!(
+            manifest_v2.files.get("modified.rs").map(String::as_str),
+            Some(compute_sha256_hex(b"pub fn v() -> i32 { 2 }\n").as_str())
+        );
+
+        // End-to-end `cloud up` -> local changes -> `cloud push` against test daemon
+        let temp = tempfile::tempdir().unwrap();
+        let local_repo = temp.path().join("inc_push_repo");
+        let local_rt = temp.path().join("local_rt");
+        let cloud_rt = temp.path().join("cloud_rt");
+        let cloud_default_ws = temp.path().join("cloud_default_ws");
+        tokio::fs::create_dir_all(&local_repo).await.unwrap();
+        tokio::fs::create_dir_all(&cloud_default_ws).await.unwrap();
+        tokio::fs::write(local_repo.join("unchanged.rs"), "pub fn keep() -> i32 { 1 }\n")
+            .await
+            .unwrap();
+        tokio::fs::write(local_repo.join("modified.rs"), "pub fn v() -> i32 { 1 }\n")
+            .await
+            .unwrap();
+        tokio::fs::write(local_repo.join("removed.rs"), "pub fn bye() {}\n")
+            .await
+            .unwrap();
+
+        let cloud_kernel = Arc::new(AegisRuntimeKernel::new(&cloud_rt).await.unwrap());
+        let cloud_addr = start_test_cloud_daemon(cloud_kernel.clone(), cloud_default_ws).await;
+        let endpoint = format!("http://{}", cloud_addr);
+        let identity = AgentIdentity::new("inc_push_org", "agy-agent", "Lead Agent");
+        let (api_key, _) = cloud_kernel
+            .paas
+            .issue_api_key("inc_push_org", "agy-agent", "Lead Agent", None, "test")
+            .await
+            .unwrap();
+
+        handle_cloud_command(
+            CloudAction::Up {
+                endpoint: Some(endpoint),
+                api_key: Some(api_key),
+                workspace_id: Some("ws-inc-push".to_string()),
+                agents: "agy-agent".to_string(),
+            },
+            &identity,
+            &local_repo,
+            &local_rt,
+        )
+        .await
+        .unwrap();
+        let binding = resolve_active_cloud_binding(&local_rt, &local_repo).unwrap();
+        let saved_v1 = load_sync_manifest(&local_rt, &binding.org_id, &binding.workspace_id);
+        assert_eq!(saved_v1.files.len(), 3);
+
+        tokio::fs::write(local_repo.join("modified.rs"), "pub fn v() -> i32 { 2 }\n")
+            .await
+            .unwrap();
+        tokio::fs::write(local_repo.join("added.rs"), "pub fn hi() {}\n")
+            .await
+            .unwrap();
+        tokio::fs::remove_file(local_repo.join("removed.rs"))
+            .await
+            .unwrap();
+
+        handle_cloud_command(CloudAction::Push, &identity, &local_repo, &local_rt)
+            .await
+            .unwrap();
+
+        let saved_v2 = load_sync_manifest(&local_rt, &binding.org_id, &binding.workspace_id);
+        assert_eq!(saved_v2.files.len(), 3);
+        assert!(!saved_v2.files.contains_key("removed.rs"));
+        assert_eq!(
+            saved_v2.files.get("modified.rs").map(String::as_str),
+            Some(compute_sha256_hex(b"pub fn v() -> i32 { 2 }\n").as_str())
+        );
+
+        let read_modified = cloud_http_json(
+            "POST",
+            &binding.endpoint,
+            "/v1/mcp",
+            Some(&binding.api_key),
+            &[
+                ("X-Aegis-Org", &binding.org_id),
+                ("X-Aegis-Agent", &identity.agent_id),
+                ("X-Aegis-Workspace", &binding.workspace_id),
+            ],
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "fs_read", "arguments": { "path": "modified.rs" } }
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(read_modified.to_string().contains("pub fn v() -> i32 { 2 }"));
+    }
+
+    #[tokio::test]
+    async fn cloud_pull_preserves_locally_modified_files_unless_force() {
+        // 1. Direct 3-way conflict guard unit check (covers modify-modify, modify-delete, create-create, and force)
+        let guard_tmp = tempfile::tempdir().unwrap();
+        let guard_root = std::fs::canonicalize(guard_tmp.path()).unwrap();
+        std::fs::write(guard_root.join("clean.rs"), "clean v1\n").unwrap();
+        std::fs::write(guard_root.join("conflict.rs"), "conflict local edit\n").unwrap();
+        std::fs::write(guard_root.join("del_conflict.rs"), "local kept edit\n").unwrap();
+        std::fs::write(guard_root.join("created_both.rs"), "local new\n").unwrap();
+
+        let mut base_manifest = SyncManifest::default();
+        base_manifest.files.insert("clean.rs".to_string(), compute_sha256_hex(b"clean v1\n"));
+        base_manifest.files.insert("conflict.rs".to_string(), compute_sha256_hex(b"conflict v1\n"));
+        base_manifest.files.insert("del_conflict.rs".to_string(), compute_sha256_hex(b"del v1\n"));
+
+        let remote_entries = vec![
+            SourceFileEntry {
+                path: "clean.rs".to_string(),
+                content: "clean remote v2\n".to_string(),
+                deleted: false,
+            },
+            SourceFileEntry {
+                path: "conflict.rs".to_string(),
+                content: "conflict remote v2\n".to_string(),
+                deleted: false,
+            },
+            SourceFileEntry {
+                path: "del_conflict.rs".to_string(),
+                content: String::new(),
+                deleted: true,
+            },
+            SourceFileEntry {
+                path: "created_both.rs".to_string(),
+                content: "remote new\n".to_string(),
+                deleted: false,
+            },
+        ];
+
+        let outcome = apply_pull_entries_with_conflict_guard(
+            &guard_root,
+            remote_entries.clone(),
+            &base_manifest,
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome.applied, vec!["clean.rs"]);
+        assert!(outcome.deleted.is_empty());
+        assert_eq!(
+            outcome.conflicts,
+            vec!["conflict.rs", "del_conflict.rs", "created_both.rs"]
+        );
+        assert_eq!(std::fs::read_to_string(guard_root.join("clean.rs")).unwrap(), "clean remote v2\n");
+        assert_eq!(std::fs::read_to_string(guard_root.join("conflict.rs")).unwrap(), "conflict local edit\n");
+        assert_eq!(std::fs::read_to_string(guard_root.join("del_conflict.rs")).unwrap(), "local kept edit\n");
+        assert_eq!(std::fs::read_to_string(guard_root.join("created_both.rs")).unwrap(), "local new\n");
+
+        let forced = apply_pull_entries_with_conflict_guard(
+            &guard_root,
+            remote_entries,
+            &outcome.next_manifest,
+            true,
+        )
+        .unwrap();
+        assert!(forced.conflicts.is_empty());
+        assert_eq!(std::fs::read_to_string(guard_root.join("conflict.rs")).unwrap(), "conflict remote v2\n");
+        assert!(!guard_root.join("del_conflict.rs").exists());
+        assert_eq!(std::fs::read_to_string(guard_root.join("created_both.rs")).unwrap(), "remote new\n");
+
+        // 2. End-to-end `cloud up` -> remote + local edits -> `cloud pull` vs `cloud pull --force`
+        let temp = tempfile::tempdir().unwrap();
+        let local_repo = temp.path().join("pull_conflict_repo");
+        let local_rt = temp.path().join("local_rt");
+        let cloud_rt = temp.path().join("cloud_rt");
+        let cloud_default_ws = temp.path().join("cloud_default_ws");
+        tokio::fs::create_dir_all(&local_repo).await.unwrap();
+        tokio::fs::create_dir_all(&cloud_default_ws).await.unwrap();
+        tokio::fs::write(local_repo.join("clean.rs"), "pub fn c() -> i32 { 1 }\n")
+            .await
+            .unwrap();
+        tokio::fs::write(local_repo.join("conflict.rs"), "pub fn x() -> i32 { 1 }\n")
+            .await
+            .unwrap();
+
+        let cloud_kernel = Arc::new(AegisRuntimeKernel::new(&cloud_rt).await.unwrap());
+        let cloud_addr = start_test_cloud_daemon(cloud_kernel.clone(), cloud_default_ws).await;
+        let endpoint = format!("http://{}", cloud_addr);
+        let identity = AgentIdentity::new("pull_conflict_org", "agy-agent", "Lead Agent");
+        let (api_key, _) = cloud_kernel
+            .paas
+            .issue_api_key("pull_conflict_org", "agy-agent", "Lead Agent", None, "test")
+            .await
+            .unwrap();
+
+        handle_cloud_command(
+            CloudAction::Up {
+                endpoint: Some(endpoint),
+                api_key: Some(api_key),
+                workspace_id: Some("ws-pull-guard".to_string()),
+                agents: "agy-agent".to_string(),
+            },
+            &identity,
+            &local_repo,
+            &local_rt,
+        )
+        .await
+        .unwrap();
+        let binding = resolve_active_cloud_binding(&local_rt, &local_repo).unwrap();
+
+        for (path, old, new) in [
+            ("clean.rs", "pub fn c() -> i32 { 1 }", "pub fn c() -> i32 { 20 }"),
+            ("conflict.rs", "pub fn x() -> i32 { 1 }", "pub fn x() -> i32 { 99 }"),
+        ] {
+            let edit_res = cloud_http_json(
+                "POST",
+                &binding.endpoint,
+                "/v1/mcp",
+                Some(&binding.api_key),
+                &[
+                    ("X-Aegis-Org", &binding.org_id),
+                    ("X-Aegis-Agent", &identity.agent_id),
+                    ("X-Aegis-Workspace", &binding.workspace_id),
+                ],
+                Some(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fs_edit",
+                        "arguments": { "path": path, "target": old, "replacement": new }
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+            assert_eq!(edit_res["result"]["isError"], Value::Null);
+        }
+
+        // Locally modify `conflict.rs` after `cloud up`
+        tokio::fs::write(local_repo.join("conflict.rs"), "pub fn x() -> i32 { 42 }\n")
+            .await
+            .unwrap();
+
+        // `cloud pull` without `--force` applies `clean.rs` but preserves local `conflict.rs`
+        handle_cloud_command(
+            CloudAction::Pull {
+                agent: Some("agy-agent".to_string()),
+                force: false,
+            },
+            &identity,
+            &local_repo,
+            &local_rt,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            tokio::fs::read_to_string(local_repo.join("clean.rs")).await.unwrap(),
+            "pub fn c() -> i32 { 20 }\n"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(local_repo.join("conflict.rs")).await.unwrap(),
+            "pub fn x() -> i32 { 42 }\n"
+        );
+
+        // `cloud pull --force` overwrites local `conflict.rs`
+        handle_cloud_command(
+            CloudAction::Pull {
+                agent: Some("agy-agent".to_string()),
+                force: true,
+            },
+            &identity,
+            &local_repo,
+            &local_rt,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            tokio::fs::read_to_string(local_repo.join("conflict.rs")).await.unwrap(),
+            "pub fn x() -> i32 { 99 }\n"
+        );
+        let saved_after_force = load_sync_manifest(&local_rt, &binding.org_id, &binding.workspace_id);
+        assert_eq!(
+            saved_after_force.files.get("conflict.rs").map(String::as_str),
+            Some(compute_sha256_hex(b"pub fn x() -> i32 { 99 }\n").as_str())
         );
     }
 }

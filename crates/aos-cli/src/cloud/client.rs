@@ -109,6 +109,130 @@ pub(crate) fn save_store(runtime_dir: &Path, store: &CloudBindingsStore) -> anyh
     aos_core::session::write_json_pretty_atomic_sync(&p, store)
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct SyncManifest {
+    #[serde(default)]
+    pub files: std::collections::BTreeMap<String, String>,
+}
+
+fn sanitize_manifest_component(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        "_".to_string()
+    } else {
+        s
+    }
+}
+
+pub(super) fn sync_manifest_path(
+    runtime_dir: &Path,
+    org_id: &str,
+    workspace_id: &str,
+) -> PathBuf {
+    runtime_dir.join("cloud_sync_manifests").join(format!(
+        "{}_{}.json",
+        sanitize_manifest_component(org_id),
+        sanitize_manifest_component(workspace_id)
+    ))
+}
+
+pub(super) fn compute_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+pub(super) fn load_sync_manifest(
+    runtime_dir: &Path,
+    org_id: &str,
+    workspace_id: &str,
+) -> SyncManifest {
+    let p = sync_manifest_path(runtime_dir, org_id, workspace_id);
+    std::fs::read(&p)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<SyncManifest>(&b).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn save_sync_manifest(
+    runtime_dir: &Path,
+    org_id: &str,
+    workspace_id: &str,
+    manifest: &SyncManifest,
+) -> anyhow::Result<()> {
+    let p = sync_manifest_path(runtime_dir, org_id, workspace_id);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    aos_core::session::write_json_pretty_atomic_sync(&p, manifest)
+}
+
+fn normalize_manifest_rel_path(raw: &str) -> String {
+    let trimmed = raw.trim_start_matches("./");
+    let mut parts = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        if let std::path::Component::Normal(seg) = comp {
+            parts.push(seg.to_string_lossy().into_owned());
+        }
+    }
+    if parts.is_empty() {
+        trimmed.to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+pub(super) fn build_incremental_sync_up_entries(
+    current_files: &[SourceFileEntry],
+    prev_manifest: &SyncManifest,
+) -> (Vec<SourceFileEntry>, SyncManifest) {
+    let mut next_files = std::collections::BTreeMap::new();
+    let mut normalized_current = Vec::with_capacity(current_files.len());
+    for entry in current_files {
+        if entry.deleted {
+            continue;
+        }
+        let norm_path = normalize_manifest_rel_path(&entry.path);
+        let hash = compute_sha256_hex(entry.content.as_bytes());
+        next_files.insert(norm_path.clone(), hash);
+        let mut cloned = entry.clone();
+        cloned.path = norm_path;
+        normalized_current.push(cloned);
+    }
+
+    let next_manifest = SyncManifest { files: next_files };
+    if prev_manifest.files.is_empty() {
+        return (normalized_current, next_manifest);
+    }
+
+    let mut delta = Vec::new();
+    for entry in normalized_current {
+        let next_hash = next_manifest.files.get(&entry.path);
+        if prev_manifest.files.get(&entry.path) != next_hash {
+            delta.push(entry);
+        }
+    }
+    for prev_path in prev_manifest.files.keys() {
+        if !next_manifest.files.contains_key(prev_path) {
+            delta.push(SourceFileEntry {
+                path: prev_path.clone(),
+                content: String::new(),
+                deleted: true,
+            });
+        }
+    }
+
+    (delta, next_manifest)
+}
+
 pub(super) fn redact_binding_api_key(binding: &mut CloudWorkspaceBinding) {
     if !binding.api_key.is_empty() {
         let prefix: String = binding.api_key.chars().take(12).collect();
@@ -867,5 +991,15 @@ mod tests {
         let files = collect_local_source_bundle(ws).await.unwrap();
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["src/lib.rs"]);
+    }
+
+    #[test]
+    fn sync_manifest_path_sanitizes_traversal() {
+        let rt = Path::new("/tmp/runtime");
+        let p = sync_manifest_path(rt, "../../etc", "../ws/1");
+        assert_eq!(p.parent().unwrap(), rt.join("cloud_sync_manifests"));
+        let name = p.file_name().unwrap().to_string_lossy();
+        assert!(!name.contains(".."));
+        assert!(!name.contains('/'));
     }
 }

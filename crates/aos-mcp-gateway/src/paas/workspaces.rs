@@ -1,5 +1,127 @@
 use super::*;
 
+const DIR_SIZE_MAX_DEPTH: usize = 64;
+const DIR_SIZE_MAX_ENTRIES: usize = 500_000;
+
+/// Symlink-safe bounded recursive directory byte counter.
+/// Uses `symlink_metadata`, skips symlinks, and caps traversal depth and entry count.
+pub fn compute_dir_size_bytes(root: &Path) -> u64 {
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return 0;
+    };
+    if root_meta.file_type().is_symlink() {
+        return 0;
+    }
+    if root_meta.is_file() {
+        return root_meta.len();
+    }
+    if !root_meta.is_dir() {
+        return 0;
+    }
+
+    let mut total = 0u64;
+    let mut visited = 0usize;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        if visited >= DIR_SIZE_MAX_ENTRIES {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if visited >= DIR_SIZE_MAX_ENTRIES {
+                break;
+            }
+            visited += 1;
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() && depth < DIR_SIZE_MAX_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    total
+}
+
+/// Safely removes transient build/cache subdirectories (`cargo_target`, `.cargo_target`,
+/// `node_modules/.cache`, `__pycache__`, `tmp`) inside hibernated workspace trees while
+/// preserving user source files, `.git`, non-cache directories, and never following symlinks.
+/// Returns the total bytes reclaimed.
+pub fn prune_hibernated_workspace_caches(ws_root: &Path, agent_shadows_root: Option<&Path>) -> u64 {
+    fn prune_tree(root: &Path) -> u64 {
+        let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+            return 0;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return 0;
+        }
+        let mut reclaimed = 0u64;
+        let mut visited = 0usize;
+        let mut stack = vec![(root.to_path_buf(), 0usize)];
+
+        while let Some((dir, depth)) = stack.pop() {
+            if visited >= DIR_SIZE_MAX_ENTRIES {
+                break;
+            }
+            let parent_is_node_modules = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "node_modules");
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if visited >= DIR_SIZE_MAX_ENTRIES {
+                    break;
+                }
+                visited += 1;
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name == ".git" {
+                    continue;
+                }
+                let is_transient_cache = matches!(
+                    name,
+                    "cargo_target" | ".cargo_target" | "__pycache__" | "tmp"
+                ) || (parent_is_node_modules && name == ".cache");
+
+                if is_transient_cache {
+                    let bytes = compute_dir_size_bytes(&path);
+                    if std::fs::remove_dir_all(&path).is_ok() {
+                        reclaimed = reclaimed.saturating_add(bytes);
+                    }
+                } else if depth < DIR_SIZE_MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            }
+        }
+        reclaimed
+    }
+
+    let mut total_reclaimed = prune_tree(ws_root);
+    if let Some(shadows_root) = agent_shadows_root {
+        total_reclaimed = total_reclaimed.saturating_add(prune_tree(shadows_root));
+    }
+    total_reclaimed
+}
+
 impl PaasControlPlane {
     pub async fn list_workspaces(&self, org_id: Option<&str>) -> Vec<CloudWorkspaceRecord> {
         self.reload().await;
@@ -557,7 +679,12 @@ impl PaasControlPlane {
                 .await?;
         }
 
-        let repo_bytes = Self::estimate_dir_bytes(&host_repo).await.max(4096);
+        let host_repo_for_size = host_repo.clone();
+        let disk_usage_bytes =
+            tokio::task::spawn_blocking(move || compute_dir_size_bytes(&host_repo_for_size))
+                .await
+                .unwrap_or(0);
+        let repo_bytes = disk_usage_bytes.max(4096);
         let cow_saved = repo_bytes.saturating_mul(agent_list.len() as u64);
         let now = Utc::now().timestamp_millis();
 
@@ -573,6 +700,7 @@ impl PaasControlPlane {
             last_active_ms: now,
             hibernated_at_ms: None,
             cow_saved_bytes: cow_saved,
+            disk_usage_bytes,
         };
 
         let org_owned = org_id.to_string();
@@ -583,6 +711,16 @@ impl PaasControlPlane {
                 .workspaces
                 .retain(|w| !(w.org_id == org_owned && w.workspace_id == ws_id_owned));
             state.workspaces.push(rec_insert);
+            let total_disk: u64 = state
+                .workspaces
+                .iter()
+                .filter(|w| w.org_id == org_owned)
+                .map(|w| w.disk_usage_bytes)
+                .sum();
+            if let Some(t) = state.tenants.iter_mut().find(|t| t.org_id == org_owned) {
+                t.total_disk_usage_bytes = total_disk;
+                t.updated_at_ms = now;
+            }
             Ok(())
         })
         .await?;
@@ -593,7 +731,7 @@ impl PaasControlPlane {
     }
 
     /// Transition a Cloud Workspace into Scale-to-Zero (`Hibernated`), releasing in-memory sandbox
-    /// handles while preserving zero-copy CoW shadow directories on disk for instant wake-up.
+    /// handles, pruning transient build/cache directories, and updating workspace/tenant disk usage.
     pub async fn hibernate_workspace(
         &self,
         kernel: &AegisRuntimeKernel,
@@ -632,12 +770,81 @@ impl PaasControlPlane {
         kernel
             .evict_agent_environments(&record.org_id, &record.agents)
             .await;
+        let _ = kernel.ensure_org_vault(&record.org_id).await;
+
+        let ws_root = record.host_repo_path.clone();
+        let org_agents_dir = kernel
+            .runtime_data_root
+            .join("orgs")
+            .join(&record.org_id)
+            .join("agents");
+        let agents_for_prune = record.agents.clone();
+        let new_disk_bytes = tokio::task::spawn_blocking(move || {
+            if !has_other_active {
+                prune_hibernated_workspace_caches(&ws_root, Some(&org_agents_dir));
+            } else {
+                prune_hibernated_workspace_caches(&ws_root, None);
+                let canon_ws = std::fs::canonicalize(&ws_root).unwrap_or_else(|_| ws_root.clone());
+                let ws_hash = aos_core::session::workspace_id_for_path(&canon_ws);
+                for agent_id in &agents_for_prune {
+                    let agent_dir = org_agents_dir.join(agent_id);
+                    let per_ws_dir = agent_dir.join("workspaces").join(&ws_hash);
+                    if per_ws_dir.exists() {
+                        prune_hibernated_workspace_caches(&per_ws_dir, None);
+                    }
+                    let default_cow = agent_dir.join("cow_workspace");
+                    let matches_default = std::fs::read_to_string(default_cow.join(".host_source_root"))
+                        .ok()
+                        .map(|s| PathBuf::from(s.trim()))
+                        .is_some_and(|p| p == canon_ws);
+                    if matches_default {
+                        prune_hibernated_workspace_caches(&default_cow, None);
+                    }
+                }
+            }
+            compute_dir_size_bytes(&ws_root)
+        })
+        .await
+        .unwrap_or(record.disk_usage_bytes);
+
+        let rec_org = record.org_id.clone();
+        let rec_ws_id = record.workspace_id.clone();
+        let updated_record = self
+            .with_state_mut(move |state| {
+                let mut out = None;
+                if let Some(ws) = state
+                    .workspaces
+                    .iter_mut()
+                    .find(|w| w.org_id == rec_org && w.workspace_id == rec_ws_id)
+                {
+                    ws.disk_usage_bytes = new_disk_bytes;
+                    out = Some(ws.clone());
+                }
+                let total_disk: u64 = state
+                    .workspaces
+                    .iter()
+                    .filter(|w| w.org_id == rec_org)
+                    .map(|w| w.disk_usage_bytes)
+                    .sum();
+                if let Some(t) = state.tenants.iter_mut().find(|t| t.org_id == rec_org) {
+                    t.total_disk_usage_bytes = total_disk;
+                    t.updated_at_ms = now;
+                }
+                Ok(out)
+            })
+            .await?
+            .unwrap_or_else(|| {
+                let mut fallback = record;
+                fallback.disk_usage_bytes = new_disk_bytes;
+                fallback
+            });
+
         if !has_other_active {
             let vault = kernel.vault.clone();
-            let lock_org_id = record.org_id.clone();
+            let lock_org_id = updated_record.org_id.clone();
             let _ = tokio::task::spawn_blocking(move || vault.lock_org(&lock_org_id)).await;
         }
-        Ok(record)
+        Ok(updated_record)
     }
 
     /// Automatically Scale-to-Zero (`Hibernate`) any active Cloud Workspaces whose inactivity
@@ -694,9 +901,10 @@ impl PaasControlPlane {
         org_id: &str,
         workspace_id: &str,
     ) -> anyhow::Result<Value> {
+        let now = Utc::now().timestamp_millis();
         let org_owned = org_id.to_string();
         let ws_owned = workspace_id.to_string();
-        let removed = self
+        let (removed, total_disk) = self
             .with_state_mut(move |state| {
                 let idx = state
                     .workspaces
@@ -707,7 +915,18 @@ impl PaasControlPlane {
                     .with_context(|| {
                         format!("Cloud workspace '{}/{}' not found", org_owned, ws_owned)
                     })?;
-                Ok(state.workspaces.remove(idx))
+                let removed = state.workspaces.remove(idx);
+                let total_disk: u64 = state
+                    .workspaces
+                    .iter()
+                    .filter(|w| w.org_id == removed.org_id)
+                    .map(|w| w.disk_usage_bytes)
+                    .sum();
+                if let Some(t) = state.tenants.iter_mut().find(|t| t.org_id == removed.org_id) {
+                    t.total_disk_usage_bytes = total_disk;
+                    t.updated_at_ms = now;
+                }
+                Ok((removed, total_disk))
             })
             .await?;
         kernel
@@ -720,7 +939,8 @@ impl PaasControlPlane {
         Ok(json!({
             "status": "deleted",
             "org_id": removed.org_id,
-            "workspace_id": removed.workspace_id
+            "workspace_id": removed.workspace_id,
+            "total_disk_usage_bytes": total_disk
         }))
     }
 
@@ -851,9 +1071,125 @@ impl PaasControlPlane {
         workspace_id: &str,
         files: Vec<SourceFileEntry>,
     ) -> anyhow::Result<Value> {
+        self.sync_up_source_bundle_inner(kernel, org_id, workspace_id, files, None)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn sync_up_source_bundle_with_disk_limit(
+        &self,
+        kernel: &AegisRuntimeKernel,
+        org_id: &str,
+        workspace_id: &str,
+        files: Vec<SourceFileEntry>,
+        max_disk_bytes: u64,
+    ) -> anyhow::Result<Value> {
+        self.sync_up_source_bundle_inner(
+            kernel,
+            org_id,
+            workspace_id,
+            files,
+            Some(max_disk_bytes),
+        )
+        .await
+    }
+
+    async fn sync_up_source_bundle_inner(
+        &self,
+        kernel: &AegisRuntimeKernel,
+        org_id: &str,
+        workspace_id: &str,
+        files: Vec<SourceFileEntry>,
+        max_disk_override: Option<u64>,
+    ) -> anyhow::Result<Value> {
         let (ws, _) = self
             .wake_workspace_if_needed(kernel, org_id, workspace_id)
             .await?;
+
+        let all_deleted = files.iter().all(|e| e.deleted);
+        let incoming_bundle_bytes: u64 = files
+            .iter()
+            .filter(|e| !e.deleted)
+            .fold(0u64, |acc, e| acc.saturating_add(e.content.len() as u64));
+
+        let (plan_tier, other_ws_disk_bytes) = {
+            let state = self.state.read().await;
+            let tier = state
+                .tenants
+                .iter()
+                .find(|t| t.org_id == ws.org_id)
+                .map(|t| t.plan_tier)
+                .unwrap_or(PlanTier::Community);
+            let other_sum: u64 = state
+                .workspaces
+                .iter()
+                .filter(|w| w.org_id == ws.org_id && w.workspace_id != ws.workspace_id)
+                .map(|w| w.disk_usage_bytes)
+                .sum();
+            (tier, other_sum)
+        };
+
+        let max_bundle_bytes = plan_tier.max_sync_bundle_bytes();
+        if !all_deleted && incoming_bundle_bytes > max_bundle_bytes {
+            bail!(
+                "QUOTA_EXCEEDED: Sync bundle size ({} bytes) exceeds {} plan limit of {} bytes. Split the upload or upgrade your plan.",
+                incoming_bundle_bytes,
+                plan_tier.as_str(),
+                max_bundle_bytes
+            );
+        }
+
+        let host_repo_for_cur = ws.host_repo_path.clone();
+        let current_ws_disk_bytes =
+            tokio::task::spawn_blocking(move || compute_dir_size_bytes(&host_repo_for_cur))
+                .await
+                .unwrap_or(ws.disk_usage_bytes);
+        let current_tenant_disk_bytes = other_ws_disk_bytes.saturating_add(current_ws_disk_bytes);
+
+        let mut planned_sizes: std::collections::HashMap<String, (u64, u64)> =
+            std::collections::HashMap::new();
+        for entry in &files {
+            let Ok((clean, dest)) = Self::host_repo_path_for_write(&ws.host_repo_path, &entry.path)
+            else {
+                continue;
+            };
+            let new_len = if entry.deleted {
+                0u64
+            } else {
+                entry.content.len() as u64
+            };
+            if let Some(pair) = planned_sizes.get_mut(&clean) {
+                pair.1 = new_len;
+            } else {
+                let old_len = match tokio::fs::symlink_metadata(&dest).await {
+                    Ok(meta) if meta.is_file() => meta.len(),
+                    _ => 0,
+                };
+                planned_sizes.insert(clean, (old_len, new_len));
+            }
+        }
+        let net_delta_bytes: i128 = planned_sizes
+            .values()
+            .map(|(old_len, new_len)| *new_len as i128 - *old_len as i128)
+            .sum();
+
+        let max_disk_bytes =
+            max_disk_override.unwrap_or_else(|| plan_tier.max_workspace_disk_bytes());
+        if !all_deleted && net_delta_bytes > 0 {
+            let projected_total = current_tenant_disk_bytes.saturating_add(net_delta_bytes as u64);
+            if projected_total > max_disk_bytes {
+                bail!(
+                    "QUOTA_EXCEEDED: Tenant '{}' ({} plan) disk usage ({} current + {} net = {} bytes) exceeds max workspace disk quota of {} bytes. Delete files or upgrade your plan.",
+                    ws.org_id,
+                    plan_tier.as_str(),
+                    current_tenant_disk_bytes,
+                    net_delta_bytes,
+                    projected_total,
+                    max_disk_bytes
+                );
+            }
+        }
+
         let mut updated_paths = Vec::new();
         let mut deleted_paths = Vec::new();
 
@@ -889,6 +1225,38 @@ impl PaasControlPlane {
             }
         }
 
+        let host_repo_for_new = ws.host_repo_path.clone();
+        let new_ws_disk_bytes =
+            tokio::task::spawn_blocking(move || compute_dir_size_bytes(&host_repo_for_new))
+                .await
+                .unwrap_or(0);
+        let ws_org_owned = ws.org_id.clone();
+        let ws_id_owned = ws.workspace_id.clone();
+        let now = Utc::now().timestamp_millis();
+        let new_tenant_disk_bytes = self
+            .with_state_mut(move |state| {
+                if let Some(w) = state
+                    .workspaces
+                    .iter_mut()
+                    .find(|w| w.org_id == ws_org_owned && w.workspace_id == ws_id_owned)
+                {
+                    w.disk_usage_bytes = new_ws_disk_bytes;
+                    w.last_active_ms = now;
+                }
+                let total_disk: u64 = state
+                    .workspaces
+                    .iter()
+                    .filter(|w| w.org_id == ws_org_owned)
+                    .map(|w| w.disk_usage_bytes)
+                    .sum();
+                if let Some(t) = state.tenants.iter_mut().find(|t| t.org_id == ws_org_owned) {
+                    t.total_disk_usage_bytes = total_disk;
+                    t.updated_at_ms = now;
+                }
+                Ok(total_disk)
+            })
+            .await?;
+
         let _ = self
             .record_usage(&ws.org_id, Some(&ws.workspace_id), 1, 0, 0)
             .await;
@@ -901,7 +1269,9 @@ impl PaasControlPlane {
             "deleted_files_count": deleted_paths.len(),
             "updated_files": updated_paths,
             "deleted_files": deleted_paths,
-            "rebased_agents": rebased_agents
+            "rebased_agents": rebased_agents,
+            "disk_usage_bytes": new_ws_disk_bytes,
+            "total_disk_usage_bytes": new_tenant_disk_bytes
         }))
     }
 

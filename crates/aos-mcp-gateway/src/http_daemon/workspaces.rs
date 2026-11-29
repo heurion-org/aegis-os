@@ -220,6 +220,13 @@ pub(super) async fn post_sync_up(
         .await
     {
         Ok(val) => json_response(StatusCode::OK, val),
+        Err(e) if e.to_string().contains("QUOTA_EXCEEDED:") => json_response(
+            StatusCode::PAYMENT_REQUIRED,
+            json!({
+                "error": e.to_string(),
+                "code": "QUOTA_EXCEEDED"
+            }),
+        ),
         Err(e) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "error": e.to_string() }),

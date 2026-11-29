@@ -39,6 +39,7 @@ pub use types::{
     TenantUsageRecord, WorkspaceLifecycleState, issue_desktop_entitlement_token,
     verify_desktop_entitlement_token,
 };
+pub use workspaces::{compute_dir_size_bytes, prune_hibernated_workspace_caches};
 
 pub struct PaasControlPlane {
     pub(super) state_file: PathBuf,
@@ -466,20 +467,6 @@ impl PaasControlPlane {
             escalation_id,
             expires_at_ms,
         })
-    }
-
-    /// Estimate directory size in bytes for CoW savings accounting.
-    pub(super) async fn estimate_dir_bytes(dir: &Path) -> u64 {
-        let Ok(files) = CoWWorkspace::collect_files(dir).await else {
-            return 0;
-        };
-        let mut total = 0u64;
-        for (_, full) in files {
-            if let Ok(meta) = tokio::fs::metadata(&full).await {
-                total = total.saturating_add(meta.len());
-            }
-        }
-        total
     }
 
     pub(super) fn approver_totp_aad(org_id: &str) -> String {
@@ -1837,5 +1824,226 @@ mod tests {
         assert!(!content.contains("?token="), "{content}");
         assert!(crate::approver::ENROLL_PAGE_HTML.contains("hashParams.get('token')"));
         assert!(crate::approver::ENROLL_PAGE_HTML.contains("history.replaceState"));
+    }
+
+    #[test]
+    fn plan_tier_disk_and_bundle_quotas_match_spec() {
+        assert_eq!(PlanTier::Pro.max_workspace_disk_bytes(), 10 * 1024 * 1024 * 1024);
+        assert_eq!(PlanTier::Team.max_workspace_disk_bytes(), 50 * 1024 * 1024 * 1024);
+        assert_eq!(PlanTier::Enterprise.max_workspace_disk_bytes(), 250 * 1024 * 1024 * 1024);
+        assert!(PlanTier::Community.max_workspace_disk_bytes() > 0);
+
+        assert_eq!(PlanTier::Community.max_sync_bundle_bytes(), 64 * 1024 * 1024);
+        assert_eq!(PlanTier::Pro.max_sync_bundle_bytes(), 512 * 1024 * 1024);
+        assert_eq!(PlanTier::Team.max_sync_bundle_bytes(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(PlanTier::Enterprise.max_sync_bundle_bytes(), 8 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn compute_dir_size_and_prune_caches_skip_symlinks_and_preserve_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(ws_root.join("src")).unwrap();
+        std::fs::create_dir_all(ws_root.join("__pycache__")).unwrap();
+        std::fs::create_dir_all(ws_root.join("tmp")).unwrap();
+        std::fs::create_dir_all(ws_root.join("cargo_target/debug")).unwrap();
+        std::fs::create_dir_all(ws_root.join(".cargo_target/release")).unwrap();
+        std::fs::create_dir_all(ws_root.join("node_modules/.cache/babel")).unwrap();
+        std::fs::create_dir_all(ws_root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(ws_root.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(ws_root.join("node_modules/pkg/index.js"), "module.exports = 1;").unwrap();
+        std::fs::write(ws_root.join("__pycache__/mod.pyc"), vec![1u8; 500]).unwrap();
+        std::fs::write(ws_root.join("tmp/scratch.bin"), vec![2u8; 600]).unwrap();
+        std::fs::write(ws_root.join("cargo_target/debug/app"), vec![3u8; 700]).unwrap();
+        std::fs::write(ws_root.join(".cargo_target/release/app"), vec![4u8; 800]).unwrap();
+        std::fs::write(ws_root.join("node_modules/.cache/babel/c.json"), vec![5u8; 900]).unwrap();
+        std::fs::write(outside.join("secret.txt"), vec![9u8; 5000]).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), ws_root.join("sym_file.txt")).unwrap();
+            std::os::unix::fs::symlink(&outside, ws_root.join("sym_dir")).unwrap();
+        }
+
+        let expected_preserved = "fn main() {}".len() as u64 + "module.exports = 1;".len() as u64;
+        let expected_caches = 500 + 600 + 700 + 800 + 900;
+        assert_eq!(compute_dir_size_bytes(&ws_root), expected_preserved + expected_caches);
+
+        let reclaimed = prune_hibernated_workspace_caches(&ws_root, None);
+        assert_eq!(reclaimed, expected_caches);
+        assert_eq!(compute_dir_size_bytes(&ws_root), expected_preserved);
+        assert!(ws_root.join("src/main.rs").exists());
+        assert!(ws_root.join("node_modules/pkg/index.js").exists());
+        assert!(!ws_root.join("__pycache__").exists());
+        assert!(!ws_root.join("tmp").exists());
+        assert!(!ws_root.join("cargo_target").exists());
+        assert!(!ws_root.join(".cargo_target").exists());
+        assert!(!ws_root.join("node_modules/.cache").exists());
+        assert!(outside.join("secret.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn sync_up_enforces_disk_quota_and_allows_deletions_to_reclaim_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap();
+        let ws = kernel
+            .paas
+            .provision_workspace_with_policy(
+                &kernel,
+                "quota-org",
+                "ws-quota",
+                "cloud-sync",
+                "main",
+                vec!["coder-1".to_string()],
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert!(ws.disk_usage_bytes > 0);
+        let baseline = ws.disk_usage_bytes;
+        let disk_limit = baseline + 128;
+
+        // Upload 100 bytes -> succeeds (baseline + 100 <= baseline + 128)
+        let ok_res = kernel
+            .paas
+            .sync_up_source_bundle_with_disk_limit(
+                &kernel,
+                "quota-org",
+                "ws-quota",
+                vec![SourceFileEntry {
+                    path: "big.txt".to_string(),
+                    content: "a".repeat(100),
+                    deleted: false,
+                }],
+                disk_limit,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res["status"], "synced_up");
+        let after_first = ok_res["disk_usage_bytes"].as_u64().unwrap();
+        assert_eq!(after_first, baseline + 100);
+        assert_eq!(ok_res["total_disk_usage_bytes"].as_u64().unwrap(), after_first);
+
+        let tenants = kernel.paas.list_tenants(Some("quota-org")).await;
+        assert_eq!(tenants[0].total_disk_usage_bytes, after_first);
+
+        // Upload another 50 bytes -> exceeds limit (baseline + 150 > baseline + 128)
+        let err = kernel
+            .paas
+            .sync_up_source_bundle_with_disk_limit(
+                &kernel,
+                "quota-org",
+                "ws-quota",
+                vec![SourceFileEntry {
+                    path: "overflow.txt".to_string(),
+                    content: "b".repeat(50),
+                    deleted: false,
+                }],
+                disk_limit,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("QUOTA_EXCEEDED:"), "{err}");
+        assert!(!ws.host_repo_path.join("overflow.txt").exists());
+
+        // Pure-deletion batch succeeds even at/near quota and reclaims space
+        let del_res = kernel
+            .paas
+            .sync_up_source_bundle_with_disk_limit(
+                &kernel,
+                "quota-org",
+                "ws-quota",
+                vec![SourceFileEntry {
+                    path: "big.txt".to_string(),
+                    content: String::new(),
+                    deleted: true,
+                }],
+                disk_limit,
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res["deleted_files_count"], 1);
+        let after_del = del_res["disk_usage_bytes"].as_u64().unwrap();
+        assert_eq!(after_del, baseline);
+
+        // Subsequent upload of 50 bytes now succeeds
+        let retry_ok = kernel
+            .paas
+            .sync_up_source_bundle_with_disk_limit(
+                &kernel,
+                "quota-org",
+                "ws-quota",
+                vec![SourceFileEntry {
+                    path: "overflow.txt".to_string(),
+                    content: "b".repeat(50),
+                    deleted: false,
+                }],
+                disk_limit,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry_ok["status"], "synced_up");
+        assert_eq!(retry_ok["disk_usage_bytes"].as_u64().unwrap(), baseline + 50);
+
+        let status = kernel
+            .paas
+            .get_subscription_and_quota_status(Some("quota-org"), None)
+            .await;
+        assert_eq!(status["quotas"]["total_disk_usage_bytes"], baseline + 50);
+        assert_eq!(
+            status["quotas"]["max_workspace_disk_bytes"],
+            PlanTier::Community.max_workspace_disk_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn hibernate_workspace_prunes_caches_keeps_sources_and_updates_disk_usage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap();
+        let ws = kernel
+            .paas
+            .provision_workspace_with_policy(
+                &kernel,
+                "hib-org",
+                "ws-hib",
+                "cloud-sync",
+                "main",
+                vec!["coder-1".to_string()],
+                false,
+            )
+            .await
+            .unwrap();
+
+        let src_file = ws.host_repo_path.join("src/app.py");
+        std::fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+        std::fs::write(&src_file, "print('hello')\n").unwrap();
+
+        let pycache_dir = ws.host_repo_path.join("src/__pycache__");
+        let tmp_dir = ws.host_repo_path.join("tmp");
+        std::fs::create_dir_all(&pycache_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(pycache_dir.join("app.cpython-312.pyc"), vec![0xAAu8; 2048]).unwrap();
+        std::fs::write(tmp_dir.join("build.tmp"), vec![0xBBu8; 4096]).unwrap();
+
+        let size_before = compute_dir_size_bytes(&ws.host_repo_path);
+        let hibernated = kernel
+            .paas
+            .hibernate_workspace(&kernel, "hib-org", "ws-hib")
+            .await
+            .unwrap();
+
+        assert_eq!(hibernated.status, WorkspaceLifecycleState::Hibernated);
+        assert!(hibernated.disk_usage_bytes < size_before);
+        assert_eq!(hibernated.disk_usage_bytes, size_before - 2048 - 4096);
+        assert!(src_file.exists(), "source file must be preserved");
+        assert!(!pycache_dir.exists(), "__pycache__ must be pruned");
+        assert!(!tmp_dir.exists(), "tmp must be pruned");
+
+        let tenants = kernel.paas.list_tenants(Some("hib-org")).await;
+        assert_eq!(tenants[0].total_disk_usage_bytes, hibernated.disk_usage_bytes);
     }
 }

@@ -90,6 +90,95 @@ impl SyncPolicy {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncFilterStats {
+    pub cloud_crdt: usize,
+    pub cloud_blob: usize,
+    pub skipped_local_only: usize,
+}
+
+/// Filters collected source files according to `policy`, skipping `SyncMode::LocalOnly` paths.
+pub fn filter_bundle_by_sync_policy(
+    files: Vec<aos_mcp_gateway::paas::SourceFileEntry>,
+    policy: &SyncPolicy,
+) -> (Vec<aos_mcp_gateway::paas::SourceFileEntry>, SyncFilterStats) {
+    let mut filtered = Vec::with_capacity(files.len());
+    let mut stats = SyncFilterStats::default();
+    for entry in files {
+        let norm_path = entry.path.replace('\\', "/");
+        match policy.mode_for_path(&norm_path) {
+            SyncMode::LocalOnly => {
+                stats.skipped_local_only += 1;
+            }
+            SyncMode::CloudCrdt => {
+                stats.cloud_crdt += 1;
+                filtered.push(entry);
+            }
+            SyncMode::CloudBlob => {
+                stats.cloud_blob += 1;
+                filtered.push(entry);
+            }
+        }
+    }
+    (filtered, stats)
+}
+
+/// Resolves an active Aegis Cloud binding for `ws_path`, canonicalizing stored paths for comparison.
+pub fn resolve_cloud_binding_for_workspace(
+    runtime_dir: &Path,
+    ws_path: &Path,
+) -> Option<crate::cloud::client::CloudWorkspaceBinding> {
+    if let Some(binding) =
+        crate::cloud::client::resolve_active_cloud_binding(runtime_dir, ws_path)
+    {
+        return Some(binding);
+    }
+    let canon_ws = std::fs::canonicalize(ws_path).unwrap_or_else(|_| ws_path.to_path_buf());
+    crate::cloud::client::load_store(runtime_dir)
+        .bindings
+        .into_iter()
+        .find(|b| {
+            b.enabled
+                && std::fs::canonicalize(&b.local_workspace)
+                    .unwrap_or_else(|_| PathBuf::from(&b.local_workspace))
+                    == canon_ws
+        })
+}
+
+struct CloudSyncOutcome {
+    uploaded_files_count: usize,
+    stats: SyncFilterStats,
+    remote: Value,
+}
+
+async fn sync_workspace_bundle_to_cloud(
+    ws: &DesktopWorkspace,
+    binding: &crate::cloud::client::CloudWorkspaceBinding,
+) -> Result<CloudSyncOutcome> {
+    let files = crate::cloud::client::collect_local_source_bundle(&ws.path).await?;
+    let (filtered, stats) = filter_bundle_by_sync_policy(files, &ws.sync_policy);
+    let uploaded_files_count = filtered.len();
+    let remote = crate::cloud::client::sync_up_files_chunked(
+        &binding.endpoint,
+        &binding.api_key,
+        &binding.org_id,
+        &binding.workspace_id,
+        &filtered,
+    )
+    .await?;
+    if let Some(err_msg) = remote.get("error").and_then(|v| v.as_str()) {
+        if let Some(code) = remote.get("code").and_then(|v| v.as_str()) {
+            anyhow::bail!("{code}: {err_msg}");
+        }
+        anyhow::bail!("{err_msg}");
+    }
+    Ok(CloudSyncOutcome {
+        uploaded_files_count,
+        stats,
+        remote,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildRepoSummary {
     pub name: String,
@@ -124,7 +213,7 @@ struct PersistedWorkspaceEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopTaskStep {
     pub seq: usize,
-    pub kind: String, // "started" | "file_read" | "block_patched" | "artifact_created" | "completed" | "failed"
+    pub kind: String, // "started" | "file_read" | "cloud_sync" | "block_patched" | "artifact_created" | "completed" | "failed"
     pub summary: String,
     pub detail: Option<String>,
     pub raw_log: Option<String>,
@@ -766,6 +855,101 @@ async fn patch_sync_policy_handler(
     )
 }
 
+async fn workspace_cloud_status_handler(
+    State(state): State<DesktopDaemonState>,
+    AxumPath(ws_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let ws = {
+        let guard = state.workspaces.read().await;
+        guard.get(&ws_id).cloned()
+    };
+    let Some(ws) = ws else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "workspace not found" })),
+        );
+    };
+
+    let binding = resolve_cloud_binding_for_workspace(&state.runtime_dir, &ws.path);
+    let (remote_status, remote_error) = if let Some(ref b) = binding {
+        match crate::cloud::client::cloud_http_json_checked(
+            "GET",
+            &b.endpoint,
+            &format!("/v1/status?org_id={}", b.org_id),
+            Some(&b.api_key),
+            &[
+                ("X-Aegis-Org", &b.org_id),
+                ("X-Aegis-Workspace", &b.workspace_id),
+            ],
+            None,
+        )
+        .await
+        {
+            Ok(val) => (Some(val), None),
+            Err(err) => (None, Some(err.to_string())),
+        }
+    } else {
+        (None, None)
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "workspace_id": ws.id,
+            "mode": ws.mode,
+            "cloud_bound": binding.is_some(),
+            "cloud_endpoint": binding.as_ref().map(|b| b.endpoint.clone()),
+            "cloud_org_id": binding.as_ref().map(|b| b.org_id.clone()),
+            "cloud_workspace_id": binding.as_ref().map(|b| b.workspace_id.clone()),
+            "sync_policy": ws.sync_policy,
+            "remote_status": remote_status,
+            "remote_error": remote_error,
+        })),
+    )
+}
+
+async fn workspace_cloud_sync_handler(
+    State(state): State<DesktopDaemonState>,
+    AxumPath(ws_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let ws = {
+        let guard = state.workspaces.read().await;
+        guard.get(&ws_id).cloned()
+    };
+    let Some(ws) = ws else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "workspace not found" })),
+        );
+    };
+    let Some(binding) = resolve_cloud_binding_for_workspace(&state.runtime_dir, &ws.path) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "workspace is not bound to Aegis Cloud" })),
+        );
+    };
+
+    match sync_workspace_bundle_to_cloud(&ws, &binding).await {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "synced",
+                "workspace_id": ws.id,
+                "cloud_workspace_id": binding.workspace_id,
+                "uploaded_files_count": outcome.uploaded_files_count,
+                "cloud_crdt_count": outcome.stats.cloud_crdt,
+                "cloud_blob_count": outcome.stats.cloud_blob,
+                "skipped_local_only_count": outcome.stats.skipped_local_only,
+                "remote": outcome.remote,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
 #[derive(Deserialize)]
 struct CreateTaskRequest {
     #[serde(default = "default_role")]
@@ -1015,6 +1199,7 @@ fn append_capped(buf: &mut String, line: &str, cap_bytes: usize) {
 async fn execute_desktop_task(
     state: DesktopDaemonState,
     task_id: String,
+    workspace_id: String,
     target_dir: PathBuf,
     org_id: String,
     role: String,
@@ -1057,6 +1242,54 @@ async fn execute_desktop_task(
         )
         .await;
         return;
+    }
+
+    let ws_opt = {
+        let guard = state.workspaces.read().await;
+        guard.get(&workspace_id).cloned()
+    };
+    if let Some(ws) = ws_opt.filter(|w| w.mode == "cloud") {
+        if let Some(binding) = resolve_cloud_binding_for_workspace(&state.runtime_dir, &ws.path) {
+            match sync_workspace_bundle_to_cloud(&ws, &binding).await {
+                Ok(outcome) => {
+                    append_task_step(
+                        &state,
+                        &task_id,
+                        None,
+                        "cloud_sync",
+                        format!(
+                            "已按同步策略预同步 {} 个文件至云端工作区 `{}`（CRDT: {}，Blob: {}，跳过 LocalOnly: {}）",
+                            outcome.uploaded_files_count,
+                            binding.workspace_id,
+                            outcome.stats.cloud_crdt,
+                            outcome.stats.cloud_blob,
+                            outcome.stats.skipped_local_only,
+                        ),
+                        Some(format!(
+                            "endpoint={} org_id={} workspace_id={}",
+                            binding.endpoint, binding.org_id, binding.workspace_id
+                        )),
+                        None,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    append_task_step(
+                        &state,
+                        &task_id,
+                        None,
+                        "cloud_sync",
+                        format!("云端预同步失败（已降级继续本地执行）：{err}"),
+                        Some(format!(
+                            "endpoint={} org_id={} workspace_id={}",
+                            binding.endpoint, binding.org_id, binding.workspace_id
+                        )),
+                        None,
+                    )
+                    .await;
+                }
+            }
+        }
     }
 
     let statuses = probe_desktop_agents_with(&state.home_dir, false);
@@ -1556,7 +1789,7 @@ async fn create_task_handler(
     };
     let task = DesktopTaskRecord {
         task_id: task_id.clone(),
-        workspace_id: ws_id,
+        workspace_id: ws_id.clone(),
         role: req.role.clone(),
         resolved_agent: resolved_agent.clone(),
         prompt: req.prompt.clone(),
@@ -1572,6 +1805,7 @@ async fn create_task_handler(
     tokio::spawn(execute_desktop_task(
         state,
         task_id,
+        ws_id,
         target_dir,
         ws.org_id,
         req.role,
@@ -2596,6 +2830,14 @@ pub fn build_desktop_router(state: DesktopDaemonState) -> Router {
         .route(
             "/v1/workspaces/:id/sync-policy",
             get(get_sync_policy_handler).patch(patch_sync_policy_handler),
+        )
+        .route(
+            "/v1/workspaces/:id/cloud-status",
+            get(workspace_cloud_status_handler),
+        )
+        .route(
+            "/v1/workspaces/:id/cloud-sync",
+            post(workspace_cloud_sync_handler),
         )
         .route("/v1/workspaces/:id/sessions", get(workspace_sessions_handler))
         .route("/v1/workspaces/:id/tasks", post(create_task_handler))
@@ -3864,5 +4106,564 @@ echo "Second streamed chunk"
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn filter_bundle_by_sync_policy_separates_modes_and_excludes_local_only() {
+        let policy = SyncPolicy {
+            default_mode: SyncMode::CloudCrdt,
+            rules: vec![
+                SyncRule {
+                    path_prefix: "raw_data".to_string(),
+                    mode: SyncMode::LocalOnly,
+                },
+                SyncRule {
+                    path_prefix: "raw_data/summary".to_string(),
+                    mode: SyncMode::CloudBlob,
+                },
+                SyncRule {
+                    path_prefix: "assets".to_string(),
+                    mode: SyncMode::CloudBlob,
+                },
+            ],
+        };
+        let files = vec![
+            aos_mcp_gateway::paas::SourceFileEntry {
+                path: "src/lib.rs".to_string(),
+                content: "pub fn ok() {}\n".to_string(),
+                deleted: false,
+            },
+            aos_mcp_gateway::paas::SourceFileEntry {
+                path: "drafts/intro.md".to_string(),
+                content: "# Intro\n".to_string(),
+                deleted: false,
+            },
+            aos_mcp_gateway::paas::SourceFileEntry {
+                path: "raw_data/patients.csv".to_string(),
+                content: "id,name\n1,alice\n".to_string(),
+                deleted: false,
+            },
+            aos_mcp_gateway::paas::SourceFileEntry {
+                path: "raw_data/summary/report.md".to_string(),
+                content: "# Summary\n".to_string(),
+                deleted: false,
+            },
+            aos_mcp_gateway::paas::SourceFileEntry {
+                path: "assets/diagram.svg".to_string(),
+                content: "<svg/>".to_string(),
+                deleted: false,
+            },
+        ];
+
+        let (filtered, stats) = filter_bundle_by_sync_policy(files, &policy);
+        let kept_paths: Vec<&str> = filtered.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            kept_paths,
+            vec![
+                "src/lib.rs",
+                "drafts/intro.md",
+                "raw_data/summary/report.md",
+                "assets/diagram.svg"
+            ]
+        );
+        assert_eq!(
+            stats,
+            SyncFilterStats {
+                cloud_crdt: 2,
+                cloud_blob: 2,
+                skipped_local_only: 1,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_daemon_cloud_status_and_sync_respect_auth_binding_and_sync_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let home = tmp.path().join("home");
+        let ws_dir = tmp.path().join("cloud-ws");
+        std::fs::create_dir_all(ws_dir.join("raw_data/summary")).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(ws_dir.join("notes.md"), "# Notes\n").unwrap();
+        std::fs::write(ws_dir.join("raw_data/secret.csv"), "id,ssn\n1,000\n").unwrap();
+        std::fs::write(
+            ws_dir.join("raw_data/summary/findings.md"),
+            "# Findings\n",
+        )
+        .unwrap();
+
+        let kernel = Arc::new(AegisRuntimeKernel::new(&rt).await.unwrap());
+        let state = DesktopDaemonState {
+            runtime_dir: rt.clone(),
+            home_dir: home,
+            human_token: "aht_cloud_test_token".to_string(),
+            simulate_tasks: true,
+            aegis_bin: None,
+            workspaces: Arc::new(RwLock::new(BTreeMap::new())),
+            workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
+            tasks: Arc::new(RwLock::new(HashMap::new())),
+            task_notify: Arc::new(Notify::new()),
+            kernel,
+        };
+        let listener = bind_test_loopback_listener().await;
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_desktop_router(state)).await;
+        });
+
+        // Allocate an unused loopback port for offline status check.
+        let dead_port = {
+            let dead_listener = bind_test_loopback_listener().await;
+            dead_listener.local_addr().unwrap().port()
+        };
+
+        // Start a mock Aegis Cloud HTTP server on an isolated loopback port.
+        let uploaded_paths: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let uploaded_paths_srv = uploaded_paths.clone();
+        let cloud_router = Router::new()
+            .route(
+                "/v1/status",
+                get(|| async { Json(json!({ "status": "healthy", "tier": "pro" })) }),
+            )
+            .route(
+                "/v1/workspaces/sync-up",
+                post(move |Json(body): Json<Value>| {
+                    let uploaded_paths_srv = uploaded_paths_srv.clone();
+                    async move {
+                        let files = body["files"].as_array().cloned().unwrap_or_default();
+                        let mut guard = uploaded_paths_srv.lock().unwrap();
+                        for f in &files {
+                            if let Some(p) = f["path"].as_str() {
+                                guard.push(p.to_string());
+                            }
+                        }
+                        Json(json!({
+                            "status": "synced_up",
+                            "received_files": files.len(),
+                        }))
+                    }
+                }),
+            );
+        let cloud_listener = bind_test_loopback_listener().await;
+        let cloud_port = cloud_listener.local_addr().unwrap().port();
+        let cloud_srv = tokio::spawn(async move {
+            let _ = axum::serve(cloud_listener, cloud_router).await;
+        });
+
+        let ws_dir_clone = ws_dir.clone();
+        let rt_clone = rt.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let base = format!("http://127.0.0.1:{port}");
+            let agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(5))
+                .build();
+            let auth = "Bearer aht_cloud_test_token";
+
+            let created: Value = agent
+                .post(&format!("{base}/v1/workspaces"))
+                .set("Authorization", auth)
+                .send_json(json!({
+                    "name": "CloudProject",
+                    "path": ws_dir_clone,
+                    "mode": "cloud"
+                }))?
+                .into_json()?;
+            let ws_id = created["workspace"]["id"].as_str().unwrap().to_string();
+            assert_eq!(created["workspace"]["mode"], "cloud");
+
+            // 1. Both new routes must enforce require_human_token (401 without token).
+            let unauth_status = agent
+                .get(&format!("{base}/v1/workspaces/{ws_id}/cloud-status"))
+                .call();
+            assert!(
+                matches!(unauth_status, Err(ureq::Error::Status(401, _))),
+                "expected 401 on cloud-status without token, got {unauth_status:?}"
+            );
+            let unauth_sync = agent
+                .post(&format!("{base}/v1/workspaces/{ws_id}/cloud-sync"))
+                .send_json(json!({}));
+            assert!(
+                matches!(unauth_sync, Err(ureq::Error::Status(401, _))),
+                "expected 401 on cloud-sync without token, got {unauth_sync:?}"
+            );
+
+            // 2. Configure sync policy: default CloudCrdt, raw_data LocalOnly, raw_data/summary CloudBlob.
+            let _policy_resp: Value = agent
+                .request("PATCH", &format!("{base}/v1/workspaces/{ws_id}/sync-policy"))
+                .set("Authorization", auth)
+                .send_json(json!({
+                    "default_mode": "cloud_crdt",
+                    "rules": [
+                        { "path_prefix": "raw_data", "mode": "local_only" },
+                        { "path_prefix": "raw_data/summary", "mode": "cloud_blob" }
+                    ]
+                }))?
+                .into_json()?;
+
+            // 3. Unbound workspace -> cloud-status reports cloud_bound: false; cloud-sync returns 400.
+            let unbound_status: Value = agent
+                .get(&format!("{base}/v1/workspaces/{ws_id}/cloud-status"))
+                .set("Authorization", auth)
+                .call()?
+                .into_json()?;
+            assert_eq!(unbound_status["workspace_id"], ws_id);
+            assert_eq!(unbound_status["mode"], "cloud");
+            assert_eq!(unbound_status["cloud_bound"], false);
+            assert!(unbound_status["cloud_endpoint"].is_null());
+
+            let unbound_sync = agent
+                .post(&format!("{base}/v1/workspaces/{ws_id}/cloud-sync"))
+                .set("Authorization", auth)
+                .send_json(json!({}));
+            match unbound_sync {
+                Err(ureq::Error::Status(400, resp)) => {
+                    let body: Value = resp.into_json()?;
+                    assert_eq!(body["error"], "workspace is not bound to Aegis Cloud");
+                }
+                other => panic!("expected 400 Bad Request when unbound, got {other:?}"),
+            }
+
+            // 4. Bound to an offline endpoint -> cloud-status returns 200 with remote_error (not 500).
+            let offline_store = crate::cloud::client::CloudBindingsStore {
+                auth: None,
+                bindings: vec![crate::cloud::client::CloudWorkspaceBinding {
+                    local_workspace: ws_dir_clone.to_string_lossy().to_string(),
+                    endpoint: format!("http://127.0.0.1:{dead_port}"),
+                    api_key: "ak_live_test_offline".to_string(),
+                    org_id: "org-test".to_string(),
+                    workspace_id: "ws-cloud-offline".to_string(),
+                    default_agent_id: "agy-agent".to_string(),
+                    enabled: true,
+                    updated_at_ms: 1,
+                }],
+                pending_claim_token: None,
+            };
+            crate::cloud::client::save_store(&rt_clone, &offline_store)?;
+
+            let offline_status: Value = agent
+                .get(&format!("{base}/v1/workspaces/{ws_id}/cloud-status"))
+                .set("Authorization", auth)
+                .call()?
+                .into_json()?;
+            assert_eq!(offline_status["cloud_bound"], true);
+            assert!(offline_status["remote_status"].is_null());
+            assert!(
+                offline_status["remote_error"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "expected non-empty remote_error when offline, got {offline_status:?}"
+            );
+
+            // 5. Bound to live mock cloud server -> cloud-status succeeds & cloud-sync filters LocalOnly.
+            let live_store = crate::cloud::client::CloudBindingsStore {
+                auth: None,
+                bindings: vec![crate::cloud::client::CloudWorkspaceBinding {
+                    local_workspace: ws_dir_clone.to_string_lossy().to_string(),
+                    endpoint: format!("http://127.0.0.1:{cloud_port}"),
+                    api_key: "ak_live_test_live".to_string(),
+                    org_id: "org-test".to_string(),
+                    workspace_id: "ws-cloud-test".to_string(),
+                    default_agent_id: "agy-agent".to_string(),
+                    enabled: true,
+                    updated_at_ms: 2,
+                }],
+                pending_claim_token: None,
+            };
+            crate::cloud::client::save_store(&rt_clone, &live_store)?;
+
+            let live_status: Value = agent
+                .get(&format!("{base}/v1/workspaces/{ws_id}/cloud-status"))
+                .set("Authorization", auth)
+                .call()?
+                .into_json()?;
+            assert_eq!(live_status["cloud_bound"], true);
+            assert_eq!(
+                live_status["cloud_endpoint"],
+                format!("http://127.0.0.1:{cloud_port}")
+            );
+            assert_eq!(live_status["cloud_org_id"], "org-test");
+            assert_eq!(live_status["cloud_workspace_id"], "ws-cloud-test");
+            assert_eq!(live_status["remote_status"]["status"], "healthy");
+            assert!(live_status["remote_error"].is_null());
+
+            let sync_resp: Value = agent
+                .post(&format!("{base}/v1/workspaces/{ws_id}/cloud-sync"))
+                .set("Authorization", auth)
+                .send_json(json!({}))?
+                .into_json()?;
+            assert_eq!(sync_resp["status"], "synced");
+            assert_eq!(sync_resp["uploaded_files_count"], 2);
+            assert_eq!(sync_resp["cloud_crdt_count"], 1);
+            assert_eq!(sync_resp["cloud_blob_count"], 1);
+            assert_eq!(sync_resp["skipped_local_only_count"], 1);
+            assert_eq!(sync_resp["remote"]["status"], "synced_up");
+            assert_eq!(sync_resp["remote"]["received_files"], 2);
+
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        let uploaded = uploaded_paths.lock().unwrap().clone();
+        assert_eq!(
+            uploaded,
+            vec![
+                "notes.md".to_string(),
+                "raw_data/summary/findings.md".to_string()
+            ]
+        );
+
+        cloud_srv.abort();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_desktop_task_cloud_preflight_respects_simulate_tasks_and_records_cloud_sync_step()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let home = tmp.path().join("home");
+        let ws_dir = tmp.path().join("cloud-task-ws");
+        std::fs::create_dir_all(ws_dir.join("raw_data")).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(ws_dir.join("notes.md"), "# Notes\n").unwrap();
+        std::fs::write(ws_dir.join("raw_data/secret.csv"), "secret\n").unwrap();
+
+        let sync_calls: Arc<std::sync::Mutex<Vec<Vec<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sync_calls_srv = sync_calls.clone();
+        let cloud_router = Router::new().route(
+            "/v1/workspaces/sync-up",
+            post(move |Json(body): Json<Value>| {
+                let sync_calls_srv = sync_calls_srv.clone();
+                async move {
+                    let paths: Vec<String> = body["files"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|f| f["path"].as_str().map(str::to_string))
+                        .collect();
+                    let count = paths.len();
+                    sync_calls_srv.lock().unwrap().push(paths);
+                    Json(json!({ "status": "synced_up", "received_files": count }))
+                }
+            }),
+        );
+        let cloud_listener = bind_test_loopback_listener().await;
+        let cloud_port = cloud_listener.local_addr().unwrap().port();
+        let cloud_srv = tokio::spawn(async move {
+            let _ = axum::serve(cloud_listener, cloud_router).await;
+        });
+
+        let canon_ws = std::fs::canonicalize(&ws_dir).unwrap();
+        let ws_id = workspace_id_for_path(&canon_ws);
+        let ws = DesktopWorkspace {
+            id: ws_id.clone(),
+            name: "CloudTaskWs".to_string(),
+            org_id: "org-test".to_string(),
+            path: canon_ws.clone(),
+            mode: "cloud".to_string(),
+            is_git_repo: false,
+            child_repos: Vec::new(),
+            sync_policy: SyncPolicy {
+                default_mode: SyncMode::CloudCrdt,
+                rules: vec![SyncRule {
+                    path_prefix: "raw_data".to_string(),
+                    mode: SyncMode::LocalOnly,
+                }],
+            },
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        let store = crate::cloud::client::CloudBindingsStore {
+            auth: None,
+            bindings: vec![crate::cloud::client::CloudWorkspaceBinding {
+                local_workspace: canon_ws.to_string_lossy().to_string(),
+                endpoint: format!("http://127.0.0.1:{cloud_port}"),
+                api_key: "ak_live_task_test".to_string(),
+                org_id: "org-test".to_string(),
+                workspace_id: "ws-cloud-task".to_string(),
+                default_agent_id: "agy-agent".to_string(),
+                enabled: true,
+                updated_at_ms: 1,
+            }],
+            pending_claim_token: None,
+        };
+        crate::cloud::client::save_store(&rt, &store).unwrap();
+
+        let kernel = Arc::new(AegisRuntimeKernel::new(&rt).await.unwrap());
+        let mut state = DesktopDaemonState {
+            runtime_dir: rt.clone(),
+            home_dir: home,
+            human_token: "aht_cloud_task_token".to_string(),
+            simulate_tasks: true,
+            aegis_bin: None,
+            workspaces: Arc::new(RwLock::new(BTreeMap::new())),
+            workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
+            tasks: Arc::new(RwLock::new(HashMap::new())),
+            task_notify: Arc::new(Notify::new()),
+            kernel,
+        };
+        state.workspaces.write().await.insert(ws_id.clone(), ws);
+
+        // 1. simulate_tasks: true MUST never touch the network.
+        let sim_task_id = "tsk_sim_cloud".to_string();
+        state.tasks.write().await.insert(
+            sim_task_id.clone(),
+            DesktopTaskRecord {
+                task_id: sim_task_id.clone(),
+                workspace_id: ws_id.clone(),
+                role: "writer".to_string(),
+                resolved_agent: "nonexistent-cloud-test-agent".to_string(),
+                prompt: "dry run".to_string(),
+                status: "queued".to_string(),
+                enforcement: "dry_run".to_string(),
+                session_id: None,
+                steps: Vec::new(),
+                created_at: Utc::now().to_rfc3339(),
+            },
+        );
+        execute_desktop_task(
+            state.clone(),
+            sim_task_id.clone(),
+            ws_id.clone(),
+            canon_ws.clone(),
+            "org-test".to_string(),
+            "writer".to_string(),
+            "dry_run".to_string(),
+            None,
+            "nonexistent-cloud-test-agent".to_string(),
+            "dry run".to_string(),
+            Vec::new(),
+        )
+        .await;
+        assert!(
+            sync_calls.lock().unwrap().is_empty(),
+            "simulate_tasks=true must never call cloud sync"
+        );
+
+        // 2. simulate_tasks: false runs cloud preflight sync and records a `cloud_sync` step.
+        state.simulate_tasks = false;
+        let real_task_id = "tsk_real_cloud".to_string();
+        state.tasks.write().await.insert(
+            real_task_id.clone(),
+            DesktopTaskRecord {
+                task_id: real_task_id.clone(),
+                workspace_id: ws_id.clone(),
+                role: "writer".to_string(),
+                resolved_agent: "nonexistent-cloud-test-agent".to_string(),
+                prompt: "sync first".to_string(),
+                status: "queued".to_string(),
+                enforcement: "enforced".to_string(),
+                session_id: None,
+                steps: Vec::new(),
+                created_at: Utc::now().to_rfc3339(),
+            },
+        );
+        execute_desktop_task(
+            state.clone(),
+            real_task_id.clone(),
+            ws_id.clone(),
+            canon_ws.clone(),
+            "org-test".to_string(),
+            "writer".to_string(),
+            "enforced".to_string(),
+            None,
+            "nonexistent-cloud-test-agent".to_string(),
+            "sync first".to_string(),
+            Vec::new(),
+        )
+        .await;
+
+        let calls = sync_calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![vec!["notes.md".to_string()]]);
+        let task_steps = state
+            .tasks
+            .read()
+            .await
+            .get(&real_task_id)
+            .unwrap()
+            .steps
+            .clone();
+        let sync_step = task_steps
+            .iter()
+            .find(|s| s.kind == "cloud_sync")
+            .expect("expected cloud_sync task step");
+        assert!(sync_step.summary.contains("ws-cloud-task"));
+        assert!(sync_step.summary.contains("1"));
+
+        // 3. Offline/unreachable cloud endpoint degrades gracefully with a warning `cloud_sync` step.
+        cloud_srv.abort();
+        let dead_port = {
+            let dead_listener = bind_test_loopback_listener().await;
+            dead_listener.local_addr().unwrap().port()
+        };
+        let offline_store = crate::cloud::client::CloudBindingsStore {
+            auth: None,
+            bindings: vec![crate::cloud::client::CloudWorkspaceBinding {
+                local_workspace: canon_ws.to_string_lossy().to_string(),
+                endpoint: format!("http://127.0.0.1:{dead_port}"),
+                api_key: "ak_live_task_test".to_string(),
+                org_id: "org-test".to_string(),
+                workspace_id: "ws-cloud-task".to_string(),
+                default_agent_id: "agy-agent".to_string(),
+                enabled: true,
+                updated_at_ms: 2,
+            }],
+            pending_claim_token: None,
+        };
+        crate::cloud::client::save_store(&rt, &offline_store).unwrap();
+
+        let warn_task_id = "tsk_warn_cloud".to_string();
+        state.tasks.write().await.insert(
+            warn_task_id.clone(),
+            DesktopTaskRecord {
+                task_id: warn_task_id.clone(),
+                workspace_id: ws_id.clone(),
+                role: "writer".to_string(),
+                resolved_agent: "nonexistent-cloud-test-agent".to_string(),
+                prompt: "graceful degrade".to_string(),
+                status: "queued".to_string(),
+                enforcement: "enforced".to_string(),
+                session_id: None,
+                steps: Vec::new(),
+                created_at: Utc::now().to_rfc3339(),
+            },
+        );
+        execute_desktop_task(
+            state.clone(),
+            warn_task_id.clone(),
+            ws_id,
+            canon_ws,
+            "org-test".to_string(),
+            "writer".to_string(),
+            "enforced".to_string(),
+            None,
+            "nonexistent-cloud-test-agent".to_string(),
+            "graceful degrade".to_string(),
+            Vec::new(),
+        )
+        .await;
+        let warn_steps = state
+            .tasks
+            .read()
+            .await
+            .get(&warn_task_id)
+            .unwrap()
+            .steps
+            .clone();
+        let warn_sync_step = warn_steps
+            .iter()
+            .find(|s| s.kind == "cloud_sync")
+            .expect("expected warning cloud_sync step on offline sync failure");
+        assert!(
+            warn_sync_step.summary.contains("降级"),
+            "unexpected warning step summary: {}",
+            warn_sync_step.summary
+        );
     }
 }
