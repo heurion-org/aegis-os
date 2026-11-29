@@ -1551,10 +1551,18 @@ for line in sys.stdin:
                 true,
             );
             let sb1 = &tmp_plan.args[1];
+            let read_deny_pos = sb1
+                .find("(deny file-read-data")
+                .expect("expected scoped Seatbelt file-read-data deny");
+            assert!(
+                sb1.contains(&format!("(subpath \"{}\")", host_home.display())),
+                "expected host_home under scoped file-read-data deny: {sb1}"
+            );
             let allow_sub = format!("(allow file-read* file-write* (subpath \"{}\"))", work_sub.display());
             let ssh_deny = format!("(deny file-read* file-write* (subpath \"{}/.ssh\"))", host_home.display());
             let allow_pos = sb1.find(&allow_sub).expect("expected Seatbelt subpath allow for safe temp parent");
             let deny_pos = sb1.find(&ssh_deny).expect("expected host_home deny");
+            assert!(read_deny_pos < allow_pos, "scoped file-read-data deny must precede temp allow");
             assert!(allow_pos < deny_pos, "temp allow must precede host_home/redline denies");
 
             std::fs::write(&out_log, "line1\n").unwrap();

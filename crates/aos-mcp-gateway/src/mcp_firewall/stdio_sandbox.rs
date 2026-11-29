@@ -41,6 +41,7 @@ pub(super) struct UpstreamStdioProcess {
     pub(super) tool_annotations: Arc<std::sync::Mutex<BTreeMap<String, CachedToolAnnotations>>>,
     pub(super) annotations_loaded: Arc<AtomicBool>,
     pub(super) annotations_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) stderr_tail: Arc<std::sync::Mutex<String>>,
     pub(super) reader_task: tokio::task::JoinHandle<()>,
     pub(super) _network_guard: Option<StdioNetworkGuard>,
 }
@@ -309,15 +310,17 @@ fn collect_safe_arg_tmp_paths(
     host_home: Option<&Path>,
     extra_ro_dirs: &[PathBuf],
 ) -> std::collections::BTreeSet<PathBuf> {
-    let mut raw_roots = vec![PathBuf::from("/tmp")];
+    #[cfg(not(target_os = "macos"))]
+    let raw_roots = vec![PathBuf::from("/tmp")];
     #[cfg(target_os = "macos")]
-    {
-        raw_roots.push(PathBuf::from("/private/tmp"));
+    let raw_roots = {
+        let mut r = vec![PathBuf::from("/tmp"), PathBuf::from("/private/tmp")];
         let env_tmp = std::env::temp_dir();
         if env_tmp.is_absolute() {
-            raw_roots.push(env_tmp);
+            r.push(env_tmp);
         }
-    }
+        r
+    };
     let mut canon_roots: Vec<PathBuf> = Vec::new();
     for r in &raw_roots {
         if let Ok(c) = std::fs::canonicalize(r) {
@@ -635,28 +638,31 @@ pub fn build_stdio_sandbox_plan_full(
                      (literal \"/dev/urandom\")\n\
                      (literal \"/dev/tty\")\n\
                  )\n\
-                 (deny file-read-data)\n\
-                 (allow file-read-data\n\
-                     (subpath \"/System\")\n\
-                     (subpath \"/usr\")\n\
-                     (subpath \"/bin\")\n\
-                     (subpath \"/sbin\")\n\
-                     (subpath \"/dev\")\n\
-                     (subpath \"/opt\")\n\
-                     (subpath \"/Library/Apple\")\n\
-                     (subpath \"/Library/Frameworks\")\n\
-                     (subpath \"/Library/Developer\")\n\
-                     (subpath \"/Library/Python\")\n\
-                     (subpath \"/Library/Java\")\n\
-                     (subpath \"/etc\")\n\
-                     (subpath \"/private/etc\")\n\
-                     (subpath \"/var/db\")\n\
-                     (subpath \"/private/var/db\")\n\
-                     (subpath \"/var/run\")\n\
-                     (subpath \"/private/var/run\")\n\
-                     (subpath \"/Applications\")\n\
-                 )\n",
+                 (deny file-read-data\n\
+                     (subpath \"/Users\")\n\
+                     (subpath \"/home\")\n\
+                     (subpath \"/tmp\")\n\
+                     (subpath \"/private/tmp\")\n\
+                     (subpath \"/var/folders\")\n\
+                     (subpath \"/private/var/folders\")\n",
             );
+            if let Some(hh) = host_home {
+                let hh_s = hh.display().to_string();
+                let hh_q = sb_q(&hh_s);
+                sb.push_str(&format!("    (subpath \"{hh_q}\")\n"));
+                if hh_s.starts_with("/var/") || hh_s.starts_with("/tmp/") {
+                    let pq = sb_q(&format!("/private{hh_s}"));
+                    sb.push_str(&format!("    (subpath \"{pq}\")\n"));
+                }
+                let hh_canon = resolve_path_preserving_nonexistent(hh)
+                    .display()
+                    .to_string();
+                if hh_canon != hh_s {
+                    let hcq = sb_q(&hh_canon);
+                    sb.push_str(&format!("    (subpath \"{hcq}\")\n"));
+                }
+            }
+            sb.push_str(")\n");
 
             let iso_str = iso_home.display().to_string();
             let iso_q = sb_q(&iso_str);
@@ -1229,7 +1235,9 @@ pub(super) async fn spawn_upstream_stdio(
         .stdout
         .take()
         .context("upstream MCP missing piped stdout")?;
-    if let Some(stderr) = child.stderr.take() {
+    let stderr_tail: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
+    let stderr_task = child.stderr.take().map(|stderr| {
+        let stderr_tail_c = stderr_tail.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
@@ -1237,10 +1245,22 @@ pub(super) async fn spawn_upstream_stdio(
                 if n == 0 {
                     break;
                 }
+                let line = String::from_utf8_lossy(&buf);
+                if let Ok(mut g) = stderr_tail_c.lock() {
+                    g.push_str(&line);
+                    if g.len() > 2048 {
+                        let excess = g.len() - 2048;
+                        let mut cut = excess;
+                        while cut < g.len() && !g.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        g.drain(..cut);
+                    }
+                }
                 buf.clear();
             }
-        });
-    }
+        })
+    });
 
     let stdin_arc = Arc::new(Mutex::new(stdin));
     let pending_rpc: Arc<std::sync::Mutex<Option<PendingStdioRpc>>> =
@@ -1255,6 +1275,7 @@ pub(super) async fn spawn_upstream_stdio(
     let mut stdout_reader = BufReader::new(stdout);
     let stdin_writer = stdin_arc.clone();
     let pending_reader = pending_rpc.clone();
+    let stderr_tail_reader = stderr_tail.clone();
     let ann_reader = tool_annotations.clone();
     let ann_loaded_reader = annotations_loaded.clone();
     let ann_epoch_reader = annotations_epoch.clone();
@@ -1262,6 +1283,7 @@ pub(super) async fn spawn_upstream_stdio(
     let idle_tx_reader = idle_notif_tx.clone();
     let idle_queue_reader = pending_idle_notifs.clone();
 
+    let mut stderr_task_opt = stderr_task;
     let reader_task = tokio::spawn(async move {
         loop {
             match read_next_jsonrpc_frame(&mut stdout_reader).await {
@@ -1345,9 +1367,22 @@ pub(super) async fn spawn_upstream_stdio(
                     }
                 }
                 Err(err) => {
+                    if let Some(st) = stderr_task_opt.take() {
+                        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), st).await;
+                    }
+                    let tail = stderr_tail_reader
+                        .lock()
+                        .ok()
+                        .map(|g| g.trim().to_string())
+                        .unwrap_or_default();
+                    let enriched = if tail.is_empty() {
+                        err
+                    } else {
+                        anyhow::anyhow!("{} (stderr: {})", err, tail)
+                    };
                     let pending = pending_reader.lock().unwrap_or_else(|e| e.into_inner()).take();
                     if let Some(p) = pending {
-                        let _ = p.resp_tx.send(Err(err));
+                        let _ = p.resp_tx.send(Err(enriched));
                     }
                     break;
                 }
@@ -1365,6 +1400,7 @@ pub(super) async fn spawn_upstream_stdio(
         tool_annotations,
         annotations_loaded,
         annotations_epoch,
+        stderr_tail,
         reader_task,
         _network_guard: network_guard,
     };
@@ -1482,7 +1518,16 @@ pub(super) async fn send_stdio_rpc(
     on_notification: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
 ) -> anyhow::Result<Value> {
     if proc_state.reader_task.is_finished() {
-        bail!("upstream MCP server closed stdout before replying");
+        let tail = proc_state
+            .stderr_tail
+            .lock()
+            .ok()
+            .map(|g| g.trim().to_string())
+            .unwrap_or_default();
+        if tail.is_empty() {
+            bail!("upstream MCP server closed stdout before replying");
+        }
+        bail!("upstream MCP server closed stdout before replying (stderr: {tail})");
     }
     let expected_id = request.get("id").cloned();
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();

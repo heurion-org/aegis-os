@@ -377,6 +377,22 @@ fn is_loopback_host_header(raw_host: &str) -> bool {
     false
 }
 
+async fn drain_tiny_rejected_body(req: Request) {
+    let small_body = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|len| (1..=4096).contains(&len));
+    if small_body {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(50),
+            axum::body::to_bytes(req.into_body(), 4096),
+        )
+        .await;
+    }
+}
+
 async fn require_human_token(
     State(state): State<DesktopDaemonState>,
     req: Request,
@@ -391,6 +407,7 @@ async fn require_human_token(
         _ => false,
     };
     if !host_ok {
+        drain_tiny_rejected_body(req).await;
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "forbidden: loopback Host header required" })),
@@ -401,9 +418,11 @@ async fn require_human_token(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let expected = format!("Bearer {}", state.human_token);
-    if !aos_core::security::ct_eq_str(auth, &expected) {
+    if !aos_core::security::ct_eq_str(&auth, &expected) {
+        drain_tiny_rejected_body(req).await;
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized: valid human_token Bearer header required" })),
