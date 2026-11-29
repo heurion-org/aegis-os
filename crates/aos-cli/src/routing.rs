@@ -795,6 +795,26 @@ pub fn invokes_approval_cli(cmd: &str) -> bool {
                             | ["memory", "deny"]
                             | ["memory", "ui"]
                             | ["memory", "connect"]
+                            | ["mcp", "install"]
+                            | ["mcp", "add"]
+                            | ["mcp", "remove"]
+                            | ["mcp", "uninstall"]
+                            | ["mcp", "rm"]
+                            | ["mcp", "adopt"]
+                            | ["mcp", "unadopt"]
+                            | ["mcp", "policy"]
+                            | ["mcp", "login"]
+                            | ["mcp", "logout"]
+                            | ["mcp", "outbox"]
+                            | ["mcp", "registry"]
+                            | ["mcp", "sync"]
+                            | ["mcp", "upgrade"]
+                            | ["mcp", "bundle"]
+                            | ["mcp", "taint"]
+                            | ["mcp", "ui"]
+                            | ["mcp", "web"]
+                            | ["mcp", "store"]
+                            | ["mcp", "hub"]
                     )
                 })
             {
@@ -1475,10 +1495,25 @@ mod tests {
             "aegis-os approvals approve esc-1",
             "aegis-os approvals deny esc-1",
             "aegis-os approvals serve",
+            "aegis-os mcp install app.linear/mcp -y",
+            "aegis-os mcp policy demo --trust trusted",
+            "aegis-os mcp outbox approve outbox-1",
+            "aegis-os mcp ui",
+            "aegis-os mcp uninstall demo --purge-auth",
+            "aegis-os mcp taint clear",
+            "aegis-os mcp registry airgapped false",
         ] {
             assert!(matches!(classify_run_command(cmd, root, root), Route::Deny { .. }), "{cmd}");
         }
-        for cmd in ["aegis-os policy status", "aegis-os cloud approvals", "echo approve policy", "grep -rn 'policy approve' README.md"] {
+        for cmd in [
+            "aegis-os policy status",
+            "aegis-os cloud approvals",
+            "aegis-os mcp status",
+            "aegis-os mcp search linear",
+            "aegis-os mcp list",
+            "echo approve policy",
+            "grep -rn 'policy approve' README.md",
+        ] {
             assert!(!invokes_approval_cli(cmd), "{cmd}");
         }
     }

@@ -818,6 +818,62 @@ fn write_client_config_atomic_no_symlink(path: &Path, content: &str) -> anyhow::
     Ok(())
 }
 
+/// Returns whether a candidate client config file belongs to a detected local user-level client
+/// (skipping repo-scoped `.mcp.json` / `.cursor/mcp.json` so org installs never dirty a repo).
+pub fn should_sync_user_client_config(home_dir: &Path, client: &str, cfg_path: &Path) -> bool {
+    if matches!(client, "project-mcp" | "cursor-project") {
+        return false;
+    }
+    if cfg_path.is_file() {
+        return true;
+    }
+    match client {
+        "claude" => home_dir.join(".claude").is_dir(),
+        "agy" => home_dir.join(".gemini").join("config").is_dir(),
+        "agy-cli" => home_dir.join(".gemini").join("antigravity-cli").is_dir(),
+        "cursor-global" => home_dir.join(".cursor").is_dir(),
+        "opencode" => home_dir.join(".config").join("opencode").is_dir(),
+        "codex" => home_dir.join(".codex").is_dir(),
+        _ => false,
+    }
+}
+
+/// Registers an `aegis-os mcp proxy <server_id>` entry across every detected user client config.
+pub fn sync_server_proxy_to_user_clients(
+    org_id: &str,
+    server_id: &str,
+    home_dir: &Path,
+    workspace: &Path,
+    runtime_dir: &Path,
+    aegis_bin: &Path,
+) -> Vec<String> {
+    let bin_str = aegis_bin.to_string_lossy().to_string();
+    let rt_str = runtime_dir.to_string_lossy().to_string();
+    let proxy_args = vec![
+        "--org".to_string(),
+        org_id.to_string(),
+        "--agent".to_string(),
+        "auto".to_string(),
+        "--runtime-dir".to_string(),
+        rt_str,
+        "mcp".to_string(),
+        "proxy".to_string(),
+        server_id.to_string(),
+    ];
+    let mut synced = Vec::new();
+    for (client, cfg_path, _) in client_config_candidates(home_dir, workspace) {
+        if !should_sync_user_client_config(home_dir, client, &cfg_path) {
+            continue;
+        }
+        if upsert_client_proxy_entry(client, &cfg_path, server_id, &bin_str, &proxy_args, None)
+            .unwrap_or(false)
+        {
+            synced.push(client.to_string());
+        }
+    }
+    synced
+}
+
 pub(super) fn build_json_proxy_entry(
     client: &str,
     bin_str: &str,

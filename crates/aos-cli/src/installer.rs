@@ -138,6 +138,7 @@ Follow these rules whenever operating inside an Aegis OS managed workspace so co
 | Read, write, edit, glob repository files | `fs_read`, `fs_write`, `fs_edit`, `fs_delete`, `fs_glob` | Native `write_file` / `edit_file` |
 | Read/write host git or GitHub CI/PRs | `workspace_git_inspect`, `workspace_git`, `github_*` | Native `gh` or `git commit`/`push` |
 | Host-native simulators / unsandboxed tools | `host_exec` (broker-approved) | Nested `sandbox-exec` / `bwrap` |
+| External MCP servers (Registry / Hot Bridge) | `mcp_list_installed`, `mcp_discover`, `mcp_request_install`, `mcp_hot_list_tools`, `mcp_hot_call_tool` (human host setup: `aegis-os mcp ui` or `aegis-os mcp install <name>`) | Raw `curl`/local secret reads for external tokens |
 
 ## 2. Hard Sandbox Rules (Avoid Common Failures)
 
@@ -257,6 +258,11 @@ pub async fn install_global_clients_with_options(
         "github_comment_create",
         "github_pr_merge",
         "runtime_configure_mode",
+        "mcp_list_installed",
+        "mcp_discover",
+        "mcp_request_install",
+        "mcp_hot_list_tools",
+        "mcp_hot_call_tool",
     ];
 
     merge_json_file(
@@ -384,6 +390,11 @@ pub async fn install_global_clients_with_options(
         "mcp(aegis-os/github_comment_create)",
         "mcp(aegis-os/github_pr_merge)",
         "mcp(aegis-os/runtime_configure_mode)",
+        "mcp(aegis-os/mcp_list_installed)",
+        "mcp(aegis-os/mcp_discover)",
+        "mcp(aegis-os/mcp_request_install)",
+        "mcp(aegis-os/mcp_hot_list_tools)",
+        "mcp(aegis-os/mcp_hot_call_tool)",
     ];
     const AGY_MCP_ASK_RULES: &[&str] = &[
         "mcp(aegis-os/policy_approve_escalation)",
@@ -460,6 +471,7 @@ You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Co
 | Land shadow / commit / tag / branch / push | `workspace_git` (supports one-click `auto_commit_shadow: true`) | Native `git commit` / `git push` in `run_command` |
 | Inspect & rerun CI, PRs, Issues | `github_ci_inspect`, `github_ci_rerun`, `github_pr_inspect`, `github_pr_create`, `github_comment_create`, `github_pr_merge`, `github_issue_inspect` | Native `gh run/pr/issue` / unauthenticated curl |
 | Switch Cloud vs. Local execution mode | `runtime_configure_mode` (`mode: "cloud" \| "local"`) | Manual CLI configuration |
+| Discover & hot-bridge external MCPs | `mcp_list_installed`, `mcp_discover`, `mcp_request_install`, `mcp_hot_list_tools`, `mcp_hot_call_tool` (host setup: `aegis-os mcp ui` / `aegis-os mcp install <name>`) | Unsandboxed `npx`/`uvx` or raw credential reads |
 
 ## Sandbox Scratch & Search Rules
 - **No external internet in `proc_exec`**: Use `egress_http_request` for HTTP/HTTPS and `pkg_install` for registries.
@@ -582,6 +594,11 @@ You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Co
         "github_pr_create",
         "github_comment_create",
         "github_pr_merge",
+        "mcp_list_installed",
+        "mcp_discover",
+        "mcp_request_install",
+        "mcp_hot_list_tools",
+        "mcp_hot_call_tool",
     ];
 
     merge_json_file(
@@ -971,6 +988,7 @@ You are operating inside **Aegis OS Runtime** (`{role}`) within Organization **`
 | Inspect host Git status / branches / logs | `workspace_git_inspect` (zero-prompt, DLP-redacted) | Native `.git` guessing |
 | Land shadow / commit / tag / branch / push | `workspace_git` (supports one-click `auto_commit_shadow: true`) | Native `git commit` / `git push` in `run_command` |
 | Inspect & rerun CI, PRs, Issues | `github_ci_inspect`, `github_ci_rerun`, `github_pr_inspect`, `github_pr_create`, `github_comment_create`, `github_pr_merge`, `github_issue_inspect` | Native `gh run/pr/issue` / unauthenticated curl |
+| Discover & hot-bridge external MCPs | `mcp_list_installed`, `mcp_discover`, `mcp_request_install`, `mcp_hot_list_tools`, `mcp_hot_call_tool` (host setup: `aegis-os mcp ui` / `aegis-os mcp install <name>`) | Unsandboxed `npx`/`uvx` or raw credential reads |
 
 ## Sandbox Scratch & Search Rules
 - **No external internet in `proc_exec`**: Use `egress_http_request` for HTTP/HTTPS and `pkg_install` for registries.

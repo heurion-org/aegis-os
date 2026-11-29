@@ -55,6 +55,7 @@ mod fs_transfer;
 mod plans;
 mod tool_dispatch;
 mod tool_schema;
+pub use external_mcp::OperatorMcpInstallRequest;
 pub use host_exec::HostExecBrokerConfig;
 pub use http_daemon::DaemonAuth;
 pub use tool_schema::{GatewayToolProfile, HUMAN_ONLY_TOOLS, TOOL_ANNOTATIONS};
@@ -172,6 +173,8 @@ pub struct AegisRuntimeKernel {
     pub(crate) hot_bridged_mcp_servers: Arc<RwLock<HotBridgedMcpMap>>,
     pub(crate) pending_mcp_inline_creds: Arc<RwLock<HashMap<String, InlineMcpApprovalCreds>>>,
     pub(crate) mcp_oauth_sessions: Arc<RwLock<HashMap<String, McpWebOAuthSession>>>,
+    pub(crate) mcp_ui_bootstrap_codes: Arc<RwLock<HashMap<String, i64>>>,
+    pub(crate) mcp_ui_sessions: Arc<RwLock<HashMap<String, i64>>>,
     pub(crate) mcp_post_install_hook: Arc<RwLock<Option<PostInstallHookFn>>>,
     pub(crate) mcp_notifications_tx: tokio::sync::broadcast::Sender<ScopedMcpNotification>,
     pub(crate) allow_agent_local_http: Arc<std::sync::atomic::AtomicBool>,
@@ -253,6 +256,8 @@ impl AegisRuntimeKernel {
             hot_bridged_mcp_servers: Arc::new(RwLock::new(HashMap::new())),
             pending_mcp_inline_creds: Arc::new(RwLock::new(HashMap::new())),
             mcp_oauth_sessions: Arc::new(RwLock::new(HashMap::new())),
+            mcp_ui_bootstrap_codes: Arc::new(RwLock::new(HashMap::new())),
+            mcp_ui_sessions: Arc::new(RwLock::new(HashMap::new())),
             mcp_post_install_hook: Arc::new(RwLock::new(None)),
             mcp_notifications_tx: tokio::sync::broadcast::channel(64).0,
             allow_agent_local_http: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -267,6 +272,74 @@ impl AegisRuntimeKernel {
     pub fn set_allow_agent_local_http(&self, allow: bool) {
         self.allow_agent_local_http
             .store(allow, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Issues a short-lived single-use bootstrap code (`uic_...`) for `/mcp-ui/session` so the
+    /// long-lived `aop_` operator token never appears in browser launch command-line arguments.
+    pub async fn issue_mcp_ui_bootstrap_code(&self, ttl_secs: i64) -> String {
+        let now_ms = Utc::now().timestamp_millis();
+        let exp_ms = now_ms + ttl_secs.clamp(10, 600) * 1000;
+        let code = format!("uic_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let mut guard = self.mcp_ui_bootstrap_codes.write().await;
+        guard.retain(|_, exp| *exp > now_ms);
+        while guard.len() >= 32 {
+            if let Some(oldest_k) = guard
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_k);
+            } else {
+                break;
+            }
+        }
+        guard.insert(code.clone(), exp_ms);
+        code
+    }
+
+    /// Atomically consumes a single-use bootstrap code and mints a least-privilege `/v1/mcp/*`
+    /// browser session cookie (`uis_...`).
+    pub async fn redeem_mcp_ui_bootstrap_code(&self, code: &str) -> Option<String> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let exp_ms = self.mcp_ui_bootstrap_codes.write().await.remove(trimmed)?;
+        if exp_ms <= now_ms {
+            return None;
+        }
+        let sid = format!("uis_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let sess_exp_ms = now_ms + 12 * 3600 * 1000;
+        let mut sessions = self.mcp_ui_sessions.write().await;
+        sessions.retain(|_, exp| *exp > now_ms);
+        while sessions.len() >= 64 {
+            if let Some(oldest_k) = sessions
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                sessions.remove(&oldest_k);
+            } else {
+                break;
+            }
+        }
+        sessions.insert(sid.clone(), sess_exp_ms);
+        Some(sid)
+    }
+
+    /// Validates a least-privilege `/v1/mcp/*` browser session ID (`uis_...`).
+    pub async fn validate_mcp_ui_session(&self, session_id: &str) -> bool {
+        let trimmed = session_id.trim();
+        if !trimmed.starts_with("uis_") {
+            return false;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        self.mcp_ui_sessions
+            .read()
+            .await
+            .get(trimmed)
+            .is_some_and(|exp| *exp > now_ms)
     }
 
     /// Location of the local zero-PII friction log for this gateway runtime root.
@@ -9147,6 +9220,430 @@ time.sleep(60)
         assert_eq!(dispatches.len(), 1);
         assert_eq!(dispatches[0].0, "Bearer tok_static_web_777");
         assert_eq!(dispatches[0].1, "create_item");
+    }
+
+    #[tokio::test]
+    async fn mcp_ui_hub_and_registry_install_env_remove_routes_enforce_auth_and_work_e2e() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Mock Official MCP Registry endpoint serving paginated v0.1 list + single-server version lookup.
+        let mut allocated_ports = std::env::var("AOS_LOOPBACK_PORTS")
+            .ok()
+            .into_iter()
+            .flat_map(|s| {
+                s.split(',')
+                    .filter_map(|p| p.trim().parse::<u16>().ok())
+                    .collect::<Vec<_>>()
+            });
+        let reg_bind = allocated_ports
+            .next()
+            .map(|p| format!("127.0.0.1:{p}"))
+            .unwrap_or_else(|| "127.0.0.1:0".to_string());
+        let daemon_bind = allocated_ports
+            .next()
+            .map(|p| format!("127.0.0.1:{p}"))
+            .unwrap_or_else(|| "127.0.0.1:0".to_string());
+
+        let reg_listener = tokio::net::TcpListener::bind(&reg_bind).await.unwrap();
+        let reg_addr = reg_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = reg_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body) = if target.contains("/versions/latest") {
+                        (
+                            200,
+                            json!({
+                                "server": {
+                                    "name": "app.linear/mcp",
+                                    "title": "Linear MCP",
+                                    "description": "Manage issues",
+                                    "version": "1.2.0",
+                                    "remotes": [{ "type": "streamable-http", "url": "https://mcp.linear.app/mcp" }]
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if target.contains("cursor=cur-2") {
+                        (
+                            200,
+                            json!({
+                                "servers": [{
+                                    "server": {
+                                        "name": "com.acme/srv2",
+                                        "title": "Acme Srv2",
+                                        "version": "0.2.0",
+                                        "packages": [{
+                                            "registryType": "npm",
+                                            "identifier": "@acme/srv2",
+                                            "version": "0.2.0",
+                                            "transport": { "type": "stdio" }
+                                        }]
+                                    }
+                                }],
+                                "metadata": {}
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "servers": [{
+                                    "server": {
+                                        "name": "app.linear/mcp",
+                                        "title": "Linear MCP",
+                                        "description": "Manage issues",
+                                        "version": "1.2.0",
+                                        "remotes": [{ "type": "streamable-http", "url": "https://mcp.linear.app/mcp" }]
+                                    },
+                                    "_meta": {
+                                        "io.modelcontextprotocol.registry/official": {
+                                            "status": "active",
+                                            "isLatest": true
+                                        }
+                                    }
+                                }],
+                                "metadata": { "nextCursor": "cur-2" }
+                            })
+                            .to_string(),
+                        )
+                    };
+                    let out = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(out.as_bytes()).await;
+                });
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let rt_dir = temp.path().join("rt");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let kernel = Arc::new(AegisRuntimeKernel::new(&rt_dir).await.unwrap());
+        kernel
+            .mcp_registry
+            .add_registry(&format!("http://{reg_addr}"), true)
+            .await
+            .unwrap();
+        kernel.mcp_registry.set_disable_public_registry(true).await.unwrap();
+
+        let addr = kernel.clone().start_http_daemon(&daemon_bind, repo).await.unwrap();
+        let op = kernel.operator_token();
+        let (tenant_key, _) = kernel
+            .paas
+            .issue_api_key("acme", "coder-web", "Engineer", None, "test-web-ui")
+            .await
+            .unwrap();
+
+        // 1. Public `GET /mcp-ui` renders HTML hub with offline strict CSP (no external fonts) & X-Frame-Options headers.
+        let (ui_head, ui_body) = raw_http(addr, "GET", "/mcp-ui?mode=local", None, None).await;
+        assert!(ui_head.contains("200 OK"), "{ui_head}");
+        let ui_head_lower = ui_head.to_ascii_lowercase();
+        assert!(ui_head_lower.contains("content-security-policy:"), "{ui_head}");
+        assert!(
+            !ui_head_lower.contains("fonts.googleapis.com")
+                && !ui_head_lower.contains("fonts.gstatic.com"),
+            "/mcp-ui CSP must not reference external Google Fonts: {ui_head}"
+        );
+        assert!(ui_head_lower.contains("x-frame-options: deny"), "{ui_head}");
+        let html = ui_body["html"].as_str().unwrap_or("");
+        assert!(
+            !html.contains("fonts.googleapis.com") && !html.contains("fonts.gstatic.com"),
+            "/mcp-ui HTML must not reference external Google Fonts"
+        );
+        for needle in [
+            "MCP Registry",
+            "/v1/mcp/registry",
+            "/v1/mcp/install",
+            "/v1/mcp/remove",
+        ] {
+            assert!(html.contains(needle), "/mcp-ui HTML missing {needle}");
+        }
+
+        // 1b. DNS-rebinding Host & Cross-Site / Origin guards + single-use bootstrap cookie session.
+        async fn raw_http_hdrs(
+            addr: std::net::SocketAddr,
+            method: &str,
+            path: &str,
+            extra_hdrs: &[(&str, &str)],
+        ) -> (String, String) {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\n");
+            let has_host = extra_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+            if !has_host {
+                req.push_str(&format!("Host: {addr}\r\n"));
+            }
+            for (k, v) in extra_hdrs {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+            req.push_str("Content-Length: 0\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf)
+                .await
+                .unwrap();
+            let raw = String::from_utf8_lossy(&buf).to_string();
+            let (head, b) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            (head.to_string(), b.to_string())
+        }
+
+        let (rebind_ui_head, _) =
+            raw_http_hdrs(addr, "GET", "/mcp-ui", &[("Host", "evil.attacker.example")]).await;
+        assert!(rebind_ui_head.contains("403"), "{rebind_ui_head}");
+        let (rebind_api_head, _) = raw_http_hdrs(
+            addr,
+            "GET",
+            "/v1/mcp/registry?org_id=acme",
+            &[
+                ("Host", "evil.attacker.example"),
+                ("Authorization", &format!("Bearer {op}")),
+            ],
+        )
+        .await;
+        assert!(rebind_api_head.contains("403"), "{rebind_api_head}");
+
+        let (cross_origin_head, _) = raw_http_hdrs(
+            addr,
+            "GET",
+            "/v1/mcp/registry?org_id=acme",
+            &[
+                ("Origin", "http://evil.example"),
+                ("Authorization", &format!("Bearer {op}")),
+            ],
+        )
+        .await;
+        assert!(cross_origin_head.contains("403"), "{cross_origin_head}");
+        let (cross_site_head, _) = raw_http_hdrs(
+            addr,
+            "GET",
+            "/v1/mcp/registry?org_id=acme",
+            &[
+                ("Sec-Fetch-Site", "cross-site"),
+                ("Authorization", &format!("Bearer {op}")),
+            ],
+        )
+        .await;
+        assert!(cross_site_head.contains("403"), "{cross_site_head}");
+
+        let boot_code = kernel.issue_mcp_ui_bootstrap_code(60).await;
+        let boot_path = format!("/mcp-ui/session?code={boot_code}&org=acme&mode=local");
+        let (boot_head, _) = raw_http_hdrs(addr, "GET", &boot_path, &[]).await;
+        assert!(boot_head.contains("303"), "{boot_head}");
+        let boot_head_lower = boot_head.to_ascii_lowercase();
+        assert!(
+            boot_head_lower.contains("location: /mcp-ui?mode=local&org=acme"),
+            "{boot_head}"
+        );
+        let set_cookie_line = boot_head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap_or("");
+        assert!(set_cookie_line.contains("aegis_mcp_ui=uis_"), "{boot_head}");
+        assert!(
+            set_cookie_line.contains("HttpOnly")
+                && set_cookie_line.contains("SameSite=Strict")
+                && set_cookie_line.contains("Path=/v1/mcp"),
+            "{boot_head}"
+        );
+        let cookie_pair = set_cookie_line
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Replaying same single-use bootstrap code must return 401.
+        let (replay_head, _) = raw_http_hdrs(addr, "GET", &boot_path, &[]).await;
+        assert!(replay_head.contains("401"), "{replay_head}");
+
+        // Least-privilege session cookie unlocks `/v1/mcp/*` ONLY, never `/v1/telemetry/stats`.
+        let (cookie_inv_head, _) = raw_http_hdrs(
+            addr,
+            "GET",
+            "/v1/mcp/inventory?org_id=acme",
+            &[("Cookie", &cookie_pair)],
+        )
+        .await;
+        assert!(cookie_inv_head.contains("200 OK"), "{cookie_inv_head}");
+        let (cookie_stats_head, _) =
+            raw_http_hdrs(addr, "GET", "/v1/telemetry/stats", &[("Cookie", &cookie_pair)]).await;
+        assert!(cookie_stats_head.contains("401"), "{cookie_stats_head}");
+
+        // 2. Anonymous callers get 401 and tenant API keys get 403 on all 6 new `/v1/mcp/*` routes.
+        for (m, p, b) in [
+            ("GET", "/v1/mcp/registry?org_id=acme", None),
+            ("POST", "/v1/mcp/install", Some(json!({ "org_id": "acme", "target": "app.linear/mcp", "sync_clients": false }))),
+            ("POST", "/v1/mcp/remove", Some(json!({ "org_id": "acme", "server_id": "linear", "keep_client_configs": true }))),
+            ("POST", "/v1/mcp/env", Some(json!({ "org_id": "acme", "server_id": "env-mcp", "env_vars": { "API_KEY": "bad" } }))),
+            ("GET", "/v1/mcp/scan?org_id=acme", None),
+            ("POST", "/v1/mcp/adopt", Some(json!({ "org_id": "acme", "all": true, "dry_run": true }))),
+        ] {
+            let (anon_head, _) = raw_http(addr, m, p, None, b.clone()).await;
+            assert!(anon_head.contains("401"), "anonymous caller must get 401 on {m} {p}: {anon_head}");
+            let (ten_head, _) = raw_http(addr, m, p, Some(&tenant_key), b).await;
+            assert!(ten_head.contains("403"), "tenant key must get 403 on {m} {p}: {ten_head}");
+        }
+
+        // 3. Browse registry shows `already_installed: false` and `next_cursor`.
+        let (reg_head, reg_json) = raw_http(
+            addr,
+            "GET",
+            "/v1/mcp/registry?org_id=acme&allow_local_http=true",
+            Some(&op),
+            None,
+        )
+        .await;
+        assert!(reg_head.contains("200 OK"), "{reg_head} {reg_json}");
+        assert_eq!(reg_json["next_cursor"], "cur-2");
+        assert_eq!(reg_json["candidates"][0]["name"], "app.linear/mcp");
+        assert_eq!(reg_json["candidates"][0]["already_installed"], false);
+
+        // 4. Dry-run install returns resolved preview without registering server.
+        let (dry_head, dry_json) = raw_http(
+            addr,
+            "POST",
+            "/v1/mcp/install",
+            Some(&op),
+            Some(json!({
+                "org_id": "acme",
+                "target": "app.linear/mcp",
+                "server_id": "linear",
+                "dry_run": true,
+                "sync_clients": false,
+                "allow_local_http": true
+            })),
+        )
+        .await;
+        assert!(dry_head.contains("200 OK"), "{dry_head} {dry_json}");
+        assert_eq!(dry_json["dry_run"], true);
+        assert_eq!(dry_json["resolved"]["kind"], "candidate");
+        assert!(kernel.mcp_firewall.get_server("acme", "linear").await.is_none());
+
+        // 5. Live HTTP candidate install (`sync_clients: false`) flips `already_installed: true`.
+        let (inst_head, inst_json) = raw_http(
+            addr,
+            "POST",
+            "/v1/mcp/install",
+            Some(&op),
+            Some(json!({
+                "org_id": "acme",
+                "target": "app.linear/mcp",
+                "server_id": "linear",
+                "sync_clients": false,
+                "allow_local_http": true
+            })),
+        )
+        .await;
+        assert!(inst_head.contains("200 OK"), "{inst_head} {inst_json}");
+        assert_eq!(inst_json["status"], "installed");
+        assert_eq!(inst_json["server_id"], "linear");
+
+        let (_, reg_after) = raw_http(
+            addr,
+            "GET",
+            "/v1/mcp/registry?org_id=acme&allow_local_http=true",
+            Some(&op),
+            None,
+        )
+        .await;
+        assert_eq!(reg_after["candidates"][0]["already_installed"], true);
+
+        // 6. Stdio install with `env_vars` Vault-seals secret and `/v1/mcp/env` updates it without leaking value.
+        let (stdio_head, stdio_json) = raw_http(
+            addr,
+            "POST",
+            "/v1/mcp/install",
+            Some(&op),
+            Some(json!({
+                "org_id": "acme",
+                "target": "npm:@acme/env-mcp",
+                "server_id": "env-mcp",
+                "env_vars": { "API_KEY": "sk-secret-1" },
+                "sync_clients": false
+            })),
+        )
+        .await;
+        assert!(stdio_head.contains("200 OK"), "{stdio_head} {stdio_json}");
+        assert!(!stdio_json.to_string().contains("sk-secret-1"));
+
+        let (_, inv_json) = raw_http(addr, "GET", "/v1/mcp/inventory?org_id=acme", Some(&op), None).await;
+        assert!(!inv_json.to_string().contains("sk-secret-1"));
+        let env_srv = inv_json["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["server_id"] == "env-mcp")
+            .unwrap();
+        assert!(env_srv["sealed_env_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "API_KEY"));
+
+        let (env_head, env_json) = raw_http(
+            addr,
+            "POST",
+            "/v1/mcp/env",
+            Some(&op),
+            Some(json!({
+                "org_id": "acme",
+                "server_id": "env-mcp",
+                "env_vars": { "API_KEY": "sk-secret-2" }
+            })),
+        )
+        .await;
+        assert!(env_head.contains("200 OK"), "{env_head} {env_json}");
+        assert!(!env_json.to_string().contains("sk-secret-2"));
+        assert!(env_json["sealed_env_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "API_KEY"));
+
+        // 7. `/v1/mcp/remove` removes `linear` + realm and flips `already_installed` back to false.
+        let (rem_head, rem_json) = raw_http(
+            addr,
+            "POST",
+            "/v1/mcp/remove",
+            Some(&op),
+            Some(json!({
+                "org_id": "acme",
+                "server_id": "linear",
+                "purge_auth": true,
+                "keep_client_configs": true
+            })),
+        )
+        .await;
+        assert!(rem_head.contains("200 OK"), "{rem_head} {rem_json}");
+        assert_eq!(rem_json["status"], "removed");
+        let (_, reg_final) = raw_http(
+            addr,
+            "GET",
+            "/v1/mcp/registry?org_id=acme&allow_local_http=true",
+            Some(&op),
+            None,
+        )
+        .await;
+        assert_eq!(reg_final["candidates"][0]["already_installed"], false);
     }
 
     #[tokio::test]

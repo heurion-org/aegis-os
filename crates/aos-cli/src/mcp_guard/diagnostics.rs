@@ -239,7 +239,7 @@ pub(super) fn print_mcp_status_table(report: &Value) {
     );
     let servers = report["servers"].as_array().cloned().unwrap_or_default();
     if servers.is_empty() {
-        println!("  (no external MCP servers registered; run `aegis-os mcp search <query>` or `aegis-os mcp recommend`)");
+        println!("  (no external MCP servers registered; run `aegis-os mcp ui`, `aegis-os mcp search`, or `aegis-os mcp install <name>`)");
     } else {
         println!(
             "  ID                 SOURCE             TYPE    AUTH          POLICY             STATUS"

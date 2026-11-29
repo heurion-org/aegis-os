@@ -421,6 +421,64 @@ impl McpFirewallRegistry {
         .await
     }
 
+    /// Updates or seals environment variables for an existing `stdio` MCP server without
+    /// altering its command, args, policy, or provenance metadata.
+    pub async fn set_stdio_server_env(
+        &self,
+        org_id: &str,
+        server_id: &str,
+        env_vars: BTreeMap<String, String>,
+    ) -> anyhow::Result<AdoptedMcpServerRecord> {
+        let fallback_id = sanitize_server_id(server_id);
+        let now_ms = Utc::now().timestamp_millis();
+        self.with_state_mut(|st| {
+            let idx = st
+                .servers
+                .iter()
+                .position(|s| {
+                    s.org_id == org_id
+                        && (s.server_id == server_id || s.server_id == fallback_id)
+                })
+                .with_context(|| {
+                    format!(
+                        "Adopted MCP server '{}' not found for org '{}'",
+                        server_id, org_id
+                    )
+                })?;
+            let rec = &mut st.servers[idx];
+            let target_id = rec.server_id.clone();
+            let UpstreamTransportSpec::Stdio {
+                ref mut plain_env,
+                ref mut sealed_env,
+                ..
+            } = rec.transport
+            else {
+                bail!(
+                    "MCP server '{}' is not a stdio server; use OAuth or static Bearer token instead",
+                    target_id
+                );
+            };
+            for (raw_k, v) in env_vars {
+                let k = raw_k.trim().to_string();
+                if k.is_empty() {
+                    bail!("Environment variable key cannot be empty");
+                }
+                if is_sensitive_kv(&k, &v) {
+                    let aad = format!("mcp-env:{}:{}:{}", org_id, target_id, k);
+                    let blob = self.key_store.seal_secret(&aad, v.as_bytes())?;
+                    sealed_env.insert(k.clone(), blob);
+                    plain_env.remove(&k);
+                } else {
+                    plain_env.insert(k.clone(), v);
+                    sealed_env.remove(&k);
+                }
+            }
+            rec.updated_at_ms = now_ms;
+            Ok(rec.clone())
+        })
+        .await
+    }
+
     pub async fn remove_server(&self, org_id: &str, server_id: &str) -> anyhow::Result<bool> {
         self.with_state_mut(|st| {
             let before = st.servers.len();

@@ -1050,7 +1050,7 @@ pub(super) async fn print_mcp_startup_banner(
         .collect();
     if !uninstalled_manifest_hints.is_empty() {
         eprintln!(
-            "  mcp-hint: repo declares {} uninstalled MCP(s) ({}) -> aegis-os mcp recommend",
+            "  mcp-hint: repo declares {} uninstalled MCP(s) ({}) -> aegis-os mcp sync (or `aegis-os mcp ui`)",
             uninstalled_manifest_hints.len(),
             uninstalled_manifest_hints.join(", ")
         );

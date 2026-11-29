@@ -26,6 +26,8 @@ pub(crate) fn is_public_route(method: &str, target: &str) -> bool {
     let path = route_path(target);
     let get_public = path == "/"
         || path == "/approve"
+        || path == "/mcp-ui"
+        || path == "/mcp-ui/session"
         || path == "/app"
         || path.starts_with("/app/")
         || [
@@ -123,6 +125,49 @@ pub(crate) struct AuthContext {
     pub auth_mode: DaemonAuth,
 }
 
+fn is_loopback_host_header(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim();
+    let host_only = if let Some(after_open) = trimmed.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else if let Some((h, _port)) = trimmed.rsplit_once(':') {
+        if h.contains(':') {
+            trimmed
+        } else {
+            h
+        }
+    } else {
+        trimmed
+    };
+    matches!(
+        host_only.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn origin_matches_host(origin: &str, expected_host: &str) -> bool {
+    let lower_orig = origin.trim().to_ascii_lowercase();
+    let Some(orig_auth) = lower_orig
+        .strip_prefix("http://")
+        .or_else(|| lower_orig.strip_prefix("https://"))
+        .map(|s| s.trim_end_matches('/'))
+    else {
+        return false;
+    };
+    orig_auth == expected_host.trim().to_ascii_lowercase()
+}
+
+fn extract_cookie_value<'a>(cookie_hdr: &'a str, name: &str) -> Option<&'a str> {
+    for part in cookie_hdr.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
 fn attach_security_headers(mut resp: Response) -> Response {
     let is_html = resp
         .headers()
@@ -144,7 +189,7 @@ fn attach_security_headers(mut resp: Response) -> Response {
     if !is_switching {
         hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
-    if is_html {
+    if is_html && !hdrs.contains_key(header::CONTENT_SECURITY_POLICY) {
         hdrs.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
@@ -255,8 +300,51 @@ pub(super) async fn guard_and_auth_middleware(
         }
     }
 
+    let req_path = route_path(&full_target).to_string();
     let k = &state.kernel;
     let auth_mode = state.auth_mode;
+
+    if state.local_addr.ip().is_loopback()
+        && !headers.contains_key("x-forwarded-host")
+        && !headers.contains_key("x-forwarded-for")
+        && (req_path == "/mcp-ui"
+            || req_path == "/mcp-ui/session"
+            || req_path.starts_with("/v1/mcp/"))
+    {
+        if let Some(host_hdr) = headers.get("host") {
+            if !is_loopback_host_header(host_hdr) {
+                return attach_security_headers(json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({
+                        "error": "Rejected non-loopback Host header on local MCP Hub (DNS rebinding protection)"
+                    }),
+                ));
+            }
+        }
+    }
+
+    if req_path == "/mcp-ui/session" || req_path.starts_with("/v1/mcp/") {
+        if headers
+            .get("sec-fetch-site")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+        {
+            return attach_security_headers(json_response(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "Cross-site requests to MCP Hub endpoints are forbidden" }),
+            ));
+        }
+        if let Some(origin) = headers.get("origin") {
+            let expected_host = headers
+                .get("x-forwarded-host")
+                .or_else(|| headers.get("host"));
+            if !expected_host.is_some_and(|h| origin_matches_host(origin, h)) {
+                return attach_security_headers(json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "Cross-origin request rejected (Origin does not match Host)" }),
+                ));
+            }
+        }
+    }
     let mut org_id = headers
         .get("x-aegis-org")
         .cloned()
@@ -297,6 +385,7 @@ pub(super) async fn guard_and_auth_middleware(
     let mut scoped_ticket: Option<paas::ScopedEscalationTicket> = None;
     let mut workspace_mismatch: Option<String> = None;
     let mut auth_failed = false;
+    let mut is_mcp_ui_session = false;
     if is_operator {
         bound_ws_path = Some(state.default_workspace.clone());
         if let Some(ref ws_id) = bound_ws_id {
@@ -351,7 +440,18 @@ pub(super) async fn guard_and_auth_middleware(
             auth_failed = true;
         }
     } else if auth_mode == DaemonAuth::Required {
-        if !is_public_route(&method, &full_target) {
+        if req_path.starts_with("/v1/mcp/") {
+            if let Some(sid) = headers
+                .get("cookie")
+                .and_then(|c| extract_cookie_value(c, "aegis_mcp_ui"))
+            {
+                if k.validate_mcp_ui_session(sid).await {
+                    is_mcp_ui_session = true;
+                    bound_ws_path = Some(state.default_workspace.clone());
+                }
+            }
+        }
+        if !is_mcp_ui_session && !is_public_route(&method, &full_target) {
             auth_failed = true;
         }
     } else {
@@ -363,7 +463,6 @@ pub(super) async fn guard_and_auth_middleware(
         }
     }
 
-    let req_path = route_path(&full_target);
     let forbidden: Option<String> = if auth_mode == DaemonAuth::Disabled || auth_failed {
         None
     } else if let Some(ref ticket) = scoped_ticket {
@@ -410,7 +509,10 @@ pub(super) async fn guard_and_auth_middleware(
         } else {
             None
         }
-    } else if is_operator_only_route(&method, &full_target) && !is_operator {
+    } else if is_operator_only_route(&method, &full_target)
+        && !is_operator
+        && !(is_mcp_ui_session && req_path.starts_with("/v1/mcp/"))
+    {
         Some("This endpoint is reserved for the operator (Authorization: Bearer <operator token> or X-Aegis-Admin-Secret); tenant/agent API keys cannot use it.".to_string())
     } else {
         key_org
@@ -435,7 +537,7 @@ pub(super) async fn guard_and_auth_middleware(
         || (method == "DELETE" && req_path == "/v1/orgs")
         || (method == "POST" && req_path.starts_with("/v1/vault/secrets"))
         || (method == "POST" && req_path.starts_with("/v1/leases/revoke"))
-        || (is_operator
+        || ((is_operator || is_mcp_ui_session)
             && method == "POST"
             && (req_path == "/mcp"
                 || req_path == "/v1/mcp"

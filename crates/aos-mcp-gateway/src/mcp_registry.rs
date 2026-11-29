@@ -118,6 +118,17 @@ pub struct WorkspaceMcpHint {
     pub already_installed: bool,
 }
 
+/// Paginated registry browse/search response returned to CLI and local Web UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryBrowsePage {
+    pub query: String,
+    pub registries: Vec<String>,
+    pub airgapped: bool,
+    pub candidates: Vec<McpRegistryCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 const MAX_SEARCH_PAGES: usize = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -724,6 +735,66 @@ pub fn parse_registry_server_entry(
     None
 }
 
+fn merge_registry_server_item(
+    by_name: &mut BTreeMap<String, (McpRegistryCandidate, bool, bool)>,
+    item: &Value,
+    base: &str,
+    allow_http: bool,
+) {
+    let item_meta = item
+        .get("_meta")
+        .or_else(|| item.get("server").and_then(|s| s.get("_meta")));
+    let (_, is_deprecated, is_latest) = registry_entry_status_and_latest(item_meta);
+    if let Some(cand) = parse_registry_server_entry(item, base, allow_http) {
+        let key = cand.name.clone();
+        let new_key = (
+            !is_deprecated,
+            is_latest,
+            std::cmp::Reverse(cand.trust_tier.rank()),
+        );
+        match by_name.get(&key) {
+            Some((cur_cand, cur_dep, cur_latest)) => {
+                let cur_key = (
+                    !*cur_dep,
+                    *cur_latest,
+                    std::cmp::Reverse(cur_cand.trust_tier.rank()),
+                );
+                if new_key > cur_key {
+                    by_name.insert(key, (cand, is_deprecated, is_latest));
+                }
+            }
+            None => {
+                by_name.insert(key, (cand, is_deprecated, is_latest));
+            }
+        }
+    }
+}
+
+fn sort_registry_candidates(
+    by_name: BTreeMap<String, (McpRegistryCandidate, bool, bool)>,
+    query: &str,
+) -> Vec<McpRegistryCandidate> {
+    let lower_q = query.to_ascii_lowercase();
+    let mut ranked_entries: Vec<(McpRegistryCandidate, bool)> = by_name
+        .into_values()
+        .map(|(cand, dep, _)| (cand, dep))
+        .collect();
+    ranked_entries.sort_by(|(a, a_dep), (b, b_dep)| {
+        let a_exact = !lower_q.is_empty()
+            && (a.server_id.eq_ignore_ascii_case(&lower_q)
+                || a.name.eq_ignore_ascii_case(&lower_q));
+        let b_exact = !lower_q.is_empty()
+            && (b.server_id.eq_ignore_ascii_case(&lower_q)
+                || b.name.eq_ignore_ascii_case(&lower_q));
+        a_dep
+            .cmp(b_dep)
+            .then_with(|| a.trust_tier.rank().cmp(&b.trust_tier.rank()))
+            .then_with(|| b_exact.cmp(&a_exact))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    ranked_entries.into_iter().map(|(c, _)| c).collect()
+}
+
 /// Client for federated Open MCP Registry discovery, `.well-known` / SEP-2127 probing, and
 /// context-aware workspace recommendations.
 pub struct McpRegistryClient {
@@ -989,35 +1060,7 @@ impl McpRegistryClient {
                             .unwrap_or_default();
                         let page_empty = servers.is_empty();
                         for item in &servers {
-                            let item_meta = item
-                                .get("_meta")
-                                .or_else(|| item.get("server").and_then(|s| s.get("_meta")));
-                            let (_, is_deprecated, is_latest) =
-                                registry_entry_status_and_latest(item_meta);
-                            if let Some(cand) = parse_registry_server_entry(item, base, allow_http)
-                            {
-                                let key = cand.name.clone();
-                                let new_key = (
-                                    !is_deprecated,
-                                    is_latest,
-                                    std::cmp::Reverse(cand.trust_tier.rank()),
-                                );
-                                match by_name.get(&key) {
-                                    Some((cur_cand, cur_dep, cur_latest)) => {
-                                        let cur_key = (
-                                            !*cur_dep,
-                                            *cur_latest,
-                                            std::cmp::Reverse(cur_cand.trust_tier.rank()),
-                                        );
-                                        if new_key > cur_key {
-                                            by_name.insert(key, (cand, is_deprecated, is_latest));
-                                        }
-                                    }
-                                    None => {
-                                        by_name.insert(key, (cand, is_deprecated, is_latest));
-                                    }
-                                }
-                            }
+                            merge_registry_server_item(&mut by_name, item, base, allow_http);
                         }
                         next_cursor = doc
                             .pointer("/metadata/nextCursor")
@@ -1052,26 +1095,7 @@ impl McpRegistryClient {
             }
         }
 
-        let lower_q = q.to_ascii_lowercase();
-        let mut ranked_entries: Vec<(McpRegistryCandidate, bool)> = by_name
-            .into_values()
-            .map(|(cand, dep, _)| (cand, dep))
-            .collect();
-        ranked_entries.sort_by(|(a, a_dep), (b, b_dep)| {
-            let a_exact = !lower_q.is_empty()
-                && (a.server_id.eq_ignore_ascii_case(&lower_q)
-                    || a.name.eq_ignore_ascii_case(&lower_q));
-            let b_exact = !lower_q.is_empty()
-                && (b.server_id.eq_ignore_ascii_case(&lower_q)
-                    || b.name.eq_ignore_ascii_case(&lower_q));
-            a_dep
-                .cmp(b_dep)
-                .then_with(|| a.trust_tier.rank().cmp(&b.trust_tier.rank()))
-                .then_with(|| b_exact.cmp(&a_exact))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        let mut all_candidates: Vec<McpRegistryCandidate> =
-            ranked_entries.into_iter().map(|(c, _)| c).collect();
+        let mut all_candidates = sort_registry_candidates(by_name, q);
 
         {
             let mut guard = self.cache.write().await;
@@ -1091,6 +1115,162 @@ impl McpRegistryClient {
 
         all_candidates.truncate(capped_limit);
         Ok(all_candidates)
+    }
+
+    /// Returns `true` when `target` is an explicit URL, package coordinates (`npm:`, `pypi:`, `oci:`,
+    /// `.mcpb`), local/remote bundle, or exact registry identifier (`namespace/server`).
+    pub fn is_direct_target_spec(target: &str) -> bool {
+        let trimmed = target.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        trimmed.starts_with("https://")
+            || trimmed.starts_with("http://")
+            || lower.starts_with("npm:")
+            || lower.starts_with("npx:")
+            || lower.starts_with("pypi:")
+            || lower.starts_with("uvx:")
+            || lower.starts_with("oci:")
+            || lower.starts_with("docker:")
+            || lower.starts_with("mcpb:")
+            || lower.starts_with("bundle:")
+            || lower.ends_with(".json")
+            || lower.ends_with(".mcpb")
+            || trimmed.contains('/')
+    }
+
+    /// Browses or searches configured MCP Registries (defaulting to Official MCP Registry
+    /// `https://registry.modelcontextprotocol.io/v0.1/servers`) with cursor pagination.
+    pub async fn browse_registry(
+        &self,
+        query: &str,
+        limit: usize,
+        cursor: Option<&str>,
+        allow_local_http: bool,
+    ) -> anyhow::Result<RegistryBrowsePage> {
+        let q = query.trim();
+        let clean_cursor = cursor.map(str::trim).filter(|s| !s.is_empty());
+        let capped_limit = limit.clamp(1, 50);
+        let registries = self.configured_registries();
+        let airgapped = self.is_public_registry_disabled();
+        if registries.is_empty() && airgapped {
+            bail!(
+                "Public MCP registry is disabled (air-gapped mode) and no private registry URL is configured. Run `aegis-os mcp registry add <url>` or set `AOS_MCP_REGISTRY_URL`."
+            );
+        }
+
+        if clean_cursor.is_none() && !q.is_empty() {
+            let candidates = self.search(q, capped_limit, allow_local_http).await?;
+            return Ok(RegistryBrowsePage {
+                query: q.to_string(),
+                registries,
+                airgapped,
+                candidates,
+                next_cursor: None,
+            });
+        }
+
+        let mut by_name: BTreeMap<String, (McpRegistryCandidate, bool, bool)> = BTreeMap::new();
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut out_cursor: Option<String> = None;
+
+        for base in &registries {
+            let allow_http = allow_local_http
+                || base.starts_with("http://127.0.0.1")
+                || base.starts_with("http://localhost");
+
+            let build_url = |with_version_latest: bool| -> String {
+                let mut url = format!("{base}/v0.1/servers?limit={capped_limit}");
+                if with_version_latest {
+                    url.push_str("&version=latest");
+                }
+                if !q.is_empty() {
+                    url.push_str("&search=");
+                    url.push_str(&percent_encode_component(q));
+                }
+                if let Some(cur) = clean_cursor {
+                    url.push_str("&cursor=");
+                    url.push_str(&percent_encode_component(cur));
+                }
+                url
+            };
+
+            let mut url = build_url(true);
+            if validate_mcp_http_url_syntax(&url, allow_http).is_err() {
+                continue;
+            }
+            let req_headers = vec![("Accept".to_string(), "application/json".to_string())];
+            let mut resp = simple_http_request(
+                "GET",
+                &url,
+                &req_headers,
+                None,
+                allow_http,
+                REGISTRY_TIMEOUT_MS,
+            )
+            .await;
+
+            if matches!(resp, Ok((400 | 422, _, _))) {
+                url = build_url(false);
+                if validate_mcp_http_url_syntax(&url, allow_http).is_ok() {
+                    resp = simple_http_request(
+                        "GET",
+                        &url,
+                        &req_headers,
+                        None,
+                        allow_http,
+                        REGISTRY_TIMEOUT_MS,
+                    )
+                    .await;
+                }
+            }
+
+            match resp {
+                Ok((status, _, bytes)) if (200..300).contains(&status) => {
+                    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+                        continue;
+                    };
+                    let servers = doc
+                        .get("servers")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    for item in &servers {
+                        merge_registry_server_item(&mut by_name, item, base, allow_http);
+                    }
+                    if out_cursor.is_none() {
+                        out_cursor = doc
+                            .pointer("/metadata/nextCursor")
+                            .or_else(|| doc.get("nextCursor"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                    }
+                }
+                Ok((status, _, _)) => {
+                    last_err = Some(anyhow::anyhow!("Registry '{}' returned HTTP {}", base, status));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if by_name.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+
+        let mut candidates = sort_registry_candidates(by_name, q);
+        candidates.truncate(capped_limit);
+
+        Ok(RegistryBrowsePage {
+            query: q.to_string(),
+            registries,
+            airgapped,
+            candidates,
+            next_cursor: out_cursor,
+        })
     }
 
     /// Returns the allowed registry origins when air-gapped mode is enabled (`None` otherwise).
@@ -1808,10 +1988,27 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    fn next_test_loopback_bind_addr() -> String {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_PORT_IDX: AtomicUsize = AtomicUsize::new(0);
+        if let Ok(raw) = std::env::var("AOS_LOOPBACK_PORTS") {
+            let ports: Vec<&str> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let idx = NEXT_PORT_IDX.fetch_add(1, Ordering::Relaxed);
+            if let Some(port) = ports.get(idx) {
+                return format!("127.0.0.1:{port}");
+            }
+        }
+        "127.0.0.1:0".to_string()
+    }
+
     async fn spawn_mock_http_server(
         routes: Vec<(&'static str, u16, &'static str, String)>,
     ) -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind(next_test_loopback_bind_addr()).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let map: BTreeMap<String, (u16, String, String)> = routes
             .into_iter()
@@ -2051,7 +2248,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen_if_none_match = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind(next_test_loopback_bind_addr()).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let calls_srv = calls.clone();
         let inm_srv = seen_if_none_match.clone();
@@ -2500,5 +2697,160 @@ mod tests {
         assert!(oci_args.contains(&"--pids-limit=256".to_string()));
         assert!(oci_args.contains(&"--memory=512m".to_string()));
         assert!(oci_args.contains(&"--ipc=none".to_string()));
+    }
+
+    #[test]
+    fn is_direct_target_spec_classifies_urls_prefixes_extensions_and_slashes() {
+        for direct in [
+            "https://mcp.linear.app/mcp",
+            "http://127.0.0.1:8080/mcp",
+            "npm:@acme/mcp-server",
+            "npx:@acme/mcp-server",
+            "pypi:mcp-server-git",
+            "uvx:mcp-server-git",
+            "oci:ghcr.io/acme/mcp:1.0.0",
+            "docker:acme/mcp:latest",
+            "mcpb:https://example.com/tool.mcpb",
+            "bundle:heurion",
+            "./local-bundle.json",
+            "./tool.mcpb",
+            "app.linear/mcp",
+        ] {
+            assert!(
+                McpRegistryClient::is_direct_target_spec(direct),
+                "expected '{direct}' to be classified as direct target spec"
+            );
+        }
+
+        for keyword in ["linear", "github", "postgres", "heurion", "  sentry  "] {
+            assert!(
+                !McpRegistryClient::is_direct_target_spec(keyword),
+                "expected '{keyword}' to be treated as keyword/bundle query"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn browse_registry_supports_pagination_version_fallback_and_airgap() {
+        let p1_body = json!({
+            "servers": [{
+                "server": {
+                    "name": "app.linear/mcp",
+                    "title": "Linear MCP",
+                    "description": "Issue tracking",
+                    "version": "1.2.0",
+                    "remotes": [{ "type": "streamable-http", "url": "https://mcp.linear.app/mcp" }]
+                },
+                "_meta": {
+                    "io.modelcontextprotocol.registry/official": {
+                        "status": "active",
+                        "isLatest": true
+                    }
+                }
+            }],
+            "metadata": { "nextCursor": "cur-page-2" }
+        })
+        .to_string();
+        let p2_body = json!({
+            "servers": [{
+                "server": {
+                    "name": "io.github.modelcontextprotocol/server-memory",
+                    "title": "Memory MCP",
+                    "description": "Knowledge graph",
+                    "version": "0.9.0",
+                    "packages": [{
+                        "registryType": "npm",
+                        "identifier": "@modelcontextprotocol/server-memory",
+                        "version": "0.9.0",
+                        "transport": { "type": "stdio" }
+                    }]
+                }
+            }],
+            "metadata": {}
+        })
+        .to_string();
+
+        let reg_addr = spawn_mock_http_server(vec![
+            (
+                "/v0.1/servers?limit=2&version=latest",
+                200,
+                "application/json",
+                p1_body,
+            ),
+            (
+                "/v0.1/servers?limit=2&version=latest&cursor=cur-page-2",
+                200,
+                "application/json",
+                p2_body,
+            ),
+        ])
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let client = McpRegistryClient::new(tmp.path());
+        client
+            .add_registry(&format!("http://{reg_addr}"), true)
+            .await
+            .unwrap();
+        client.set_disable_public_registry(true).await.unwrap();
+
+        let page1 = client.browse_registry("", 2, None, true).await.unwrap();
+        assert_eq!(page1.candidates.len(), 1);
+        assert_eq!(page1.candidates[0].name, "app.linear/mcp");
+        assert_eq!(page1.next_cursor.as_deref(), Some("cur-page-2"));
+
+        let page2 = client
+            .browse_registry("", 2, page1.next_cursor.as_deref(), true)
+            .await
+            .unwrap();
+        assert_eq!(page2.candidates.len(), 1);
+        assert_eq!(
+            page2.candidates[0].name,
+            "io.github.modelcontextprotocol/server-memory"
+        );
+        assert!(page2.next_cursor.is_none());
+
+        // Private registry rejecting `version=latest` with 400 triggers fallback without `version=latest`.
+        let fallback_addr = spawn_mock_http_server(vec![
+            (
+                "/v0.1/servers?limit=5&version=latest",
+                400,
+                "application/json",
+                r#"{"error":"version param unsupported"}"#.to_string(),
+            ),
+            (
+                "/v0.1/servers?limit=5",
+                200,
+                "application/json",
+                json!({
+                    "servers": [{
+                        "server": {
+                            "name": "com.internal/docs",
+                            "title": "Internal Docs",
+                            "remotes": [{ "type": "streamable-http", "url": "https://docs.internal.example/mcp" }]
+                        }
+                    }]
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let tmp_fb = tempfile::tempdir().unwrap();
+        let fb_client = McpRegistryClient::new(tmp_fb.path());
+        fb_client
+            .add_registry(&format!("http://{fallback_addr}"), true)
+            .await
+            .unwrap();
+        fb_client.set_disable_public_registry(true).await.unwrap();
+        let fb_page = fb_client.browse_registry("", 5, None, true).await.unwrap();
+        assert_eq!(fb_page.candidates.len(), 1);
+        assert_eq!(fb_page.candidates[0].name, "com.internal/docs");
+
+        // Air-gapped with zero private registries must fail closed.
+        let tmp_ag = tempfile::tempdir().unwrap();
+        let ag_client = McpRegistryClient::new(tmp_ag.path());
+        ag_client.set_disable_public_registry(true).await.unwrap();
+        let err = ag_client.browse_registry("", 5, None, false).await.unwrap_err();
+        assert!(err.to_string().contains("air-gapped"), "{err}");
     }
 }

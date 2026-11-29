@@ -84,6 +84,8 @@ pub(super) fn build_router(state: DaemonState) -> Router {
         .route("/ui", get(status::dashboard))
         .route("/ui/*rest", get(status::dashboard))
         .route("/approve", get(status::approve_page))
+        .route("/mcp-ui", get(status::mcp_ui_page))
+        .route("/mcp-ui/session", get(status::mcp_ui_session_bootstrap))
         .route("/install.sh", get(status::install_sh))
         .route("/health", get(status::health))
         .route("/.well-known/agent.json", get(status::agent_card))
@@ -174,8 +176,14 @@ pub(super) fn build_router(state: DaemonState) -> Router {
             post(approvals::post_approvals_simulate),
         )
         .route("/v1/leases/revoke", post(approvals::post_leases_revoke))
-        // MCP governance + JSON-RPC endpoints
+        // MCP governance + Registry Hub + JSON-RPC endpoints
         .route("/v1/mcp/inventory", get(mcp::get_inventory))
+        .route("/v1/mcp/registry", get(mcp::get_registry))
+        .route("/v1/mcp/install", post(mcp::post_install))
+        .route("/v1/mcp/remove", post(mcp::post_remove))
+        .route("/v1/mcp/env", post(mcp::post_env))
+        .route("/v1/mcp/scan", get(mcp::get_scan))
+        .route("/v1/mcp/adopt", post(mcp::post_adopt))
         .route("/v1/mcp/logout", post(mcp::post_logout))
         .route("/v1/mcp/oauth/start", post(mcp::post_oauth_start))
         .route("/v1/mcp/oauth/status", get(mcp::get_oauth_status))

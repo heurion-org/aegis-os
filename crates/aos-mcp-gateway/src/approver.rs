@@ -534,6 +534,7 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
         <a href="https://heurion.org/aegis-os/" class="nav-link">Overview</a>
         <a href="https://heurion.org/aegis-os/tutorial/" class="nav-link">Tutorial</a>
         <a id="dash-link" href="dashboard" class="nav-link">Console &amp; Pricing</a>
+        <a id="mcp-ui-link" href="mcp-ui" class="nav-link">MCP Registry</a>
         <a id="app-link" href="app" class="nav-link">Remote (/app)</a>
         <a href="https://github.com/heurion-org/aegis-os" target="_blank" rel="noopener" class="nav-link">GitHub ↗</a>
       </nav>
@@ -637,6 +638,11 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   const appLinkEl = document.getElementById('app-link');
   if (appLinkEl) {
     appLinkEl.href = apiBase + '/app' + (authKey ? '#key=' + encodeURIComponent(authKey) : '');
+  }
+  const mcpUiLinkEl = document.getElementById('mcp-ui-link');
+  if (mcpUiLinkEl) {
+    const orgQuery = targetOrg ? '?org=' + encodeURIComponent(targetOrg) + '&mode=' + encodeURIComponent(mode) : '?mode=' + encodeURIComponent(mode);
+    mcpUiLinkEl.href = apiBase + '/mcp-ui' + orgQuery + (authKey ? '#key=' + encodeURIComponent(authKey) : '');
   }
 
   let requireTotp = false;

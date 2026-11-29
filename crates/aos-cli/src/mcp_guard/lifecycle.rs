@@ -1,5 +1,7 @@
 use super::*;
 
+use aos_mcp_gateway::OperatorMcpInstallRequest;
+
 pub(super) struct UnifiedMcpInstallArgs {
     pub(super) target: String,
     pub(super) server_id: Option<String>,
@@ -11,10 +13,136 @@ pub(super) struct UnifiedMcpInstallArgs {
     pub(super) device_code: bool,
     pub(super) no_login: bool,
     pub(super) no_browser: bool,
+    pub(super) envs: Vec<String>,
     pub(super) no_client_sync: bool,
     pub(super) allow_local_http: bool,
     pub(super) home_dir: Option<PathBuf>,
     pub(super) dry_run: bool,
+    pub(super) yes: bool,
+    pub(super) json: bool,
+}
+
+fn prompt_stderr_line(prompt: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, Write};
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::BufReader::new(std::io::stdin().lock()).read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+#[cfg(unix)]
+fn read_secret_line(prompt: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, Write};
+    use std::os::fd::AsRawFd;
+
+    let stdin = std::io::stdin();
+    let fd = stdin.as_raw_fd();
+    struct EchoGuard {
+        fd: libc::c_int,
+        orig: libc::termios,
+        active: bool,
+    }
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            if self.active {
+                // SAFETY: `orig` was initialized by `tcgetattr(fd, ...)` above and `fd` remains valid for the stdin lock lifetime.
+                unsafe {
+                    let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+                }
+            }
+        }
+    }
+
+    // SAFETY: `isatty` and `tcgetattr`/`tcsetattr` operate on open stdin fd with zero-initialized termios buffer.
+    let _guard = if unsafe { libc::isatty(fd) } == 1 {
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut orig) } == 0 {
+            let mut noecho = orig;
+            noecho.c_lflag &= !libc::ECHO;
+            let active = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &noecho) } == 0;
+            Some(EchoGuard { fd, orig, active })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::BufReader::new(stdin.lock()).read_line(&mut line)?;
+    eprintln!();
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+#[cfg(not(unix))]
+fn read_secret_line(prompt: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, Write};
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::BufReader::new(std::io::stdin().lock()).read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn print_install_dry_run_summary(preview: &Value) {
+    let resolved = &preview["resolved"];
+    let kind = resolved["kind"].as_str().unwrap_or("-");
+    eprintln!(
+        "Install preview (scope={}, trust={}, dlp={}):",
+        preview["scope"].as_str().unwrap_or("-"),
+        preview["trust"].as_str().unwrap_or("-"),
+        preview["dlp"].as_str().unwrap_or("-"),
+    );
+    if preview["already_installed"].as_bool() == Some(true) {
+        eprintln!("  note: target appears to already be installed (will update configuration)");
+    }
+    if kind == "bundle" {
+        eprintln!(
+            "  bundle source: {}",
+            resolved["source"].as_str().unwrap_or("-")
+        );
+        return;
+    }
+    let name = resolved["name"].as_str().unwrap_or("-");
+    let sid = resolved["server_id"].as_str().unwrap_or("-");
+    let tier = resolved["trust_tier"].as_str().unwrap_or("-");
+    let transport = resolved["transport_kind"].as_str().unwrap_or("-");
+    let auth_mode = resolved["auth_mode"].as_str().unwrap_or("-");
+    eprintln!("  server: {sid} ({name})");
+    eprintln!("  tier: {tier} | transport: {transport} | auth: {auth_mode}");
+    if let Some(url) = resolved["remote_url"].as_str() {
+        eprintln!("  endpoint: {url}");
+    } else if let Some(pkg) = resolved.get("package_spec").filter(|v| !v.is_null()) {
+        let cmd = pkg["command"].as_str().unwrap_or("");
+        let args = pkg["args"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        eprintln!("  command: {cmd} {args}");
+        if let Some(reqs) = pkg["required_env_vars"].as_array().filter(|a| !a.is_empty()) {
+            let names: Vec<&str> = reqs.iter().filter_map(|v| v.as_str()).collect();
+            eprintln!("  required env secrets: {}", names.join(", "));
+        }
+    }
+    if let Some(hosts) = resolved["allowed_hosts"].as_array().filter(|a| !a.is_empty()) {
+        let host_list: Vec<&str> = hosts.iter().filter_map(|v| v.as_str()).collect();
+        eprintln!("  pinned hosts: {}", host_list.join(", "));
+    }
+    if let Some(warnings) = resolved["warnings"].as_array().filter(|a| !a.is_empty()) {
+        for w in warnings {
+            if let Some(ws) = w.as_str() {
+                eprintln!("  warning: {ws}");
+            }
+        }
+    }
 }
 
 pub(super) async fn run_unified_mcp_install(
@@ -32,6 +160,7 @@ pub(super) async fn run_unified_mcp_install(
     }
     let trust_level = parse_trust_level(&args.trust)?;
     let dlp_mode: PseudonymMode = args.dlp.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+    let mut env_vars = parse_kv_pairs(&args.envs)?;
     let home = resolve_home_dir(args.home_dir);
 
     let static_token = if args.token_stdin {
@@ -43,320 +172,229 @@ pub(super) async fn run_unified_mcp_install(
     };
 
     let kernel = AegisRuntimeKernel::new(runtime_dir).await?;
-    let resolved = kernel
-        .mcp_registry
-        .resolve_install_target(&args.target, args.server_id.as_deref(), args.allow_local_http)
-        .await?;
+    let aegis_bin = std::env::current_exe().ok();
+    let interactive = !args.yes
+        && !args.dry_run
+        && !args.json
+        && std::io::stdin().is_terminal()
+        && std::io::stderr().is_terminal();
 
-    if args.dry_run {
-        return Ok(json!({
-            "dry_run": true,
-            "scope": scope,
-            "trust": format!("{trust_level:?}"),
-            "dlp": format!("{dlp_mode:?}"),
-            "resolved": resolved,
-        }));
+    let mut effective_target = args.target.clone();
+    if interactive && !McpRegistryClient::is_direct_target_spec(&effective_target) {
+        if let Ok(candidates) = kernel
+            .mcp_registry
+            .search(&effective_target, 8, args.allow_local_http)
+            .await
+        {
+            let trimmed = effective_target.trim();
+            let exact = candidates.iter().any(|c| {
+                c.name.eq_ignore_ascii_case(trimmed) || c.server_id.eq_ignore_ascii_case(trimmed)
+            });
+            if !exact && candidates.len() > 1 {
+                eprintln!(
+                    "Multiple registry candidates matched '{}':",
+                    effective_target
+                );
+                for (idx, c) in candidates.iter().enumerate() {
+                    eprintln!(
+                        "  [{}] {} ({}) | tier: {} | transport: {} | auth: {}",
+                        idx + 1,
+                        c.name,
+                        c.server_id,
+                        c.trust_tier.label(),
+                        c.transport_kind,
+                        c.auth_mode
+                    );
+                }
+                let answer = prompt_stderr_line(&format!(
+                    "Select candidate [1-{}] (default 1, or 'q' to cancel): ",
+                    candidates.len()
+                ))?;
+                if matches!(answer.to_ascii_lowercase().as_str(), "q" | "quit" | "n" | "no") {
+                    bail!("Installation cancelled by user.");
+                }
+                let chosen_idx = if answer.is_empty() {
+                    0
+                } else {
+                    let parsed: usize = answer
+                        .parse()
+                        .with_context(|| format!("Invalid candidate selection '{answer}'"))?;
+                    if parsed == 0 || parsed > candidates.len() {
+                        bail!("Selection {parsed} out of range 1..={}", candidates.len());
+                    }
+                    parsed - 1
+                };
+                effective_target = candidates[chosen_idx].name.clone();
+            }
+        }
     }
 
-    match resolved {
-        ResolvedInstallTarget::Bundle {
-            source,
-            allow_local_http,
-        } => {
-            let rec = kernel
-                .mcp_bundles
-                .install_bundle(
-                    &identity.org_id,
-                    &source,
-                    BundleInstallOptions {
-                        profile: None,
-                        sync_clients: !args.no_client_sync,
-                        sync_skills: true,
-                        workspace_dir: Some(workspace.to_path_buf()),
-                        home_dir: Some(home),
-                        proxy_bin_path: std::env::current_exe().ok(),
-                        allow_local_http,
-                        dry_run: false,
-                        airgap_allowed_origins: kernel.mcp_registry.airgap_allowed_origins(),
-                        ..BundleInstallOptions::default()
-                    },
-                )
-                .await?;
+    if args.dry_run || interactive {
+        let preview = kernel
+            .operator_install_mcp(
+                &identity.org_id,
+                workspace,
+                Some(&home),
+                aegis_bin.as_deref(),
+                OperatorMcpInstallRequest {
+                    target: effective_target.clone(),
+                    server_id: args.server_id.clone(),
+                    scope: scope.clone(),
+                    trust_level,
+                    dlp_mode,
+                    static_token: static_token.clone(),
+                    env_vars: env_vars.clone(),
+                    sync_clients: !args.no_client_sync,
+                    allow_local_http: args.allow_local_http,
+                    dry_run: true,
+                },
+            )
+            .await?;
 
-            let mut auth_status = "none".to_string();
-            let mut next_hint: Option<String> = None;
-            if let Some(ref realm_id) = rec.auth_realm_id {
-                if let Some(ref raw_tok) = static_token {
-                    kernel
-                        .mcp_oauth
-                        .login_static_token(
-                            &identity.org_id,
-                            realm_id,
-                            raw_tok,
-                            vec![],
-                            allow_local_http,
-                        )
-                        .await?;
-                    auth_status = "authenticated".to_string();
-                } else if !args.no_login {
-                    let use_device = args.device_code || !std::io::stdin().is_terminal();
-                    let login_res = if use_device {
-                        kernel
-                            .mcp_oauth
-                            .login_device_code(
-                                &identity.org_id,
-                                realm_id,
-                                None,
-                                None,
-                                vec![],
-                                vec![],
-                                allow_local_http,
-                                180,
-                                None,
-                            )
-                            .await
-                    } else {
-                        kernel
-                            .mcp_oauth
-                            .login_pkce_loopback(
-                                &identity.org_id,
-                                realm_id,
-                                None,
-                                None,
-                                vec![],
-                                vec![],
-                                allow_local_http,
-                                !args.no_browser,
-                                180,
-                                None,
-                            )
-                            .await
-                    };
-                    match login_res {
-                        Ok(_) => auth_status = "authenticated".to_string(),
-                        Err(e) => {
-                            auth_status = "needs_login".to_string();
-                            next_hint = Some(format!(
-                                "Bundle registered, but OAuth login did not complete ({e}). Run `aegis-os mcp login {realm_id}`."
-                            ));
-                        }
-                    }
-                } else {
-                    auth_status = "needs_login".to_string();
-                    next_hint = Some(format!("Run `aegis-os mcp login {realm_id}` to authenticate."));
-                }
-            }
-
-            Ok(json!({
-                "status": "installed",
-                "kind": "bundle",
-                "server_id": rec.bundle_id,
-                "server_ids": rec.server_ids,
-                "trust_tier": "bundle",
-                "auth_status": auth_status,
-                "scope": scope,
-                "next_hint": next_hint,
-            }))
+        if args.dry_run {
+            return Ok(preview);
         }
-        ResolvedInstallTarget::Candidate(cand) => {
-            let policy = McpServerPolicy {
+
+        print_install_dry_run_summary(&preview);
+        let confirm = prompt_stderr_line("Proceed with installation? [Y/n]: ")?;
+        if matches!(
+            confirm.to_ascii_lowercase().as_str(),
+            "n" | "no" | "q" | "quit"
+        ) {
+            bail!("Installation cancelled by user.");
+        }
+    }
+
+    let mut res = kernel
+        .operator_install_mcp(
+            &identity.org_id,
+            workspace,
+            Some(&home),
+            aegis_bin.as_deref(),
+            OperatorMcpInstallRequest {
+                target: effective_target,
+                server_id: args.server_id.clone(),
+                scope,
                 trust_level,
                 dlp_mode,
-                ..McpServerPolicy::default()
-            };
-            let mut auth_status = "none".to_string();
-            let mut next_hint: Option<String> = None;
+                static_token: static_token.clone(),
+                env_vars: env_vars.clone(),
+                sync_clients: !args.no_client_sync,
+                allow_local_http: args.allow_local_http,
+                dry_run: false,
+            },
+        )
+        .await?;
 
-            if let Some(ref url) = cand.remote_url {
-                let realm_id = cand.server_id.clone();
+    let auth_status = res["auth_status"].as_str().unwrap_or("none").to_string();
+    let resolved_kind = res["kind"].as_str().unwrap_or("").to_string();
+    let auth_mode = res["auth_mode"].as_str().unwrap_or("").to_string();
+
+    if auth_status == "needs_login"
+        && !args.no_login
+        && static_token.is_none()
+        && (resolved_kind == "bundle" || auth_mode == "oauth2_or_auto")
+    {
+        if let Some(realm_id) = res["auth_realm"]
+            .as_str()
+            .or_else(|| res["server_id"].as_str())
+            .map(str::to_string)
+        {
+            let resource_url = res["remote_url"].as_str().map(str::to_string);
+            let allowed_hosts: Vec<String> = res["allowed_hosts"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let use_device = args.device_code || !std::io::stdin().is_terminal();
+            let login_res = if use_device {
                 kernel
                     .mcp_oauth
-                    .upsert_realm_config(
+                    .login_device_code(
                         &identity.org_id,
                         &realm_id,
-                        RealmUpsertSpec {
-                            allowed_hosts: cand.allowed_hosts.clone(),
-                            allow_local_http: args.allow_local_http,
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                kernel
-                    .mcp_firewall
-                    .register_http_server_with_options(
-                        &identity.org_id,
-                        &cand.server_id,
-                        url,
-                        BTreeMap::new(),
-                        policy,
-                        Some(&realm_id),
+                        resource_url.as_deref(),
                         None,
+                        allowed_hosts,
+                        vec![],
                         args.allow_local_http,
+                        180,
+                        None,
                     )
-                    .await?;
-
-                if let Some(ref raw_tok) = static_token {
-                    kernel
-                        .mcp_oauth
-                        .login_static_token(
-                            &identity.org_id,
-                            &realm_id,
-                            raw_tok,
-                            cand.allowed_hosts.clone(),
-                            args.allow_local_http,
-                        )
-                        .await?;
-                    auth_status = "authenticated".to_string();
-                } else if cand.auth_mode == "oauth2_or_auto" && !args.no_login {
-                    let use_device = args.device_code || !std::io::stdin().is_terminal();
-                    let login_res = if use_device {
-                        kernel
-                            .mcp_oauth
-                            .login_device_code(
-                                &identity.org_id,
-                                &realm_id,
-                                Some(url.as_str()),
-                                None,
-                                cand.allowed_hosts.clone(),
-                                vec![],
-                                args.allow_local_http,
-                                180,
-                                None,
-                            )
-                            .await
-                    } else {
-                        kernel
-                            .mcp_oauth
-                            .login_pkce_loopback(
-                                &identity.org_id,
-                                &realm_id,
-                                Some(url.as_str()),
-                                None,
-                                cand.allowed_hosts.clone(),
-                                vec![],
-                                args.allow_local_http,
-                                !args.no_browser,
-                                180,
-                                None,
-                            )
-                            .await
-                    };
-                    match login_res {
-                        Ok(_) => auth_status = "authenticated".to_string(),
-                        Err(e) => {
-                            auth_status = "needs_login".to_string();
-                            next_hint = Some(format!(
-                                "Registered '{}'; run `aegis-os mcp login {}` or `--token-stdin` ({e}).",
-                                cand.server_id, realm_id
-                            ));
-                        }
-                    }
-                } else if cand.auth_mode != "none" {
-                    auth_status = "needs_login".to_string();
-                    next_hint = Some(format!(
-                        "Authenticate with `aegis-os mcp login {} --token-stdin`.",
-                        realm_id
-                    ));
-                }
-            } else if let Some(ref pkg) = cand.package_spec {
-                let mut stdio_policy = policy;
-                stdio_policy.isolate_upstream_network = true;
-                stdio_policy.allowed_hosts =
-                    aos_mcp_gateway::mcp_firewall::normalize_and_validate_stdio_allowed_hosts(
-                        &cand.allowed_hosts,
-                    )?;
-                let (spawn_cmd, spawn_args, spawn_cwd, env_vars, req_envs) =
-                    if pkg.registry_type == "mcpb" {
-                        let installed = aos_mcp_gateway::mcp_mcpb::install_mcpb_archive(
-                            &pkg.identifier,
-                            pkg.file_sha256.as_deref(),
-                            &cand.server_id,
-                            kernel.mcp_registry.runtime_data_root(),
-                            args.allow_local_http,
-                        )
-                        .await?;
-                        let mut merged_req = pkg.required_env_vars.clone();
-                        for k in installed.required_env_vars {
-                            if !merged_req.iter().any(|existing| existing == &k) {
-                                merged_req.push(k);
-                            }
-                        }
-                        (
-                            installed.command,
-                            installed.args,
-                            Some(installed.cwd.display().to_string()),
-                            installed.env,
-                            merged_req,
-                        )
-                    } else {
-                        (
-                            pkg.command.clone(),
-                            pkg.args.clone(),
-                            Some(workspace.display().to_string()),
-                            BTreeMap::new(),
-                            pkg.required_env_vars.clone(),
-                        )
-                    };
+                    .await
+            } else {
                 kernel
-                    .mcp_firewall
-                    .register_stdio_server(
+                    .mcp_oauth
+                    .login_pkce_loopback(
                         &identity.org_id,
-                        &cand.server_id,
-                        &spawn_cmd,
-                        spawn_args,
-                        spawn_cwd,
-                        env_vars,
-                        stdio_policy,
+                        &realm_id,
+                        resource_url.as_deref(),
+                        None,
+                        allowed_hosts,
+                        vec![],
+                        args.allow_local_http,
+                        !args.no_browser,
+                        180,
+                        None,
                     )
-                    .await?;
-                if !req_envs.is_empty() {
-                    auth_status = "needs_env_secret".to_string();
-                    next_hint = Some(format!(
-                        "Required env vars [{}] can be Vault-sealed via `aegis-os mcp add {} ... --env KEY=VAL`.",
-                        req_envs.join(", "),
-                        cand.server_id
+                    .await
+            };
+            match login_res {
+                Ok(_) => {
+                    res["auth_status"] = json!("authenticated");
+                    res["next_hint"] = Value::Null;
+                }
+                Err(e) => {
+                    res["next_hint"] = json!(format!(
+                        "Registered '{}', but OAuth login did not complete ({e}). Run `aegis-os mcp login {realm_id}`.",
+                        res["server_id"].as_str().unwrap_or(&realm_id)
                     ));
                 }
             }
-
-            let cand_ver = cand
-                .version
-                .clone()
-                .or_else(|| cand.package_spec.as_ref().and_then(|p| p.version.clone()));
-            let _ = kernel
-                .mcp_firewall
-                .update_server_config(&identity.org_id, &cand.server_id, |rec| {
-                    rec.registry_name = Some(cand.name.clone());
-                    rec.installed_version = cand_ver;
-                    rec.source_target = Some(args.target.clone());
-                    rec.manifest_sha256 = Some(cand.manifest_sha256.clone());
-                })
-                .await;
-
-            let workspace_manifest = if scope == "workspace" {
-                Some(
-                    McpRegistryClient::write_workspace_mcp_declaration(workspace, &cand)?
-                        .display()
-                        .to_string(),
-                )
-            } else {
-                None
-            };
-
-            Ok(json!({
-                "status": "installed",
-                "kind": cand.transport_kind,
-                "server_id": cand.server_id,
-                "registry_name": cand.name,
-                "trust_tier": cand.trust_tier.label(),
-                "allowed_hosts": cand.allowed_hosts,
-                "auth_status": auth_status,
-                "scope": scope,
-                "workspace_manifest": workspace_manifest,
-                "next_hint": next_hint,
-            }))
+        }
+    } else if auth_status == "needs_env_secret" && interactive && !args.no_login {
+        let missing: Vec<String> = res["missing_env_vars"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !missing.is_empty() {
+            let sid = res["server_id"].as_str().unwrap_or("").to_string();
+            let mut newly_provided = BTreeMap::new();
+            for key in &missing {
+                let val = read_secret_line(&format!(
+                    "Enter Vault-sealed secret for {key} (press Enter to skip): "
+                ))?;
+                if !val.trim().is_empty() {
+                    env_vars.insert(key.clone(), val.clone());
+                    newly_provided.insert(key.clone(), val);
+                }
+            }
+            if !newly_provided.is_empty() && !sid.is_empty() {
+                kernel
+                    .mcp_firewall
+                    .set_stdio_server_env(&identity.org_id, &sid, env_vars)
+                    .await?;
+                let remaining: Vec<String> = missing
+                    .into_iter()
+                    .filter(|k| !newly_provided.contains_key(k))
+                    .collect();
+                res["missing_env_vars"] = json!(remaining);
+                if remaining.is_empty() {
+                    res["auth_status"] = json!("static_vault");
+                    res["next_hint"] = Value::Null;
+                }
+            }
         }
     }
+
+    Ok(res)
 }
 
 pub(super) async fn run_mcp_registry_action(
@@ -385,14 +423,6 @@ pub(super) async fn run_mcp_registry_action(
     }
 }
 
-pub(super) async fn remove_dir_if_non_symlink(path: &Path) {
-    if let Ok(meta) = tokio::fs::symlink_metadata(path).await {
-        if !meta.file_type().is_symlink() && meta.is_dir() {
-            let _ = tokio::fs::remove_dir_all(path).await;
-        }
-    }
-}
-
 pub(super) async fn run_mcp_remove_lifecycle(
     org_id: &str,
     server_id: &str,
@@ -402,85 +432,17 @@ pub(super) async fn run_mcp_remove_lifecycle(
     purge_auth: bool,
     keep_client_configs: bool,
 ) -> anyhow::Result<Value> {
-    super::proxy::validate_mcp_server_id(server_id)?;
     let kernel = AegisRuntimeKernel::new(runtime_dir).await?;
-    let clean_target = aos_mcp_gateway::mcp_firewall::sanitize_server_id(server_id);
-    let rec = kernel
-        .mcp_firewall
-        .get_server(org_id, server_id)
+    kernel
+        .operator_remove_mcp(
+            org_id,
+            server_id,
+            workspace,
+            Some(home),
+            purge_auth,
+            keep_client_configs,
+        )
         .await
-        .or(kernel.mcp_firewall.get_server(org_id, &clean_target).await)
-        .with_context(|| format!("MCP server '{}' is not registered in org '{}'", server_id, org_id))?;
-
-    let mut removed_client_entries = 0usize;
-    if !rec.adopted_origins.is_empty() && !keep_client_configs {
-        let unadopted = kernel
-            .mcp_firewall
-            .unadopt_servers(org_id, Some(&rec.server_id), true)
-            .await?;
-        for u in unadopted {
-            removed_client_entries += u["restored_origins"].as_u64().unwrap_or(0) as usize;
-        }
-    } else {
-        if !keep_client_configs {
-            for (client, cfg_path, _) in
-                aos_mcp_gateway::mcp_firewall::client_config_candidates(home, workspace)
-            {
-                if aos_mcp_gateway::mcp_firewall::remove_client_proxy_entry(
-                    client,
-                    &cfg_path,
-                    &rec.server_id,
-                )
-                .unwrap_or(false)
-                {
-                    removed_client_entries += 1;
-                }
-            }
-        }
-        kernel.mcp_firewall.remove_server(org_id, &rec.server_id).await?;
-    }
-
-    let safe_id = aos_mcp_gateway::mcp_firewall::sanitize_server_id(&rec.server_id);
-    remove_dir_if_non_symlink(&runtime_dir.join("mcp_homes").join(&safe_id)).await;
-    remove_dir_if_non_symlink(&runtime_dir.join("mcp_bundles_bin").join(&safe_id)).await;
-
-    let mut purged_auth = false;
-    if purge_auth {
-        if let Some(ref realm_id) = rec.auth_realm {
-            let still_used = kernel
-                .mcp_firewall
-                .list_servers(Some(org_id))
-                .await
-                .into_iter()
-                .any(|s| s.auth_realm.as_deref() == Some(realm_id.as_str()));
-            if !still_used {
-                purged_auth = kernel.mcp_oauth.purge_realm(org_id, realm_id).await?;
-            }
-        }
-    }
-
-    Ok(json!({
-        "status": "removed",
-        "org_id": org_id,
-        "server_id": rec.server_id,
-        "removed_client_entries": removed_client_entries,
-        "purged_auth": purged_auth,
-    }))
-}
-
-pub(super) fn should_sync_detected_client_config(home: &Path, client: &str, cfg_path: &Path) -> bool {
-    if cfg_path.is_file() {
-        return true;
-    }
-    match client {
-        "claude" => home.join(".claude").is_dir(),
-        "agy" => home.join(".gemini").join("config").is_dir(),
-        "agy-cli" => home.join(".gemini").join("antigravity-cli").is_dir(),
-        "cursor-global" => home.join(".cursor").is_dir(),
-        "opencode" => home.join(".config").join("opencode").is_dir(),
-        "codex" => home.join(".codex").is_dir(),
-        _ => false,
-    }
 }
 
 pub(super) async fn run_mcp_sync_lifecycle(
@@ -762,7 +724,9 @@ pub(super) async fn run_mcp_sync_lifecycle(
         for (client, cfg_path, _) in
             aos_mcp_gateway::mcp_firewall::client_config_candidates(home, workspace)
         {
-            if !should_sync_detected_client_config(home, client, &cfg_path) {
+            if !aos_mcp_gateway::mcp_firewall::should_sync_user_client_config(
+                home, client, &cfg_path,
+            ) {
                 continue;
             }
             for srv in &org_servers {

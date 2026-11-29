@@ -1,5 +1,29 @@
 use super::*;
 
+fn parse_trust_level_str(raw: &str) -> McpTrustLevel {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "trusted" | "trusted_internal" | "internal" => McpTrustLevel::TrustedInternal,
+        _ => McpTrustLevel::UntrustedExternal,
+    }
+}
+
+fn parse_dlp_mode_str(raw: &str) -> aos_egress::PseudonymMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "block" => aos_egress::PseudonymMode::Block,
+        "off" => aos_egress::PseudonymMode::Off,
+        _ => aos_egress::PseudonymMode::Pseudonymize,
+    }
+}
+
+fn payload_target_org<'a>(payload: &'a Value, default_org: &'a str) -> &'a str {
+    payload
+        .get("org_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_org)
+}
+
 pub(super) async fn get_inventory(
     State(state): State<DaemonState>,
     Extension(ctx): Extension<AuthContext>,
@@ -11,6 +35,422 @@ pub(super) async fn get_inventory(
         .build_installed_mcp_inventory(&inv_org, None)
         .await;
     json_response(StatusCode::OK, inv)
+}
+
+pub(super) async fn get_registry(
+    State(state): State<DaemonState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Response {
+    let target_org = requested_org(&ctx.full_target, &ctx.body_str)
+        .unwrap_or_else(|| ctx.org_id.clone());
+    let params = ctx
+        .full_target
+        .split_once('?')
+        .map(|(_, qs)| crate::mcp_http::parse_query_params(qs))
+        .unwrap_or_default();
+    let q = params
+        .get("q")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(24)
+        .clamp(1, 50);
+    let cursor = params
+        .get("cursor")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let allow_local_http = params.get("allow_local_http").is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
+
+    let page = match state
+        .kernel
+        .mcp_registry
+        .browse_registry(&q, limit, cursor.as_deref(), allow_local_http)
+        .await
+    {
+        Ok(page) => page,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_GATEWAY,
+                json!({
+                    "error": e.to_string(),
+                    "org_id": target_org,
+                    "registries": state.kernel.mcp_registry.configured_registries(),
+                    "airgapped": state.kernel.mcp_registry.is_public_registry_disabled(),
+                }),
+            );
+        }
+    };
+
+    let installed_servers = state
+        .kernel
+        .mcp_firewall
+        .list_servers(Some(&target_org))
+        .await;
+    let mut installed_by_key: BTreeMap<String, String> = BTreeMap::new();
+    let mut installed_ids = BTreeSet::new();
+    for srv in &installed_servers {
+        installed_ids.insert(srv.server_id.clone());
+        installed_by_key.insert(srv.server_id.clone(), srv.server_id.clone());
+        if let Some(ref reg_name) = srv.registry_name {
+            installed_by_key.insert(reg_name.clone(), srv.server_id.clone());
+        }
+    }
+
+    let candidates: Vec<Value> = page
+        .candidates
+        .into_iter()
+        .filter_map(|cand| {
+            let installed_id = installed_by_key
+                .get(&cand.name)
+                .or_else(|| installed_by_key.get(&cand.server_id))
+                .cloned();
+            let mut val = serde_json::to_value(&cand).ok()?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("trust_tier_label".to_string(), json!(cand.trust_tier.label()));
+                obj.insert(
+                    "already_installed".to_string(),
+                    json!(installed_id.is_some()),
+                );
+                obj.insert("installed_server_id".to_string(), json!(installed_id));
+            }
+            Some(val)
+        })
+        .collect();
+
+    let workspace_recommendations = if q.is_empty() && cursor.is_none() {
+        McpRegistryClient::recommend_for_workspace(&state.default_workspace, &installed_ids)
+    } else {
+        Vec::new()
+    };
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "org_id": target_org,
+            "query": page.query,
+            "registries": page.registries,
+            "airgapped": page.airgapped,
+            "next_cursor": page.next_cursor,
+            "candidates": candidates,
+            "workspace_recommendations": workspace_recommendations,
+        }),
+    )
+}
+
+pub(super) async fn post_install(
+    State(state): State<DaemonState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Response {
+    let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
+    let target_org = payload_target_org(&payload, &ctx.org_id);
+    let target = payload
+        .get("target")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if target.is_empty() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Missing non-empty `target`" }),
+        );
+    }
+
+    let server_id = payload
+        .get("server_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let scope = payload
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("org")
+        .to_string();
+    let trust_level = payload
+        .get("trust_level")
+        .and_then(|v| v.as_str())
+        .map(parse_trust_level_str)
+        .unwrap_or(McpTrustLevel::UntrustedExternal);
+    let dlp_mode = payload
+        .get("dlp_mode")
+        .and_then(|v| v.as_str())
+        .map(parse_dlp_mode_str)
+        .unwrap_or(aos_egress::PseudonymMode::Pseudonymize);
+    let static_token = payload
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut env_vars = BTreeMap::new();
+    if let Some(obj) = payload.get("env_vars").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let clean_k = k.trim();
+            if clean_k.is_empty() {
+                continue;
+            }
+            if let Some(val_str) = v.as_str() {
+                if !val_str.is_empty() {
+                    env_vars.insert(clean_k.to_string(), val_str.to_string());
+                }
+            }
+        }
+    }
+    let sync_clients = payload
+        .get("sync_clients")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let allow_local_http = payload
+        .get("allow_local_http")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let dry_run = payload
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let aegis_bin = std::env::current_exe().ok();
+    let req = OperatorMcpInstallRequest {
+        target: target.to_string(),
+        server_id,
+        scope,
+        trust_level,
+        dlp_mode,
+        static_token,
+        env_vars,
+        sync_clients,
+        allow_local_http,
+        dry_run,
+    };
+
+    match state
+        .kernel
+        .operator_install_mcp(
+            target_org,
+            &state.default_workspace,
+            home_dir.as_deref(),
+            aegis_bin.as_deref(),
+            req,
+        )
+        .await
+    {
+        Ok(res) => json_response(StatusCode::OK, res),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
+    }
+}
+
+pub(super) async fn post_remove(
+    State(state): State<DaemonState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Response {
+    let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
+    let target_org = payload_target_org(&payload, &ctx.org_id);
+    let server_id = payload
+        .get("server_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if server_id.is_empty() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Missing non-empty `server_id`" }),
+        );
+    }
+    let purge_auth = payload
+        .get("purge_auth")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let keep_client_configs = payload
+        .get("keep_client_configs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+
+    match state
+        .kernel
+        .operator_remove_mcp(
+            target_org,
+            server_id,
+            &state.default_workspace,
+            home_dir.as_deref(),
+            purge_auth,
+            keep_client_configs,
+        )
+        .await
+    {
+        Ok(res) => json_response(StatusCode::OK, res),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.to_ascii_lowercase().contains("not registered")
+                || msg.to_ascii_lowercase().contains("not found")
+            {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_response(status, json!({ "error": msg }))
+        }
+    }
+}
+
+pub(super) async fn post_env(
+    State(state): State<DaemonState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Response {
+    let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
+    let target_org = payload_target_org(&payload, &ctx.org_id);
+    let server_id = payload
+        .get("server_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if server_id.is_empty() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Missing non-empty `server_id`" }),
+        );
+    }
+    let mut env_vars = BTreeMap::new();
+    if let Some(obj) = payload.get("env_vars").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let clean_k = k.trim();
+            if clean_k.is_empty() {
+                continue;
+            }
+            if let Some(val_str) = v.as_str() {
+                env_vars.insert(clean_k.to_string(), val_str.to_string());
+            }
+        }
+    }
+    if env_vars.is_empty() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Missing non-empty `env_vars` object" }),
+        );
+    }
+
+    match state
+        .kernel
+        .mcp_firewall
+        .set_stdio_server_env(target_org, server_id, env_vars)
+        .await
+    {
+        Ok(rec) => {
+            let sealed_env_keys = match &rec.transport {
+                UpstreamTransportSpec::Stdio { sealed_env, .. } => {
+                    sealed_env.keys().cloned().collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            };
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "status": "updated",
+                    "org_id": target_org,
+                    "server_id": rec.server_id,
+                    "sealed_env_keys": sealed_env_keys,
+                }),
+            )
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.to_ascii_lowercase().contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_response(status, json!({ "error": msg }))
+        }
+    }
+}
+
+pub(super) async fn get_scan(
+    State(state): State<DaemonState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Response {
+    let target_org = requested_org(&ctx.full_target, &ctx.body_str)
+        .unwrap_or_else(|| ctx.org_id.clone());
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.default_workspace.clone());
+    let entries = crate::mcp_firewall::scan_client_configs(&home, &state.default_workspace);
+    json_response(
+        StatusCode::OK,
+        json!({
+            "org_id": target_org,
+            "entries": entries,
+        }),
+    )
+}
+
+pub(super) async fn post_adopt(
+    State(state): State<DaemonState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Response {
+    let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
+    let target_org = payload_target_org(&payload, &ctx.org_id);
+    let adopt_all = payload.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+    let server_filter = if adopt_all {
+        None
+    } else {
+        payload
+            .get("server_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let trust_level = payload
+        .get("trust_level")
+        .and_then(|v| v.as_str())
+        .map(parse_trust_level_str)
+        .unwrap_or(McpTrustLevel::UntrustedExternal);
+    let dry_run = payload
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Host HOME directory is not set" }),
+        );
+    };
+    let aegis_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aegis-os"));
+
+    match state
+        .kernel
+        .mcp_firewall
+        .adopt_from_client_configs(
+            target_org,
+            &home,
+            &state.default_workspace,
+            &aegis_bin,
+            server_filter,
+            trust_level,
+            dry_run,
+        )
+        .await
+    {
+        Ok(results) => json_response(
+            StatusCode::OK,
+            json!({
+                "status": "adopted",
+                "org_id": target_org,
+                "results": results,
+            }),
+        ),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })),
+    }
 }
 
 pub(super) async fn post_logout(
@@ -269,18 +709,11 @@ pub(super) async fn post_policy(
     let new_trust = payload
         .get("trust_level")
         .and_then(|v| v.as_str())
-        .map(|tl| match tl {
-            "trusted" | "trusted_internal" => McpTrustLevel::TrustedInternal,
-            _ => McpTrustLevel::UntrustedExternal,
-        });
+        .map(parse_trust_level_str);
     let new_dlp = payload
         .get("dlp_mode")
         .and_then(|v| v.as_str())
-        .map(|dm| match dm {
-            "block" => aos_egress::PseudonymMode::Block,
-            "off" => aos_egress::PseudonymMode::Off,
-            _ => aos_egress::PseudonymMode::Pseudonymize,
-        });
+        .map(parse_dlp_mode_str);
     let strip_pi = payload
         .get("strip_prompt_injection")
         .and_then(|v| v.as_bool());

@@ -287,8 +287,27 @@ mod stdio_sandbox;
 use config_sync::*;
 pub use config_sync::{
     client_config_candidates, is_already_aegis_proxy_entry, remove_client_proxy_entry,
-    scan_client_configs, upsert_client_proxy_entry, ConfigFormatKind,
+    scan_client_configs, should_sync_user_client_config, sync_server_proxy_to_user_clients,
+    upsert_client_proxy_entry, ConfigFormatKind,
 };
+
+/// Validates an MCP server identifier so it cannot escape paths or config sections.
+pub fn validate_mcp_server_id(server_id: &str) -> anyhow::Result<()> {
+    if server_id.is_empty()
+        || server_id == "."
+        || server_id == ".."
+        || server_id.contains("..")
+        || !server_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        bail!(
+            "Invalid MCP server_id '{}': must match [A-Za-z0-9._-]+",
+            server_id
+        );
+    }
+    Ok(())
+}
 use http_upstream::*;
 use proxy_pool::*;
 pub use proxy_pool::McpProxySessionPool;

@@ -7,8 +7,109 @@ pub(super) async fn dashboard(Extension(_ctx): Extension<AuthContext>) -> Respon
     )
 }
 
+pub const MCP_UI_PAGE_HTML: &str = include_str!("../assets/mcp_ui.html");
+
 pub(super) async fn approve_page() -> Response {
     html_response(StatusCode::OK, approver::APPROVE_PAGE_HTML.to_string())
+}
+
+pub(super) async fn mcp_ui_page() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+                ),
+            ),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
+        ],
+        MCP_UI_PAGE_HTML.to_string(),
+    )
+        .into_response()
+}
+
+pub(super) async fn mcp_ui_session_bootstrap(
+    State(state): State<DaemonState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Response {
+    let params = ctx
+        .full_target
+        .split_once('?')
+        .map(|(_, qs)| crate::mcp_http::parse_query_params(qs))
+        .unwrap_or_default();
+    let code = params.get("code").map(String::as_str).unwrap_or("");
+    let Some(sid) = state.kernel.redeem_mcp_ui_bootstrap_code(code).await else {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({
+                "error": "Invalid, expired, or already-used MCP UI bootstrap code. Re-run `aegis-os mcp ui` or authenticate with an operator token."
+            }),
+        );
+    };
+
+    let mode = params
+        .get("mode")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    let mut query_parts = vec![format!(
+        "mode={}",
+        crate::mcp_http::percent_encode_component(mode)
+    )];
+    if let Some(org) = params.get("org").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        query_parts.push(format!(
+            "org={}",
+            crate::mcp_http::percent_encode_component(org)
+        ));
+    }
+    if params.get("allow_local_http").is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    }) {
+        query_parts.push("allow_local_http=1".to_string());
+    }
+    let redirect_target = format!("/mcp-ui?{}", query_parts.join("&"));
+    let cookie_val =
+        format!("aegis_mcp_ui={sid}; HttpOnly; SameSite=Strict; Path=/v1/mcp; Max-Age=43200");
+
+    (
+        StatusCode::SEE_OTHER,
+        [
+            (
+                header::LOCATION,
+                HeaderValue::from_str(&redirect_target)
+                    .unwrap_or_else(|_| HeaderValue::from_static("/mcp-ui")),
+            ),
+            (
+                header::SET_COOKIE,
+                HeaderValue::from_str(&cookie_val)
+                    .unwrap_or_else(|_| HeaderValue::from_static("")),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
+        ],
+        "".to_string(),
+    )
+        .into_response()
 }
 
 pub(super) async fn install_sh() -> Response {

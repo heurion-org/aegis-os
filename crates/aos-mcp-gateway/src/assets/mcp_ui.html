@@ -1,0 +1,1643 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Aegis OS — MCP Registry Hub · Heurion Research</title>
+  <style>
+    :root {
+      --bg: #FAF8F4;
+      --bg-neutral: #EFECE4;
+      --card: #FDFCF9;
+      --ink: #151C19;
+      --ink-secondary: #4A534E;
+      --ink-muted: #646D68;
+      --accent: #233E33;
+      --accent-soft: #E3ECE7;
+      --mint: #00C472;
+      --warn: #8B5E1B;
+      --warn-soft: #F7EFE0;
+      --danger: #9E332E;
+      --danger-soft: #F8E9E8;
+      --line: #DFDAD0;
+      --serif: 'Newsreader', 'Noto Serif SC', Georgia, serif;
+      --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+      --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      --max-w: 1220px;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { font-size: 16px; background: var(--bg); color: var(--ink); }
+    body {
+      margin: 0;
+      font-family: var(--font-sans, var(--sans));
+      line-height: 1.6;
+      color: var(--ink);
+      background: var(--bg);
+      -webkit-font-smoothing: antialiased;
+    }
+    body[data-lang="zh"] [data-en] { display: none !important; }
+    body[data-lang="en"] [data-zh] { display: none !important; }
+    a { color: inherit; text-decoration: none; }
+    code {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      background: var(--bg-neutral);
+      border: 1px solid var(--line);
+      padding: 0.1rem 0.38rem;
+    }
+    .container { max-width: var(--max-w); margin: 0 auto; padding: 0 2.5rem; }
+
+    /* Top Nav */
+    .nav {
+      position: sticky; top: 0; z-index: 40;
+      background: rgba(250, 248, 244, 0.94);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--line);
+    }
+    .nav-inner {
+      max-width: var(--max-w); margin: 0 auto; padding: 1rem 2.5rem;
+      display: flex; align-items: center; justify-content: space-between; gap: 1.2rem; flex-wrap: wrap;
+    }
+    .brand-group { display: flex; align-items: center; gap: 0.7rem; }
+    .brand { display: inline-flex; align-items: center; gap: 0.65rem; font-weight: 700; font-size: 0.9rem; letter-spacing: 0.2em; }
+    .brand-mark { width: 23px; height: 21px; display: block; }
+    .brand-sep { color: var(--line); }
+    .brand-sub {
+      font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.1em;
+      padding: 0.18rem 0.52rem; background: var(--accent-soft); color: var(--accent);
+      border: 1px solid rgba(35, 62, 51, 0.24); text-transform: uppercase;
+    }
+    .nav-links { display: flex; align-items: center; gap: 1.35rem; }
+    .nav-link { font-size: 0.875rem; color: var(--ink-secondary); }
+    .nav-link:hover, .nav-link-active { color: var(--ink); font-weight: 600; }
+    .nav-right { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 0.35rem;
+      font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.04em;
+      padding: 0.22rem 0.56rem; border: 1px solid var(--line);
+      background: var(--bg); color: var(--ink-secondary); white-space: nowrap;
+    }
+    .badge-ok { color: var(--accent); border-color: rgba(35, 62, 51, 0.35); background: var(--accent-soft); }
+    .badge-warn { color: var(--warn); border-color: rgba(139, 94, 27, 0.35); background: var(--warn-soft); }
+    .badge-err { color: var(--danger); border-color: rgba(158, 51, 46, 0.35); background: var(--danger-soft); }
+    .label-caps {
+      font-family: var(--mono); font-size: 0.7rem; letter-spacing: 0.14em;
+      text-transform: uppercase; color: var(--ink-muted); margin: 0 0 0.35rem;
+    }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 0.38rem;
+      padding: 0.48rem 0.92rem; font-family: var(--sans); font-size: 0.8125rem; font-weight: 500;
+      border: 1px solid var(--ink); background: transparent; color: var(--ink);
+      cursor: pointer; transition: all 0.16s ease; white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { background: var(--ink); color: var(--bg); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #F4F1EA; }
+    .btn-primary:hover:not(:disabled) { background: var(--ink); border-color: var(--ink); color: #F4F1EA; }
+    .btn-ghost { border-color: var(--line); background: var(--bg); color: var(--ink-secondary); }
+    .btn-ghost:hover:not(:disabled) { border-color: var(--ink); color: var(--ink); background: var(--card); }
+    .btn-danger { border-color: rgba(158, 51, 46, 0.42); color: var(--danger); background: transparent; }
+    .btn-danger:hover:not(:disabled) { background: var(--danger-soft); border-color: var(--danger); color: var(--danger); }
+    .btn-sm { padding: 0.34rem 0.68rem; font-size: 0.76rem; }
+    .btn:disabled { opacity: 0.52; cursor: default; }
+
+    .input, select {
+      background: var(--bg); color: var(--ink); border: 1px solid var(--line);
+      padding: 0.48rem 0.75rem; font-family: var(--sans); font-size: 0.84rem; outline: none;
+    }
+    .input:focus, select:focus { border-color: var(--accent); background: #fff; }
+    .input-mono { font-family: var(--mono); font-size: 0.78rem; }
+
+    /* Hero + KPIs */
+    .hero {
+      padding: 2rem 0 1.5rem;
+      border-bottom: 1px solid var(--line);
+      background: linear-gradient(180deg, rgba(239, 236, 228, 0.58) 0%, rgba(250, 248, 244, 0.96) 100%);
+    }
+    .hero-head {
+      display: flex; align-items: flex-end; justify-content: space-between;
+      gap: 1.5rem; flex-wrap: wrap; margin-bottom: 1.25rem;
+    }
+    .hero-title {
+      font-family: var(--serif); font-weight: 300;
+      font-size: clamp(1.6rem, 2.3vw, 2.15rem); line-height: 1.2;
+      margin: 0 0 0.3rem; letter-spacing: -0.02em;
+    }
+    .hero-title em { font-style: italic; font-weight: 400; color: var(--accent); }
+    .kpi-strip {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      border: 1px solid var(--line); background: var(--card);
+    }
+    .kpi-cell { padding: 0.85rem 1.05rem; border-right: 1px solid var(--line); }
+    .kpi-cell:last-child { border-right: none; }
+    .kpi-num { font-family: var(--serif); font-size: 1.4rem; line-height: 1.2; color: var(--ink); }
+    .kpi-sub { font-family: var(--mono); font-size: 0.7rem; color: var(--ink-muted); margin-top: 0.15rem; }
+
+    /* Tabs */
+    .tabs-bar {
+      display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;
+      padding: 1.15rem 0 0; border-bottom: 1px solid var(--line);
+    }
+    .tab-btn {
+      padding: 0.65rem 1.15rem; font-size: 0.88rem; font-weight: 500;
+      background: transparent; border: 1px solid transparent; border-bottom: none;
+      color: var(--ink-secondary); cursor: pointer; position: relative; top: 1px;
+    }
+    .tab-btn:hover { color: var(--ink); }
+    .tab-btn.active {
+      background: var(--card); border-color: var(--line); border-bottom: 1px solid var(--card);
+      color: var(--accent); font-weight: 600;
+    }
+    .main-area { padding: 1.65rem 0 4rem; }
+    .card {
+      background: var(--card); border: 1px solid var(--line);
+      padding: 1.25rem 1.4rem; margin-bottom: 1rem;
+    }
+
+    /* Banners */
+    .banner {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 1rem; flex-wrap: wrap; padding: 0.88rem 1.15rem;
+      border: 1px solid var(--line); background: var(--card); margin-bottom: 0.9rem;
+    }
+    .banner-warn { border-left: 3px solid var(--warn); background: var(--warn-soft); }
+    .banner-info { border-left: 3px solid var(--accent); background: var(--accent-soft); }
+
+    /* Search & Filters */
+    .search-box {
+      background: var(--card); border: 1px solid var(--line); padding: 1.1rem 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .search-row { display: flex; gap: 0.55rem; flex-wrap: wrap; align-items: center; }
+    .chip-row { display: flex; gap: 0.42rem; flex-wrap: wrap; align-items: center; margin-top: 0.7rem; }
+    .chip {
+      font-family: var(--mono); font-size: 0.72rem; padding: 0.25rem 0.62rem;
+      border: 1px solid var(--line); background: var(--bg); color: var(--ink-secondary);
+      cursor: pointer; transition: all 0.14s ease;
+    }
+    .chip:hover, .chip.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+
+    /* Registry Grid */
+    .grid-cards {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem;
+    }
+    .mcp-card {
+      background: var(--card); border: 1px solid var(--line); padding: 1.15rem 1.2rem;
+      display: flex; flex-direction: column; justify-content: space-between; gap: 0.8rem;
+      min-width: 0;
+    }
+    .mcp-card-title { font-family: var(--serif); font-size: 1.12rem; color: var(--ink); margin: 0; word-break: break-word; }
+    .mcp-card-sub { font-family: var(--mono); font-size: 0.72rem; color: var(--ink-muted); word-break: break-all; }
+    .mcp-card-desc {
+      font-size: 0.84rem; color: var(--ink-secondary); margin: 0;
+      display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .meta-tags { display: flex; gap: 0.35rem; flex-wrap: wrap; }
+    .card-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+      padding-top: 0.65rem; border-top: 1px solid var(--line); flex-wrap: wrap;
+    }
+
+    /* Installed & Outbox Lists */
+    .inst-card {
+      background: var(--card); border: 1px solid var(--line); padding: 1.15rem 1.35rem;
+      margin-bottom: 0.9rem;
+    }
+    .inst-head {
+      display: flex; align-items: flex-start; justify-content: space-between;
+      gap: 0.9rem; flex-wrap: wrap; margin-bottom: 0.7rem;
+    }
+    .ctrl-row {
+      display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;
+      margin-top: 0.65rem; padding-top: 0.65rem; border-top: 1px solid var(--line);
+    }
+    pre.args-pre {
+      background: #151C19; color: #F4F1EA; padding: 0.75rem 0.9rem;
+      font-family: var(--mono); font-size: 0.74rem; overflow-x: auto; margin: 0.65rem 0;
+    }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 100;
+      background: rgba(21, 28, 25, 0.56);
+      display: none; align-items: center; justify-content: center; padding: 1.25rem;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-box {
+      width: 100%; max-width: 620px; max-height: 90vh; overflow-y: auto;
+      background: var(--card); border: 1px solid var(--ink); padding: 1.5rem 1.65rem;
+    }
+    .modal-head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 1rem; margin-bottom: 0.9rem; padding-bottom: 0.65rem; border-bottom: 1px solid var(--line);
+    }
+    .modal-title { font-family: var(--serif); font-size: 1.3rem; font-weight: 400; margin: 0; }
+    .dl-meta {
+      display: grid; grid-template-columns: 125px 1fr; gap: 0.38rem 0.8rem;
+      background: var(--bg); border: 1px solid var(--line); padding: 0.75rem 0.9rem;
+      margin: 0.75rem 0; font-family: var(--mono); font-size: 0.75rem;
+    }
+    .dl-meta dt { color: var(--ink-muted); text-transform: uppercase; font-size: 0.68rem; }
+    .dl-meta dd { margin: 0; color: var(--ink); word-break: break-all; }
+    .field-block { margin-bottom: 0.75rem; }
+    .field-label { display: block; font-family: var(--mono); font-size: 0.72rem; color: var(--ink-muted); margin-bottom: 0.28rem; }
+    .status-msg { font-family: var(--mono); font-size: 0.76rem; margin-top: 0.55rem; }
+    .ok-text { color: var(--accent); }
+    .err-text { color: var(--danger); }
+
+    @media (max-width: 980px) {
+      .container, .nav-inner { padding-left: 1.15rem; padding-right: 1.15rem; }
+      .grid-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 640px) {
+      .grid-cards, .kpi-strip { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body data-lang="zh">
+  <header class="nav" role="banner">
+    <div class="nav-inner">
+      <div class="brand-group">
+        <a class="brand" href="/">
+          <svg class="brand-mark" viewBox="-2 6 96 88" aria-hidden="true">
+            <rect fill="#151C19" x="0" y="10" width="18" height="80" rx="9"/>
+            <rect fill="#151C19" x="62" y="30" width="18" height="60" rx="9"/>
+            <rect fill="#00C472" x="14" y="42" width="52" height="18" rx="9"/>
+            <circle fill="#00C472" cx="80" cy="20" r="11"/>
+          </svg>
+          <span>HEURION</span>
+        </a>
+        <span class="brand-sep">/</span>
+        <span class="brand-sub">AEGIS MCP HUB</span>
+      </div>
+      <nav class="nav-links" aria-label="Primary Navigation">
+        <a id="nav-mcp-link" href="mcp-ui" class="nav-link nav-link-active">
+          <span data-zh>MCP 官方市场</span><span data-en>MCP Registry</span>
+        </a>
+        <a id="nav-approve-link" href="approve" class="nav-link">
+          <span data-zh>边界审批 (/approve)</span><span data-en>Approvals (/approve)</span>
+        </a>
+        <a id="nav-dash-link" href="dashboard" class="nav-link">
+          <span data-zh>控制台</span><span data-en>Console</span>
+        </a>
+      </nav>
+      <div class="nav-right">
+        <span id="conn-badge" class="badge"><span data-zh>未连接</span><span data-en>Disconnected</span></span>
+        <span id="org-badge" class="badge">org: -</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="lang-btn">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="container">
+      <div class="hero-head">
+        <div>
+          <p class="label-caps">OFFICIAL MCP REGISTRY · ZERO-TRUST FIREWALL &amp; VAULT</p>
+          <h1 class="hero-title">
+            <span data-zh>Aegis OS — <em>官方 MCP Registry 安装中心</em></span>
+            <span data-en>Aegis OS — <em>Official MCP Registry Hub</em></span>
+          </h1>
+          <p style="margin:0; font-size:0.9rem; color:var(--ink-secondary); max-width:52rem;">
+            <span data-zh>直连 Official MCP Registry (<code>registry.modelcontextprotocol.io</code>) 与企业私有目录。一键预览 Trust Tier、安装并同步至 Claude / AGY / Cursor / OpenCode / Codex，所有 OAuth 2.1 令牌与密钥均密封在宿主机 AES-256-GCM Vault 中。</span>
+            <span data-en>Browse and install directly from the Official MCP Registry (<code>registry.modelcontextprotocol.io</code>) or private registries. Auto-syncs across Claude, AGY, Cursor, OpenCode, and Codex while sealing all OAuth/API secrets inside host AES-256-GCM Vault.</span>
+          </p>
+        </div>
+        <button type="button" class="btn btn-ghost" id="refresh-all-btn">
+          <span data-zh>↻ 刷新全部</span><span data-en>↻ Refresh All</span>
+        </button>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi-cell">
+          <div class="label-caps"><span data-zh>已安装 MCP</span><span data-en>INSTALLED MCPS</span></div>
+          <div class="kpi-num" id="kpi-total">0</div>
+          <div class="kpi-sub" id="kpi-bundles">0 bundles</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="label-caps"><span data-zh>已就绪</span><span data-en>READY</span></div>
+          <div class="kpi-num" id="kpi-ready">0</div>
+          <div class="kpi-sub" id="kpi-hot">0 hot-bridged</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="label-caps"><span data-zh>待鉴权 / 密钥</span><span data-en>NEEDS AUTH</span></div>
+          <div class="kpi-num" id="kpi-needs-auth">0</div>
+          <div class="kpi-sub"><span data-zh>OAuth / Vault 密钥</span><span data-en>OAuth / Vault secrets</span></div>
+        </div>
+        <div class="kpi-cell">
+          <div class="label-caps"><span data-zh>待审批写操作</span><span data-en>PENDING OUTBOX</span></div>
+          <div class="kpi-num" id="kpi-outbox">0</div>
+          <div class="kpi-sub"><span data-zh>SHA-256 事务发件箱</span><span data-en>SHA-256 action outbox</span></div>
+        </div>
+      </div>
+
+      <div class="tabs-bar" role="tablist">
+        <button type="button" class="tab-btn active" id="tab-btn-registry" data-tab="registry">
+          <span data-zh>官方市场 · 搜索与安装</span><span data-en>Official Registry · Install</span>
+        </button>
+        <button type="button" class="tab-btn" id="tab-btn-installed" data-tab="installed">
+          <span data-zh>已安装 MCP · 鉴权与卸载</span><span data-en>Installed MCPs · Auth &amp; Uninstall</span>
+          <span class="badge" id="tab-badge-installed" style="margin-left:0.35rem;">0</span>
+        </button>
+        <button type="button" class="tab-btn" id="tab-btn-outbox" data-tab="outbox">
+          <span data-zh>待审批写操作 (Outbox)</span><span data-en>Pending Outbox Writes</span>
+          <span class="badge" id="tab-badge-outbox" style="margin-left:0.35rem;">0</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <main class="container main-area">
+    <!-- Auth / Operator Token Card -->
+    <div class="card" id="auth-card" style="display:none;">
+      <p class="label-caps">OPERATOR AUTHENTICATION</p>
+      <h2 style="font-family:var(--serif); font-weight:400; margin:0 0 0.35rem;">
+        <span data-zh>输入本地 Operator Token 连接控制面</span>
+        <span data-en>Connect with Local Operator Token</span>
+      </h2>
+      <p style="font-size:0.86rem; color:var(--ink-secondary); margin:0 0 0.75rem;">
+        <span data-zh>通常通过 <code>aegis-os mcp ui</code> 自动注入。若手动打开此页，请粘贴启动终端打印的 <code>aop_...</code> 令牌。</span>
+        <span data-en>Usually auto-injected by <code>aegis-os mcp ui</code>. Paste the <code>aop_...</code> operator token if opened manually.</span>
+      </p>
+      <div class="search-row">
+        <input type="password" id="auth-token-input" class="input input-mono" style="flex:1; min-width:220px;" placeholder="aop_..." />
+        <input type="text" id="auth-org-input" class="input input-mono" style="width:170px;" placeholder="org_id (optional)" />
+        <button type="button" class="btn btn-primary" id="auth-connect-btn">
+          <span data-zh>连接</span><span data-en>Connect</span>
+        </button>
+      </div>
+      <p class="status-msg err-text" id="auth-err-msg"></p>
+    </div>
+
+    <!-- Tab 1: Official Registry -->
+    <section id="panel-registry">
+      <div id="adopt-banner" class="banner banner-warn" style="display:none;">
+        <div>
+          <strong id="adopt-banner-title"></strong>
+          <div id="adopt-banner-desc" style="font-size:0.82rem; color:var(--ink-secondary);"></div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="adopt-all-btn">
+          <span data-zh>一键收编入 Vault</span><span data-en>Adopt All into Vault</span>
+        </button>
+      </div>
+
+      <div id="recommend-banner" class="banner banner-info" style="display:none;">
+        <div style="flex:1;">
+          <strong data-zh>检测到当前仓库 MCP 推荐</strong>
+          <strong data-en>Workspace MCP Recommendations Detected</strong>
+          <div id="recommend-list" style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.45rem;"></div>
+        </div>
+      </div>
+
+      <div class="search-box">
+        <div class="search-row">
+          <input type="text" id="registry-search-input" class="input" style="flex:1; min-width:240px;"
+            placeholder="Search Official MCP Registry (e.g. github, linear, sentry) or paste https://..., npm:pkg, pypi:pkg, oci:img" />
+          <button type="button" class="btn btn-primary" id="registry-search-btn">
+            <span data-zh>搜索 Registry</span><span data-en>Search Registry</span>
+          </button>
+          <button type="button" class="btn btn-ghost" id="direct-install-btn">
+            <span data-zh>按目标直接安装</span><span data-en>Direct Install Target</span>
+          </button>
+        </div>
+        <div class="chip-row" id="tier-chips">
+          <span class="label-caps" style="margin:0 0.35rem 0 0;">TIER:</span>
+          <button type="button" class="chip active" data-tier="all"><span data-zh>全部</span><span data-en>All</span></button>
+          <button type="button" class="chip" data-tier="tier1">Tier 1 · OAuth</button>
+          <button type="button" class="chip" data-tier="tier2">Tier 2 · Static</button>
+          <button type="button" class="chip" data-tier="tier3">Tier 3 · Stdio</button>
+          <span class="label-caps" style="margin:0 0.35rem 0 0.6rem;">QUICK:</span>
+          <button type="button" class="chip quick-q" data-q="github">github</button>
+          <button type="button" class="chip quick-q" data-q="linear">linear</button>
+          <button type="button" class="chip quick-q" data-q="sentry">sentry</button>
+          <button type="button" class="chip quick-q" data-q="notion">notion</button>
+          <button type="button" class="chip quick-q" data-q="postgres">postgres</button>
+          <button type="button" class="chip quick-q" data-q="slack">slack</button>
+          <button type="button" class="chip quick-q" data-q="fetch">fetch</button>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem; flex-wrap:wrap; margin-top:0.65rem;">
+          <span id="registry-meta-info" class="mcp-card-sub"></span>
+          <label style="font-size:0.78rem; color:var(--ink-secondary); display:inline-flex; align-items:center; gap:0.35rem;">
+            <input type="checkbox" id="registry-allow-local-cb" />
+            <span data-zh>允许本地 http:// 测试端点</span><span data-en>Allow local http:// endpoints</span>
+          </label>
+        </div>
+      </div>
+
+      <p id="registry-status-msg" class="status-msg"></p>
+      <div id="registry-grid" class="grid-cards"></div>
+      <div id="registry-pager" style="text-align:center; margin-top:1.15rem; display:none;">
+        <button type="button" class="btn btn-ghost" id="registry-load-more-btn">
+          <span data-zh>加载更多</span><span data-en>Load More</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Tab 2: Installed MCPs -->
+    <section id="panel-installed" style="display:none;">
+      <p id="installed-status-msg" class="status-msg"></p>
+      <div id="installed-list"></div>
+    </section>
+
+    <!-- Tab 3: Pending Outbox -->
+    <section id="panel-outbox" style="display:none;">
+      <p id="outbox-status-msg" class="status-msg"></p>
+      <div id="outbox-list"></div>
+    </section>
+  </main>
+
+  <!-- Install Modal -->
+  <div class="modal-backdrop" id="install-modal" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 class="modal-title" id="install-modal-title">Install MCP Server</h2>
+        <button type="button" class="btn btn-ghost btn-sm" id="install-modal-close">✕</button>
+      </div>
+      <div id="install-preview-area"></div>
+      <div id="install-form-area" style="display:none;">
+        <div class="field-block">
+          <label class="field-label" for="inst-alias"><span data-zh>服务别名 (Server ID)</span><span data-en>Server Alias (Server ID)</span></label>
+          <input type="text" id="inst-alias" class="input input-mono" style="width:100%;" />
+        </div>
+        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:0.65rem; margin-bottom:0.75rem;">
+          <div>
+            <label class="field-label" for="inst-scope"><span data-zh>安装作用域</span><span data-en>Scope</span></label>
+            <select id="inst-scope" style="width:100%;">
+              <option value="org">org (Global Vault)</option>
+              <option value="workspace">workspace (.aegis/mcp.json)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="inst-trust"><span data-zh>信任等级</span><span data-en>Trust Posture</span></label>
+            <select id="inst-trust" style="width:100%;">
+              <option value="untrusted">Untrusted (DLP + Outbox)</option>
+              <option value="trusted">Trusted Internal</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="inst-dlp">DLP Mode</label>
+            <select id="inst-dlp" style="width:100%;">
+              <option value="pseudonymize">pseudonymize</option>
+              <option value="block">block</option>
+              <option value="off">off</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="inst-http-auth-box" class="field-block" style="display:none;">
+          <label class="field-label" for="inst-token">
+            <span data-zh>静态 Bearer Token / API Key（可选；OAuth 服务可留空并在安装后一键登录）</span>
+            <span data-en>Static Bearer Token / API Key (optional; leave blank for OAuth 2.1 sign-in after install)</span>
+          </label>
+          <input type="password" id="inst-token" class="input input-mono" style="width:100%;" placeholder="Bearer / API Key (sealed in Vault)" />
+        </div>
+
+        <div id="inst-stdio-envs-box" class="field-block" style="display:none;">
+          <label class="field-label">
+            <span data-zh>Stdio 环境变量密钥（直接密封进宿主机 Vault）</span>
+            <span data-en>Stdio Environment Secrets (sealed directly into host Vault)</span>
+          </label>
+          <div id="inst-stdio-env-fields"></div>
+          <div style="display:flex; gap:0.45rem; margin-top:0.35rem;">
+            <input type="text" id="inst-extra-env-k" class="input input-mono" style="flex:1;" placeholder="CUSTOM_ENV_KEY" />
+            <input type="password" id="inst-extra-env-v" class="input input-mono" style="flex:1;" placeholder="Secret value" />
+          </div>
+        </div>
+
+        <div style="display:flex; gap:1.1rem; flex-wrap:wrap; margin:0.65rem 0 0.9rem; font-size:0.82rem;">
+          <label style="display:inline-flex; align-items:center; gap:0.35rem;">
+            <input type="checkbox" id="inst-sync-clients" checked />
+            <span data-zh>同步写入本地客户端配置 (Claude / AGY / Cursor / OpenCode / Codex)</span>
+            <span data-en>Sync proxy config to detected clients (Claude / AGY / Cursor / OpenCode / Codex)</span>
+          </label>
+        </div>
+
+        <div style="display:flex; gap:0.55rem; justify-content:flex-end; flex-wrap:wrap;">
+          <button type="button" class="btn btn-ghost" id="inst-cancel-btn"><span data-zh>取消</span><span data-en>Cancel</span></button>
+          <button type="button" class="btn btn-primary" id="inst-confirm-btn"><span data-zh>确认安装</span><span data-en>Confirm &amp; Install</span></button>
+        </div>
+      </div>
+      <div id="install-result-area" style="margin-top:0.75rem;"></div>
+    </div>
+  </div>
+
+  <!-- Uninstall Modal -->
+  <div class="modal-backdrop" id="uninstall-modal" role="dialog" aria-modal="true">
+    <div class="modal-box" style="max-width:480px;">
+      <div class="modal-head">
+        <h2 class="modal-title" id="uninstall-modal-title">Uninstall MCP Server</h2>
+        <button type="button" class="btn btn-ghost btn-sm" id="uninstall-modal-close">✕</button>
+      </div>
+      <p id="uninstall-modal-desc" style="font-size:0.88rem; color:var(--ink-secondary); margin:0 0 0.85rem;"></p>
+      <div style="display:flex; flex-direction:column; gap:0.45rem; margin-bottom:1rem; font-size:0.84rem;">
+        <label style="display:inline-flex; align-items:center; gap:0.4rem;">
+          <input type="checkbox" id="uninst-purge-auth" />
+          <span data-zh>同时清除宿主机 Vault 中保存的 OAuth / 静态凭据 (<code>purge_auth</code>)</span>
+          <span data-en>Also purge stored Vault OAuth / static credentials (<code>purge_auth</code>)</span>
+        </label>
+        <label style="display:inline-flex; align-items:center; gap:0.4rem;">
+          <input type="checkbox" id="uninst-keep-clients" />
+          <span data-zh>保留本地客户端代理配置条目</span>
+          <span data-en>Keep client proxy config entries</span>
+        </label>
+      </div>
+      <p id="uninstall-status-msg" class="status-msg"></p>
+      <div style="display:flex; gap:0.55rem; justify-content:flex-end;">
+        <button type="button" class="btn btn-ghost" id="uninst-cancel-btn"><span data-zh>取消</span><span data-en>Cancel</span></button>
+        <button type="button" class="btn btn-danger" id="uninst-confirm-btn"><span data-zh>确认卸载</span><span data-en>Confirm Uninstall</span></button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const qs = new URLSearchParams(location.search);
+    const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+    const apiBase = location.pathname.startsWith('/aegis-cloud') ? '/aegis-cloud' : '';
+    const mode = qs.get('mode') || 'local';
+    let currentOrg = qs.get('org') || sessionStorage.getItem('aegis_org_id') || '';
+    let authKey = hashParams.get('key') || hashParams.get('ticket') || sessionStorage.getItem('aegis_approve_key') || '';
+    if (hashParams.get('key') || hashParams.get('ticket')) {
+      sessionStorage.setItem('aegis_approve_key', authKey);
+      history.replaceState(null, '', location.pathname + location.search);
+    }
+    if (currentOrg) {
+      sessionStorage.setItem('aegis_org_id', currentOrg);
+    }
+
+    let currentLang = localStorage.getItem('aegis_lang') || 'zh';
+    let activeTab = 'registry';
+    let tierFilter = 'all';
+    let currentQuery = '';
+    let nextCursor = null;
+    let registryCandidates = [];
+    let installedData = { servers: [], summary: {} };
+    let outboxTickets = [];
+    let scanEntries = [];
+    let modalTarget = '';
+    let modalPreview = null;
+    let uninstallServerId = '';
+
+    function t(zh, en) {
+      return currentLang === 'en' ? en : zh;
+    }
+
+    function applyLang(lang) {
+      currentLang = lang === 'en' ? 'en' : 'zh';
+      document.body.setAttribute('data-lang', currentLang);
+      document.documentElement.lang = currentLang === 'en' ? 'en' : 'zh-CN';
+      document.getElementById('lang-btn').textContent = currentLang === 'en' ? '中文' : 'EN';
+      localStorage.setItem('aegis_lang', currentLang);
+      updateNavLinks();
+      renderRegistryGrid();
+      renderInstalledList();
+      renderOutboxList();
+      renderAdoptBanner();
+    }
+
+    function updateNavLinks() {
+      const orgQ = currentOrg ? '?org=' + encodeURIComponent(currentOrg) + '&mode=' + encodeURIComponent(mode) : '?mode=' + encodeURIComponent(mode);
+      const frag = authKey ? '#key=' + encodeURIComponent(authKey) : '';
+      const approveEl = document.getElementById('nav-approve-link');
+      const dashEl = document.getElementById('nav-dash-link');
+      const mcpEl = document.getElementById('nav-mcp-link');
+      if (approveEl) approveEl.href = apiBase + '/approve' + orgQ + frag;
+      if (dashEl) dashEl.href = apiBase + '/dashboard';
+      if (mcpEl) mcpEl.href = apiBase + '/mcp-ui' + orgQ;
+    }
+
+    function authHeaders() {
+      const h = { 'Content-Type': 'application/json' };
+      if (authKey) h['Authorization'] = 'Bearer ' + authKey;
+      return h;
+    }
+
+    function safeUrl(raw) {
+      try {
+        const u = new URL(String(raw || '').trim());
+        if (u.protocol === 'https:') return u.toString();
+        if (u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')) {
+          return u.toString();
+        }
+      } catch (_) {}
+      return '';
+    }
+
+    function setBadge(el, text, cls) {
+      el.className = 'badge' + (cls ? ' ' + cls : '');
+      el.textContent = text;
+    }
+
+    function switchTab(tab) {
+      activeTab = tab;
+      for (const name of ['registry', 'installed', 'outbox']) {
+        document.getElementById('panel-' + name).style.display = name === tab ? 'block' : 'none';
+        document.getElementById('tab-btn-' + name).classList.toggle('active', name === tab);
+      }
+    }
+
+    async function apiJson(path, opts) {
+      const res = await fetch(
+        apiBase + path,
+        Object.assign({ credentials: 'same-origin', headers: authHeaders() }, opts || {})
+      );
+      let data = {};
+      try { data = await res.json(); } catch (_) {}
+      if (res.status === 401 || res.status === 403) {
+        document.getElementById('auth-card').style.display = 'block';
+        setBadge(document.getElementById('conn-badge'), t('未授权', 'Auth Required'), 'badge-err');
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      if (!res.ok) {
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      document.getElementById('auth-card').style.display = 'none';
+      setBadge(document.getElementById('conn-badge'), t('已连接', 'Connected'), 'badge-ok');
+      return data;
+    }
+
+    function tierKey(cand) {
+      const tr = String(cand.trust_tier || '');
+      if (tr.includes('tier1')) return 'tier1';
+      if (tr.includes('tier2')) return 'tier2';
+      return 'tier3';
+    }
+
+    function renderRegistryGrid() {
+      const grid = document.getElementById('registry-grid');
+      grid.innerHTML = '';
+      const filtered = registryCandidates.filter(c => tierFilter === 'all' || tierKey(c) === tierFilter);
+      if (filtered.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'card';
+        empty.style.gridColumn = '1 / -1';
+        const p = document.createElement('p');
+        p.style.margin = '0';
+        p.textContent = t('未找到匹配的 MCP Server，请更换关键词或粘贴 URL / npm:<pkg> / pypi:<pkg> 直接安装。',
+          'No matching MCP servers found. Try another keyword or paste a direct URL / npm:<pkg> / pypi:<pkg>.');
+        empty.appendChild(p);
+        grid.appendChild(empty);
+        return;
+      }
+
+      for (const c of filtered) {
+        const card = document.createElement('article');
+        card.className = 'mcp-card';
+
+        const top = document.createElement('div');
+        const headRow = document.createElement('div');
+        headRow.style.display = 'flex';
+        headRow.style.justifyContent = 'space-between';
+        headRow.style.alignItems = 'flex-start';
+        headRow.style.gap = '0.5rem';
+
+        const titleWrap = document.createElement('div');
+        titleWrap.style.minWidth = '0';
+        const h3 = document.createElement('h3');
+        h3.className = 'mcp-card-title';
+        h3.textContent = c.title || c.server_id || c.name;
+        const sub = document.createElement('div');
+        sub.className = 'mcp-card-sub';
+        sub.textContent = c.name + (c.version ? ' · v' + c.version : '');
+        titleWrap.appendChild(h3);
+        titleWrap.appendChild(sub);
+        headRow.appendChild(titleWrap);
+
+        if (c.already_installed) {
+          const instBadge = document.createElement('span');
+          instBadge.className = 'badge badge-ok';
+          instBadge.textContent = t('已安装', 'Installed');
+          headRow.appendChild(instBadge);
+        }
+        top.appendChild(headRow);
+
+        const tags = document.createElement('div');
+        tags.className = 'meta-tags';
+        tags.style.marginTop = '0.5rem';
+
+        const tk = tierKey(c);
+        const tBadge = document.createElement('span');
+        tBadge.className = 'badge ' + (tk === 'tier1' ? 'badge-ok' : tk === 'tier2' ? 'badge-warn' : '');
+        tBadge.textContent = tk === 'tier1' ? 'Tier 1 · OAuth' : tk === 'tier2' ? 'Tier 2 · Static' : 'Tier 3 · Stdio';
+        tags.appendChild(tBadge);
+
+        const trBadge = document.createElement('span');
+        trBadge.className = 'badge';
+        trBadge.textContent = c.transport_kind || 'mcp';
+        tags.appendChild(trBadge);
+
+        if (c.auth_mode && c.auth_mode !== 'none') {
+          const aBadge = document.createElement('span');
+          aBadge.className = 'badge';
+          aBadge.textContent = c.auth_mode;
+          tags.appendChild(aBadge);
+        }
+        top.appendChild(tags);
+
+        const desc = document.createElement('p');
+        desc.className = 'mcp-card-desc';
+        desc.style.marginTop = '0.55rem';
+        desc.textContent = c.description || c.remote_url || (c.package_spec && c.package_spec.identifier) || '';
+        top.appendChild(desc);
+        card.appendChild(top);
+
+        const foot = document.createElement('div');
+        foot.className = 'card-foot';
+
+        const linksWrap = document.createElement('div');
+        linksWrap.style.display = 'flex';
+        linksWrap.style.gap = '0.5rem';
+        const repoHref = safeUrl(c.repository_url || c.website_url);
+        if (repoHref) {
+          const a = document.createElement('a');
+          a.href = repoHref;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.className = 'mcp-card-sub';
+          a.textContent = 'Docs ↗';
+          linksWrap.appendChild(a);
+        }
+        foot.appendChild(linksWrap);
+
+        const btnWrap = document.createElement('div');
+        btnWrap.style.display = 'flex';
+        btnWrap.style.gap = '0.4rem';
+        if (c.already_installed) {
+          const btnUn = document.createElement('button');
+          btnUn.type = 'button';
+          btnUn.className = 'btn btn-danger btn-sm';
+          btnUn.textContent = t('卸载', 'Uninstall');
+          btnUn.onclick = () => openUninstallModal(c.installed_server_id || c.server_id);
+          btnWrap.appendChild(btnUn);
+        } else {
+          const btnIn = document.createElement('button');
+          btnIn.type = 'button';
+          btnIn.className = 'btn btn-primary btn-sm';
+          btnIn.textContent = t('预览并安装', 'Preview & Install');
+          btnIn.onclick = () => openInstallModal(c.name || c.server_id);
+          btnWrap.appendChild(btnIn);
+        }
+        foot.appendChild(btnWrap);
+        card.appendChild(foot);
+        grid.appendChild(card);
+      }
+    }
+
+    function renderAdoptBanner() {
+      const banner = document.getElementById('adopt-banner');
+      const unadopted = scanEntries.filter(e => !e.already_adopted);
+      if (unadopted.length === 0) {
+        banner.style.display = 'none';
+        return;
+      }
+      const secretCount = unadopted.filter(e => Array.isArray(e.plaintext_secret_keys) && e.plaintext_secret_keys.length > 0).length;
+      document.getElementById('adopt-banner-title').textContent = t(
+        '发现 ' + unadopted.length + ' 个本机未受保护的客户端 MCP（其中 ' + secretCount + ' 个含明文密钥）',
+        'Detected ' + unadopted.length + ' unadopted local client MCP(s) (' + secretCount + ' with plaintext secrets)'
+      );
+      const preview = unadopted.slice(0, 4).map(e => e.server_id + ' (' + e.client + ')').join(', ');
+      document.getElementById('adopt-banner-desc').textContent = preview + (unadopted.length > 4 ? ' …' : '');
+      banner.style.display = 'flex';
+    }
+
+    function renderRecommendations(recs) {
+      const banner = document.getElementById('recommend-banner');
+      const listEl = document.getElementById('recommend-list');
+      listEl.innerHTML = '';
+      const pending = (Array.isArray(recs) ? recs : []).filter(r => !r.already_installed);
+      if (pending.length === 0) {
+        banner.style.display = 'none';
+        return;
+      }
+      for (const r of pending) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-ghost btn-sm';
+        btn.textContent = '+ ' + r.server_id + ' (' + r.source + ')';
+        btn.onclick = () => {
+          const cmd = String(r.suggested_install || '');
+          const prefix = 'aegis-os mcp install ';
+          if (cmd.startsWith(prefix)) {
+            const target = cmd.slice(prefix.length).split(' --')[0].trim();
+            openInstallModal(target || r.server_id);
+          } else {
+            document.getElementById('registry-search-input').value = r.server_id;
+            loadRegistry(r.server_id, null);
+          }
+        };
+        listEl.appendChild(btn);
+      }
+      banner.style.display = 'flex';
+    }
+
+    async function loadRegistry(query, cursor) {
+      const msg = document.getElementById('registry-status-msg');
+      const allowLocal = document.getElementById('registry-allow-local-cb').checked;
+      currentQuery = query;
+      msg.className = 'status-msg';
+      msg.textContent = t('正在请求 Official MCP Registry…', 'Querying Official MCP Registry…');
+      try {
+        const params = new URLSearchParams();
+        if (query) params.set('q', query);
+        params.set('limit', '24');
+        if (cursor) params.set('cursor', cursor);
+        if (currentOrg) params.set('org_id', currentOrg);
+        if (allowLocal) params.set('allow_local_http', 'true');
+        const data = await apiJson('/v1/mcp/registry?' + params.toString());
+        if (data.org_id && !currentOrg) {
+          currentOrg = data.org_id;
+          document.getElementById('org-badge').textContent = 'org: ' + currentOrg;
+        }
+        const incoming = Array.isArray(data.candidates) ? data.candidates : [];
+        if (cursor) {
+          const seen = new Set(registryCandidates.map(c => c.name));
+          for (const item of incoming) {
+            if (!seen.has(item.name)) {
+              registryCandidates.push(item);
+              seen.add(item.name);
+            }
+          }
+        } else {
+          registryCandidates = incoming;
+        }
+        nextCursor = data.next_cursor || null;
+        document.getElementById('registry-pager').style.display = nextCursor ? 'block' : 'none';
+        const regs = Array.isArray(data.registries) ? data.registries.join(', ') : '-';
+        document.getElementById('registry-meta-info').textContent =
+          'Registries: ' + regs + (data.airgapped ? ' [AIR-GAPPED]' : '');
+        msg.textContent = '';
+        renderRegistryGrid();
+        if (!cursor && !query) {
+          renderRecommendations(data.workspace_recommendations || []);
+        }
+      } catch (e) {
+        msg.className = 'status-msg err-text';
+        msg.textContent = t('Registry 加载失败：', 'Registry load failed: ') + e.message;
+      }
+    }
+
+    async function loadScan() {
+      try {
+        const q = currentOrg ? '?org_id=' + encodeURIComponent(currentOrg) : '';
+        const data = await apiJson('/v1/mcp/scan' + q);
+        scanEntries = Array.isArray(data.entries) ? data.entries : [];
+        renderAdoptBanner();
+      } catch (_) {}
+    }
+
+    async function loadInventory() {
+      const q = currentOrg ? '?org_id=' + encodeURIComponent(currentOrg) : '';
+      const inv = await apiJson('/v1/mcp/inventory' + q);
+      installedData = inv;
+      if (inv.org_id) {
+        currentOrg = inv.org_id;
+        sessionStorage.setItem('aegis_org_id', currentOrg);
+        document.getElementById('org-badge').textContent = 'org: ' + currentOrg;
+        updateNavLinks();
+      }
+      const s = inv.summary || {};
+      document.getElementById('kpi-total').textContent = String(s.total || 0);
+      document.getElementById('kpi-bundles').textContent = (s.bundles || 0) + ' bundles';
+      document.getElementById('kpi-ready').textContent = String(s.ready || 0);
+      document.getElementById('kpi-hot').textContent = (s.hot_bridged || 0) + ' hot-bridged';
+      document.getElementById('kpi-needs-auth').textContent = String(s.needs_auth || 0);
+      document.getElementById('kpi-outbox').textContent = String(s.pending_outbox || 0);
+      document.getElementById('tab-badge-installed').textContent = String(s.total || 0);
+      document.getElementById('tab-badge-outbox').textContent = String(s.pending_outbox || 0);
+      renderInstalledList();
+    }
+
+    async function startOAuthFlow(opts, slotEl, msgEl) {
+      slotEl.innerHTML = '';
+      const box = document.createElement('div');
+      box.style.marginTop = '0.6rem';
+      box.style.padding = '0.75rem';
+      box.style.border = '1px solid var(--line)';
+      box.style.background = 'var(--bg)';
+      const stP = document.createElement('p');
+      stP.style.margin = '0';
+      stP.style.fontSize = '0.82rem';
+      stP.textContent = t('正在探测 OAuth 2.1 元数据…', 'Discovering OAuth 2.1 metadata…');
+      box.appendChild(stP);
+      slotEl.appendChild(box);
+
+      try {
+        const sess = await apiJson('/v1/mcp/oauth/start', {
+          method: 'POST',
+          body: JSON.stringify(opts || {})
+        });
+        if (sess.flow === 'pkce' && sess.authorize_url) {
+          const href = safeUrl(sess.authorize_url);
+          if (!href) throw new Error('Unsafe authorize URL rejected');
+          const link = document.createElement('a');
+          link.href = href;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.className = 'btn btn-primary btn-sm';
+          link.textContent = t('前往提供商授权登录 →', 'Open Provider Sign-In →');
+          box.insertBefore(link, stP);
+          stP.style.marginTop = '0.5rem';
+        } else if (sess.verification_uri) {
+          const href = safeUrl(sess.verification_uri);
+          if (!href) throw new Error('Unsafe verification URI rejected');
+          const link = document.createElement('a');
+          link.href = href;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.className = 'btn btn-primary btn-sm';
+          link.textContent = href;
+          box.insertBefore(link, stP);
+          if (sess.user_code) {
+            const codeEl = document.createElement('div');
+            codeEl.className = 'input-mono';
+            codeEl.style.fontWeight = '700';
+            codeEl.style.marginTop = '0.45rem';
+            codeEl.textContent = 'User Code: ' + sess.user_code;
+            box.insertBefore(codeEl, stP);
+          }
+        }
+        if (sess.status === 'completed') {
+          stP.className = 'ok-text';
+          stP.textContent = t('OAuth 授权已完成并密封至 Vault。', 'OAuth authenticated and sealed in Vault.');
+          await refreshAll();
+          return;
+        }
+        if (sess.status === 'failed') {
+          stP.className = 'err-text';
+          stP.textContent = 'OAuth failed: ' + (sess.error || 'unknown error');
+          return;
+        }
+        stP.textContent = t('等待浏览器授权完成…', 'Waiting for OAuth completion…');
+        let polls = 0;
+        const timer = setInterval(async () => {
+          if (++polls > 220) {
+            clearInterval(timer);
+            stP.className = 'err-text';
+            stP.textContent = t('OAuth 授权超时。', 'Timed out waiting for OAuth callback.');
+            return;
+          }
+          try {
+            const sdata = await apiJson('/v1/mcp/oauth/status?session_id=' + encodeURIComponent(sess.session_id));
+            if (sdata.status === 'completed') {
+              clearInterval(timer);
+              stP.className = 'ok-text';
+              stP.textContent = t('OAuth 授权成功，已热加载生效！', 'OAuth authenticated and sealed in host Vault!');
+              if (msgEl) { msgEl.className = 'status-msg ok-text'; msgEl.textContent = t('授权完成。', 'OAuth complete.'); }
+              await refreshAll();
+            } else if (sdata.status === 'failed') {
+              clearInterval(timer);
+              stP.className = 'err-text';
+              stP.textContent = 'OAuth failed: ' + (sdata.error || 'unknown');
+            }
+          } catch (pe) {
+            clearInterval(timer);
+            stP.className = 'err-text';
+            stP.textContent = pe.message;
+          }
+        }, 1500);
+      } catch (e) {
+        stP.className = 'err-text';
+        stP.textContent = e.message;
+      }
+    }
+
+    function renderInstalledList() {
+      const root = document.getElementById('installed-list');
+      root.innerHTML = '';
+      const servers = Array.isArray(installedData.servers) ? installedData.servers : [];
+      const orgId = installedData.org_id || currentOrg || 'default-org';
+      const msgEl = document.getElementById('installed-status-msg');
+      if (servers.length === 0) {
+        const card = document.createElement('div');
+        card.className = 'card';
+        const p = document.createElement('p');
+        p.style.margin = '0';
+        p.textContent = t('当前组织尚未安装外部 MCP Server。请前往“官方市场”搜索并一键安装。',
+          'No external MCP servers installed yet. Switch to Official Registry to install one.');
+        card.appendChild(p);
+        root.appendChild(card);
+        return;
+      }
+
+      for (const s of servers) {
+        const card = document.createElement('article');
+        card.className = 'inst-card';
+
+        const head = document.createElement('div');
+        head.className = 'inst-head';
+        const left = document.createElement('div');
+        const title = document.createElement('h3');
+        title.className = 'mcp-card-title';
+        title.textContent = s.server_id + (s.installed_version ? ' · v' + s.installed_version : '');
+        const sub = document.createElement('div');
+        sub.className = 'mcp-card-sub';
+        sub.textContent = (s.registry_name || s.source || '-') + ' · ' + s.transport + ' -> ' + (s.target || '-');
+        left.appendChild(title);
+        left.appendChild(sub);
+        head.appendChild(left);
+
+        const badges = document.createElement('div');
+        badges.className = 'meta-tags';
+        const stB = document.createElement('span');
+        stB.className = 'badge ' + (s.status === 'needs_auth' ? 'badge-warn' : 'badge-ok');
+        stB.textContent = s.status + ' (auth=' + s.auth_state + ')';
+        badges.appendChild(stB);
+        if (Array.isArray(s.sealed_env_keys) && s.sealed_env_keys.length > 0) {
+          const envB = document.createElement('span');
+          envB.className = 'badge';
+          envB.textContent = 'sealed_env: ' + s.sealed_env_keys.join(', ');
+          badges.appendChild(envB);
+        }
+        head.appendChild(badges);
+        card.appendChild(head);
+
+        if (Array.isArray(s.allowed_hosts) && s.allowed_hosts.length > 0) {
+          const hostsLine = document.createElement('div');
+          hostsLine.className = 'mcp-card-sub';
+          hostsLine.textContent = 'allowed_hosts: ' + s.allowed_hosts.join(', ');
+          card.appendChild(hostsLine);
+        }
+
+        // Policy + Actions Row
+        const ctrl = document.createElement('div');
+        ctrl.className = 'ctrl-row';
+
+        const trustSel = document.createElement('select');
+        trustSel.innerHTML = '<option value="untrusted_external">trust: untrusted</option><option value="trusted_internal">trust: trusted</option>';
+        trustSel.value = s.trust_level === 'trusted_internal' ? 'trusted_internal' : 'untrusted_external';
+        ctrl.appendChild(trustSel);
+
+        const dlpSel = document.createElement('select');
+        dlpSel.innerHTML = '<option value="pseudonymize">dlp: pseudonymize</option><option value="block">dlp: block</option><option value="off">dlp: off</option>';
+        dlpSel.value = ['pseudonymize', 'block', 'off'].includes(s.dlp_mode) ? s.dlp_mode : 'pseudonymize';
+        ctrl.appendChild(dlpSel);
+
+        const elicitSel = document.createElement('select');
+        elicitSel.innerHTML = '<option value="off">elicit: off</option><option value="on">elicit: on</option>';
+        elicitSel.value = s.allow_elicitation ? 'on' : 'off';
+        ctrl.appendChild(elicitSel);
+
+        let netSel = null;
+        let hostsInp = null;
+        if (s.transport === 'stdio') {
+          netSel = document.createElement('select');
+          netSel.innerHTML = '<option value="isolated">net: isolated</option><option value="host">net: host</option>';
+          netSel.value = s.isolate_upstream_network ? 'isolated' : 'host';
+          ctrl.appendChild(netSel);
+
+          hostsInp = document.createElement('input');
+          hostsInp.type = 'text';
+          hostsInp.className = 'input input-mono';
+          hostsInp.style.width = '185px';
+          hostsInp.placeholder = 'Allowed hosts (csv)';
+          hostsInp.value = Array.isArray(s.allowed_hosts) ? s.allowed_hosts.join(', ') : '';
+          ctrl.appendChild(hostsInp);
+        }
+
+        const savePolBtn = document.createElement('button');
+        savePolBtn.type = 'button';
+        savePolBtn.className = 'btn btn-ghost btn-sm';
+        savePolBtn.textContent = t('保存策略', 'Save Policy');
+        savePolBtn.onclick = async () => {
+          try {
+            const payload = {
+              org_id: orgId,
+              server_id: s.server_id,
+              trust_level: trustSel.value,
+              dlp_mode: dlpSel.value,
+              allow_elicitation: elicitSel.value === 'on'
+            };
+            if (netSel) payload.isolate_upstream_network = netSel.value === 'isolated';
+            if (hostsInp) {
+              payload.allowed_hosts = hostsInp.value.split(',').map(x => x.trim()).filter(Boolean);
+            }
+            await apiJson('/v1/mcp/policy', { method: 'POST', body: JSON.stringify(payload) });
+            msgEl.className = 'status-msg ok-text';
+            msgEl.textContent = t('已更新策略：', 'Updated policy for ') + s.server_id;
+            await loadInventory();
+          } catch (e) {
+            msgEl.className = 'status-msg err-text';
+            msgEl.textContent = e.message;
+          }
+        };
+        ctrl.appendChild(savePolBtn);
+
+        const uninstBtn = document.createElement('button');
+        uninstBtn.type = 'button';
+        uninstBtn.className = 'btn btn-danger btn-sm';
+        uninstBtn.textContent = t('卸载', 'Uninstall');
+        uninstBtn.onclick = () => openUninstallModal(s.server_id);
+        ctrl.appendChild(uninstBtn);
+        card.appendChild(ctrl);
+
+        // Auth / Secret Row
+        const authRow = document.createElement('div');
+        authRow.className = 'ctrl-row';
+        const oauthSlot = document.createElement('div');
+
+        if (s.transport !== 'stdio') {
+          const signBtn = document.createElement('button');
+          signBtn.type = 'button';
+          signBtn.className = 'btn btn-primary btn-sm';
+          signBtn.textContent = t('OAuth 登录', 'OAuth Sign-In');
+          signBtn.onclick = () => startOAuthFlow(
+            { org_id: orgId, server_id: s.server_id, realm_id: s.auth_realm || s.server_id, mode: 'auto' },
+            oauthSlot,
+            msgEl
+          );
+          authRow.appendChild(signBtn);
+
+          const tokInp = document.createElement('input');
+          tokInp.type = 'password';
+          tokInp.className = 'input input-mono';
+          tokInp.style.width = '200px';
+          tokInp.placeholder = 'Bearer / API key';
+          authRow.appendChild(tokInp);
+
+          const setTokBtn = document.createElement('button');
+          setTokBtn.type = 'button';
+          setTokBtn.className = 'btn btn-ghost btn-sm';
+          setTokBtn.textContent = t('写入 Token', 'Set Token');
+          setTokBtn.onclick = async () => {
+            try {
+              await apiJson('/v1/mcp/login-token', {
+                method: 'POST',
+                body: JSON.stringify({
+                  org_id: orgId,
+                  server_id: s.server_id,
+                  realm_id: s.auth_realm || s.server_id,
+                  token: tokInp.value
+                })
+              });
+              tokInp.value = '';
+              msgEl.className = 'status-msg ok-text';
+              msgEl.textContent = t('凭据已密封入 Vault：', 'Token sealed into Vault for ') + s.server_id;
+              await loadInventory();
+            } catch (e) {
+              msgEl.className = 'status-msg err-text';
+              msgEl.textContent = e.message;
+            }
+          };
+          authRow.appendChild(setTokBtn);
+
+          if (s.auth_realm) {
+            const revBtn = document.createElement('button');
+            revBtn.type = 'button';
+            revBtn.className = 'btn btn-danger btn-sm';
+            revBtn.textContent = t('撤销凭据', 'Revoke Auth');
+            revBtn.onclick = async () => {
+              try {
+                await apiJson('/v1/mcp/logout', {
+                  method: 'POST',
+                  body: JSON.stringify({ org_id: orgId, realm_id: s.auth_realm })
+                });
+                msgEl.className = 'status-msg ok-text';
+                msgEl.textContent = t('已注销凭据：', 'Revoked auth for ') + s.auth_realm;
+                await loadInventory();
+              } catch (e) {
+                msgEl.className = 'status-msg err-text';
+                msgEl.textContent = e.message;
+              }
+            };
+            authRow.appendChild(revBtn);
+          }
+        } else {
+          const envK = document.createElement('input');
+          envK.type = 'text';
+          envK.className = 'input input-mono';
+          envK.style.width = '160px';
+          envK.placeholder = 'ENV_KEY (e.g. API_KEY)';
+          const envV = document.createElement('input');
+          envV.type = 'password';
+          envV.className = 'input input-mono';
+          envV.style.width = '200px';
+          envV.placeholder = 'Secret value';
+          const envBtn = document.createElement('button');
+          envBtn.type = 'button';
+          envBtn.className = 'btn btn-ghost btn-sm';
+          envBtn.textContent = t('密封环境变量', 'Seal Env Secret');
+          envBtn.onclick = async () => {
+            if (!envK.value.trim()) return;
+            try {
+              const payload = { org_id: orgId, server_id: s.server_id, env_vars: {} };
+              payload.env_vars[envK.value.trim()] = envV.value;
+              await apiJson('/v1/mcp/env', { method: 'POST', body: JSON.stringify(payload) });
+              envV.value = '';
+              msgEl.className = 'status-msg ok-text';
+              msgEl.textContent = t('已密封环境变量至 Vault：', 'Sealed env secret for ') + s.server_id;
+              await loadInventory();
+            } catch (e) {
+              msgEl.className = 'status-msg err-text';
+              msgEl.textContent = e.message;
+            }
+          };
+          authRow.appendChild(envK);
+          authRow.appendChild(envV);
+          authRow.appendChild(envBtn);
+        }
+
+        card.appendChild(authRow);
+        card.appendChild(oauthSlot);
+        root.appendChild(card);
+      }
+    }
+
+    async function loadOutbox() {
+      const q = currentOrg ? '&org_id=' + encodeURIComponent(currentOrg) : '';
+      const data = await apiJson('/v1/mcp/outbox?status=pending' + q);
+      outboxTickets = Array.isArray(data.tickets) ? data.tickets : [];
+      renderOutboxList();
+    }
+
+    function renderOutboxList() {
+      const root = document.getElementById('outbox-list');
+      const msgEl = document.getElementById('outbox-status-msg');
+      root.innerHTML = '';
+      const orgId = currentOrg || 'default-org';
+      if (outboxTickets.length === 0) {
+        const card = document.createElement('div');
+        card.className = 'card';
+        const p = document.createElement('p');
+        p.style.margin = '0';
+        p.textContent = t('当前无待审批的外部 MCP 写操作。', 'No pending staged external MCP writes.');
+        card.appendChild(p);
+        root.appendChild(card);
+        return;
+      }
+      for (const tk of outboxTickets) {
+        const card = document.createElement('article');
+        card.className = 'inst-card';
+        const hdr = document.createElement('div');
+        hdr.style.fontWeight = '600';
+        hdr.textContent = tk.server_id + ' · ' + tk.tool_name + ' [' + tk.risk_class + '] · sha256:' + String(tk.payload_sha256 || '').slice(0, 12);
+        card.appendChild(hdr);
+        const pre = document.createElement('pre');
+        pre.className = 'args-pre';
+        pre.textContent = JSON.stringify(tk.preview_arguments || {}, null, 2);
+        card.appendChild(pre);
+        const row = document.createElement('div');
+        row.style.display = 'flex';
+        row.style.gap = '0.5rem';
+        const appBtn = document.createElement('button');
+        appBtn.type = 'button';
+        appBtn.className = 'btn btn-primary btn-sm';
+        appBtn.textContent = t('批准并执行', 'Approve & Dispatch');
+        appBtn.onclick = async () => {
+          try {
+            await apiJson('/v1/mcp/outbox/decide', {
+              method: 'POST',
+              body: JSON.stringify({ org_id: tk.org_id || orgId, ticket_id: tk.ticket_id, approve: true })
+            });
+            msgEl.className = 'status-msg ok-text';
+            msgEl.textContent = t('已批准并执行：', 'Dispatched ') + tk.ticket_id;
+            await refreshAll();
+          } catch (e) {
+            msgEl.className = 'status-msg err-text';
+            msgEl.textContent = e.message;
+          }
+        };
+        const denBtn = document.createElement('button');
+        denBtn.type = 'button';
+        denBtn.className = 'btn btn-danger btn-sm';
+        denBtn.textContent = t('拒绝', 'Deny');
+        denBtn.onclick = async () => {
+          try {
+            await apiJson('/v1/mcp/outbox/decide', {
+              method: 'POST',
+              body: JSON.stringify({ org_id: tk.org_id || orgId, ticket_id: tk.ticket_id, approve: false })
+            });
+            msgEl.className = 'status-msg ok-text';
+            msgEl.textContent = t('已拒绝：', 'Denied ') + tk.ticket_id;
+            await refreshAll();
+          } catch (e) {
+            msgEl.className = 'status-msg err-text';
+            msgEl.textContent = e.message;
+          }
+        };
+        row.appendChild(appBtn);
+        row.appendChild(denBtn);
+        card.appendChild(row);
+        root.appendChild(card);
+      }
+    }
+
+    async function openInstallModal(target) {
+      modalTarget = String(target || '').trim();
+      if (!modalTarget) return;
+      modalPreview = null;
+      document.getElementById('install-modal-title').textContent = t('预览并安装：', 'Preview & Install: ') + modalTarget;
+      const prevEl = document.getElementById('install-preview-area');
+      const formEl = document.getElementById('install-form-area');
+      const resEl = document.getElementById('install-result-area');
+      prevEl.innerHTML = '';
+      resEl.innerHTML = '';
+      formEl.style.display = 'none';
+      document.getElementById('inst-token').value = '';
+      document.getElementById('inst-extra-env-k').value = '';
+      document.getElementById('inst-extra-env-v').value = '';
+      document.getElementById('inst-confirm-btn').disabled = false;
+
+      const loadingP = document.createElement('p');
+      loadingP.textContent = t('正在生成安装安全预检卡 (Dry-Run)…', 'Running pre-install risk preview (Dry-Run)…');
+      prevEl.appendChild(loadingP);
+      document.getElementById('install-modal').classList.add('open');
+
+      try {
+        const allowLocal = document.getElementById('registry-allow-local-cb').checked;
+        const data = await apiJson('/v1/mcp/install', {
+          method: 'POST',
+          body: JSON.stringify({
+            org_id: currentOrg || undefined,
+            target: modalTarget,
+            dry_run: true,
+            allow_local_http: allowLocal
+          })
+        });
+        modalPreview = data;
+        prevEl.innerHTML = '';
+
+        const resolved = data.resolved || {};
+        const cand = resolved.kind === 'candidate' ? resolved : null;
+        const dl = document.createElement('dl');
+        dl.className = 'dl-meta';
+        const rows = [];
+        if (cand) {
+          rows.push(['Target', cand.name || modalTarget]);
+          rows.push(['Server ID', cand.server_id || '-']);
+          rows.push(['Trust Tier', cand.trust_tier || '-']);
+          rows.push(['Transport', cand.transport_kind || '-']);
+          if (cand.remote_url) rows.push(['Endpoint URL', cand.remote_url]);
+          if (cand.package_spec && cand.package_spec.identifier) {
+            rows.push(['Package', cand.package_spec.registry_type + ':' + cand.package_spec.identifier]);
+          }
+          if (Array.isArray(cand.allowed_hosts) && cand.allowed_hosts.length > 0) {
+            rows.push(['Pinned Hosts', cand.allowed_hosts.join(', ')]);
+          }
+          if (cand.manifest_sha256) rows.push(['SHA-256', cand.manifest_sha256]);
+        } else {
+          rows.push(['Kind', resolved.kind || 'bundle']);
+          rows.push(['Source', resolved.source || modalTarget]);
+        }
+        for (const [k, v] of rows) {
+          const dt = document.createElement('dt'); dt.textContent = k;
+          const dd = document.createElement('dd'); dd.textContent = String(v);
+          dl.appendChild(dt); dl.appendChild(dd);
+        }
+        prevEl.appendChild(dl);
+
+        if (data.already_installed) {
+          const warn = document.createElement('div');
+          warn.className = 'banner banner-warn';
+          warn.textContent = t('该服务已安装，继续提交将更新配置。', 'This MCP server is already installed; confirming will update it.');
+          prevEl.appendChild(warn);
+        }
+
+        document.getElementById('inst-alias').value = (cand && cand.server_id) || '';
+        const isStdio = cand && cand.transport_kind === 'stdio';
+        document.getElementById('inst-http-auth-box').style.display = isStdio ? 'none' : 'block';
+        document.getElementById('inst-stdio-envs-box').style.display = isStdio ? 'block' : 'none';
+        const envBox = document.getElementById('inst-stdio-env-fields');
+        envBox.innerHTML = '';
+        const reqEnvs = (cand && cand.package_spec && Array.isArray(cand.package_spec.required_env_vars))
+          ? cand.package_spec.required_env_vars : [];
+        for (const keyName of reqEnvs) {
+          const wrap = document.createElement('div');
+          wrap.style.marginBottom = '0.4rem';
+          const inp = document.createElement('input');
+          inp.type = 'password';
+          inp.className = 'input input-mono';
+          inp.style.width = '100%';
+          inp.setAttribute('data-req-env-key', keyName);
+          inp.placeholder = keyName + ' (Vault-sealed)';
+          wrap.appendChild(inp);
+          envBox.appendChild(wrap);
+        }
+        formEl.style.display = 'block';
+      } catch (e) {
+        prevEl.innerHTML = '';
+        const errP = document.createElement('p');
+        errP.className = 'err-text';
+        errP.textContent = t('预检失败：', 'Preview failed: ') + e.message;
+        prevEl.appendChild(errP);
+      }
+    }
+
+    async function submitInstall() {
+      const btn = document.getElementById('inst-confirm-btn');
+      const resEl = document.getElementById('install-result-area');
+      btn.disabled = true;
+      resEl.innerHTML = '';
+      const p = document.createElement('p');
+      p.className = 'status-msg';
+      p.textContent = t('正在安装并同步配置…', 'Installing and syncing configurations…');
+      resEl.appendChild(p);
+
+      try {
+        const envVars = {};
+        document.querySelectorAll('[data-req-env-key]').forEach(inp => {
+          const k = inp.getAttribute('data-req-env-key');
+          if (k && inp.value.trim()) envVars[k] = inp.value.trim();
+        });
+        const extraK = document.getElementById('inst-extra-env-k').value.trim();
+        const extraV = document.getElementById('inst-extra-env-v').value;
+        if (extraK && extraV) envVars[extraK] = extraV;
+
+        const payload = {
+          org_id: currentOrg || undefined,
+          target: modalTarget,
+          server_id: document.getElementById('inst-alias').value.trim() || undefined,
+          scope: document.getElementById('inst-scope').value,
+          trust_level: document.getElementById('inst-trust').value,
+          dlp_mode: document.getElementById('inst-dlp').value,
+          token: document.getElementById('inst-token').value.trim() || undefined,
+          env_vars: envVars,
+          sync_clients: document.getElementById('inst-sync-clients').checked,
+          allow_local_http: document.getElementById('registry-allow-local-cb').checked,
+          dry_run: false
+        };
+        const data = await apiJson('/v1/mcp/install', { method: 'POST', body: JSON.stringify(payload) });
+        resEl.innerHTML = '';
+        const okP = document.createElement('p');
+        okP.className = 'status-msg ok-text';
+        const synced = Array.isArray(data.synced_clients) && data.synced_clients.length > 0
+          ? ' · clients=[' + data.synced_clients.join(', ') + ']'
+          : '';
+        okP.textContent = t('安装完成：', 'Installed ') + (data.server_id || modalTarget) +
+          ' (auth=' + (data.auth_status || 'none') + synced + ')';
+        resEl.appendChild(okP);
+
+        if (data.auth_status === 'needs_login') {
+          const oauthSlot = document.createElement('div');
+          const oauthBtn = document.createElement('button');
+          oauthBtn.type = 'button';
+          oauthBtn.className = 'btn btn-primary btn-sm';
+          oauthBtn.style.marginTop = '0.45rem';
+          oauthBtn.textContent = t('立即完成 OAuth 2.1 授权登录 →', 'Sign in with OAuth 2.1 Now →');
+          oauthBtn.onclick = () => startOAuthFlow(
+            {
+              org_id: currentOrg || undefined,
+              server_id: data.server_id,
+              realm_id: data.auth_realm || data.server_id,
+              allow_local_http: document.getElementById('registry-allow-local-cb').checked,
+              mode: 'auto'
+            },
+            oauthSlot,
+            okP
+          );
+          resEl.appendChild(oauthBtn);
+          resEl.appendChild(oauthSlot);
+        } else if (data.next_hint) {
+          const hintP = document.createElement('p');
+          hintP.className = 'mcp-card-sub';
+          hintP.textContent = data.next_hint;
+          resEl.appendChild(hintP);
+        }
+        await refreshAll();
+      } catch (e) {
+        resEl.innerHTML = '';
+        const errP = document.createElement('p');
+        errP.className = 'status-msg err-text';
+        errP.textContent = e.message;
+        resEl.appendChild(errP);
+        btn.disabled = false;
+      }
+    }
+
+    function openUninstallModal(serverId) {
+      uninstallServerId = serverId;
+      document.getElementById('uninstall-modal-title').textContent = t('卸载 MCP：', 'Uninstall MCP: ') + serverId;
+      document.getElementById('uninstall-modal-desc').textContent = t(
+        '将从当前组织的防火墙注册表中移除 "' + serverId + '"，清理隔离沙箱目录，并移除或恢复本地客户端代理配置。',
+        'This will unregister "' + serverId + '" from your org firewall, clean sandbox dirs, and remove/restore client proxy entries.'
+      );
+      document.getElementById('uninst-purge-auth').checked = false;
+      document.getElementById('uninst-keep-clients').checked = false;
+      document.getElementById('uninstall-status-msg').textContent = '';
+      document.getElementById('uninstall-modal').classList.add('open');
+    }
+
+    async function submitUninstall() {
+      const msg = document.getElementById('uninstall-status-msg');
+      const btn = document.getElementById('uninst-confirm-btn');
+      btn.disabled = true;
+      msg.className = 'status-msg';
+      msg.textContent = t('正在卸载…', 'Uninstalling…');
+      try {
+        await apiJson('/v1/mcp/remove', {
+          method: 'POST',
+          body: JSON.stringify({
+            org_id: currentOrg || undefined,
+            server_id: uninstallServerId,
+            purge_auth: document.getElementById('uninst-purge-auth').checked,
+            keep_client_configs: document.getElementById('uninst-keep-clients').checked
+          })
+        });
+        document.getElementById('uninstall-modal').classList.remove('open');
+        await refreshAll();
+      } catch (e) {
+        msg.className = 'status-msg err-text';
+        msg.textContent = e.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function refreshAll() {
+      try {
+        await loadInventory();
+        await Promise.all([
+          loadRegistry(currentQuery, null),
+          loadScan(),
+          loadOutbox()
+        ]);
+      } catch (_) {}
+    }
+
+    // Wire UI Events
+    document.getElementById('lang-btn').onclick = () => applyLang(currentLang === 'zh' ? 'en' : 'zh');
+    document.getElementById('refresh-all-btn').onclick = () => refreshAll();
+    document.getElementById('tab-btn-registry').onclick = () => switchTab('registry');
+    document.getElementById('tab-btn-installed').onclick = () => switchTab('installed');
+    document.getElementById('tab-btn-outbox').onclick = () => switchTab('outbox');
+
+    document.getElementById('auth-connect-btn').onclick = () => {
+      const tok = document.getElementById('auth-token-input').value.trim();
+      const org = document.getElementById('auth-org-input').value.trim();
+      if (tok) {
+        authKey = tok;
+        sessionStorage.setItem('aegis_approve_key', authKey);
+      }
+      if (org) {
+        currentOrg = org;
+        sessionStorage.setItem('aegis_org_id', currentOrg);
+      }
+      updateNavLinks();
+      refreshAll();
+    };
+
+    document.getElementById('registry-search-btn').onclick = () => {
+      loadRegistry(document.getElementById('registry-search-input').value.trim(), null);
+    };
+    document.getElementById('registry-search-input').addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        loadRegistry(e.target.value.trim(), null);
+      }
+    });
+    document.getElementById('direct-install-btn').onclick = () => {
+      const val = document.getElementById('registry-search-input').value.trim();
+      if (val) openInstallModal(val);
+    };
+    document.getElementById('registry-load-more-btn').onclick = () => {
+      if (nextCursor) loadRegistry(currentQuery, nextCursor);
+    };
+
+    document.querySelectorAll('#tier-chips [data-tier]').forEach(btn => {
+      btn.onclick = () => {
+        tierFilter = btn.getAttribute('data-tier') || 'all';
+        document.querySelectorAll('#tier-chips [data-tier]').forEach(b => b.classList.toggle('active', b === btn));
+        renderRegistryGrid();
+      };
+    });
+    document.querySelectorAll('#tier-chips .quick-q').forEach(btn => {
+      btn.onclick = () => {
+        const q = btn.getAttribute('data-q') || '';
+        document.getElementById('registry-search-input').value = q;
+        loadRegistry(q, null);
+      };
+    });
+
+    document.getElementById('adopt-all-btn').onclick = async () => {
+      const btn = document.getElementById('adopt-all-btn');
+      btn.disabled = true;
+      try {
+        await apiJson('/v1/mcp/adopt', {
+          method: 'POST',
+          body: JSON.stringify({ org_id: currentOrg || undefined, all: true, trust_level: 'untrusted' })
+        });
+        await refreshAll();
+      } catch (e) {
+        document.getElementById('registry-status-msg').className = 'status-msg err-text';
+        document.getElementById('registry-status-msg').textContent = e.message;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    document.getElementById('install-modal-close').onclick = () => document.getElementById('install-modal').classList.remove('open');
+    document.getElementById('inst-cancel-btn').onclick = () => document.getElementById('install-modal').classList.remove('open');
+    document.getElementById('inst-confirm-btn').onclick = () => submitInstall();
+
+    document.getElementById('uninstall-modal-close').onclick = () => document.getElementById('uninstall-modal').classList.remove('open');
+    document.getElementById('uninst-cancel-btn').onclick = () => document.getElementById('uninstall-modal').classList.remove('open');
+    document.getElementById('uninst-confirm-btn').onclick = () => submitUninstall();
+
+    if (['1', 'true', 'yes'].includes((qs.get('allow_local_http') || '').toLowerCase())) {
+      document.getElementById('registry-allow-local-cb').checked = true;
+    }
+    applyLang(currentLang);
+    refreshAll();
+  </script>
+</body>
+</html>

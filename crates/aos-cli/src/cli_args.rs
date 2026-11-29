@@ -675,7 +675,7 @@ pub(crate) enum Commands {
         action: vm::VmAction,
     },
 
-    /// Zero-Trust MCP Firewall & Audit Gateway (`scan`, `adopt`, `unadopt`, `add`, `list`, `policy`, `proxy`, `outbox`, `audit`, `taint`)
+    /// Zero-Trust MCP Registry, Hub & Firewall (`ui`, `search`, `install`, `uninstall`, `status`, `doctor`, `login`, `sync`, `adopt`)
     Mcp {
         #[command(subcommand)]
         action: mcp_guard::McpAction,

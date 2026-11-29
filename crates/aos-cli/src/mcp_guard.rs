@@ -80,6 +80,75 @@ pub(crate) async fn handle_mcp_command(
     runtime_dir: &Path,
 ) -> anyhow::Result<()> {
     match action {
+        McpAction::Ui {
+            port,
+            no_browser,
+            allow_local_http,
+        } => {
+            let kernel = std::sync::Arc::new(AegisRuntimeKernel::new(runtime_dir).await?);
+            let bind_addr = format!("127.0.0.1:{port}");
+            let daemon_addr = match kernel
+                .clone()
+                .start_http_daemon_with_auth(
+                    &bind_addr,
+                    workspace.to_path_buf(),
+                    aos_mcp_gateway::DaemonAuth::Required,
+                )
+                .await
+            {
+                Ok(addr) => addr,
+                Err(_) if port != 0 => kernel
+                    .clone()
+                    .start_http_daemon_with_auth(
+                        "127.0.0.1:0",
+                        workspace.to_path_buf(),
+                        aos_mcp_gateway::DaemonAuth::Required,
+                    )
+                    .await?,
+                Err(e) => return Err(e),
+            };
+            let enc_org = aos_mcp_gateway::mcp_http::percent_encode_component(&identity.org_id);
+            let local_q = if allow_local_http {
+                "&allow_local_http=1"
+            } else {
+                ""
+            };
+            let public_url =
+                format!("http://{daemon_addr}/mcp-ui?org={enc_org}&mode=local{local_q}");
+            let mut opened = false;
+            let mut fallback_url: Option<String> = None;
+            if !no_browser {
+                let code = kernel.issue_mcp_ui_bootstrap_code(60).await;
+                let bootstrap_url = format!(
+                    "http://{daemon_addr}/mcp-ui/session?code={code}&org={enc_org}&mode=local{local_q}"
+                );
+                opened = crate::cloud::client::open_url_in_browser(&bootstrap_url);
+                if !opened {
+                    let manual_code = kernel.issue_mcp_ui_bootstrap_code(300).await;
+                    fallback_url = Some(format!(
+                        "http://{daemon_addr}/mcp-ui/session?code={manual_code}&org={enc_org}&mode=local{local_q}"
+                    ));
+                }
+            } else {
+                let manual_code = kernel.issue_mcp_ui_bootstrap_code(300).await;
+                fallback_url = Some(format!(
+                    "http://{daemon_addr}/mcp-ui/session?code={manual_code}&org={enc_org}&mode=local{local_q}"
+                ));
+            }
+            println!("Aegis MCP Registry & Control Hub: {public_url}");
+            if opened {
+                println!(
+                    "Opened in default browser (single-use session bootstrap cookie; operator token kept out of CLI args). Press Ctrl+C to stop."
+                );
+            } else if let Some(manual_url) = fallback_url {
+                println!(
+                    "One-time browser login URL (single-use, expires in 5 min): {manual_url}"
+                );
+                println!("Press Ctrl+C to stop.");
+            }
+            tokio::signal::ctrl_c().await?;
+        }
+
         McpAction::Scan { home_dir, json } => {
             let home = resolve_home_dir(home_dir);
             let found = scan_client_configs(&home, workspace);
@@ -1141,6 +1210,7 @@ pub(crate) async fn handle_mcp_command(
         McpAction::Search {
             query,
             limit,
+            cursor,
             allow_local_http,
             json,
         } => {
@@ -1152,20 +1222,36 @@ pub(crate) async fn handle_mcp_command(
                 .into_iter()
                 .map(|s| s.server_id)
                 .collect();
-            let candidates = kernel
+            let query_str = query.unwrap_or_default();
+            let page = kernel
                 .mcp_registry
-                .search(&query, limit, allow_local_http)
+                .browse_registry(&query_str, limit, cursor.as_deref(), allow_local_http)
                 .await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&candidates)?);
+                println!("{}", serde_json::to_string_pretty(&page)?);
                 return Ok(());
             }
-            if candidates.is_empty() {
-                println!("No MCP candidates found matching '{}'.", query);
+            if page.candidates.is_empty() {
+                if query_str.trim().is_empty() {
+                    println!("No MCP candidates returned by configured registries.");
+                } else {
+                    println!("No MCP candidates found matching '{}'.", query_str);
+                }
                 return Ok(());
             }
-            println!("Discovered {} MCP server(s) matching '{}':", candidates.len(), query);
-            for c in candidates {
+            if query_str.trim().is_empty() {
+                println!(
+                    "Showing {} Official/configured MCP Registry server(s):",
+                    page.candidates.len()
+                );
+            } else {
+                println!(
+                    "Discovered {} MCP server(s) matching '{}':",
+                    page.candidates.len(),
+                    query_str
+                );
+            }
+            for c in &page.candidates {
                 let tag = if installed_ids.contains(&c.server_id) {
                     " [installed]"
                 } else {
@@ -1181,6 +1267,19 @@ pub(crate) async fn handle_mcp_command(
                     c.auth_mode,
                     c.name
                 );
+            }
+            if let Some(ref next_cur) = page.next_cursor {
+                if query_str.trim().is_empty() {
+                    println!(
+                        "  next page: aegis-os mcp search --limit {} --cursor {}",
+                        limit, next_cur
+                    );
+                } else {
+                    println!(
+                        "  next page: aegis-os mcp search {:?} --limit {} --cursor {}",
+                        query_str, limit, next_cur
+                    );
+                }
             }
         }
 
@@ -1227,10 +1326,12 @@ pub(crate) async fn handle_mcp_command(
             device_code,
             no_login,
             no_browser,
+            envs,
             no_client_sync,
             allow_local_http,
             home_dir,
             dry_run,
+            yes,
             json,
         } => {
             let res = run_unified_mcp_install(
@@ -1248,14 +1349,17 @@ pub(crate) async fn handle_mcp_command(
                     device_code,
                     no_login,
                     no_browser,
+                    envs,
                     no_client_sync,
                     allow_local_http,
                     home_dir,
                     dry_run,
+                    yes,
+                    json,
                 },
             )
             .await?;
-            if json {
+            if json || res["dry_run"].as_bool() == Some(true) {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
                 println!(
@@ -1266,6 +1370,10 @@ pub(crate) async fn handle_mcp_command(
                     res["auth_status"].as_str().unwrap_or("-"),
                     res["scope"].as_str().unwrap_or("-")
                 );
+                if let Some(synced) = res["synced_clients"].as_array().filter(|a| !a.is_empty()) {
+                    let names: Vec<&str> = synced.iter().filter_map(|v| v.as_str()).collect();
+                    println!("  synced client configs: {}", names.join(", "));
+                }
                 if let Some(decl) = res["workspace_manifest"].as_str() {
                     println!("  wrote zero-secret repo manifest: {decl}");
                 }
@@ -2140,10 +2248,12 @@ for line in sys.stdin:
                 device_code: false,
                 no_login: true,
                 no_browser: true,
+                envs: vec![],
                 no_client_sync: true,
                 allow_local_http: false,
                 home_dir: Some(home_dir.clone()),
                 dry_run: true,
+                yes: true,
                 json: true,
             },
             &identity,
@@ -2172,10 +2282,13 @@ for line in sys.stdin:
                 device_code: false,
                 no_login: false,
                 no_browser: true,
+                envs: vec![],
                 no_client_sync: true,
                 allow_local_http: true,
                 home_dir: Some(home_dir.clone()),
                 dry_run: false,
+                yes: true,
+                json: true,
             },
         )
         .await
@@ -2442,10 +2555,13 @@ for line in sys.stdin:
                 device_code: false,
                 no_login: false,
                 no_browser: true,
+                envs: vec![],
                 no_client_sync: false,
                 allow_local_http: true,
                 home_dir: Some(home_dir.clone()),
                 dry_run: false,
+                yes: true,
+                json: true,
             },
         )
         .await
@@ -2582,5 +2698,161 @@ for line in sys.stdin:
         assert!(!std::fs::read_to_string(home_dir.join(".claude.json"))
             .unwrap()
             .contains("\"demo\""));
+    }
+
+    #[test]
+    fn cli_mcp_clap_parses_ui_aliases_search_without_query_and_uninstall_aliases() {
+        // Top-level `Cli` holds ~40 `Commands` variants; run on an 8 MiB stack matching macOS main().
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                use clap::Parser;
+
+                for sub in ["ui", "web", "store", "hub"] {
+                    let cli = crate::cli_args::Cli::try_parse_from(["aegis-os", "mcp", sub]).unwrap();
+                    match cli.command {
+                        crate::cli_args::Commands::Mcp {
+                            action:
+                                McpAction::Ui {
+                                    port,
+                                    no_browser,
+                                    allow_local_http,
+                                },
+                        } => {
+                            assert_eq!(port, 7819);
+                            assert!(!no_browser);
+                            assert!(!allow_local_http);
+                        }
+                        _ => panic!("expected McpAction::Ui for alias `{sub}`"),
+                    }
+                }
+
+                let search_cli =
+                    crate::cli_args::Cli::try_parse_from(["aegis-os", "mcp", "search"]).unwrap();
+                match search_cli.command {
+                    crate::cli_args::Commands::Mcp {
+                        action: McpAction::Search { query, limit, .. },
+                    } => {
+                        assert!(query.is_none());
+                        assert_eq!(limit, 15);
+                    }
+                    _ => panic!("expected McpAction::Search"),
+                }
+
+                for (sub, purge) in [("uninstall", true), ("rm", false)] {
+                    let mut argv = vec!["aegis-os", "mcp", sub, "demo"];
+                    if purge {
+                        argv.push("--purge-auth");
+                    }
+                    let rem_cli = crate::cli_args::Cli::try_parse_from(argv).unwrap();
+                    match rem_cli.command {
+                        crate::cli_args::Commands::Mcp {
+                            action:
+                                McpAction::Remove {
+                                    server_id,
+                                    purge_auth,
+                                    ..
+                                },
+                        } => {
+                            assert_eq!(server_id, "demo");
+                            assert_eq!(purge_auth, purge);
+                        }
+                        _ => panic!("expected McpAction::Remove for alias `{sub}`"),
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cli_candidate_install_seals_env_syncs_temp_home_clients_and_uninstalls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("home");
+        let ws_dir = tmp.path().join("ws");
+        let rt_dir = tmp.path().join("rt");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&rt_dir).unwrap();
+
+        std::fs::write(home_dir.join(".claude.json"), "{ \"mcpServers\": {} }\n").unwrap();
+        let orig_ws_mcp = "{ \"mcpServers\": { \"existing\": { \"command\": \"true\" } } }\n";
+        std::fs::write(ws_dir.join(".mcp.json"), orig_ws_mcp).unwrap();
+
+        let identity = AgentIdentity::new("cli-org", "coder-1", "Engineer");
+        let installed = run_unified_mcp_install(
+            &identity,
+            &ws_dir,
+            &rt_dir,
+            UnifiedMcpInstallArgs {
+                target: "npm:@acme/cli-env-mcp".to_string(),
+                server_id: Some("cli-env-mcp".to_string()),
+                scope: "org".to_string(),
+                trust: "untrusted".to_string(),
+                dlp: "pseudonymize".to_string(),
+                token: None,
+                token_stdin: false,
+                device_code: false,
+                no_login: true,
+                no_browser: true,
+                envs: vec!["API_TOKEN=tok_cli_sealed_123".to_string()],
+                no_client_sync: false,
+                allow_local_http: false,
+                home_dir: Some(home_dir.clone()),
+                dry_run: false,
+                yes: true,
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(installed["status"], "installed");
+        assert!(installed["synced_clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "claude"));
+        let claude_after = std::fs::read_to_string(home_dir.join(".claude.json")).unwrap();
+        assert!(claude_after.contains("cli-env-mcp"), "{claude_after}");
+        assert_eq!(
+            std::fs::read_to_string(ws_dir.join(".mcp.json")).unwrap(),
+            orig_ws_mcp
+        );
+
+        let kernel = AegisRuntimeKernel::new(&rt_dir).await.unwrap();
+        let rec = kernel
+            .mcp_firewall
+            .get_server("cli-org", "cli-env-mcp")
+            .await
+            .unwrap();
+        match rec.transport {
+            aos_mcp_gateway::mcp_firewall::UpstreamTransportSpec::Stdio {
+                plain_env,
+                sealed_env,
+                ..
+            } => {
+                assert!(!plain_env.contains_key("API_TOKEN"));
+                assert!(sealed_env.contains_key("API_TOKEN"));
+            }
+            other => panic!("expected Stdio transport, got {other:?}"),
+        }
+
+        let rem = run_mcp_remove_lifecycle(
+            "cli-org",
+            "cli-env-mcp",
+            &home_dir,
+            &ws_dir,
+            &rt_dir,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rem["status"], "removed");
+        assert!(rem["removed_client_entries"].as_u64().unwrap() >= 1);
+        let claude_removed = std::fs::read_to_string(home_dir.join(".claude.json")).unwrap();
+        assert!(!claude_removed.contains("cli-env-mcp"), "{claude_removed}");
     }
 }

@@ -2,6 +2,20 @@ use super::*;
 
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum McpAction {
+    /// Launch local Web Hub (`http://127.0.0.1:<port>/mcp-ui`) to browse Official MCP Registry, install, authenticate, and manage MCPs
+    #[command(visible_aliases = ["web", "store", "hub"])]
+    Ui {
+        /// Loopback TCP port to listen on (falls back to an ephemeral port if default port is busy)
+        #[arg(long, default_value_t = 7819)]
+        port: u16,
+        /// Do not auto-open the system browser
+        #[arg(long, default_value_t = false)]
+        no_browser: bool,
+        /// Pre-enable plaintext http:// loopback registries for local testing
+        #[arg(long, default_value_t = false)]
+        allow_local_http: bool,
+    },
+
     /// Unified zero-trust inventory across org servers, auth expiry, bundles, outbox, taint, and drift warnings
     Status {
         /// Optional custom home directory for drift scan (defaults to `$HOME`)
@@ -47,7 +61,8 @@ pub(crate) enum McpAction {
         json: bool,
     },
 
-    /// Remove a registered external MCP server, clean client proxy entries, and optionally purge unused auth
+    /// Remove (uninstall) a registered external MCP server, clean client proxy entries, and optionally purge unused auth
+    #[command(visible_aliases = ["uninstall", "rm"])]
     Remove {
         server_id: String,
         /// Purge stored OAuth/static credentials for this server's Auth Realm if unused by remaining servers
@@ -88,13 +103,16 @@ pub(crate) enum McpAction {
         action: McpRegistryAction,
     },
 
-    /// Search Official MCP Registry (and configured registries) ranked by Aegis Trust Tier (1 -> 2 -> 3)
+    /// Browse or search Official MCP Registry (and configured registries) ranked by Aegis Trust Tier (1 -> 2 -> 3)
     Search {
-        /// Search query or capability intent (e.g. `linear`, `postgres`, `sentry`)
-        query: String,
+        /// Optional search query or capability intent (omit to browse top Official MCP Registry servers)
+        query: Option<String>,
         /// Maximum number of candidates to display (1..=50)
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 15)]
         limit: usize,
+        /// Optional pagination cursor returned by a previous browse/search page
+        #[arg(long)]
+        cursor: Option<String>,
         /// Allow plaintext http:// loopback registries for local testing
         #[arg(long, default_value_t = false)]
         allow_local_http: bool,
@@ -140,7 +158,10 @@ pub(crate) enum McpAction {
         /// Do not auto-open system browser during PKCE OAuth flow
         #[arg(long, default_value_t = false)]
         no_browser: bool,
-        /// Skip syncing bundle entries into local client configs
+        /// Repeated environment variable for stdio packages (`--env KEY=VAL`; sensitive keys are Vault-sealed)
+        #[arg(long = "env")]
+        envs: Vec<String>,
+        /// Skip syncing bundle/server proxy entries into local client configs
         #[arg(long, default_value_t = false)]
         no_client_sync: bool,
         /// Allow plaintext http:// loopback endpoints (local testing only)
@@ -152,6 +173,9 @@ pub(crate) enum McpAction {
         /// Preview Trust Tier, transport, pinned hosts, and risks without mutating state
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Skip interactive candidate picker, risk preview confirmation, and secret prompts
+        #[arg(short = 'y', long = "yes", default_value_t = false)]
+        yes: bool,
         /// Output raw JSON
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -348,6 +372,7 @@ pub(crate) enum McpAction {
     },
 
     /// Run Aegis Zero-Trust MCP Firewall stdio proxy for `<server_id>` (used by client configs)
+    #[command(hide = true)]
     Proxy { server_id: String },
 
     /// Manage staged external MCP writes in the SHA-256 Action Outbox
