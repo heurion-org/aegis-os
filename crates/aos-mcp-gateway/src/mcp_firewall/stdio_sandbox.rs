@@ -640,11 +640,7 @@ pub fn build_stdio_sandbox_plan_full(
                  )\n\
                  (deny file-read-data\n\
                      (subpath \"/Users\")\n\
-                     (subpath \"/home\")\n\
-                     (subpath \"/tmp\")\n\
-                     (subpath \"/private/tmp\")\n\
-                     (subpath \"/var/folders\")\n\
-                     (subpath \"/private/var/folders\")\n",
+                     (subpath \"/home\")\n",
             );
             if let Some(hh) = host_home {
                 let hh_s = hh.display().to_string();

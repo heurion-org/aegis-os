@@ -1584,6 +1584,29 @@ for line in sys.stdin:
             let l_pos = sb2.find(&lit_log).expect("expected literal allow for existing out.log");
             let deny_pos_2 = sb2.find(&ssh_deny).expect("expected host_home deny");
             assert!(s_pos < deny_pos_2 && l_pos < deny_pos_2);
+
+            // Case 3: Script & uncreated log directly in `tmp.path()` with external host_home.
+            let direct_py = tmp.path().join("direct_mcp.py");
+            std::fs::write(&direct_py, "print('ok')\n").unwrap();
+            let direct_log = tmp.path().join("direct_out.jsonl");
+            let ext_home = PathBuf::from("/Users/nonexistent-test-runner");
+            let tmp_plan_3 = build_stdio_sandbox_plan_with_mode(
+                "/usr/bin/python3",
+                &[
+                    direct_py.display().to_string(),
+                    direct_log.display().to_string(),
+                ],
+                None,
+                &iso_home,
+                Some(&ext_home),
+                true,
+            );
+            let sb3 = &tmp_plan_3.args[1];
+            let allow_tmp_dir = format!("(allow file-read* file-write* (subpath \"{}\"))", tmp.path().display());
+            assert!(
+                sb3.contains(&allow_tmp_dir),
+                "expected Seatbelt subpath allow for tmp.path() directly: {sb3}"
+            );
         }
 
         let off_plan = build_stdio_sandbox_plan_with_mode(
