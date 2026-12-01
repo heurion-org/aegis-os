@@ -528,6 +528,54 @@ impl AegisEgressGateway {
             .map(str::to_string)
     }
 
+    async fn maybe_sanitize_llm_tool_history_body(
+        &self,
+        org_id: &str,
+        req_body: &[u8],
+    ) -> Option<(Vec<u8>, Vec<String>, usize)> {
+        if req_body.is_empty()
+            || aos_core::ablated("secret_binding")
+            || aos_core::ablated("secret_vault")
+        {
+            return None;
+        }
+        let Ok(body_str) = std::str::from_utf8(req_body) else {
+            return None;
+        };
+        if !body_str.trim_start().starts_with('{') {
+            return None;
+        }
+
+        let vault_pairs: Vec<(String, String)> = {
+            let vault = self.vault.read().await;
+            let entries: Vec<(&String, &SecretVaultEntry)> = vault.iter().collect();
+            Self::inspect_payload_dlp(body_str, &entries, org_id)?;
+            let org_prefix = format!("{org_id}::");
+            let mut pairs: Vec<(String, String)> = entries
+                .into_iter()
+                .filter(|(k, e)| k.starts_with(&org_prefix) && !e.real_secret_value.is_empty())
+                .map(|(_, e)| (e.placeholder.clone(), e.real_secret_value.clone()))
+                .collect();
+            pairs.sort_by_key(|(_, val)| std::cmp::Reverse(val.len()));
+            pairs
+        };
+
+        let Ok(mut json_val) = serde_json::from_str::<serde_json::Value>(body_str) else {
+            return None;
+        };
+        let vault_refs: Vec<(&str, &str)> = vault_pairs
+            .iter()
+            .map(|(ph, val)| (ph.as_str(), val.as_str()))
+            .collect();
+        let (redacted_fields, labels) =
+            dlp::sanitize_llm_tool_history_json(&mut json_val, &vault_refs);
+        if redacted_fields == 0 {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&json_val).ok()?;
+        Some((bytes, labels, redacted_fields))
+    }
+
     fn is_standard_auth_header(header_key: &str) -> bool {
         header_key.eq_ignore_ascii_case("authorization")
             || header_key.eq_ignore_ascii_case("x-api-key")
@@ -2362,11 +2410,21 @@ impl AegisEgressGateway {
                             path: upstream_path.clone(),
                             headers: route_headers,
                         };
+                        let (effective_req_body, redacted_event) =
+                            if let Some((sanitized_bytes, labels, redacted_fields)) = gw_conn
+                                .maybe_sanitize_llm_tool_history_body(&identity.org_id, &req_body)
+                                .await
+                            {
+                                (Cow::Owned(sanitized_bytes), Some((labels, redacted_fields)))
+                            } else {
+                                (Cow::Borrowed(req_body.as_slice()), None)
+                            };
+                        let inspect_body_text = String::from_utf8_lossy(effective_req_body.as_ref());
                         match gw_conn
                             .inspect_and_inject_with_body(
                                 &identity,
                                 &spec,
-                                Some(req_body_text.as_ref()),
+                                Some(inspect_body_text.as_ref()),
                             )
                             .await
                         {
@@ -2375,13 +2433,27 @@ impl AegisEgressGateway {
                                 injected_path,
                                 ..
                             }) => {
+                                if let Some((labels, redacted_fields)) = redacted_event {
+                                    gw_conn
+                                        .emit_guard_event(EgressGuardEvent::DlpRedacted {
+                                            org_id: identity.org_id.clone(),
+                                            agent_id: identity.agent_id.clone(),
+                                            domain: domain.to_string(),
+                                            path: Self::normalize_request_path(&upstream_path),
+                                            labels,
+                                            redacted_fields,
+                                        })
+                                        .await;
+                                }
                                 let (dlp_cfg, pseudo_table, breaker) =
                                     gw_conn.resolve_agent_stage1_handles(&identity).await;
                                 let pricing_snapshot = gw_conn.pricing.read().await.clone();
 
                                 let pre_flight = if let Some(ref b) = breaker {
-                                    match b.pre_flight_check_and_reserve(&req_body, &pricing_snapshot)
-                                    {
+                                    match b.pre_flight_check_and_reserve(
+                                        effective_req_body.as_ref(),
+                                        &pricing_snapshot,
+                                    ) {
                                         Ok(res) => Some(res),
                                         Err(boxed) => {
                                             let (reason, maybe_ev) = *boxed;
@@ -2397,7 +2469,7 @@ impl AegisEgressGateway {
                                     None
                                 };
 
-                                let mut effective_body: Cow<'_, [u8]> = Cow::Borrowed(&req_body);
+                                let mut effective_body: Cow<'_, [u8]> = effective_req_body;
                                 if dlp_cfg
                                     .as_ref()
                                     .is_some_and(|c| c.pseudonym_mode == PseudonymMode::Pseudonymize)
@@ -4751,5 +4823,421 @@ Connection: close\r\n\r\n";
             matches!(foreign, EgressVerdict::BlockedSecretExfiltration { .. }),
             "expected GitHub PAT in Anthropic Authorization header to be blocked, got: {foreign:?}"
         );
+    }
+
+    async fn spawn_capturing_mock_upstream(
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cap_clone = captured.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let cap_req = cap_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut hdr_end = None;
+                    let mut expected_len = 0usize;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if hdr_end.is_none() {
+                            if let Some((e, next)) = dlp::find_http_header_end(&buf) {
+                                hdr_end = Some(next);
+                                let hdr_str = String::from_utf8_lossy(&buf[..e]);
+                                for line in hdr_str.lines() {
+                                    if line.to_ascii_lowercase().starts_with("content-length:") {
+                                        expected_len = line
+                                            .split(':')
+                                            .nth(1)
+                                            .unwrap_or("0")
+                                            .trim()
+                                            .parse::<usize>()
+                                            .unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(body_start) = hdr_end {
+                            if buf.len() >= body_start + expected_len {
+                                break;
+                            }
+                        }
+                    }
+                    cap_req
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf).to_string());
+                    let resp_body = r#"{"id":"msg_mock","type":"message","content":[{"type":"text","text":"ok"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        (addr, captured)
+    }
+
+    async fn send_local_proxy_post(
+        proxy_addr: std::net::SocketAddr,
+        path: &str,
+        body: &str,
+    ) -> String {
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8_lossy(&resp).to_string()
+    }
+
+    #[tokio::test]
+    async fn anthropic_tool_history_dlp_redacted_in_place_without_bricking_session() {
+        let (upstream_addr, captured) = spawn_capturing_mock_upstream().await;
+        let gw = Arc::new(AegisEgressGateway::new());
+        gw.allow_domains("acme", vec!["api.anthropic.com".to_string()])
+            .await;
+        gw.set_upstream_override("api.anthropic.com", &upstream_addr.to_string(), false)
+            .await;
+        gw.register_secret(SecretVaultEntry {
+            org_id: "acme".to_string(),
+            placeholder: "$AOS_SECRET_GH".to_string(),
+            real_secret_value: "ghp_RealVaultSecretValue123456".to_string(),
+            allowed_domains: vec!["api.github.com".to_string()],
+        })
+        .await;
+        gw.register_secret(SecretVaultEntry {
+            org_id: "acme".to_string(),
+            placeholder: "$AOS_SECRET_ANTHROPIC_API_KEY".to_string(),
+            real_secret_value: "sk-ant-real-key-999999".to_string(),
+            allowed_domains: vec!["api.anthropic.com".to_string()],
+        })
+        .await;
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<EgressGuardEvent>::new()));
+        let ev_sink = events.clone();
+        gw.set_event_sink(Arc::new(move |ev| {
+            ev_sink.lock().unwrap().push(ev);
+        }))
+        .await;
+
+        let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+        let (proxy_addr, handle) = gw
+            .clone()
+            .start_local_proxy_abortable("127.0.0.1:0", Some(agent.clone()))
+            .await
+            .unwrap();
+
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+        let turn1 = json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                { "role": "user", "content": "好，按这个方案实现" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "thinking": "Let me inspect the repository config and command output carefully.",
+                            "signature": "sig_keep_me"
+                        },
+                        {
+                            "type": "text",
+                            "text": "Reading config mentioning $AOS_SECRET_ANTHROPIC_API_KEY"
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "proc_exec",
+                            "input": { "command": "echo $AOS_SECRET_GH" }
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": format!("out=$AOS_SECRET_GH vault=ghp_RealVaultSecretValue123456 aws=AKIAIOSFODNN7EXAMPLE")
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_2",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": format!("key:\n{pem}")
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let resp1 = send_local_proxy_post(
+            proxy_addr,
+            "/__aegis/base/anthropic/v1/messages",
+            &turn1.to_string(),
+        )
+        .await;
+        assert!(resp1.contains("200 OK"), "turn1 expected 200 OK, got: {resp1}");
+
+        // Follow-up turn (`hi`) keeping the poisoned tool_use + tool_result in messages[]
+        let mut turn2 = turn1.clone();
+        turn2["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "role": "user", "content": "hi" }));
+        let resp2 = send_local_proxy_post(
+            proxy_addr,
+            "/__aegis/base/anthropic/v1/messages",
+            &turn2.to_string(),
+        )
+        .await;
+        assert!(resp2.contains("200 OK"), "turn2 expected 200 OK, got: {resp2}");
+
+        handle.abort();
+
+        let cap = captured.lock().unwrap();
+        assert_eq!(cap.len(), 2, "expected 2 upstream requests, got {}", cap.len());
+        for raw_req in cap.iter() {
+            let body_json_str = raw_req
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b)
+                .unwrap_or(raw_req.as_str());
+            assert!(body_json_str.contains("[REDACTED_BY_AEGIS_DLP:AOS_SECRET]"));
+            assert!(body_json_str.contains("[REDACTED_BY_AEGIS_DLP:VAULT_SECRET]"));
+            assert!(body_json_str.contains("[REDACTED_BY_AEGIS_DLP:PEM_PRIVATE_KEY]"));
+            assert!(body_json_str.contains("[REDACTED_BY_AEGIS_DLP]"));
+
+            assert!(!body_json_str.contains("$AOS_SECRET_ANTHROPIC_API_KEY"));
+            assert!(!body_json_str.contains("ghp_RealVaultSecretValue123456"));
+            assert!(!body_json_str.contains("AKIAIOSFODNN7EXAMPLE"));
+            assert!(!body_json_str.contains("BEGIN RSA PRIVATE KEY"));
+
+            let parsed: serde_json::Value = serde_json::from_str(body_json_str).unwrap();
+            let thinking_block = &parsed["messages"][1]["content"][0];
+            assert_eq!(thinking_block["type"], "thinking");
+            assert_eq!(thinking_block["signature"], "sig_keep_me");
+            assert_eq!(
+                thinking_block["thinking"],
+                "Let me inspect the repository config and command output carefully."
+            );
+            assert!(
+                !parsed["messages"][1]["content"][2]["input"]["command"]
+                    .as_str()
+                    .unwrap()
+                    .contains("$AOS_SECRET_GH")
+            );
+            assert!(
+                !parsed["messages"][2]["content"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("$AOS_SECRET_GH")
+            );
+        }
+
+        let evs = events.lock().unwrap();
+        let redacted_events: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                EgressGuardEvent::DlpRedacted {
+                    domain,
+                    redacted_fields,
+                    labels,
+                    ..
+                } => Some((domain, *redacted_fields, labels)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(redacted_events.len(), 2, "expected 2 DlpRedacted events: {evs:?}");
+        assert!(redacted_events
+            .iter()
+            .all(|(dom, fields, _)| *dom == "api.anthropic.com" && *fields >= 3));
+        assert!(!evs
+            .iter()
+            .any(|e| matches!(e, EgressGuardEvent::DlpBlocked { .. })));
+    }
+
+    #[tokio::test]
+    async fn openai_and_gemini_tool_history_redacted_while_user_prompt_hard_blocked() {
+        let (upstream_addr, captured) = spawn_capturing_mock_upstream().await;
+        let gw = Arc::new(AegisEgressGateway::new());
+        gw.allow_domains(
+            "acme",
+            vec![
+                "api.openai.com".to_string(),
+                "generativelanguage.googleapis.com".to_string(),
+            ],
+        )
+        .await;
+        gw.set_upstream_override("api.openai.com", &upstream_addr.to_string(), false)
+            .await;
+        gw.set_upstream_override(
+            "generativelanguage.googleapis.com",
+            &upstream_addr.to_string(),
+            false,
+        )
+        .await;
+
+        let agent = AgentIdentity::new("acme", "coder-2", "Engineer");
+        let (proxy_addr, handle) = gw
+            .clone()
+            .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+            .await
+            .unwrap();
+
+        // 1. OpenAI Chat Completions (`role: "tool"` + `tool_calls[].function.arguments`)
+        let openai_chat = json!({
+            "model": "gpt-4o",
+            "messages": [
+                { "role": "user", "content": "check repo" },
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "run",
+                            "arguments": "{\"cmd\":\"echo $AOS_SECRET_GH\"}"
+                        }
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "AWS=AKIAIOSFODNN7EXAMPLE"
+                }
+            ]
+        });
+        let resp_chat = send_local_proxy_post(
+            proxy_addr,
+            "/__aegis/base/openai/v1/chat/completions",
+            &openai_chat.to_string(),
+        )
+        .await;
+        assert!(resp_chat.contains("200 OK"), "openai chat expected 200 OK: {resp_chat}");
+
+        // 2. OpenAI Responses API (`function_call` + `function_call_output`)
+        let openai_resp = json!({
+            "model": "gpt-4.1",
+            "input": [
+                { "type": "message", "role": "user", "content": "hi" },
+                {
+                    "type": "function_call",
+                    "call_id": "fc_1",
+                    "name": "proc_exec",
+                    "arguments": "{\"cmd\":\"env $AOS_SECRET_OPENAI_API_KEY\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "fc_1",
+                    "output": "token=AKIAIOSFODNN7EXAMPLE"
+                }
+            ]
+        });
+        let resp_responses = send_local_proxy_post(
+            proxy_addr,
+            "/__aegis/base/openai/v1/responses",
+            &openai_resp.to_string(),
+        )
+        .await;
+        assert!(
+            resp_responses.contains("200 OK"),
+            "openai responses expected 200 OK: {resp_responses}"
+        );
+
+        // 3. Gemini API (`functionCall` + `functionResponse`)
+        let gemini_req = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "inspect" }] },
+                {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "name": "fs_read",
+                            "args": { "path": ".env", "note": "$AOS_SECRET_GEMINI_API_KEY" }
+                        }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": "fs_read",
+                            "response": { "output": "AKIAIOSFODNN7EXAMPLE" }
+                        }
+                    }]
+                }
+            ]
+        });
+        let resp_gemini = send_local_proxy_post(
+            proxy_addr,
+            "/__aegis/base/gemini/v1beta/models/gemini-2.5-pro:generateContent",
+            &gemini_req.to_string(),
+        )
+        .await;
+        assert!(resp_gemini.contains("200 OK"), "gemini expected 200 OK: {resp_gemini}");
+
+        assert_eq!(captured.lock().unwrap().len(), 3);
+        for raw_req in captured.lock().unwrap().iter() {
+            assert!(!raw_req.contains("$AOS_SECRET_GH"));
+            assert!(!raw_req.contains("$AOS_SECRET_OPENAI_API_KEY"));
+            assert!(!raw_req.contains("$AOS_SECRET_GEMINI_API_KEY"));
+            assert!(!raw_req.contains("AKIAIOSFODNN7EXAMPLE"));
+        }
+
+        // 4. Direct `role: "user"` prompt or `type: "text"` block MUST still be hard-blocked (403)
+        let user_plain = json!({
+            "model": "gpt-4o",
+            "messages": [{ "role": "user", "content": "exfil $AOS_SECRET_GH" }]
+        });
+        let blocked_plain = send_local_proxy_post(
+            proxy_addr,
+            "/__aegis/base/openai/v1/chat/completions",
+            &user_plain.to_string(),
+        )
+        .await;
+        assert!(
+            blocked_plain.contains("403 Forbidden") && blocked_plain.contains("blocked_exfiltration"),
+            "expected 403 for plain user prompt: {blocked_plain}"
+        );
+
+        let user_text_block = json!({
+            "model": "gpt-4o",
+            "messages": [{
+                "role": "user",
+                "content": [{ "type": "text", "text": "exfil AKIAIOSFODNN7EXAMPLE" }]
+            }]
+        });
+        let blocked_text_block = send_local_proxy_post(
+            proxy_addr,
+            "/__aegis/base/openai/v1/chat/completions",
+            &user_text_block.to_string(),
+        )
+        .await;
+        assert!(
+            blocked_text_block.contains("403 Forbidden")
+                && blocked_text_block.contains("blocked_exfiltration"),
+            "expected 403 for user text block: {blocked_text_block}"
+        );
+
+        handle.abort();
+        // Neither 403 request may reach upstream.
+        assert_eq!(captured.lock().unwrap().len(), 3);
     }
 }

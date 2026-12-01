@@ -602,6 +602,323 @@ pub fn redact_dlp_secrets(text: &str) -> (String, Vec<&'static str>) {
     (out, hits)
 }
 
+fn push_unique_label(labels: &mut Vec<String>, label: String) {
+    if !labels.iter().any(|existing| existing == &label) {
+        labels.push(label);
+    }
+}
+
+/// Scrubs both registered vault secret values (`vault_secrets`, sorted by descending
+/// `real_secret_value.len()`) and built-in DLP signatures (`$AOS_SECRET_*`, PEM keys, `AKIA*`,
+/// provider tokens, auth headers, and URL userinfo secrets) from `text`.
+fn scrub_dlp_and_vault_secrets(text: &str, vault_secrets: &[(&str, &str)]) -> (String, Vec<String>) {
+    if text.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let mut labels = Vec::new();
+    let mut working = std::borrow::Cow::Borrowed(text);
+    for &(placeholder, real_secret_value) in vault_secrets {
+        if !real_secret_value.is_empty() && working.contains(real_secret_value) {
+            working = std::borrow::Cow::Owned(
+                working.replace(real_secret_value, "[REDACTED_BY_AEGIS_DLP:VAULT_SECRET]"),
+            );
+            push_unique_label(&mut labels, format!("{placeholder} (outbound DLP)"));
+        }
+    }
+    let (redacted, dlp_hits) = redact_dlp_secrets(working.as_ref());
+    for hit in dlp_hits {
+        push_unique_label(&mut labels, hit.to_string());
+    }
+    (redacted, labels)
+}
+
+fn scrub_json_string_leaf(
+    val: &mut serde_json::Value,
+    vault_secrets: &[(&str, &str)],
+    redacted_fields: &mut usize,
+    labels: &mut Vec<String>,
+) {
+    let serde_json::Value::String(s) = val else {
+        return;
+    };
+    let (scrubbed, hits) = scrub_dlp_and_vault_secrets(s, vault_secrets);
+    if !hits.is_empty() && scrubbed != *s {
+        *s = scrubbed;
+        *redacted_fields += 1;
+        for hit in hits {
+            push_unique_label(labels, hit);
+        }
+    }
+}
+
+fn scrub_json_strings_recursive(
+    val: &mut serde_json::Value,
+    vault_secrets: &[(&str, &str)],
+    skip_keys: &[&str],
+    redacted_fields: &mut usize,
+    labels: &mut Vec<String>,
+) {
+    match val {
+        serde_json::Value::String(_) => {
+            scrub_json_string_leaf(val, vault_secrets, redacted_fields, labels);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                scrub_json_strings_recursive(item, vault_secrets, skip_keys, redacted_fields, labels);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if skip_keys.contains(&k.as_str()) {
+                    continue;
+                }
+                scrub_json_strings_recursive(v, vault_secrets, skip_keys, redacted_fields, labels);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sanitizes secret/placeholder/DLP leaks inside LLM conversation tool-call / tool-result
+/// history and non-thinking assistant text across Anthropic Messages, OpenAI Chat/Responses,
+/// and Gemini request payloads so poisoned tool outputs do not brick active sessions.
+///
+/// Direct `role: "user"` prompt text, Anthropic `thinking`/`redacted_thinking` blocks, and Gemini
+/// `thought`/`thoughtSignature` parts are never modified.
+pub(crate) fn sanitize_llm_tool_history_json(
+    val: &mut serde_json::Value,
+    vault_secrets: &[(&str, &str)],
+) -> (usize, Vec<String>) {
+    use serde_json::Value;
+
+    let Some(root) = val.as_object_mut() else {
+        return (0, Vec::new());
+    };
+
+    let mut redacted_fields = 0usize;
+    let mut labels = Vec::new();
+
+    // Anthropic Messages API & OpenAI Chat Completions (`messages[]`)
+    if let Some(Value::Array(messages)) = root.get_mut("messages") {
+        for msg in messages.iter_mut() {
+            let Some(msg_obj) = msg.as_object_mut() else {
+                continue;
+            };
+            let role = msg_obj.get("role").and_then(Value::as_str).unwrap_or("");
+            match role {
+                "tool" => {
+                    if let Some(content) = msg_obj.get_mut("content") {
+                        scrub_json_strings_recursive(
+                            content,
+                            vault_secrets,
+                            &["type"],
+                            &mut redacted_fields,
+                            &mut labels,
+                        );
+                    }
+                }
+                "user" => {
+                    if let Some(Value::Array(blocks)) = msg_obj.get_mut("content") {
+                        for block in blocks.iter_mut() {
+                            if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                if let Some(content) = block.get_mut("content") {
+                                    scrub_json_strings_recursive(
+                                        content,
+                                        vault_secrets,
+                                        &["type", "media_type", "cache_control"],
+                                        &mut redacted_fields,
+                                        &mut labels,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "assistant" => {
+                    match msg_obj.get_mut("content") {
+                        Some(content @ Value::String(_)) => {
+                            scrub_json_string_leaf(
+                                content,
+                                vault_secrets,
+                                &mut redacted_fields,
+                                &mut labels,
+                            );
+                        }
+                        Some(Value::Array(blocks)) => {
+                            for block in blocks.iter_mut() {
+                                match block.get("type").and_then(Value::as_str) {
+                                    Some("tool_use") => {
+                                        if let Some(input) = block.get_mut("input") {
+                                            scrub_json_strings_recursive(
+                                                input,
+                                                vault_secrets,
+                                                &[],
+                                                &mut redacted_fields,
+                                                &mut labels,
+                                            );
+                                        }
+                                    }
+                                    Some("text") => {
+                                        if let Some(text) = block.get_mut("text") {
+                                            scrub_json_string_leaf(
+                                                text,
+                                                vault_secrets,
+                                                &mut redacted_fields,
+                                                &mut labels,
+                                            );
+                                        }
+                                    }
+                                    // Never alter `thinking` / `redacted_thinking` blocks due to
+                                    // cryptographic signature verification upstream.
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(Value::Array(calls)) = msg_obj.get_mut("tool_calls") {
+                        for call in calls.iter_mut() {
+                            if let Some(args) = call.pointer_mut("/function/arguments") {
+                                scrub_json_strings_recursive(
+                                    args,
+                                    vault_secrets,
+                                    &[],
+                                    &mut redacted_fields,
+                                    &mut labels,
+                                );
+                            }
+                            if let Some(args) = call.get_mut("arguments") {
+                                scrub_json_strings_recursive(
+                                    args,
+                                    vault_secrets,
+                                    &[],
+                                    &mut redacted_fields,
+                                    &mut labels,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // OpenAI Responses API (`input[]`)
+    if let Some(Value::Array(items)) = root.get_mut("input") {
+        for item in items.iter_mut() {
+            let Some(item_obj) = item.as_object_mut() else {
+                continue;
+            };
+            let item_type = item_obj.get("type").and_then(Value::as_str).unwrap_or("");
+            let role = item_obj.get("role").and_then(Value::as_str).unwrap_or("");
+            if item_type == "function_call_output" {
+                if let Some(output) = item_obj.get_mut("output") {
+                    scrub_json_strings_recursive(
+                        output,
+                        vault_secrets,
+                        &["type"],
+                        &mut redacted_fields,
+                        &mut labels,
+                    );
+                }
+            } else if item_type == "function_call" {
+                if let Some(arguments) = item_obj.get_mut("arguments") {
+                    scrub_json_strings_recursive(
+                        arguments,
+                        vault_secrets,
+                        &[],
+                        &mut redacted_fields,
+                        &mut labels,
+                    );
+                }
+            } else if role == "assistant" {
+                match item_obj.get_mut("content") {
+                    Some(content @ Value::String(_)) => {
+                        scrub_json_string_leaf(
+                            content,
+                            vault_secrets,
+                            &mut redacted_fields,
+                            &mut labels,
+                        );
+                    }
+                    Some(Value::Array(parts)) => {
+                        for part in parts.iter_mut() {
+                            if matches!(
+                                part.get("type").and_then(Value::as_str),
+                                Some("text" | "output_text")
+                            ) {
+                                if let Some(text) = part.get_mut("text") {
+                                    scrub_json_string_leaf(
+                                        text,
+                                        vault_secrets,
+                                        &mut redacted_fields,
+                                        &mut labels,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Gemini API (`contents[]`)
+    if let Some(Value::Array(contents)) = root.get_mut("contents") {
+        for content in contents.iter_mut() {
+            let Some(content_obj) = content.as_object_mut() else {
+                continue;
+            };
+            let is_model = content_obj.get("role").and_then(Value::as_str) == Some("model");
+            if let Some(Value::Array(parts)) = content_obj.get_mut("parts") {
+                for part in parts.iter_mut() {
+                    if let Some(resp) = part
+                        .get_mut("functionResponse")
+                        .and_then(|fr| fr.get_mut("response"))
+                    {
+                        scrub_json_strings_recursive(
+                            resp,
+                            vault_secrets,
+                            &[],
+                            &mut redacted_fields,
+                            &mut labels,
+                        );
+                    }
+                    if let Some(args) = part
+                        .get_mut("functionCall")
+                        .and_then(|fc| fc.get_mut("args"))
+                    {
+                        scrub_json_strings_recursive(
+                            args,
+                            vault_secrets,
+                            &[],
+                            &mut redacted_fields,
+                            &mut labels,
+                        );
+                    }
+                    if is_model
+                        && part.get("thought").and_then(Value::as_bool) != Some(true)
+                        && part.get("thoughtSignature").is_none()
+                    {
+                        if let Some(text) = part.get_mut("text") {
+                            scrub_json_string_leaf(
+                                text,
+                                vault_secrets,
+                                &mut redacted_fields,
+                                &mut labels,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (redacted_fields, labels)
+}
+
 /// Official package registry domain allowlist presets for controlled `pkg_install` egress.
 pub fn registry_domains_for_ecosystem(ecosystem: &str) -> Option<&'static [&'static str]> {
     match ecosystem.trim().to_ascii_lowercase().as_str() {

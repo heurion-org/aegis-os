@@ -110,6 +110,14 @@ pub enum EgressGuardEvent {
         domain: String,
         placeholder: String,
     },
+    DlpRedacted {
+        org_id: String,
+        agent_id: String,
+        domain: String,
+        path: String,
+        labels: Vec<String>,
+        redacted_fields: usize,
+    },
 }
 
 /// Token consumption extracted from a single upstream model API response (streaming or JSON).
