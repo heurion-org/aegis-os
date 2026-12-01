@@ -86,6 +86,12 @@ pub enum EgressVerdict {
     },
 }
 
+struct SanitizedToolHistoryBody {
+    bytes: Vec<u8>,
+    labels: Vec<String>,
+    redacted_fields: usize,
+}
+
 /// Upper bound for buffered request bodies. Model prompts can be much larger than a typical
 /// forward-proxy request; keep a bounded buffer for DLP and reject oversized requests instead of
 /// silently truncating them.
@@ -532,7 +538,7 @@ impl AegisEgressGateway {
         &self,
         org_id: &str,
         req_body: &[u8],
-    ) -> Option<(Vec<u8>, Vec<String>, usize)> {
+    ) -> Option<SanitizedToolHistoryBody> {
         if req_body.is_empty()
             || aos_core::ablated("secret_binding")
             || aos_core::ablated("secret_vault")
@@ -573,7 +579,11 @@ impl AegisEgressGateway {
             return None;
         }
         let bytes = serde_json::to_vec(&json_val).ok()?;
-        Some((bytes, labels, redacted_fields))
+        Some(SanitizedToolHistoryBody {
+            bytes,
+            labels,
+            redacted_fields,
+        })
     }
 
     fn is_standard_auth_header(header_key: &str) -> bool {
@@ -2411,11 +2421,14 @@ impl AegisEgressGateway {
                             headers: route_headers,
                         };
                         let (effective_req_body, redacted_event) =
-                            if let Some((sanitized_bytes, labels, redacted_fields)) = gw_conn
+                            if let Some(sanitized) = gw_conn
                                 .maybe_sanitize_llm_tool_history_body(&identity.org_id, &req_body)
                                 .await
                             {
-                                (Cow::Owned(sanitized_bytes), Some((labels, redacted_fields)))
+                                (
+                                    Cow::Owned(sanitized.bytes),
+                                    Some((sanitized.labels, sanitized.redacted_fields)),
+                                )
                             } else {
                                 (Cow::Borrowed(req_body.as_slice()), None)
                             };
@@ -4863,10 +4876,8 @@ Connection: close\r\n\r\n";
                                 }
                             }
                         }
-                        if let Some(body_start) = hdr_end {
-                            if buf.len() >= body_start + expected_len {
-                                break;
-                            }
+                        if hdr_end.is_some_and(|body_start| buf.len() >= body_start + expected_len) {
+                            break;
                         }
                     }
                     cap_req
@@ -4971,7 +4982,7 @@ Connection: close\r\n\r\n";
                         {
                             "type": "tool_result",
                             "tool_use_id": "toolu_1",
-                            "content": format!("out=$AOS_SECRET_GH vault=ghp_RealVaultSecretValue123456 aws=AKIAIOSFODNN7EXAMPLE")
+                            "content": "out=$AOS_SECRET_GH vault=ghp_RealVaultSecretValue123456 aws=AKIAIOSFODNN7EXAMPLE"
                         },
                         {
                             "type": "tool_result",

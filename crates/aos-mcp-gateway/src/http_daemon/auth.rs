@@ -531,8 +531,8 @@ pub(super) async fn guard_and_auth_middleware(
         || k.active_host_exec_runs() == 0
     {
         None
-    } else if (method == "POST" && req_path.starts_with("/v1/tenants/plan"))
-        || (method == "POST" && req_path.starts_with("/v1/tenants/keys"))
+    } else if (method == "POST"
+        && (req_path.starts_with("/v1/tenants/plan") || req_path.starts_with("/v1/tenants/keys")))
         || (method == "DELETE" && req_path.starts_with("/v1/approver"))
         || (method == "DELETE" && req_path == "/v1/orgs")
         || (method == "POST" && req_path.starts_with("/v1/vault/secrets"))

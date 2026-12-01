@@ -1404,9 +1404,9 @@ impl AegisRuntimeKernel {
                     missing_env_vars = required_env_vars
                         .iter()
                         .filter(|k| {
-                            !env_vars
+                            env_vars
                                 .get(k.as_str())
-                                .is_some_and(|val| !val.trim().is_empty())
+                                .is_none_or(|val| val.trim().is_empty())
                         })
                         .cloned()
                         .collect();

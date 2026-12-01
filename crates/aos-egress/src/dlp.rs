@@ -603,7 +603,7 @@ pub fn redact_dlp_secrets(text: &str) -> (String, Vec<&'static str>) {
 }
 
 fn push_unique_label(labels: &mut Vec<String>, label: String) {
-    if !labels.iter().any(|existing| existing == &label) {
+    if !labels.contains(&label) {
         labels.push(label);
     }
 }
@@ -720,16 +720,17 @@ pub(crate) fn sanitize_llm_tool_history_json(
                 "user" => {
                     if let Some(Value::Array(blocks)) = msg_obj.get_mut("content") {
                         for block in blocks.iter_mut() {
-                            if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                                if let Some(content) = block.get_mut("content") {
-                                    scrub_json_strings_recursive(
-                                        content,
-                                        vault_secrets,
-                                        &["type", "media_type", "cache_control"],
-                                        &mut redacted_fields,
-                                        &mut labels,
-                                    );
-                                }
+                            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                                continue;
+                            }
+                            if let Some(content) = block.get_mut("content") {
+                                scrub_json_strings_recursive(
+                                    content,
+                                    vault_secrets,
+                                    &["type", "media_type", "cache_control"],
+                                    &mut redacted_fields,
+                                    &mut labels,
+                                );
                             }
                         }
                     }
@@ -844,18 +845,19 @@ pub(crate) fn sanitize_llm_tool_history_json(
                     }
                     Some(Value::Array(parts)) => {
                         for part in parts.iter_mut() {
-                            if matches!(
+                            if !matches!(
                                 part.get("type").and_then(Value::as_str),
                                 Some("text" | "output_text")
                             ) {
-                                if let Some(text) = part.get_mut("text") {
-                                    scrub_json_string_leaf(
-                                        text,
-                                        vault_secrets,
-                                        &mut redacted_fields,
-                                        &mut labels,
-                                    );
-                                }
+                                continue;
+                            }
+                            if let Some(text) = part.get_mut("text") {
+                                scrub_json_string_leaf(
+                                    text,
+                                    vault_secrets,
+                                    &mut redacted_fields,
+                                    &mut labels,
+                                );
                             }
                         }
                     }
@@ -898,18 +900,19 @@ pub(crate) fn sanitize_llm_tool_history_json(
                             &mut labels,
                         );
                     }
-                    if is_model
-                        && part.get("thought").and_then(Value::as_bool) != Some(true)
-                        && part.get("thoughtSignature").is_none()
+                    if !is_model
+                        || part.get("thought").and_then(Value::as_bool) == Some(true)
+                        || part.get("thoughtSignature").is_some()
                     {
-                        if let Some(text) = part.get_mut("text") {
-                            scrub_json_string_leaf(
-                                text,
-                                vault_secrets,
-                                &mut redacted_fields,
-                                &mut labels,
-                            );
-                        }
+                        continue;
+                    }
+                    if let Some(text) = part.get_mut("text") {
+                        scrub_json_string_leaf(
+                            text,
+                            vault_secrets,
+                            &mut redacted_fields,
+                            &mut labels,
+                        );
                     }
                 }
             }

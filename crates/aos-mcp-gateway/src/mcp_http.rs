@@ -236,7 +236,7 @@ pub(crate) fn parse_validated_url_parts(
     let lower_host = host.to_ascii_lowercase();
     let is_local_loopback_name = matches!(lower_host.as_str(), "127.0.0.1" | "::1" | "localhost");
 
-    if !is_https && !(allow_local_http && is_local_loopback_name) {
+    if !(is_https || allow_local_http && is_local_loopback_name) {
         bail!(
             "Plaintext http:// MCP endpoints are forbidden outside explicit local loopback mode (--allow-local-http): '{}'",
             raw_url
