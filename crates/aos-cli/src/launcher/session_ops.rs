@@ -1,4 +1,390 @@
 use super::*;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SessionDiskInfo {
+    pub session_id: String,
+    pub raw_status: String,
+    pub effective_status: String,
+    pub live_running: bool,
+    pub stale: bool,
+    pub compacted: bool,
+    pub dirty: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub age_days: u64,
+    pub session_dir_bytes: u64,
+    pub cow_bytes: u64,
+    pub cow_in_vault: bool,
+    pub agent_home_bytes: u64,
+    pub audit_bytes: u64,
+    pub payload_bytes: u64,
+    pub total_bytes: u64,
+    pub reclaimable_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct CompactOutcome {
+    pub session_id: String,
+    pub path: PathBuf,
+    pub reclaimed_bytes: u64,
+    pub applied: bool,
+    pub already_compacted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RemoveOutcome {
+    pub session_id: String,
+    pub path: PathBuf,
+    pub reclaimed_bytes: u64,
+    pub applied: bool,
+}
+
+pub(crate) fn session_running_liveness(value: &Value) -> (bool, bool) {
+    let status = value
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    if !status.eq_ignore_ascii_case("running") {
+        return (false, false);
+    }
+    if let Some(pid_u64) = value.get("launcher_pid").and_then(|v| v.as_u64()) {
+        if let Ok(pid) = u32::try_from(pid_u64) {
+            let start_time = value.get("launcher_start_time").and_then(|v| v.as_u64());
+            if aos_core::session::is_pid_alive(pid, start_time) {
+                return (true, false);
+            }
+            return (false, true);
+        }
+    }
+    // Legacy sessions without `launcher_pid` are treated conservatively as live.
+    (true, false)
+}
+
+pub(crate) fn session_vault_cow_cleanup_dir(
+    runtime_dir: &Path,
+    session_dir: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    let cow_link = session_dir.join("cow_workspace");
+    let link_meta = std::fs::symlink_metadata(&cow_link).ok()?;
+    if !link_meta.file_type().is_symlink() {
+        return None;
+    }
+    let raw_target = std::fs::read_link(&cow_link).ok()?;
+    let resolved = if raw_target.is_relative() {
+        session_dir.join(&raw_target)
+    } else {
+        raw_target
+    };
+    let rt_canon = std::fs::canonicalize(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
+    let target_canon = std::fs::canonicalize(&resolved).ok()?;
+    if !target_canon.starts_with(&rt_canon) {
+        return None;
+    }
+    let parent = target_canon.parent()?;
+    let is_launcher_session = parent
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("launcher_sessions");
+    if !is_launcher_session {
+        return None;
+    }
+    Some((target_canon.clone(), parent.to_path_buf()))
+}
+
+pub(crate) fn session_cow_dir_for_diff(runtime_dir: &Path, session_dir: &Path) -> Option<PathBuf> {
+    let cow_path = session_dir.join("cow_workspace");
+    let meta = std::fs::symlink_metadata(&cow_path).ok()?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        return Some(cow_path);
+    }
+    if meta.file_type().is_symlink() {
+        if let Some((target, _)) = session_vault_cow_cleanup_dir(runtime_dir, session_dir) {
+            if target.is_dir() {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn inspect_session_disk(
+    runtime_dir: &Path,
+    session_dir: &Path,
+    value: &Value,
+) -> SessionDiskInfo {
+    let session_id = value
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            session_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "-".to_string())
+        });
+    let raw_status = value
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_ascii_lowercase();
+    let (live_running, stale) = session_running_liveness(value);
+
+    let created_at_ms = value
+        .get("created_at_ms")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let updated_at_ms = value
+        .get("updated_at_ms")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(created_at_ms);
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let ref_ms = if updated_at_ms > 0 {
+        updated_at_ms
+    } else {
+        created_at_ms
+    };
+    let age_days = if ref_ms > 0 && now_ms >= ref_ms {
+        ((now_ms - ref_ms) as u64) / 86_400_000
+    } else {
+        std::fs::symlink_metadata(session_dir)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mt| std::time::SystemTime::now().duration_since(mt).ok())
+            .map(|d| d.as_secs() / 86_400)
+            .unwrap_or(0)
+    };
+
+    let session_dir_bytes = crate::disk::dir_bytes_no_symlinks(session_dir);
+    let cow_path = session_dir.join("cow_workspace");
+    let cow_meta = std::fs::symlink_metadata(&cow_path).ok();
+    let (cow_bytes, cow_in_vault, cow_exists) = match cow_meta {
+        Some(ref m) if m.file_type().is_symlink() => {
+            if let Some((target, _)) = session_vault_cow_cleanup_dir(runtime_dir, session_dir) {
+                (crate::disk::dir_bytes_no_symlinks(&target), true, true)
+            } else {
+                (0, false, false)
+            }
+        }
+        Some(ref m) if m.is_dir() => (crate::disk::dir_bytes_no_symlinks(&cow_path), false, true),
+        _ => (0, false, false),
+    };
+
+    let agent_home_path = session_dir.join("agent_home");
+    let legacy_home_path = session_dir.join("home");
+    let agent_home_exists = std::fs::symlink_metadata(&agent_home_path).is_ok()
+        || std::fs::symlink_metadata(&legacy_home_path).is_ok();
+    let agent_home_bytes = crate::disk::dir_bytes_no_symlinks(&agent_home_path)
+        .saturating_add(crate::disk::dir_bytes_no_symlinks(&legacy_home_path));
+
+    let compacted = value
+        .get("compacted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || (!live_running && !cow_exists && !agent_home_exists);
+
+    let effective_status = if stale {
+        "stale".to_string()
+    } else if compacted && matches!(raw_status.as_str(), "exited" | "committed" | "discarded" | "failed") {
+        // Keep `raw_status` accurate while marking `compacted` explicitly;
+        // if status was already `compacted` or user filters by `compacted`, both work.
+        raw_status.clone()
+    } else {
+        raw_status.clone()
+    };
+
+    let dirty = if compacted || matches!(raw_status.as_str(), "committed" | "discarded") {
+        false
+    } else if let Some(cow_dir) = session_cow_dir_for_diff(runtime_dir, session_dir) {
+        crate::disk::shadow_has_uncommitted_diffs(&cow_dir)
+    } else {
+        false
+    };
+
+    let payload_bytes = cow_bytes.saturating_add(agent_home_bytes);
+    let total_bytes = if cow_in_vault {
+        session_dir_bytes.saturating_add(cow_bytes)
+    } else {
+        session_dir_bytes
+    };
+    let audit_bytes = if cow_in_vault {
+        session_dir_bytes.saturating_sub(agent_home_bytes)
+    } else {
+        session_dir_bytes.saturating_sub(payload_bytes)
+    };
+    let reclaimable_bytes = if !live_running && !dirty && !compacted {
+        payload_bytes
+    } else {
+        0
+    };
+
+    SessionDiskInfo {
+        session_id,
+        raw_status,
+        effective_status,
+        live_running,
+        stale,
+        compacted,
+        dirty,
+        created_at_ms,
+        updated_at_ms,
+        age_days,
+        session_dir_bytes,
+        cow_bytes,
+        cow_in_vault,
+        agent_home_bytes,
+        audit_bytes,
+        payload_bytes,
+        total_bytes,
+        reclaimable_bytes,
+    }
+}
+
+pub(crate) fn relax_session_readonly_shims(session_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let aegis_bin = session_dir.join("agent_home/.aegis-bin");
+        let _ = std::fs::set_permissions(&aegis_bin, std::fs::Permissions::from_mode(0o755));
+        let _ =
+            std::fs::set_permissions(aegis_bin.join("git"), std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+pub(crate) fn remove_session_vault_cow(runtime_dir: &Path, session_dir: &Path) -> u64 {
+    if let Some((target, parent)) = session_vault_cow_cleanup_dir(runtime_dir, session_dir) {
+        let bytes = crate::disk::dir_bytes_no_symlinks(&target);
+        let _ = std::fs::remove_dir_all(&target);
+        let _ = std::fs::remove_dir_all(&parent);
+        return bytes;
+    }
+    0
+}
+
+pub(crate) fn compact_session_dir(
+    runtime_dir: &Path,
+    session_dir: &Path,
+    force: bool,
+    dry_run: bool,
+) -> anyhow::Result<CompactOutcome> {
+    let meta_path = session_dir.join("session.json");
+    let raw = std::fs::read_to_string(&meta_path)
+        .with_context(|| format!("reading session {}", meta_path.display()))?;
+    let mut value: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing session {}", meta_path.display()))?;
+    let info = inspect_session_disk(runtime_dir, session_dir, &value);
+
+    if info.live_running {
+        bail!("refusing to compact live running session '{}'", info.session_id);
+    }
+    if info.dirty && !force {
+        bail!(
+            "session '{}' has uncommitted shadow changes; run 'aegis-os diff --session {}' to inspect or pass --force",
+            info.session_id,
+            info.session_id
+        );
+    }
+    if info.compacted && info.payload_bytes == 0 {
+        return Ok(CompactOutcome {
+            session_id: info.session_id,
+            path: session_dir.to_path_buf(),
+            reclaimed_bytes: 0,
+            applied: false,
+            already_compacted: true,
+        });
+    }
+
+    if !dry_run {
+        relax_session_readonly_shims(session_dir);
+        let _ = remove_session_vault_cow(runtime_dir, session_dir);
+        let cow_path = session_dir.join("cow_workspace");
+        if let Ok(meta) = std::fs::symlink_metadata(&cow_path) {
+            if meta.file_type().is_symlink() || meta.is_file() {
+                std::fs::remove_file(&cow_path)
+                    .with_context(|| format!("removing symlink {}", cow_path.display()))?;
+            } else if meta.is_dir() {
+                std::fs::remove_dir_all(&cow_path)
+                    .with_context(|| format!("removing {}", cow_path.display()))?;
+            }
+        }
+        for home_name in ["agent_home", "home"] {
+            let home_path = session_dir.join(home_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&home_path) {
+                if meta.file_type().is_symlink() || meta.is_file() {
+                    std::fs::remove_file(&home_path)?;
+                } else if meta.is_dir() {
+                    std::fs::remove_dir_all(&home_path)
+                        .with_context(|| format!("removing {}", home_path.display()))?;
+                }
+            }
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        value["compacted"] = json!(true);
+        value["compacted_at_ms"] = json!(now_ms);
+        value["reclaimed_bytes"] = json!(info.payload_bytes);
+        value["updated_at_ms"] = json!(now_ms);
+        if info.stale {
+            value["status"] = json!("stale");
+        }
+        let bytes = serde_json::to_vec_pretty(&value)?;
+        aos_core::session::write_bytes_atomic_synced(&meta_path, &bytes)?;
+    }
+
+    Ok(CompactOutcome {
+        session_id: info.session_id,
+        path: session_dir.to_path_buf(),
+        reclaimed_bytes: info.payload_bytes,
+        applied: !dry_run,
+        already_compacted: false,
+    })
+}
+
+pub(crate) fn remove_session_by_id(
+    runtime_dir: &Path,
+    session_id: &str,
+    force: bool,
+    dry_run: bool,
+) -> anyhow::Result<RemoveOutcome> {
+    let clean = session_id.trim();
+    if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
+        bail!("invalid session_id '{session_id}'");
+    }
+    let session_dir = runtime_dir.join("sessions").join(clean);
+    let meta_path = session_dir.join("session.json");
+    if !meta_path.is_file() {
+        bail!("session '{}' not found under {}", clean, runtime_dir.display());
+    }
+    let raw = std::fs::read_to_string(&meta_path)?;
+    let value: Value = serde_json::from_str(&raw)?;
+    let info = inspect_session_disk(runtime_dir, &session_dir, &value);
+
+    if info.live_running {
+        bail!("refusing to remove live running session '{}'", info.session_id);
+    }
+    if info.dirty && !force {
+        bail!(
+            "session '{}' has uncommitted shadow changes; run 'aegis-os diff --session {}' to inspect or pass --force",
+            info.session_id,
+            info.session_id
+        );
+    }
+
+    if !dry_run {
+        relax_session_readonly_shims(&session_dir);
+        let _ = remove_session_vault_cow(runtime_dir, &session_dir);
+        std::fs::remove_dir_all(&session_dir)
+            .with_context(|| format!("removing session {}", session_dir.display()))?;
+    }
+
+    Ok(RemoveOutcome {
+        session_id: info.session_id,
+        path: session_dir,
+        reclaimed_bytes: info.total_bytes,
+        applied: !dry_run,
+    })
+}
 
 pub(super) fn update_session_state(session_dir: &Path, status: &str, exit_code: Option<i32>) {
     let path = session_dir.join("session.json");
@@ -46,23 +432,67 @@ pub(super) fn latest_session(runtime_dir: &Path) -> anyhow::Result<Option<(PathB
     Ok(best)
 }
 
-pub(crate) fn status(runtime_dir: &Path, as_json: bool) -> anyhow::Result<()> {
-    let Some((dir, mut value)) = latest_session(runtime_dir)? else {
+pub(crate) fn status(
+    runtime_dir: &Path,
+    session_id: Option<&str>,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    let Some((dir, mut value)) = find_session(runtime_dir, session_id)? else {
         eprintln!("Aegis: no sessions under {}", runtime_dir.display());
         return Ok(());
     };
+    let disk_info = inspect_session_disk(runtime_dir, &dir, &value);
     let egress_usage_opt = std::fs::read_to_string(dir.join("egress_usage.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<UsageSnapshot>(&raw).ok());
     if as_json {
-        if let (Some(obj), Some(ref snap)) = (value.as_object_mut(), &egress_usage_opt) {
-            obj.insert("egress_usage".to_string(), json!(snap));
+        if let Some(obj) = value.as_object_mut() {
+            if let Some(ref snap) = egress_usage_opt {
+                obj.insert("egress_usage".to_string(), json!(snap));
+            }
+            obj.insert(
+                "disk".to_string(),
+                json!({
+                    "total_bytes": disk_info.total_bytes,
+                    "cow_bytes": disk_info.cow_bytes,
+                    "cow_in_vault": disk_info.cow_in_vault,
+                    "agent_home_bytes": disk_info.agent_home_bytes,
+                    "audit_bytes": disk_info.audit_bytes,
+                    "payload_bytes": disk_info.payload_bytes,
+                    "reclaimable_bytes": disk_info.reclaimable_bytes,
+                    "dirty": disk_info.dirty,
+                    "compacted": disk_info.compacted,
+                    "stale": disk_info.stale,
+                    "effective_status": disk_info.effective_status,
+                }),
+            );
         }
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
-    println!("Session:   {}", value.get("session_id").and_then(|v| v.as_str()).unwrap_or("-"));
-    println!("Status:    {}", value.get("status").and_then(|v| v.as_str()).unwrap_or("unknown"));
+    println!(
+        "Session:   {}",
+        value.get("session_id").and_then(|v| v.as_str()).unwrap_or("-")
+    );
+    let mut status_line = disk_info.effective_status.clone();
+    if disk_info.stale && !status_line.eq_ignore_ascii_case("stale") {
+        status_line.push_str(" [STALE]");
+    }
+    if disk_info.compacted {
+        status_line.push_str(" [COMPACTED]");
+    }
+    println!("Status:    {status_line}");
+    println!(
+        "Dirty:     {}",
+        if disk_info.dirty { "yes" } else { "no" }
+    );
+    println!(
+        "Disk:      {} (cow: {}, home: {}, audit: {})",
+        crate::disk::format_bytes(disk_info.total_bytes),
+        crate::disk::format_bytes(disk_info.cow_bytes),
+        crate::disk::format_bytes(disk_info.agent_home_bytes),
+        crate::disk::format_bytes(disk_info.audit_bytes),
+    );
     println!(
         "Enforce:   {}{}",
         value.get("enforcement").and_then(|v| v.as_str()).unwrap_or("-"),
@@ -241,6 +671,32 @@ pub(crate) async fn diff(
         .get("shadow")
         .and_then(|v| v.as_str())
         .context("session is missing shadow")?;
+    let compacted = value
+        .get("compacted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || !Path::new(shadow).exists();
+    if compacted {
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "session_id": sid,
+                    "session_dir": dir.display().to_string(),
+                    "workspace": workspace,
+                    "shadow": shadow,
+                    "compacted": true,
+                    "changed_count": 0,
+                    "evidence": [],
+                }))?
+            );
+        } else {
+            println!(
+                "Session {sid} has been compacted (CoW shadow removed; audit trail retained — run 'aegis-os why --session {sid}')."
+            );
+        }
+        return Ok(());
+    }
     let changes = CoWWorkspace::diff_dirs(Path::new(workspace), Path::new(shadow), None).await?;
     let (evidence, evidence_hash) = approval_evidence(&changes)?;
     if as_json {
@@ -323,6 +779,28 @@ pub(crate) async fn commit_with_expected_hash(
     yes: bool,
     expected_diff_hash: Option<&str>,
 ) -> anyhow::Result<()> {
+    commit_with_options(
+        runtime_dir,
+        session_id,
+        paths,
+        allow_sensitive,
+        yes,
+        expected_diff_hash,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn commit_with_options(
+    runtime_dir: &Path,
+    session_id: Option<&str>,
+    paths: Option<Vec<String>>,
+    allow_sensitive: bool,
+    yes: bool,
+    expected_diff_hash: Option<&str>,
+    keep_shadow: bool,
+) -> anyhow::Result<()> {
+    let is_partial_commit = paths.is_some();
     let Some((dir, value)) = find_session(runtime_dir, session_id)? else {
         bail!("Aegis: no sessions under {}", runtime_dir.display());
     };
@@ -743,6 +1221,28 @@ pub(crate) async fn commit_with_expected_hash(
     }
     println!("{git_trailer}");
     update_session_state(&dir, "committed", value.get("exit_code").and_then(|v| v.as_i64()).map(|v| v as i32));
+    let sid = value
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    if !keep_shadow && !is_partial_commit {
+        match compact_session_dir(runtime_dir, &dir, true, false) {
+            Ok(outcome) if outcome.reclaimed_bytes > 0 => {
+                println!(
+                    "compacted session {sid} (freed {}) — audit trail retained; pass --keep-shadow to preserve CoW workspace",
+                    crate::disk::format_bytes(outcome.reclaimed_bytes)
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("warning: committed successfully, but auto-compact failed: {err}");
+            }
+        }
+    } else if !keep_shadow && is_partial_commit {
+        println!(
+            "partial commit: keeping CoW shadow for remaining changes (run 'aegis-os sessions compact {sid}' when done)"
+        );
+    }
     Ok(())
 }
 
@@ -751,27 +1251,8 @@ pub(crate) fn discard(runtime_dir: &Path, session_id: Option<&str>) -> anyhow::R
         eprintln!("Aegis: no sessions under {}", runtime_dir.display());
         return Ok(());
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let aegis_bin = dir.join("agent_home/.aegis-bin");
-        let _ = std::fs::set_permissions(&aegis_bin, std::fs::Permissions::from_mode(0o755));
-        let _ = std::fs::set_permissions(aegis_bin.join("git"), std::fs::Permissions::from_mode(0o755));
-    }
-    let cow_link = dir.join("cow_workspace");
-    if let Ok(target) = std::fs::read_link(&cow_link) {
-        let _ = std::fs::remove_dir_all(&target);
-        if let Some(parent) = target.parent() {
-            if parent
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                == Some("launcher_sessions")
-            {
-                let _ = std::fs::remove_dir_all(parent);
-            }
-        }
-    }
+    relax_session_readonly_shims(&dir);
+    let _ = remove_session_vault_cow(runtime_dir, &dir);
     std::fs::remove_dir_all(&dir)
         .with_context(|| format!("removing session {}", dir.display()))?;
     println!("discarded {}", dir.display());
@@ -1309,4 +1790,191 @@ pub(crate) fn resolved_verify_command(host_project: &Path, override_cmd: Option<
         .and_then(|v| v.as_u64())
         .unwrap_or(60_000);
     Some((cmd, timeout))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_sessions_compact(
+    runtime_dir: &Path,
+    sessions: Vec<String>,
+    all_clean: bool,
+    workspace_filter: Option<&Path>,
+    older_than_days: Option<u64>,
+    force: bool,
+    apply: bool,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    if sessions.is_empty() && !all_clean {
+        bail!("specify session ID(s) to compact, or pass --all-clean");
+    }
+
+    let mut outcomes: Vec<CompactOutcome> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    if !sessions.is_empty() {
+        for raw_id in sessions {
+            let clean = raw_id.trim();
+            if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..")
+            {
+                bail!("invalid session_id '{raw_id}'");
+            }
+            let dir = runtime_dir.join("sessions").join(clean);
+            if !dir.join("session.json").is_file() {
+                bail!("session '{}' not found under {}", clean, runtime_dir.display());
+            }
+            outcomes.push(compact_session_dir(runtime_dir, &dir, force, !apply)?);
+        }
+    } else {
+        let ws_canon = workspace_filter
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let sessions_dir = runtime_dir.join("sessions");
+        if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
+            let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            dirs.sort();
+            for dir in dirs {
+                let meta_path = dir.join("session.json");
+                let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if let Some(ref target_ws) = ws_canon {
+                    let Some(ws_str) = value.get("workspace").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let ses_ws = std::fs::canonicalize(ws_str)
+                        .unwrap_or_else(|_| PathBuf::from(ws_str));
+                    if &ses_ws != target_ws {
+                        continue;
+                    }
+                }
+                let info = inspect_session_disk(runtime_dir, &dir, &value);
+                if info.live_running {
+                    continue;
+                }
+                if info.compacted && info.payload_bytes == 0 {
+                    continue;
+                }
+                if let Some(min_days) = older_than_days {
+                    if info.age_days < min_days {
+                        continue;
+                    }
+                }
+                if info.dirty && !force {
+                    warnings.push(format!(
+                        "skipped dirty session '{}' ({} payload; inspect with `aegis-os diff --session {}`)",
+                        info.session_id,
+                        crate::disk::format_bytes(info.payload_bytes),
+                        info.session_id
+                    ));
+                    continue;
+                }
+                if info.payload_bytes == 0 {
+                    continue;
+                }
+                outcomes.push(compact_session_dir(runtime_dir, &dir, force, !apply)?);
+            }
+        }
+    }
+
+    let total_bytes: u64 = outcomes.iter().map(|o| o.reclaimed_bytes).sum();
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "dry_run": !apply,
+                "count": outcomes.len(),
+                "reclaimable_bytes": if apply { 0 } else { total_bytes },
+                "reclaimed_bytes": if apply { total_bytes } else { 0 },
+                "sessions": outcomes,
+                "warnings": warnings,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!(
+        "Aegis Session Compaction ({})",
+        if apply { "APPLIED" } else { "DRY RUN" }
+    );
+    if outcomes.is_empty() {
+        println!("  No eligible sessions to compact.");
+    } else {
+        for o in &outcomes {
+            let tag = if o.already_compacted {
+                "already compacted"
+            } else if o.applied {
+                "compacted"
+            } else {
+                "would compact"
+            };
+            println!(
+                "  {:<18} {:>10}  {}",
+                o.session_id,
+                crate::disk::format_bytes(o.reclaimed_bytes),
+                tag
+            );
+        }
+        println!(
+            "  Total {}: {}",
+            if apply { "reclaimed" } else { "reclaimable" },
+            crate::disk::format_bytes(total_bytes)
+        );
+    }
+    for w in &warnings {
+        println!("  ! {w}");
+    }
+    if !apply && total_bytes > 0 {
+        println!("Dry-run complete. Re-run with `--yes` to apply.");
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_sessions_rm(
+    runtime_dir: &Path,
+    sessions: Vec<String>,
+    force: bool,
+    apply: bool,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    let mut outcomes: Vec<RemoveOutcome> = Vec::with_capacity(sessions.len());
+    for id in &sessions {
+        outcomes.push(remove_session_by_id(runtime_dir, id, force, !apply)?);
+    }
+    let total_bytes: u64 = outcomes.iter().map(|o| o.reclaimed_bytes).sum();
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "dry_run": !apply,
+                "count": outcomes.len(),
+                "reclaimable_bytes": if apply { 0 } else { total_bytes },
+                "reclaimed_bytes": if apply { total_bytes } else { 0 },
+                "sessions": outcomes,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!(
+        "Aegis Session Removal ({})",
+        if apply { "APPLIED" } else { "DRY RUN" }
+    );
+    for o in &outcomes {
+        println!(
+            "  {:<18} {:>10}  {}",
+            o.session_id,
+            crate::disk::format_bytes(o.reclaimed_bytes),
+            if o.applied { "removed" } else { "would remove" }
+        );
+    }
+    println!(
+        "  Total {}: {}",
+        if apply { "reclaimed" } else { "reclaimable" },
+        crate::disk::format_bytes(total_bytes)
+    );
+    if !apply && total_bytes > 0 {
+        println!("Dry-run complete. Re-run with `--yes` to apply.");
+    }
+    Ok(())
 }

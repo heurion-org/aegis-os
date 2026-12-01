@@ -272,6 +272,28 @@ pub(crate) async fn artifacts_fetch(
     Ok(())
 }
 
+fn maybe_print_disk_watermark_hint(session_dir: &Path) {
+    let Some(runtime_dir) = session_dir.parent().and_then(Path::parent) else {
+        return;
+    };
+    let warn_gb: f64 = std::env::var("AOS_DISK_WARN_GB")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(2.0);
+    if !warn_gb.is_finite() || warn_gb <= 0.0 {
+        return;
+    }
+    let threshold_bytes = (warn_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+    let (count, reclaimable_bytes) = crate::disk::quick_reclaimable_sessions_summary(runtime_dir);
+    if count > 0 && reclaimable_bytes >= threshold_bytes {
+        eprintln!(
+            "  disk:      {} safely reclaimable across {} exited session(s) — run 'aegis-os sessions compact --all-clean --yes'",
+            crate::disk::format_bytes(reclaimable_bytes),
+            count
+        );
+    }
+}
+
 pub(super) async fn print_exit_summary(
     session_dir: &Path,
     project: &Path,
@@ -296,46 +318,48 @@ pub(super) async fn print_exit_summary(
         }
     };
 
-    let changes = match CoWWorkspace::diff_dirs(project, shadow, None).await {
-        Ok(changes) => changes,
+    let pending = match CoWWorkspace::diff_dirs(project, shadow, None).await {
         Err(err) => {
             eprintln!("\nAgent exited; could not summarize shadow changes: {err}");
             if let Some(ref snap) = egress_snap {
                 print_egress(snap);
             }
-            return 0;
+            0
+        }
+        Ok(changes) if changes.is_empty() => {
+            eprintln!("\nAgent exited. No shadow changes.");
+            if let Some(ref snap) = egress_snap {
+                print_egress(snap);
+            }
+            0
+        }
+        Ok(changes) => {
+            eprintln!(
+                "\nAgent exited. {} artifact(s) changed in shadow:",
+                changes.len()
+            );
+            for change in changes.iter().take(20) {
+                eprintln!(
+                    "  {} {}",
+                    diff_label(&change.change_type),
+                    change.relative_path
+                );
+            }
+            if changes.len() > 20 {
+                eprintln!("  ... {} more", changes.len() - 20);
+            }
+            if let Some(ref snap) = egress_snap {
+                print_egress(snap);
+            }
+            eprintln!("  session: {}", session_dir.display());
+            eprintln!("  aegis-os diff      inspect");
+            eprintln!("  aegis-os commit    land (approval required)");
+            eprintln!("  aegis-os discard   drop this shadow");
+            changes.len()
         }
     };
-    if changes.is_empty() {
-        eprintln!("\nAgent exited. No shadow changes.");
-        if let Some(ref snap) = egress_snap {
-            print_egress(snap);
-        }
-        return 0;
-    }
-
-    eprintln!(
-        "\nAgent exited. {} artifact(s) changed in shadow:",
-        changes.len()
-    );
-    for change in changes.iter().take(20) {
-        eprintln!(
-            "  {} {}",
-            diff_label(&change.change_type),
-            change.relative_path
-        );
-    }
-    if changes.len() > 20 {
-        eprintln!("  ... {} more", changes.len() - 20);
-    }
-    if let Some(ref snap) = egress_snap {
-        print_egress(snap);
-    }
-    eprintln!("  session: {}", session_dir.display());
-    eprintln!("  aegis-os diff      inspect");
-    eprintln!("  aegis-os commit    land (approval required)");
-    eprintln!("  aegis-os discard   drop this shadow");
-    changes.len()
+    maybe_print_disk_watermark_hint(session_dir);
+    pending
 }
 
 

@@ -389,8 +389,8 @@ async fn main() -> anyhow::Result<()> {
     let runtime_dir = cli.runtime_dir.clone();
 
     match cli.command {
-        Commands::Status { json } => {
-            launcher::status(&runtime_dir, json)?;
+        Commands::Status { session, json } => {
+            launcher::status(&runtime_dir, session.as_deref(), json)?;
         }
 
         Commands::Last => {
@@ -426,15 +426,17 @@ async fn main() -> anyhow::Result<()> {
             allow_sensitive,
             yes,
             expected_diff_hash,
+            keep_shadow,
         } => {
             let filter = if paths.is_empty() { None } else { Some(paths) };
-            launcher::commit_with_expected_hash(
+            launcher::commit_with_options(
                 &runtime_dir,
                 session.as_deref(),
                 filter,
                 allow_sensitive,
                 yes,
                 expected_diff_hash.as_deref(),
+                keep_shadow,
             )
             .await?;
         }
@@ -774,6 +776,9 @@ async fn main() -> anyhow::Result<()> {
             dry_run,
             yes,
             compact_vaults,
+            keep_last,
+            max_gb,
+            compact_only,
             json,
         } => {
             let apply = yes && !dry_run;
@@ -783,6 +788,9 @@ async fn main() -> anyhow::Result<()> {
                 include_shadows,
                 force_dirty,
                 compact_vaults,
+                keep_last,
+                max_gb,
+                compact_only,
                 apply,
                 json,
             })
@@ -863,9 +871,82 @@ async fn main() -> anyhow::Result<()> {
             relay::handle_devices_command(action, &cli.runtime_dir, &identity).await?;
         }
 
-        Commands::Sessions { json } => {
-            relay::client::cmd_sessions(&cli.runtime_dir, json).await?;
-        }
+        Commands::Sessions {
+            json,
+            sort,
+            project,
+            here,
+            status,
+            dirty,
+            limit,
+            all,
+            local_only,
+            action,
+        } => match action {
+            Some(SessionsAction::Show { session_id, json }) => {
+                launcher::status(&runtime_dir, Some(&session_id), json)?;
+            }
+            Some(SessionsAction::Compact {
+                sessions,
+                all_clean,
+                project: compact_project,
+                here: compact_here,
+                older_than_days,
+                force,
+                dry_run,
+                yes,
+                json,
+            }) => {
+                let ws_filter = if let Some(p) = compact_project {
+                    Some(p)
+                } else if compact_here {
+                    Some(workspace.clone())
+                } else {
+                    None
+                };
+                launcher::cmd_sessions_compact(
+                    &runtime_dir,
+                    sessions,
+                    all_clean,
+                    ws_filter.as_deref(),
+                    older_than_days,
+                    force,
+                    yes && !dry_run,
+                    json,
+                )?;
+            }
+            Some(SessionsAction::Rm {
+                sessions,
+                force,
+                dry_run,
+                yes,
+                json,
+            }) => {
+                launcher::cmd_sessions_rm(&runtime_dir, sessions, force, yes && !dry_run, json)?;
+            }
+            None => {
+                let ws_filter = if let Some(p) = project {
+                    Some(p)
+                } else if here {
+                    Some(workspace.clone())
+                } else {
+                    None
+                };
+                relay::client::cmd_sessions(
+                    &cli.runtime_dir,
+                    relay::client::SessionListOptions {
+                        as_json: json,
+                        sort,
+                        workspace: ws_filter,
+                        status,
+                        dirty_only: dirty,
+                        limit: if all { None } else { Some(limit) },
+                        local_only,
+                    },
+                )
+                .await?;
+            }
+        },
 
         Commands::Attach {
             session_id,

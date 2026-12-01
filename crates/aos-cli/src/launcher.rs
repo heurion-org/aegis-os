@@ -71,11 +71,19 @@ use pty::*;
 use session_ops::*;
 pub(crate) use artifacts::{artifacts_fetch, artifacts_list, publish, verify};
 pub(crate) use session_ops::{
-    agent_doctor, agent_list, approval_evidence, commit_with_expected_hash,
-    detect_profile, diff, discard, find_in_path, last, list_sessions_for_workspace,
-    load_session_by_id, resolved_verify_command, sanitize_terminal_line, status,
-    why, workspace_profile_name,
+    agent_doctor, agent_list, approval_evidence, cmd_sessions_compact, cmd_sessions_rm,
+    commit_with_expected_hash, commit_with_options, compact_session_dir, detect_profile, diff,
+    discard, find_in_path, inspect_session_disk, last, list_sessions_for_workspace,
+    load_session_by_id, relax_session_readonly_shims, remove_session_vault_cow,
+    resolved_verify_command, sanitize_terminal_line, session_running_liveness, status, why,
+    workspace_profile_name, SessionDiskInfo,
 };
+
+fn current_launcher_process_info() -> (u32, Option<u64>) {
+    let pid = std::process::id();
+    let start_time = aos_core::session::proc_info(pid).map(|p| p.start_time);
+    (pid, start_time)
+}
 use staging::*;
 pub(crate) use staging::{ConfinedMcpTransport, install_git_shim, rewrite_hermes_config_for_l7, rewrite_opencode_config_for_l7, seed_agent_home, stage_confined_mcp_configs};
 
@@ -1694,6 +1702,7 @@ pub(super) async fn run_inner(
         extra_path,
     };
 
+    let (launcher_pid, launcher_start_time) = current_launcher_process_info();
     let session_meta = json!({
         "session_id": session_id.clone(),
         "mode": mode.clone(),
@@ -1717,6 +1726,8 @@ pub(super) async fn run_inner(
             "egress-allowlist+l7-base-url"
         },
         "status": "running",
+        "launcher_pid": launcher_pid,
+        "launcher_start_time": launcher_start_time,
         "created_at_ms": chrono::Utc::now().timestamp_millis(),
     });
     aos_core::session::write_bytes_atomic_synced(
@@ -2150,6 +2161,7 @@ pub(super) async fn run_isolated_inner(
     env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
     env.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
 
+    let (launcher_pid, launcher_start_time) = current_launcher_process_info();
     let meta = json!({
         "session_id": session_id,
         "mode": mode,
@@ -2170,6 +2182,8 @@ pub(super) async fn run_isolated_inner(
         "broker": true,
         "network": "vsock-egress-allowlist+l7-base-url",
         "status": "running",
+        "launcher_pid": launcher_pid,
+        "launcher_start_time": launcher_start_time,
         "created_at_ms": chrono::Utc::now().timestamp_millis(),
     });
     aos_core::session::write_bytes_atomic_synced(
@@ -2730,6 +2744,7 @@ pub(super) async fn run_macos_inner(
     push(&mut envs, "no_proxy", "127.0.0.1,localhost".to_string());
     append_credential_and_tls_envs(&mut envs, Some(&proxy), &harvested_secrets, command);
 
+    let (launcher_pid, launcher_start_time) = current_launcher_process_info();
     let meta = json!({
         "session_id": session_id,
         "mode": mode,
@@ -2750,6 +2765,8 @@ pub(super) async fn run_macos_inner(
         "network": "egress-allowlist+l7-base-url",
         "sandbox": "seatbelt",
         "status": "running",
+        "launcher_pid": launcher_pid,
+        "launcher_start_time": launcher_start_time,
         "created_at_ms": chrono::Utc::now().timestamp_millis(),
     });
     aos_core::session::write_bytes_atomic_synced(
@@ -5799,5 +5816,219 @@ env = { SECRET_KEY = "tok_inline_secret" }
         assert_ne!(f1, -1);
         assert_ne!(f0 & libc::FD_CLOEXEC, 0);
         assert_ne!(f1 & libc::FD_CLOEXEC, 0);
+    }
+
+    #[test]
+    fn compact_and_remove_session_enforce_guards_and_preserve_audit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join(".aegis");
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // 1. Clean exited session with vault symlink CoW + audit trail.
+        let ses_clean = runtime.join("sessions/ses_clean1");
+        let vault_ses = runtime.join("orgs/acme/launcher_sessions/ses_clean1");
+        let vault_cow = vault_ses.join("cow_workspace");
+        std::fs::create_dir_all(vault_cow.join("baseline_snapshot")).unwrap();
+        std::fs::create_dir_all(vault_cow.join("upper_workspace")).unwrap();
+        std::fs::write(vault_cow.join("baseline_snapshot/a.txt"), "same\n").unwrap();
+        std::fs::write(vault_cow.join("upper_workspace/a.txt"), "same\n").unwrap();
+        std::fs::create_dir_all(ses_clean.join("agent_home")).unwrap();
+        std::fs::write(ses_clean.join("agent_home/big.bin"), vec![1u8; 2048]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&vault_cow, ses_clean.join("cow_workspace")).unwrap();
+        std::fs::write(ses_clean.join("audit.jsonl"), "{\"event\":\"ok\"}\n").unwrap();
+        std::fs::write(
+            ses_clean.join("session.json"),
+            serde_json::to_vec_pretty(&json!({
+                "session_id": "ses_clean1",
+                "org_id": "acme",
+                "agent_id": "claude-code",
+                "workspace": ws.display().to_string(),
+                "shadow": vault_cow.join("upper_workspace").display().to_string(),
+                "status": "exited",
+                "created_at_ms": 1000,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let out = compact_session_dir(&runtime, &ses_clean, false, false).unwrap();
+        assert!(out.applied);
+        assert!(out.reclaimed_bytes >= 2048);
+        assert!(!ses_clean.join("cow_workspace").exists());
+        assert!(!ses_clean.join("agent_home").exists());
+        assert!(!vault_ses.exists());
+        assert!(ses_clean.join("audit.jsonl").exists());
+        let why_text = session_ops::format_why_summary(
+            &ses_clean,
+            &serde_json::from_str(&std::fs::read_to_string(ses_clean.join("session.json")).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(why_text.contains("ses_clean1"));
+
+        // 2. Live running session (current PID) refuses compact.
+        let (my_pid, my_start) = current_launcher_process_info();
+        let ses_live = runtime.join("sessions/ses_live1");
+        std::fs::create_dir_all(ses_live.join("agent_home")).unwrap();
+        std::fs::write(
+            ses_live.join("session.json"),
+            serde_json::to_vec_pretty(&json!({
+                "session_id": "ses_live1",
+                "status": "running",
+                "launcher_pid": my_pid,
+                "launcher_start_time": my_start,
+                "created_at_ms": 2000,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(compact_session_dir(&runtime, &ses_live, false, false).is_err());
+
+        // 3. Dead-PID stale session is allowed to compact.
+        let ses_stale = runtime.join("sessions/ses_stale1");
+        std::fs::create_dir_all(ses_stale.join("agent_home")).unwrap();
+        std::fs::write(ses_stale.join("agent_home/cache.bin"), vec![2u8; 512]).unwrap();
+        std::fs::write(
+            ses_stale.join("session.json"),
+            serde_json::to_vec_pretty(&json!({
+                "session_id": "ses_stale1",
+                "status": "running",
+                "launcher_pid": 999_999_992u32,
+                "launcher_start_time": 1u64,
+                "created_at_ms": 3000,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let stale_out = compact_session_dir(&runtime, &ses_stale, false, false).unwrap();
+        assert!(stale_out.applied);
+        let stale_meta: Value =
+            serde_json::from_str(&std::fs::read_to_string(ses_stale.join("session.json")).unwrap())
+                .unwrap();
+        assert_eq!(stale_meta["status"], "stale");
+        assert_eq!(stale_meta["compacted"], true);
+
+        // 4. Dirty session refuses compact & rm unless force=true.
+        let ses_dirty = runtime.join("sessions/ses_dirty1");
+        std::fs::create_dir_all(ses_dirty.join("cow_workspace/baseline_snapshot")).unwrap();
+        std::fs::create_dir_all(ses_dirty.join("cow_workspace/upper_workspace")).unwrap();
+        std::fs::write(ses_dirty.join("cow_workspace/baseline_snapshot/f.txt"), "v1\n").unwrap();
+        std::fs::write(ses_dirty.join("cow_workspace/upper_workspace/f.txt"), "v2\n").unwrap();
+        std::fs::write(
+            ses_dirty.join("session.json"),
+            serde_json::to_vec_pretty(&json!({
+                "session_id": "ses_dirty1",
+                "status": "exited",
+                "created_at_ms": 4000,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(compact_session_dir(&runtime, &ses_dirty, false, false).is_err());
+        assert!(remove_session_by_id(&runtime, "ses_dirty1", false, false).is_err());
+        let rm_out = remove_session_by_id(&runtime, "ses_dirty1", true, false).unwrap();
+        assert!(rm_out.applied);
+        assert!(!ses_dirty.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_with_options_auto_compacts_full_commit_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join(".aegis");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("a.txt"), "v1\n").unwrap();
+        std::fs::write(project.join("b.txt"), "v1\n").unwrap();
+
+        let setup_session = |sid: &str, content: &str| {
+            let runtime = runtime.clone();
+            let project = project.clone();
+            let sid = sid.to_string();
+            let content = content.to_string();
+            async move {
+                let sdir = runtime.join("sessions").join(&sid);
+                std::fs::create_dir_all(&sdir).unwrap();
+                let cow = CoWWorkspace::init(&project, sdir.join("cow_workspace"))
+                    .await
+                    .unwrap();
+                std::fs::write(cow.shadow_root().join("a.txt"), &content).unwrap();
+                std::fs::write(cow.shadow_root().join("b.txt"), &content).unwrap();
+                std::fs::create_dir_all(sdir.join("agent_home")).unwrap();
+                std::fs::write(sdir.join("agent_home/cache.bin"), vec![7u8; 1024]).unwrap();
+                std::fs::write(
+                    sdir.join("session.json"),
+                    serde_json::to_vec_pretty(&json!({
+                        "session_id": sid,
+                        "org_id": "acme",
+                        "agent_id": "claude-code",
+                        "mode": "implement",
+                        "profile": "code",
+                        "workspace": project.display().to_string(),
+                        "shadow": cow.shadow_root().display().to_string(),
+                        "agent_home": sdir.join("agent_home").display().to_string(),
+                        "status": "exited",
+                        "created_at_ms": 1,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                sdir
+            }
+        };
+
+        // 1. Partial commit keeps shadow and agent_home.
+        let s_partial = setup_session("ses_partial", "v2\n").await;
+        commit_with_options(
+            &runtime,
+            Some("ses_partial"),
+            Some(vec!["a.txt".to_string()]),
+            false,
+            true,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(s_partial.join("cow_workspace").exists());
+        assert!(s_partial.join("agent_home").exists());
+
+        // 2. Full commit with keep_shadow = true keeps shadow and agent_home.
+        let s_keep = setup_session("ses_keep", "v3\n").await;
+        commit_with_options(
+            &runtime,
+            Some("ses_keep"),
+            None,
+            false,
+            true,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(s_keep.join("cow_workspace").exists());
+        assert!(s_keep.join("agent_home").exists());
+
+        // 3. Default full commit (keep_shadow = false) auto-compacts shadow & agent_home, keeping session.json.
+        let s_auto = setup_session("ses_auto", "v4\n").await;
+        commit_with_options(
+            &runtime,
+            Some("ses_auto"),
+            None,
+            false,
+            true,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!s_auto.join("cow_workspace").exists());
+        assert!(!s_auto.join("agent_home").exists());
+        let meta: Value =
+            serde_json::from_str(&std::fs::read_to_string(s_auto.join("session.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["status"], "committed");
+        assert_eq!(meta["compacted"], true);
     }
 }

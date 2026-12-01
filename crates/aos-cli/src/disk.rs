@@ -70,6 +70,9 @@ pub struct GcOptions {
     pub include_shadows: bool,
     pub force_dirty: bool,
     pub compact_vaults: bool,
+    pub keep_last: Option<usize>,
+    pub max_gb: Option<f64>,
+    pub compact_only: bool,
     pub apply: bool,
     pub json: bool,
 }
@@ -91,6 +94,11 @@ pub struct GcReport {
     pub include_shadows: bool,
     pub force_dirty: bool,
     pub compact_vaults: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_last: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_gb: Option<f64>,
+    pub compact_only: bool,
     pub reclaimable_bytes: u64,
     pub reclaimed_bytes: u64,
     pub actions: Vec<GcAction>,
@@ -177,6 +185,10 @@ fn dir_stats_no_symlinks(path: &Path) -> DirStats {
     stats
 }
 
+pub(crate) fn dir_bytes_no_symlinks(path: &Path) -> u64 {
+    dir_stats_no_symlinks(path).bytes
+}
+
 fn file_len_no_symlink(path: &Path) -> u64 {
     std::fs::symlink_metadata(path)
         .ok()
@@ -199,11 +211,17 @@ fn session_status_and_age(ses_dir: &Path, dir_mtime: Option<SystemTime>, now: Sy
         return ("unknown".to_string(), mtime_age_days(dir_mtime, now), None);
     };
 
-    let status = val
+    let raw_status = val
         .get("status")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
         .to_ascii_lowercase();
+    let (_, stale) = crate::launcher::session_running_liveness(&val);
+    let status = if stale {
+        "stale".to_string()
+    } else {
+        raw_status
+    };
 
     let age_days = val
         .get("updated_at_ms")
@@ -629,17 +647,34 @@ pub async fn analyze_runtime_disk(runtime_dir: &Path) -> anyhow::Result<DiskRepo
                             report.protected_bytes = report.protected_bytes.saturating_add(stats.bytes);
                             continue;
                         }
-                        report.session_bytes = report.session_bytes.saturating_add(stats.bytes);
                         let (status, age_days, agent_ref) =
                             session_status_and_age(&ses_path, stats.max_mtime.or_else(|| ses_meta.modified().ok()), now);
+                        let (vault_cow_bytes, dirty, compacted) =
+                            if let Some(val) = read_session_json_no_symlink(&ses_path) {
+                                let info =
+                                    crate::launcher::inspect_session_disk(runtime_dir, &ses_path, &val);
+                                (
+                                    if info.cow_in_vault { info.cow_bytes } else { 0 },
+                                    info.dirty,
+                                    info.compacted,
+                                )
+                            } else {
+                                (0, false, false)
+                            };
+                        let total_entry_bytes = stats.bytes.saturating_add(vault_cow_bytes);
+                        report.session_bytes = report.session_bytes.saturating_add(total_entry_bytes);
                         let running = status == "running";
-                        let exited_prunable = matches!(status.as_str(), "exited" | "committed" | "discarded");
+                        let exited_prunable = matches!(
+                            status.as_str(),
+                            "exited" | "committed" | "discarded" | "failed" | "stale"
+                        );
                         let reclaimable = !running
                             && exited_prunable
+                            && !dirty
                             && age_days.is_some_and(|d| d >= DEFAULT_GC_OLDER_THAN_DAYS);
                         if reclaimable {
                             report.reclaimable_safe_bytes =
-                                report.reclaimable_safe_bytes.saturating_add(stats.bytes);
+                                report.reclaimable_safe_bytes.saturating_add(total_entry_bytes);
                         }
                         let category = if running {
                             "session_running"
@@ -648,17 +683,22 @@ pub async fn analyze_runtime_disk(runtime_dir: &Path) -> anyhow::Result<DiskRepo
                         } else {
                             "session_other"
                         };
+                        let note = if compacted {
+                            format!("status={status}, compacted")
+                        } else {
+                            format!("status={status}")
+                        };
                         report.entries.push(DiskEntry {
                             category: category.to_string(),
                             org_id: agent_ref.as_ref().map(|(o, _)| o.clone()),
                             agent_id: agent_ref.map(|(_, a)| a),
                             path: ses_path,
-                            bytes: stats.bytes,
+                            bytes: total_entry_bytes,
                             age_days,
                             live: running,
-                            dirty: false,
+                            dirty,
                             reclaimable,
-                            note: Some(format!("status={status}")),
+                            note: Some(note),
                         });
                     }
                 }
@@ -1081,6 +1121,44 @@ fn prune_cache_dir_target(
     }
 }
 
+fn read_session_json_no_symlink(ses_dir: &Path) -> Option<Value> {
+    let p = ses_dir.join("session.json");
+    let meta = std::fs::symlink_metadata(&p).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&p).ok()?;
+    serde_json::from_str::<Value>(&raw).ok()
+}
+
+pub(crate) fn quick_reclaimable_sessions_summary(runtime_dir: &Path) -> (usize, u64) {
+    let sessions_dir = runtime_dir.join("sessions");
+    let Ok(entries) = std::fs::read_dir(&sessions_dir) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("ses_") {
+            continue;
+        }
+        let dir = entry.path();
+        if !is_real_dir(&dir) {
+            continue;
+        }
+        let Some(val) = read_session_json_no_symlink(&dir) else {
+            continue;
+        };
+        let info = crate::launcher::inspect_session_disk(runtime_dir, &dir, &val);
+        if !info.live_running && !info.dirty && !info.compacted && info.reclaimable_bytes > 0 {
+            count += 1;
+            bytes = bytes.saturating_add(info.reclaimable_bytes);
+        }
+    }
+    (count, bytes)
+}
+
 pub async fn run_gc_plan(opts: &GcOptions) -> anyhow::Result<GcReport> {
     let now = SystemTime::now();
     let live_agents = load_live_agents(&opts.runtime_dir).await;
@@ -1090,15 +1168,23 @@ pub async fn run_gc_plan(opts: &GcOptions) -> anyhow::Result<GcReport> {
         include_shadows: opts.include_shadows,
         force_dirty: opts.force_dirty,
         compact_vaults: opts.compact_vaults,
+        keep_last: opts.keep_last,
+        max_gb: opts.max_gb,
+        compact_only: opts.compact_only,
         reclaimable_bytes: 0,
         reclaimed_bytes: 0,
         actions: Vec::new(),
         warnings: Vec::new(),
     };
 
-    if opts.force_dirty && !opts.include_shadows {
+    if opts.force_dirty
+        && !opts.include_shadows
+        && !opts.compact_only
+        && opts.keep_last.is_none()
+        && opts.max_gb.is_none()
+    {
         report.warnings.push(
-            "`--force-dirty` has no effect without `--include-shadows`; CoW shadow workspaces were left untouched."
+            "`--force-dirty` has no effect without `--include-shadows`, `--compact-only`, `--keep-last`, or `--max-gb`; CoW shadow workspaces were left untouched."
                 .to_string(),
         );
     }
@@ -1280,7 +1366,7 @@ pub async fn run_gc_plan(opts: &GcOptions) -> anyhow::Result<GcReport> {
         }
     }
 
-    // 2. Old exited sessions under `sessions/ses_*` (preserving `running` sessions and radar/reminders/stop-budget).
+    // 2. Old exited/failed/stale sessions under `sessions/ses_*` + optional `--keep-last` / `--max-gb` quota compaction.
     let sessions_dir = opts.runtime_dir.join("sessions");
     if is_real_dir(&sessions_dir) {
         let mut ses_paths: Vec<PathBuf> = std::fs::read_dir(&sessions_dir)?
@@ -1288,6 +1374,14 @@ pub async fn run_gc_plan(opts: &GcOptions) -> anyhow::Result<GcReport> {
             .map(|e| e.path())
             .collect();
         ses_paths.sort();
+
+        struct QuotaCandidate {
+            dir: PathBuf,
+            workspace: String,
+            created_at_ms: i64,
+            info: crate::launcher::SessionDiskInfo,
+        }
+        let mut remaining_uncompacted: Vec<QuotaCandidate> = Vec::new();
 
         for ses_dir in ses_paths {
             let ses_name = ses_dir
@@ -1305,66 +1399,313 @@ pub async fn run_gc_plan(opts: &GcOptions) -> anyhow::Result<GcReport> {
             });
             let (status, age_opt, _) = session_status_and_age(&ses_dir, dir_mtime, now);
             let age_days = age_opt.unwrap_or(0);
+            let val_opt = read_session_json_no_symlink(&ses_dir);
+            let info_opt = val_opt
+                .as_ref()
+                .map(|val| crate::launcher::inspect_session_disk(&opts.runtime_dir, &ses_dir, val));
+            let workspace_key = val_opt
+                .as_ref()
+                .and_then(|v| v.get("workspace").and_then(|w| w.as_str()))
+                .map(|ws| {
+                    std::fs::canonicalize(ws)
+                        .unwrap_or_else(|_| PathBuf::from(ws))
+                        .display()
+                        .to_string()
+                })
+                .unwrap_or_else(|| "_unknown".to_string());
+            let vault_cow_bytes = info_opt
+                .as_ref()
+                .filter(|i| i.cow_in_vault)
+                .map(|i| i.cow_bytes)
+                .unwrap_or(0);
+            let dirty = info_opt.as_ref().is_some_and(|i| i.dirty);
+            let total_bytes = stats.bytes.saturating_add(vault_cow_bytes);
 
             if status == "running" {
                 report.actions.push(GcAction {
                     kind: "skip_live".to_string(),
                     category: "session_running".to_string(),
-                    path: ses_dir,
-                    bytes: stats.bytes,
+                    path: ses_dir.clone(),
+                    bytes: total_bytes,
                     applied: false,
                     reason: "session is marked `running`".to_string(),
                 });
+                if let Some(info) = info_opt {
+                    if !info.compacted && info.payload_bytes > 0 {
+                        remaining_uncompacted.push(QuotaCandidate {
+                            dir: ses_dir,
+                            workspace: workspace_key,
+                            created_at_ms: info.created_at_ms,
+                            info,
+                        });
+                    }
+                }
                 continue;
             }
-            if !matches!(status.as_str(), "exited" | "committed" | "discarded") {
-                continue;
-            }
-            if age_days < opts.older_than_days {
-                report.actions.push(GcAction {
-                    kind: "skip_recent".to_string(),
-                    category: "session_exited".to_string(),
-                    path: ses_dir,
-                    bytes: stats.bytes,
-                    applied: false,
-                    reason: format!(
-                        "exited session age {age_days}d is newer than --older-than-days {}",
-                        opts.older_than_days
-                    ),
-                });
+            if !matches!(
+                status.as_str(),
+                "exited" | "committed" | "discarded" | "failed" | "stale"
+            ) {
                 continue;
             }
 
-            report.reclaimable_bytes = report.reclaimable_bytes.saturating_add(stats.bytes);
-            if opts.apply {
-                match remove_dir_safe(&ses_dir) {
-                    Ok(()) => {
-                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(stats.bytes);
+            let mut handled_in_pass1 = false;
+            if dirty && !opts.force_dirty {
+                report.actions.push(GcAction {
+                    kind: "skip_dirty".to_string(),
+                    category: "session_exited".to_string(),
+                    path: ses_dir.clone(),
+                    bytes: total_bytes,
+                    applied: false,
+                    reason: format!(
+                        "session has uncommitted shadow changes ({status}); pass --force-dirty to remove"
+                    ),
+                });
+            } else if age_days < opts.older_than_days {
+                report.actions.push(GcAction {
+                    kind: "skip_recent".to_string(),
+                    category: "session_exited".to_string(),
+                    path: ses_dir.clone(),
+                    bytes: total_bytes,
+                    applied: false,
+                    reason: format!(
+                        "session age {age_days}d is newer than --older-than-days {}",
+                        opts.older_than_days
+                    ),
+                });
+            } else if opts.compact_only {
+                let payload_bytes = info_opt.as_ref().map(|i| i.payload_bytes).unwrap_or(0);
+                let already_compacted = info_opt.as_ref().is_some_and(|i| i.compacted);
+                if !already_compacted && payload_bytes > 0 {
+                    match crate::launcher::compact_session_dir(
+                        &opts.runtime_dir,
+                        &ses_dir,
+                        opts.force_dirty,
+                        !opts.apply,
+                    ) {
+                        Ok(outcome) => {
+                            handled_in_pass1 = true;
+                            report.reclaimable_bytes =
+                                report.reclaimable_bytes.saturating_add(outcome.reclaimed_bytes);
+                            if outcome.applied {
+                                report.reclaimed_bytes =
+                                    report.reclaimed_bytes.saturating_add(outcome.reclaimed_bytes);
+                            }
+                            report.actions.push(GcAction {
+                                kind: "compact_session".to_string(),
+                                category: "session_exited".to_string(),
+                                path: ses_dir.clone(),
+                                bytes: outcome.reclaimed_bytes,
+                                applied: outcome.applied,
+                                reason: if outcome.applied {
+                                    format!("compacted session ({status}, {age_days}d old)")
+                                } else {
+                                    format!(
+                                        "dry-run: compact session ({status}, {age_days}d old)"
+                                    )
+                                },
+                            });
+                        }
+                        Err(err) => {
+                            report.warnings.push(format!(
+                                "Failed to compact session '{}': {err}",
+                                ses_dir.display()
+                            ));
+                        }
+                    }
+                }
+            } else {
+                handled_in_pass1 = true;
+                report.reclaimable_bytes = report.reclaimable_bytes.saturating_add(total_bytes);
+                if opts.apply {
+                    crate::launcher::relax_session_readonly_shims(&ses_dir);
+                    let _ = crate::launcher::remove_session_vault_cow(&opts.runtime_dir, &ses_dir);
+                    match remove_dir_safe(&ses_dir) {
+                        Ok(()) => {
+                            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(total_bytes);
+                            report.actions.push(GcAction {
+                                kind: "remove_dir".to_string(),
+                                category: "session_exited".to_string(),
+                                path: ses_dir.clone(),
+                                bytes: total_bytes,
+                                applied: true,
+                                reason: format!("session ({status}, {age_days}d old)"),
+                            });
+                        }
+                        Err(err) => {
+                            report.warnings.push(format!(
+                                "Failed to remove session '{}': {err}",
+                                ses_dir.display()
+                            ));
+                        }
+                    }
+                } else {
+                    report.actions.push(GcAction {
+                        kind: "remove_dir".to_string(),
+                        category: "session_exited".to_string(),
+                        path: ses_dir.clone(),
+                        bytes: total_bytes,
+                        applied: false,
+                        reason: format!("dry-run: session ({status}, {age_days}d old)"),
+                    });
+                }
+            }
+
+            if !handled_in_pass1 {
+                if let Some(info) = info_opt {
+                    if !info.compacted && info.payload_bytes > 0 {
+                        remaining_uncompacted.push(QuotaCandidate {
+                            dir: ses_dir,
+                            workspace: workspace_key,
+                            created_at_ms: info.created_at_ms,
+                            info,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Pass 2: `--keep-last N` per workspace (compact older clean eligible sessions).
+        let mut compacted_in_pass2: BTreeSet<PathBuf> = BTreeSet::new();
+        if let Some(keep_last) = opts.keep_last {
+            let mut by_workspace: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (idx, item) in remaining_uncompacted.iter().enumerate() {
+                by_workspace
+                    .entry(item.workspace.clone())
+                    .or_default()
+                    .push(idx);
+            }
+            for (_ws, mut indices) in by_workspace {
+                indices.sort_by(|&a, &b| {
+                    remaining_uncompacted[b]
+                        .created_at_ms
+                        .cmp(&remaining_uncompacted[a].created_at_ms)
+                        .then_with(|| remaining_uncompacted[b].dir.cmp(&remaining_uncompacted[a].dir))
+                });
+                for idx in indices.into_iter().skip(keep_last) {
+                    let cand = &remaining_uncompacted[idx];
+                    if cand.info.live_running {
+                        continue;
+                    }
+                    if cand.info.dirty && !opts.force_dirty {
                         report.actions.push(GcAction {
-                            kind: "remove_dir".to_string(),
-                            category: "session_exited".to_string(),
-                            path: ses_dir,
-                            bytes: stats.bytes,
-                            applied: true,
-                            reason: format!("exited session ({status}, {age_days}d old)"),
+                            kind: "skip_dirty".to_string(),
+                            category: "session_quota".to_string(),
+                            path: cand.dir.clone(),
+                            bytes: cand.info.payload_bytes,
+                            applied: false,
+                            reason: format!(
+                                "dirty session preserved despite --keep-last {keep_last}"
+                            ),
+                        });
+                        continue;
+                    }
+                    match crate::launcher::compact_session_dir(
+                        &opts.runtime_dir,
+                        &cand.dir,
+                        opts.force_dirty,
+                        !opts.apply,
+                    ) {
+                        Ok(outcome) => {
+                            compacted_in_pass2.insert(cand.dir.clone());
+                            report.reclaimable_bytes =
+                                report.reclaimable_bytes.saturating_add(outcome.reclaimed_bytes);
+                            if outcome.applied {
+                                report.reclaimed_bytes =
+                                    report.reclaimed_bytes.saturating_add(outcome.reclaimed_bytes);
+                            }
+                            report.actions.push(GcAction {
+                                kind: "compact_session".to_string(),
+                                category: "session_quota".to_string(),
+                                path: cand.dir.clone(),
+                                bytes: outcome.reclaimed_bytes,
+                                applied: outcome.applied,
+                                reason: format!(
+                                    "{}exceeded --keep-last {keep_last} ({})",
+                                    if outcome.applied { "" } else { "dry-run: " },
+                                    cand.info.effective_status
+                                ),
+                            });
+                        }
+                        Err(err) => {
+                            report.warnings.push(format!(
+                                "Failed to compact session '{}': {err}",
+                                cand.dir.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 3: `--max-gb` global session payload cap (compact oldest clean eligible sessions).
+        if let Some(max_gb) = opts.max_gb {
+            let max_bytes = (max_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64;
+            let mut current_payload_bytes: u64 = remaining_uncompacted
+                .iter()
+                .filter(|c| !compacted_in_pass2.contains(&c.dir))
+                .map(|c| c.info.payload_bytes)
+                .sum();
+            let mut candidates: Vec<&QuotaCandidate> = remaining_uncompacted
+                .iter()
+                .filter(|c| {
+                    !compacted_in_pass2.contains(&c.dir)
+                        && !c.info.live_running
+                        && (!c.info.dirty || opts.force_dirty)
+                })
+                .collect();
+            candidates.sort_by(|a, b| {
+                a.created_at_ms
+                    .cmp(&b.created_at_ms)
+                    .then_with(|| a.dir.cmp(&b.dir))
+            });
+            for cand in candidates {
+                if current_payload_bytes <= max_bytes {
+                    break;
+                }
+                match crate::launcher::compact_session_dir(
+                    &opts.runtime_dir,
+                    &cand.dir,
+                    opts.force_dirty,
+                    !opts.apply,
+                ) {
+                    Ok(outcome) => {
+                        current_payload_bytes =
+                            current_payload_bytes.saturating_sub(outcome.reclaimed_bytes);
+                        report.reclaimable_bytes =
+                            report.reclaimable_bytes.saturating_add(outcome.reclaimed_bytes);
+                        if outcome.applied {
+                            report.reclaimed_bytes =
+                                report.reclaimed_bytes.saturating_add(outcome.reclaimed_bytes);
+                        }
+                        report.actions.push(GcAction {
+                            kind: "compact_session".to_string(),
+                            category: "session_quota".to_string(),
+                            path: cand.dir.clone(),
+                            bytes: outcome.reclaimed_bytes,
+                            applied: outcome.applied,
+                            reason: format!(
+                                "{}exceeded --max-gb {:.2} ({})",
+                                if outcome.applied { "" } else { "dry-run: " },
+                                max_gb,
+                                cand.info.effective_status
+                            ),
                         });
                     }
                     Err(err) => {
                         report.warnings.push(format!(
-                            "Failed to remove session '{}': {err}",
-                            ses_dir.display()
+                            "Failed to compact session '{}': {err}",
+                            cand.dir.display()
                         ));
                     }
                 }
-            } else {
-                report.actions.push(GcAction {
-                    kind: "remove_dir".to_string(),
-                    category: "session_exited".to_string(),
-                    path: ses_dir,
-                    bytes: stats.bytes,
-                    applied: false,
-                    reason: format!("dry-run: exited session ({status}, {age_days}d old)"),
-                });
+            }
+            if current_payload_bytes > max_bytes {
+                report.warnings.push(format!(
+                    "Session payload remains {} (above --max-gb {:.2}) due to live or dirty sessions",
+                    format_bytes(current_payload_bytes),
+                    max_gb
+                ));
             }
         }
     }
@@ -1498,11 +1839,14 @@ pub async fn render_gc_command(opts: GcOptions) -> anyhow::Result<()> {
         if report.dry_run { "DRY RUN" } else { "APPLIED" }
     );
     println!(
-        "  Policy: older_than_days={}, include_shadows={}, force_dirty={}, compact_vaults={}",
+        "  Policy: older_than_days={}, include_shadows={}, force_dirty={}, compact_vaults={}, compact_only={}, keep_last={:?}, max_gb={:?}",
         report.older_than_days,
         report.include_shadows,
         report.force_dirty,
-        report.compact_vaults
+        report.compact_vaults,
+        report.compact_only,
+        report.keep_last,
+        report.max_gb
     );
     if report.dry_run {
         println!(
@@ -1714,6 +2058,9 @@ mod tests {
             include_shadows: false,
             force_dirty: false,
             compact_vaults: false,
+            keep_last: None,
+            max_gb: None,
+            compact_only: false,
             apply: false,
             json: false,
         })
@@ -1732,6 +2079,9 @@ mod tests {
             include_shadows: false,
             force_dirty: false,
             compact_vaults: false,
+            keep_last: None,
+            max_gb: None,
+            compact_only: false,
             apply: true,
             json: false,
         })
@@ -1754,6 +2104,9 @@ mod tests {
             include_shadows: true,
             force_dirty: false,
             compact_vaults: false,
+            keep_last: None,
+            max_gb: None,
+            compact_only: false,
             apply: true,
             json: false,
         })
@@ -1794,6 +2147,9 @@ mod tests {
             include_shadows: true,
             force_dirty: true,
             compact_vaults: false,
+            keep_last: None,
+            max_gb: None,
+            compact_only: false,
             apply: true,
             json: false,
         })
@@ -1867,6 +2223,9 @@ mod tests {
             include_shadows: false,
             force_dirty: false,
             compact_vaults: false,
+            keep_last: None,
+            max_gb: None,
+            compact_only: false,
             apply: true,
             json: false,
         })
@@ -1906,6 +2265,9 @@ mod tests {
             include_shadows: false,
             force_dirty: false,
             compact_vaults: false,
+            keep_last: None,
+            max_gb: None,
+            compact_only: false,
             apply: true,
             json: false,
         })
@@ -1924,6 +2286,9 @@ mod tests {
             include_shadows: false,
             force_dirty: false,
             compact_vaults: false,
+            keep_last: None,
+            max_gb: None,
+            compact_only: false,
             apply: true,
             json: false,
         })
@@ -1957,6 +2322,9 @@ mod tests {
             include_shadows: false,
             force_dirty: false,
             compact_vaults: true,
+            keep_last: None,
+            max_gb: None,
+            compact_only: false,
             apply: true,
             json: false,
         })
@@ -1982,5 +2350,217 @@ mod tests {
                 a.kind == "compact_vault" && a.category == "vault" && !a.applied
             }));
         }
+    }
+
+    #[tokio::test]
+    async fn gc_reclaims_failed_and_stale_sessions_and_vault_symlinks() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = root_tmp.path().join(".aegis");
+        let external_dir = root_tmp.path().join("external_host_data");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        write_bytes(&external_dir.join("keep.bin"), 4096, b'E');
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let old_ms = now_ms - 10 * 86_400_000;
+
+        // 1. Legacy running session without launcher_pid -> preserved.
+        let ses_legacy_live = runtime_dir.join("sessions/ses_legacy_live");
+        write_bytes(&ses_legacy_live.join("agent_home/data.bin"), 500, b'L');
+        std::fs::write(
+            ses_legacy_live.join("session.json"),
+            serde_json::json!({
+                "session_id": "ses_legacy_live",
+                "status": "running",
+                "org_id": "personal",
+                "agent_id": "claude-code",
+                "created_at_ms": old_ms,
+                "updated_at_ms": old_ms,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 2. Dead-PID running session -> detected as stale and reclaimed, along with vault symlink target.
+        let ses_stale = runtime_dir.join("sessions/ses_stale_vault");
+        std::fs::create_dir_all(&ses_stale).unwrap();
+        let vault_ses = runtime_dir.join("orgs/personal/launcher_sessions/ses_stale_vault");
+        let vault_cow = vault_ses.join("cow_workspace");
+        write_bytes(&vault_cow.join("baseline_snapshot/a.txt"), 10, b'A');
+        write_bytes(&vault_cow.join("upper_workspace/a.txt"), 10, b'A');
+        write_bytes(&vault_cow.join("baseline_snapshot/extra.bin"), 2048, b'V');
+        write_bytes(&vault_cow.join("upper_workspace/extra.bin"), 2048, b'V');
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&vault_cow, ses_stale.join("cow_workspace")).unwrap();
+        std::fs::write(
+            ses_stale.join("session.json"),
+            serde_json::json!({
+                "session_id": "ses_stale_vault",
+                "status": "running",
+                "launcher_pid": 999_999_991u32,
+                "launcher_start_time": 1u64,
+                "org_id": "personal",
+                "agent_id": "claude-code",
+                "created_at_ms": old_ms,
+                "updated_at_ms": old_ms,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 3. Failed session with external symlink inside agent_home -> session removed, external untouched.
+        let ses_failed = runtime_dir.join("sessions/ses_failed");
+        write_bytes(&ses_failed.join("agent_home/cache.bin"), 1024, b'F');
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external_dir, ses_failed.join("agent_home/ext_link")).unwrap();
+        std::fs::write(
+            ses_failed.join("session.json"),
+            serde_json::json!({
+                "session_id": "ses_failed",
+                "status": "failed",
+                "org_id": "personal",
+                "agent_id": "claude-code",
+                "created_at_ms": old_ms,
+                "updated_at_ms": old_ms,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let disk_report = analyze_runtime_disk(&runtime_dir).await.unwrap();
+        let stale_entry = disk_report
+            .entries
+            .iter()
+            .find(|e| e.path == ses_stale)
+            .unwrap();
+        assert!(!stale_entry.live);
+        assert!(!stale_entry.dirty);
+        assert!(stale_entry.bytes >= 2048);
+
+        let gc = run_gc_plan(&GcOptions {
+            runtime_dir: runtime_dir.clone(),
+            older_than_days: 7,
+            include_shadows: false,
+            force_dirty: false,
+            compact_vaults: false,
+            keep_last: None,
+            max_gb: None,
+            compact_only: false,
+            apply: true,
+            json: false,
+        })
+        .await
+        .unwrap();
+
+        assert!(ses_legacy_live.exists(), "legacy running session must stay");
+        assert!(!ses_stale.exists(), "stale session must be reclaimed");
+        assert!(!vault_ses.exists(), "vault launcher_sessions target must be reclaimed");
+        assert!(!ses_failed.exists(), "failed session must be reclaimed");
+        assert!(external_dir.join("keep.bin").exists(), "external data must never be deleted");
+        assert!(gc.reclaimed_bytes >= 2048 + 1024);
+    }
+
+    #[tokio::test]
+    async fn gc_keep_last_max_gb_and_compact_only_preserve_audit_and_protect_dirty() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = root_tmp.path().join(".aegis");
+        let ws = root_tmp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let mk_session = |id: &str, created_ms: i64, dirty: bool, size: usize| {
+            let dir = runtime_dir.join("sessions").join(id);
+            write_bytes(&dir.join("agent_home/blob.bin"), size, b'X');
+            write_bytes(&dir.join("cow_workspace/baseline_snapshot/f.txt"), 5, b'A');
+            write_bytes(
+                &dir.join("cow_workspace/upper_workspace/f.txt"),
+                5,
+                if dirty { b'B' } else { b'A' },
+            );
+            std::fs::write(dir.join("audit.jsonl"), "{\"event\":\"test\"}\n").unwrap();
+            std::fs::write(
+                dir.join("session.json"),
+                serde_json::json!({
+                    "session_id": id,
+                    "status": "exited",
+                    "org_id": "personal",
+                    "agent_id": "claude-code",
+                    "workspace": ws.display().to_string(),
+                    "shadow": dir.join("cow_workspace/upper_workspace").display().to_string(),
+                    "created_at_ms": created_ms,
+                    "updated_at_ms": created_ms,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            dir
+        };
+
+        let s_old_clean = mk_session("ses_1_old_clean", now_ms - 3_000, false, 4096);
+        let s_mid_dirty = mk_session("ses_2_mid_dirty", now_ms - 2_000, true, 4096);
+        let s_new_clean = mk_session("ses_3_new_clean", now_ms - 1_000, false, 4096);
+
+        // 1. keep_last = 1 (older_than_days = 999 so Pass 1 skips):
+        //    s_new_clean stays full (newest 1), s_mid_dirty is protected, s_old_clean is compacted!
+        let r1 = run_gc_plan(&GcOptions {
+            runtime_dir: runtime_dir.clone(),
+            older_than_days: 999,
+            include_shadows: false,
+            force_dirty: false,
+            compact_vaults: false,
+            keep_last: Some(1),
+            max_gb: None,
+            compact_only: false,
+            apply: true,
+            json: false,
+        })
+        .await
+        .unwrap();
+        assert!(!s_old_clean.join("cow_workspace").exists());
+        assert!(!s_old_clean.join("agent_home").exists());
+        assert!(s_old_clean.join("session.json").exists());
+        assert!(s_old_clean.join("audit.jsonl").exists());
+        assert!(s_mid_dirty.join("cow_workspace").exists());
+        assert!(s_new_clean.join("cow_workspace").exists());
+        assert!(r1.reclaimed_bytes >= 4096);
+
+        // 2. max_gb = 0.0 -> compacts s_new_clean too, warns about s_mid_dirty.
+        let r2 = run_gc_plan(&GcOptions {
+            runtime_dir: runtime_dir.clone(),
+            older_than_days: 999,
+            include_shadows: false,
+            force_dirty: false,
+            compact_vaults: false,
+            keep_last: None,
+            max_gb: Some(0.0),
+            compact_only: false,
+            apply: true,
+            json: false,
+        })
+        .await
+        .unwrap();
+        assert!(!s_new_clean.join("cow_workspace").exists());
+        assert!(s_new_clean.join("audit.jsonl").exists());
+        assert!(s_mid_dirty.join("cow_workspace").exists());
+        assert!(r2.warnings.iter().any(|w| w.contains("--max-gb")));
+
+        // 3. compact_only + older_than_days = 0 + force_dirty = true compacts s_mid_dirty while keeping audit!
+        let r3 = run_gc_plan(&GcOptions {
+            runtime_dir: runtime_dir.clone(),
+            older_than_days: 0,
+            include_shadows: false,
+            force_dirty: true,
+            compact_vaults: false,
+            keep_last: None,
+            max_gb: None,
+            compact_only: true,
+            apply: true,
+            json: false,
+        })
+        .await
+        .unwrap();
+        assert!(!s_mid_dirty.join("cow_workspace").exists());
+        assert!(s_mid_dirty.join("session.json").exists());
+        assert!(s_mid_dirty.join("audit.jsonl").exists());
+        assert!(r3.reclaimed_bytes >= 4096);
     }
 }

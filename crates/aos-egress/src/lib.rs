@@ -528,6 +528,82 @@ impl AegisEgressGateway {
             .map(str::to_string)
     }
 
+    fn is_standard_auth_header(header_key: &str) -> bool {
+        header_key.eq_ignore_ascii_case("authorization")
+            || header_key.eq_ignore_ascii_case("x-api-key")
+            || header_key.eq_ignore_ascii_case("x-goog-api-key")
+    }
+
+    fn is_authorized_provider_auth_dlp_hit(
+        target_domain: &str,
+        header_key: &str,
+        header_val: &str,
+        dlp_label: &str,
+    ) -> bool {
+        // Never exempt placeholders, PEM keys, AWS keys, URL userinfo, or non-LLM tokens.
+        if !matches!(
+            dlp_label,
+            "DLP:AUTH_HEADER_TOKEN" | "DLP:TOKEN_sk-ant" | "DLP:TOKEN_sk-proj"
+        ) {
+            return false;
+        }
+        let contains_foreign = |prefixes: &[&str]| prefixes.iter().any(|p| header_val.contains(p));
+        let universal_foreign = &[
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "github_oauth_",
+            "xoxb-",
+            "glpat-",
+            "npm_",
+            "AKIA",
+            "-----BEGIN ",
+        ];
+        if contains_foreign(universal_foreign) {
+            return false;
+        }
+
+        if target_domain.eq_ignore_ascii_case("api.anthropic.com") {
+            let ok_hdr = header_key.eq_ignore_ascii_case("authorization")
+                || header_key.eq_ignore_ascii_case("x-api-key");
+            return ok_hdr
+                && matches!(dlp_label, "DLP:TOKEN_sk-ant" | "DLP:AUTH_HEADER_TOKEN")
+                && !contains_foreign(&["sk-proj-", "sk-live-"]);
+        }
+        if target_domain.eq_ignore_ascii_case("api.openai.com")
+            || target_domain.eq_ignore_ascii_case("chatgpt.com")
+        {
+            return header_key.eq_ignore_ascii_case("authorization")
+                && matches!(dlp_label, "DLP:TOKEN_sk-proj" | "DLP:AUTH_HEADER_TOKEN")
+                && !contains_foreign(&["sk-ant-", "sk-live-"]);
+        }
+        if target_domain.eq_ignore_ascii_case("generativelanguage.googleapis.com")
+            || target_domain.eq_ignore_ascii_case("cloudcode-pa.googleapis.com")
+        {
+            let ok_hdr = header_key.eq_ignore_ascii_case("authorization")
+                || header_key.eq_ignore_ascii_case("x-goog-api-key");
+            return ok_hdr
+                && dlp_label == "DLP:AUTH_HEADER_TOKEN"
+                && !contains_foreign(&["sk-ant-", "sk-proj-", "sk-live-"]);
+        }
+        if matches!(
+            target_domain.to_ascii_lowercase().as_str(),
+            "api.deepseek.com"
+                | "api.mistral.ai"
+                | "api.groq.com"
+                | "api.x.ai"
+                | "openrouter.ai"
+        ) {
+            return header_key.eq_ignore_ascii_case("authorization")
+                && dlp_label == "DLP:AUTH_HEADER_TOKEN"
+                && !contains_foreign(&["sk-ant-", "sk-proj-", "sk-live-"]);
+        }
+        false
+    }
+
     pub async fn inspect_and_inject(
         &self,
         identity: &AgentIdentity,
@@ -719,7 +795,72 @@ impl AegisEgressGateway {
                 }
             }
             if !aos_core::ablated("secret_binding") && !aos_core::ablated("secret_vault") {
-                if let Some(dlp_hit) =
+                if Self::is_standard_auth_header(header_key) {
+                    if has_bound_secret_placeholder(&header_dlp_shadow).is_some() {
+                        return Ok(EgressVerdict::BlockedSecretExfiltration {
+                            placeholder: "$AOS_SECRET_* (outbound DLP)".to_string(),
+                            unauthorized_domain: format!(
+                                "{} (outbound DLP header violation on {} header '{}')",
+                                req.target_domain, normalized_path, header_key
+                            ),
+                        });
+                    }
+                    for &(vault_key, secret_entry) in &entries {
+                        if vault_key.starts_with(&org_prefix)
+                            && !secret_entry.real_secret_value.is_empty()
+                            && header_dlp_shadow.contains(&secret_entry.real_secret_value)
+                        {
+                            let domain_ok = secret_entry
+                                .allowed_domains
+                                .iter()
+                                .any(|d| d.eq_ignore_ascii_case(&req.target_domain));
+                            let scope_ok = scopes.get(vault_key).is_none_or(|scope| {
+                                let method_ok = scope.allowed_methods.is_empty()
+                                    || scope
+                                        .allowed_methods
+                                        .iter()
+                                        .any(|m| m.eq_ignore_ascii_case(&req.method));
+                                let path_ok = scope.allowed_path_prefixes.is_empty()
+                                    || scope
+                                        .allowed_path_prefixes
+                                        .iter()
+                                        .any(|p| normalized_path.starts_with(p));
+                                method_ok && path_ok
+                            });
+                            if domain_ok && scope_ok {
+                                header_dlp_shadow = header_dlp_shadow
+                                    .replace(&secret_entry.real_secret_value, "");
+                            } else {
+                                return Ok(EgressVerdict::BlockedSecretExfiltration {
+                                    placeholder: format!(
+                                        "{} (outbound DLP)",
+                                        secret_entry.placeholder
+                                    ),
+                                    unauthorized_domain: format!(
+                                        "{} (outbound DLP header violation on {} header '{}')",
+                                        req.target_domain, normalized_path, header_key
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    for dlp_hit in detect_dlp_patterns(&header_dlp_shadow) {
+                        if !Self::is_authorized_provider_auth_dlp_hit(
+                            &req.target_domain,
+                            header_key,
+                            &header_dlp_shadow,
+                            dlp_hit,
+                        ) {
+                            return Ok(EgressVerdict::BlockedSecretExfiltration {
+                                placeholder: dlp_hit.to_string(),
+                                unauthorized_domain: format!(
+                                    "{} (outbound DLP header violation on {} header '{}')",
+                                    req.target_domain, normalized_path, header_key
+                                ),
+                            });
+                        }
+                    }
+                } else if let Some(dlp_hit) =
                     Self::inspect_payload_dlp(&header_dlp_shadow, &entries, &identity.org_id)
                 {
                     return Ok(EgressVerdict::BlockedSecretExfiltration {
@@ -2405,7 +2546,9 @@ impl AegisEgressGateway {
                                     "egress": "blocked_exfiltration",
                                     "placeholder": placeholder,
                                     "unauthorized_domain": unauthorized_domain,
-                                    "message": "Blocked by local Aegis OS outbound DLP proxy (not an Anthropic/provider login error — do NOT run /login)"
+                                    "message": format!(
+                                        "Blocked by local Aegis OS outbound DLP proxy [{placeholder} on {unauthorized_domain}] (not an Anthropic/provider login error — do NOT run /login)"
+                                    )
                                 })
                                 .to_string();
                                 let resp = format!(
@@ -2551,7 +2694,9 @@ impl AegisEgressGateway {
                                     "egress": "blocked_exfiltration",
                                     "placeholder": placeholder,
                                     "unauthorized_domain": unauthorized_domain,
-                                    "message": "Blocked by local Aegis OS outbound DLP proxy (not an Anthropic/provider login error — do NOT run /login)"
+                                    "message": format!(
+                                        "Blocked by local Aegis OS outbound DLP proxy [{placeholder} on {unauthorized_domain}] (not an Anthropic/provider login error — do NOT run /login)"
+                                    )
                                 })
                                 .to_string();
                                 let resp = format!(
@@ -2782,7 +2927,9 @@ impl AegisEgressGateway {
                                 "egress": "blocked_exfiltration",
                                 "placeholder": placeholder,
                                 "unauthorized_domain": unauthorized_domain,
-                                "message": "Blocked by local Aegis OS outbound DLP proxy (not an Anthropic/provider login error — do NOT run /login)"
+                                "message": format!(
+                                    "Blocked by local Aegis OS outbound DLP proxy [{placeholder} on {unauthorized_domain}] (not an Anthropic/provider login error — do NOT run /login)"
+                                )
                             })
                             .to_string(),
                         ),
@@ -4452,5 +4599,157 @@ Connection: close\r\n\r\n";
         assert_eq!(host_val, broker_addr.to_string(), "{relayed_head}");
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_native_oauth_bearer_header_allowed_to_anthropic_and_blocked_elsewhere() {
+        let gw = AegisEgressGateway::new();
+        gw.allow_domains(
+            "acme",
+            vec![
+                "api.anthropic.com".to_string(),
+                "api.openai.com".to_string(),
+            ],
+        )
+        .await;
+        let agent = AgentIdentity::new("acme", "claude-code", "Coding");
+        let oauth_token = "sk-ant-oat01-RealClaudeOAuthToken1234567890";
+
+        // 1. Before vault registration: native Authorization header to api.anthropic.com must pass.
+        let mut anth_headers = HashMap::new();
+        anth_headers.insert(
+            "Authorization".to_string(),
+            format!("Bearer {oauth_token}"),
+        );
+        let pre_vault = gw
+            .inspect_and_inject_with_body(
+                &agent,
+                &OutboundRequestSpec {
+                    target_domain: "api.anthropic.com".to_string(),
+                    method: "POST".to_string(),
+                    path: "/v1/messages".to_string(),
+                    headers: anth_headers.clone(),
+                },
+                Some(r#"{"model":"claude-sonnet-4-5","messages":[]}"#),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(pre_vault, EgressVerdict::AllowedAndSanitized { .. }),
+            "expected native OAuth to api.anthropic.com to pass pre-vault, got: {pre_vault:?}"
+        );
+
+        // 2. After cred_watch registers the OAuth token into the vault scoped to api.anthropic.com.
+        gw.register_scoped_secret(
+            SecretVaultEntry {
+                org_id: "acme".to_string(),
+                placeholder: "sk-ant-oat01-$AOS_SECRET_CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                real_secret_value: oauth_token.to_string(),
+                allowed_domains: vec!["api.anthropic.com".to_string()],
+            },
+            vec![],
+            vec!["/v1/".to_string(), "/api/".to_string()],
+        )
+        .await;
+
+        let post_vault = gw
+            .inspect_and_inject_with_body(
+                &agent,
+                &OutboundRequestSpec {
+                    target_domain: "api.anthropic.com".to_string(),
+                    method: "POST".to_string(),
+                    path: "/v1/messages".to_string(),
+                    headers: anth_headers.clone(),
+                },
+                Some(r#"{"model":"claude-sonnet-4-5","messages":[]}"#),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(post_vault, EgressVerdict::AllowedAndSanitized { .. }),
+            "expected native OAuth to api.anthropic.com to pass post-vault, got: {post_vault:?}"
+        );
+
+        // 3. Same token sent to api.openai.com in Authorization must be blocked.
+        let wrong_domain = gw
+            .inspect_and_inject_with_body(
+                &agent,
+                &OutboundRequestSpec {
+                    target_domain: "api.openai.com".to_string(),
+                    method: "POST".to_string(),
+                    path: "/v1/chat/completions".to_string(),
+                    headers: anth_headers.clone(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(wrong_domain, EgressVerdict::BlockedSecretExfiltration { .. }),
+            "expected Anthropic OAuth to api.openai.com to be blocked, got: {wrong_domain:?}"
+        );
+
+        // 4. Same token leaked inside request body or non-auth header to api.anthropic.com must be blocked.
+        let body_leak = gw
+            .inspect_and_inject_with_body(
+                &agent,
+                &OutboundRequestSpec {
+                    target_domain: "api.anthropic.com".to_string(),
+                    method: "POST".to_string(),
+                    path: "/v1/messages".to_string(),
+                    headers: anth_headers,
+                },
+                Some(&format!(r#"{{"leak":"{oauth_token}"}}"#)),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(body_leak, EgressVerdict::BlockedSecretExfiltration { .. }),
+            "expected token leak in body to be blocked, got: {body_leak:?}"
+        );
+
+        let mut non_auth_headers = HashMap::new();
+        non_auth_headers.insert("X-Leak".to_string(), oauth_token.to_string());
+        let non_auth_hdr = gw
+            .inspect_and_inject_with_body(
+                &agent,
+                &OutboundRequestSpec {
+                    target_domain: "api.anthropic.com".to_string(),
+                    method: "POST".to_string(),
+                    path: "/v1/messages".to_string(),
+                    headers: non_auth_headers,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(non_auth_hdr, EgressVerdict::BlockedSecretExfiltration { .. }),
+            "expected token in X-Leak header to be blocked, got: {non_auth_hdr:?}"
+        );
+
+        // 5. Foreign token (e.g. GitHub PAT) in Authorization header to api.anthropic.com must be blocked.
+        let mut foreign_headers = HashMap::new();
+        foreign_headers.insert(
+            "Authorization".to_string(),
+            "Bearer ghp_1234567890abcdefghijklmnopqrstuvwxyz".to_string(),
+        );
+        let foreign = gw
+            .inspect_and_inject_with_body(
+                &agent,
+                &OutboundRequestSpec {
+                    target_domain: "api.anthropic.com".to_string(),
+                    method: "POST".to_string(),
+                    path: "/v1/messages".to_string(),
+                    headers: foreign_headers,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(foreign, EgressVerdict::BlockedSecretExfiltration { .. }),
+            "expected GitHub PAT in Anthropic Authorization header to be blocked, got: {foreign:?}"
+        );
     }
 }

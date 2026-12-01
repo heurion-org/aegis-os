@@ -12,7 +12,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -235,8 +235,59 @@ pub enum RemoteRelayEvent {
     Control(ControlNotice),
 }
 
-pub async fn cmd_sessions(runtime_dir: &Path, as_json: bool) -> Result<()> {
-    let mut local_sessions: Vec<Value> = Vec::new();
+pub(crate) struct SessionListOptions {
+    pub as_json: bool,
+    pub sort: crate::cli_args::SessionSort,
+    pub workspace: Option<PathBuf>,
+    pub status: Option<String>,
+    pub dirty_only: bool,
+    pub limit: Option<usize>,
+    pub local_only: bool,
+}
+
+fn format_age_short(ref_ms: i64) -> String {
+    if ref_ms <= 0 {
+        return "-".to_string();
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let secs = ((now_ms - ref_ms).max(0) / 1000) as u64;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+fn shorten_path_tail(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max_chars {
+        return path.to_string();
+    }
+    if max_chars <= 3 {
+        return "...".to_string();
+    }
+    let tail: String = chars[chars.len() - (max_chars - 3)..].iter().collect();
+    format!("...{tail}")
+}
+
+pub(crate) async fn cmd_sessions(runtime_dir: &Path, opts: SessionListOptions) -> Result<()> {
+    struct LocalRow {
+        val: Value,
+        info: crate::launcher::SessionDiskInfo,
+        agent: String,
+        workspace: String,
+    }
+
+    let ws_filter_canon = opts
+        .workspace
+        .as_ref()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+
+    let mut rows: Vec<LocalRow> = Vec::new();
     let sessions_dir = runtime_dir.join("sessions");
     if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
         for entry in entries.flatten() {
@@ -248,15 +299,81 @@ pub async fn cmd_sessions(runtime_dir: &Path, as_json: bool) -> Result<()> {
             let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
+            let info = crate::launcher::inspect_session_disk(runtime_dir, &dir, &val);
             let has_sock = dir.join("pty.sock").exists();
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("local_live_socket".to_string(), json!(has_sock));
+                obj.insert("effective_status".to_string(), json!(info.effective_status));
+                obj.insert("stale".to_string(), json!(info.stale));
+                obj.insert("compacted".to_string(), json!(info.compacted));
+                obj.insert("dirty".to_string(), json!(info.dirty));
+                obj.insert("size_bytes".to_string(), json!(info.total_bytes));
+                obj.insert("payload_bytes".to_string(), json!(info.payload_bytes));
+                obj.insert("cow_bytes".to_string(), json!(info.cow_bytes));
+                obj.insert("agent_home_bytes".to_string(), json!(info.agent_home_bytes));
+                obj.insert("audit_bytes".to_string(), json!(info.audit_bytes));
+                obj.insert("reclaimable_bytes".to_string(), json!(info.reclaimable_bytes));
             }
-            local_sessions.push(val);
+            let ws_str = val["workspace"].as_str().unwrap_or("-").to_string();
+            if let Some(ref target_ws) = ws_filter_canon {
+                let ses_ws =
+                    std::fs::canonicalize(&ws_str).unwrap_or_else(|_| PathBuf::from(&ws_str));
+                if &ses_ws != target_ws {
+                    continue;
+                }
+            }
+            if let Some(ref want_status) = opts.status {
+                let matched = want_status.eq_ignore_ascii_case(&info.effective_status)
+                    || want_status.eq_ignore_ascii_case(&info.raw_status)
+                    || (want_status.eq_ignore_ascii_case("compacted") && info.compacted)
+                    || (want_status.eq_ignore_ascii_case("stale") && info.stale);
+                if !matched {
+                    continue;
+                }
+            }
+            if opts.dirty_only && !info.dirty {
+                continue;
+            }
+            let agent = val["agent_id"].as_str().unwrap_or("-").to_string();
+            rows.push(LocalRow {
+                val,
+                info,
+                agent,
+                workspace: ws_str,
+            });
         }
     }
 
-    let remote_sessions: Vec<Value> = if let Some(auth) = load_cloud_auth(runtime_dir) {
+    match opts.sort {
+        crate::cli_args::SessionSort::Time => {
+            rows.sort_by(|a, b| {
+                b.info
+                    .created_at_ms
+                    .cmp(&a.info.created_at_ms)
+                    .then_with(|| b.info.session_id.cmp(&a.info.session_id))
+            });
+        }
+        crate::cli_args::SessionSort::Size => {
+            rows.sort_by(|a, b| {
+                b.info
+                    .total_bytes
+                    .cmp(&a.info.total_bytes)
+                    .then_with(|| b.info.created_at_ms.cmp(&a.info.created_at_ms))
+            });
+        }
+    }
+
+    let matched_count = rows.len();
+    let total_bytes: u64 = rows.iter().map(|r| r.info.total_bytes).sum();
+    let total_reclaimable_bytes: u64 = rows.iter().map(|r| r.info.reclaimable_bytes).sum();
+    if let Some(limit) = opts.limit {
+        rows.truncate(limit);
+    }
+    let local_sessions: Vec<Value> = rows.iter().map(|r| r.val.clone()).collect();
+
+    let remote_sessions: Vec<Value> = if opts.local_only {
+        Vec::new()
+    } else if let Some(auth) = load_cloud_auth(runtime_dir) {
         cloud_http_json_checked(
             "GET",
             &auth.endpoint,
@@ -273,40 +390,84 @@ pub async fn cmd_sessions(runtime_dir: &Path, as_json: bool) -> Result<()> {
         Vec::new()
     };
 
-    if as_json {
+    if opts.as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "local_sessions": local_sessions,
                 "cloud_sessions": remote_sessions,
+                "summary": {
+                    "matched_count": matched_count,
+                    "shown_count": local_sessions.len(),
+                    "total_bytes": total_bytes,
+                    "reclaimable_bytes": total_reclaimable_bytes,
+                }
             }))?
         );
         return Ok(());
     }
 
-    println!("Local sessions ({}):", local_sessions.len());
-    for s in &local_sessions {
-        let sid = s["session_id"].as_str().unwrap_or("-");
-        let status = s["status"].as_str().unwrap_or("-");
-        let agent = s["agent_id"].as_str().unwrap_or("-");
-        let sock = s["local_live_socket"].as_bool().unwrap_or(false);
+    println!("Local sessions ({} of {}):", rows.len(), matched_count);
+    if rows.is_empty() {
+        println!("  (none)");
+    } else {
         println!(
-            "  {}  {}  status={}  live_pty={}",
-            sid, agent, status, sock
+            "  {:<18} {:<12} {:<10} {:<5} {:>10} {:>5}  WORKSPACE",
+            "SESSION", "AGENT", "STATUS", "DIRTY", "SIZE", "AGE"
         );
+        for r in &rows {
+            let status_label = if r.info.compacted {
+                "compacted"
+            } else {
+                r.info.effective_status.as_str()
+            };
+            let dirty_label = if r.info.compacted {
+                "-"
+            } else if r.info.dirty {
+                "yes"
+            } else {
+                "no"
+            };
+            let ref_ms = if r.info.updated_at_ms > 0 {
+                r.info.updated_at_ms
+            } else {
+                r.info.created_at_ms
+            };
+            println!(
+                "  {:<18} {:<12} {:<10} {:<5} {:>10} {:>5}  {}",
+                r.info.session_id,
+                shorten_path_tail(&r.agent, 12),
+                status_label,
+                dirty_label,
+                crate::disk::format_bytes(r.info.total_bytes),
+                format_age_short(ref_ms),
+                shorten_path_tail(&r.workspace, 36),
+            );
+        }
+        println!(
+            "\nTotal: {} session(s) · {} (safely reclaimable via compact: {})",
+            matched_count,
+            crate::disk::format_bytes(total_bytes),
+            crate::disk::format_bytes(total_reclaimable_bytes),
+        );
+        if matched_count > rows.len() {
+            println!("  Showing {} of {matched_count}; pass --all to view all.", rows.len());
+        }
     }
 
-    println!("\nShared cloud sessions ({}):", remote_sessions.len());
-    for s in &remote_sessions {
-        let sid = s["session_id"].as_str().unwrap_or("-");
-        let host = s["host_name"].as_str().unwrap_or("-");
-        let agent = s["agent_kind"].as_str().unwrap_or("-");
-        let proj = s["project_name"].as_str().unwrap_or("-");
-        let status = s["status"].as_str().unwrap_or("-");
-        println!(
-            "  {}  agent={}  project={}  host={}  status={}",
-            sid, agent, proj, host, status
-        );
+    if !opts.local_only {
+        println!("\nShared cloud sessions ({}):", remote_sessions.len());
+        for s in &remote_sessions {
+            let sid = s["session_id"].as_str().unwrap_or("-");
+            let host = s["host_name"].as_str().unwrap_or("-");
+            let agent = s["agent_kind"].as_str().unwrap_or("-");
+            let proj = s["project_name"].as_str().unwrap_or("-");
+            let status = s["status"].as_str().unwrap_or("-");
+            println!(
+                "  {}  agent={}  project={}  host={}  status={}",
+                sid, agent, proj, host, status
+            );
+        }
     }
     Ok(())
 }

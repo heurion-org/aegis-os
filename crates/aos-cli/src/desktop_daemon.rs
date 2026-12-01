@@ -2750,6 +2750,12 @@ struct DiskGcRequest {
     include_shadows: Option<bool>,
     force_dirty: Option<bool>,
     compact_vaults: Option<bool>,
+    #[serde(default)]
+    keep_last: Option<usize>,
+    #[serde(default)]
+    max_gb: Option<f64>,
+    #[serde(default)]
+    compact_only: Option<bool>,
     apply: Option<bool>,
 }
 
@@ -2791,6 +2797,9 @@ async fn disk_gc_handler(State(state): State<DesktopDaemonState>, body: Bytes) -
         include_shadows: req.include_shadows.unwrap_or(false),
         force_dirty: req.force_dirty.unwrap_or(false),
         compact_vaults: req.compact_vaults.unwrap_or(false),
+        keep_last: req.keep_last,
+        max_gb: req.max_gb,
+        compact_only: req.compact_only.unwrap_or(false),
         apply: req.apply.unwrap_or(false),
         json: true,
     };

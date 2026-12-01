@@ -293,8 +293,10 @@ pub(crate) enum Commands {
         cmd: Vec<String>,
     },
 
-    /// Show the latest enforced session (Phase 1)
+    /// Show the latest (or named) enforced session
     Status {
+        #[arg(long)]
+        session: Option<String>,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -354,6 +356,9 @@ pub(crate) enum Commands {
         /// Cryptographic TOCTOU guard: abort if the current shadow diff SHA-256 does not match this expected hash
         #[arg(long, alias = "diff-hash")]
         expected_diff_hash: Option<String>,
+        /// Keep the CoW shadow and agent_home after a full commit instead of auto-compacting
+        #[arg(long, default_value_t = false)]
+        keep_shadow: bool,
     },
 
     /// Discard the latest (or named) session shadow
@@ -479,6 +484,15 @@ pub(crate) enum Commands {
         /// Compact unmounted APFS `.sparsebundle` vaults via `hdiutil compact` on macOS (skips mounted vaults with lock hint)
         #[arg(long, default_value_t = false)]
         compact_vaults: bool,
+        /// Keep at most N full (uncompacted) sessions per workspace; compact older clean sessions
+        #[arg(long)]
+        keep_last: Option<usize>,
+        /// Compact oldest clean sessions until total session payload is under this limit (in GiB)
+        #[arg(long)]
+        max_gb: Option<f64>,
+        /// Compact eligible old sessions (preserve audit metadata) instead of deleting session directories
+        #[arg(long, default_value_t = false)]
+        compact_only: bool,
         /// Output raw JSON plan/result
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -634,11 +648,37 @@ pub(crate) enum Commands {
         action: DeviceAction,
     },
 
-    /// List live local and shared cloud Agent sessions across your devices
+    /// List, inspect, compact, or remove local and shared cloud Agent sessions
     Sessions {
         /// Machine-readable JSON output
         #[arg(long, default_value_t = false)]
         json: bool,
+        /// Sort order for local sessions (`time` or `size`)
+        #[arg(long, value_enum, default_value_t = SessionSort::Time)]
+        sort: SessionSort,
+        /// Filter local sessions by workspace path
+        #[arg(long, visible_alias = "dir")]
+        project: Option<PathBuf>,
+        /// Filter local sessions to the active workspace (`--workspace` / cwd)
+        #[arg(long, default_value_t = false)]
+        here: bool,
+        /// Filter by status (`running`, `stale`, `exited`, `failed`, `committed`, `discarded`, `compacted`)
+        #[arg(long)]
+        status: Option<String>,
+        /// Only show sessions with uncommitted CoW shadow changes
+        #[arg(long, default_value_t = false)]
+        dirty: bool,
+        /// Maximum number of local sessions to display (ignored when `--all` is passed)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Show all matching local sessions without truncation
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Skip querying remote cloud sessions
+        #[arg(long, default_value_t = false)]
+        local_only: bool,
+        #[command(subcommand)]
+        action: Option<SessionsAction>,
     },
 
     /// Attach interactively (or read-only with `--observe`) to a live local or E2EE remote session
@@ -1091,4 +1131,192 @@ pub(crate) enum A2aAction {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum SessionSort {
+    Time,
+    Size,
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum SessionsAction {
+    /// Show detailed metadata and disk breakdown for a single session
+    Show {
+        /// Session ID (e.g. `ses_...`)
+        session_id: String,
+        /// Machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Compact session(s): remove CoW shadow & agent_home while preserving audit metadata
+    Compact {
+        /// Session IDs to compact (omit when using `--all-clean`)
+        sessions: Vec<String>,
+        /// Compact all finished, clean (no uncommitted diffs) sessions
+        #[arg(long, default_value_t = false)]
+        all_clean: bool,
+        /// Restrict `--all-clean` to sessions belonging to this workspace path
+        #[arg(long, visible_alias = "dir")]
+        project: Option<PathBuf>,
+        /// Restrict `--all-clean` to sessions belonging to the current workspace (`--workspace` / cwd)
+        #[arg(long, default_value_t = false)]
+        here: bool,
+        /// Only compact sessions at least N days old (used with `--all-clean`)
+        #[arg(long)]
+        older_than_days: Option<u64>,
+        /// Allow compacting dirty sessions with uncommitted shadow changes
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Preview reclaimable space without deleting anything (default unless `--yes` is passed)
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Apply compaction deletions
+        #[arg(long, short = 'y', default_value_t = false, conflicts_with = "dry_run")]
+        yes: bool,
+        /// Machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Permanently delete session(s) including audit logs and linked vault shadows
+    Rm {
+        /// Session IDs to remove
+        #[arg(required = true)]
+        sessions: Vec<String>,
+        /// Allow deleting dirty sessions with uncommitted shadow changes
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Preview deletions without removing anything (default unless `--yes` is passed)
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Apply permanent deletions
+        #[arg(long, short = 'y', default_value_t = false, conflicts_with = "dry_run")]
+        yes: bool,
+        /// Machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_session_history_and_gc_subcommands() {
+        let cli = Cli::try_parse_from([
+            "aegis-os",
+            "sessions",
+            "--sort",
+            "size",
+            "--here",
+            "--dirty",
+            "--local-only",
+            "--all",
+            "--status",
+            "exited",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Sessions {
+                sort: SessionSort::Size,
+                here: true,
+                dirty: true,
+                local_only: true,
+                all: true,
+                action: None,
+                ..
+            }
+        ));
+
+        let show = Cli::try_parse_from(["aegis-os", "sessions", "show", "ses_123", "--json"]).unwrap();
+        assert!(matches!(
+            show.command,
+            Commands::Sessions {
+                action: Some(SessionsAction::Show { json: true, .. }),
+                ..
+            }
+        ));
+
+        let compact = Cli::try_parse_from([
+            "aegis-os",
+            "sessions",
+            "compact",
+            "--all-clean",
+            "--here",
+            "--older-than-days",
+            "3",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            compact.command,
+            Commands::Sessions {
+                action: Some(SessionsAction::Compact {
+                    all_clean: true,
+                    here: true,
+                    older_than_days: Some(3),
+                    yes: true,
+                    ..
+                }),
+                ..
+            }
+        ));
+
+        let rm = Cli::try_parse_from(["aegis-os", "sessions", "rm", "ses_1", "ses_2", "--force", "--yes"])
+            .unwrap();
+        assert!(matches!(
+            rm.command,
+            Commands::Sessions {
+                action: Some(SessionsAction::Rm {
+                    force: true,
+                    yes: true,
+                    ..
+                }),
+                ..
+            }
+        ));
+
+        let status = Cli::try_parse_from(["aegis-os", "status", "--session", "ses_1", "--json"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Commands::Status {
+                session: Some(_),
+                json: true,
+            }
+        ));
+
+        let commit = Cli::try_parse_from(["aegis-os", "commit", "--keep-shadow", "--yes"]).unwrap();
+        assert!(matches!(
+            commit.command,
+            Commands::Commit {
+                keep_shadow: true,
+                yes: true,
+                ..
+            }
+        ));
+
+        let gc = Cli::try_parse_from([
+            "aegis-os",
+            "gc",
+            "--keep-last",
+            "3",
+            "--max-gb",
+            "2.5",
+            "--compact-only",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            gc.command,
+            Commands::Gc {
+                keep_last: Some(3),
+                max_gb: Some(_),
+                compact_only: true,
+                yes: true,
+                ..
+            }
+        ));
+    }
 }
