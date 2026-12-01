@@ -1204,119 +1204,153 @@ mod tests {
 
     #[test]
     fn cli_parses_session_history_and_gc_subcommands() {
-        let cli = Cli::try_parse_from([
-            "aegis-os",
-            "sessions",
-            "--sort",
-            "size",
-            "--here",
-            "--dirty",
-            "--local-only",
-            "--all",
-            "--status",
-            "exited",
-        ])
-        .unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::Sessions {
-                sort: SessionSort::Size,
-                here: true,
-                dirty: true,
-                local_only: true,
-                all: true,
-                action: None,
-                ..
-            }
-        ));
+        // Top-level `Cli` holds ~40 `Commands` variants; run on an 8 MiB stack matching macOS main().
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                {
+                    let cli = Cli::try_parse_from([
+                        "aegis-os",
+                        "sessions",
+                        "--sort",
+                        "size",
+                        "--here",
+                        "--dirty",
+                        "--local-only",
+                        "--all",
+                        "--status",
+                        "exited",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        cli.command,
+                        Commands::Sessions {
+                            sort: SessionSort::Size,
+                            here: true,
+                            dirty: true,
+                            local_only: true,
+                            all: true,
+                            action: None,
+                            ..
+                        }
+                    ));
+                }
 
-        let show = Cli::try_parse_from(["aegis-os", "sessions", "show", "ses_123", "--json"]).unwrap();
-        assert!(matches!(
-            show.command,
-            Commands::Sessions {
-                action: Some(SessionsAction::Show { json: true, .. }),
-                ..
-            }
-        ));
+                {
+                    let show = Cli::try_parse_from(["aegis-os", "sessions", "show", "ses_123", "--json"])
+                        .unwrap();
+                    assert!(matches!(
+                        show.command,
+                        Commands::Sessions {
+                            action: Some(SessionsAction::Show { json: true, .. }),
+                            ..
+                        }
+                    ));
+                }
 
-        let compact = Cli::try_parse_from([
-            "aegis-os",
-            "sessions",
-            "compact",
-            "--all-clean",
-            "--here",
-            "--older-than-days",
-            "3",
-            "--yes",
-        ])
-        .unwrap();
-        assert!(matches!(
-            compact.command,
-            Commands::Sessions {
-                action: Some(SessionsAction::Compact {
-                    all_clean: true,
-                    here: true,
-                    older_than_days: Some(3),
-                    yes: true,
-                    ..
-                }),
-                ..
-            }
-        ));
+                {
+                    let compact = Cli::try_parse_from([
+                        "aegis-os",
+                        "sessions",
+                        "compact",
+                        "--all-clean",
+                        "--here",
+                        "--older-than-days",
+                        "3",
+                        "--yes",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        compact.command,
+                        Commands::Sessions {
+                            action: Some(SessionsAction::Compact {
+                                all_clean: true,
+                                here: true,
+                                older_than_days: Some(3),
+                                yes: true,
+                                ..
+                            }),
+                            ..
+                        }
+                    ));
+                }
 
-        let rm = Cli::try_parse_from(["aegis-os", "sessions", "rm", "ses_1", "ses_2", "--force", "--yes"])
+                {
+                    let rm = Cli::try_parse_from([
+                        "aegis-os",
+                        "sessions",
+                        "rm",
+                        "ses_1",
+                        "ses_2",
+                        "--force",
+                        "--yes",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        rm.command,
+                        Commands::Sessions {
+                            action: Some(SessionsAction::Rm {
+                                force: true,
+                                yes: true,
+                                ..
+                            }),
+                            ..
+                        }
+                    ));
+                }
+
+                {
+                    let status =
+                        Cli::try_parse_from(["aegis-os", "status", "--session", "ses_1", "--json"])
+                            .unwrap();
+                    assert!(matches!(
+                        status.command,
+                        Commands::Status {
+                            session: Some(_),
+                            json: true,
+                        }
+                    ));
+                }
+
+                {
+                    let commit =
+                        Cli::try_parse_from(["aegis-os", "commit", "--keep-shadow", "--yes"]).unwrap();
+                    assert!(matches!(
+                        commit.command,
+                        Commands::Commit {
+                            keep_shadow: true,
+                            yes: true,
+                            ..
+                        }
+                    ));
+                }
+
+                {
+                    let gc = Cli::try_parse_from([
+                        "aegis-os",
+                        "gc",
+                        "--keep-last",
+                        "3",
+                        "--max-gb",
+                        "2.5",
+                        "--compact-only",
+                        "--yes",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        gc.command,
+                        Commands::Gc {
+                            keep_last: Some(3),
+                            max_gb: Some(_),
+                            compact_only: true,
+                            yes: true,
+                            ..
+                        }
+                    ));
+                }
+            })
+            .unwrap()
+            .join()
             .unwrap();
-        assert!(matches!(
-            rm.command,
-            Commands::Sessions {
-                action: Some(SessionsAction::Rm {
-                    force: true,
-                    yes: true,
-                    ..
-                }),
-                ..
-            }
-        ));
-
-        let status = Cli::try_parse_from(["aegis-os", "status", "--session", "ses_1", "--json"]).unwrap();
-        assert!(matches!(
-            status.command,
-            Commands::Status {
-                session: Some(_),
-                json: true,
-            }
-        ));
-
-        let commit = Cli::try_parse_from(["aegis-os", "commit", "--keep-shadow", "--yes"]).unwrap();
-        assert!(matches!(
-            commit.command,
-            Commands::Commit {
-                keep_shadow: true,
-                yes: true,
-                ..
-            }
-        ));
-
-        let gc = Cli::try_parse_from([
-            "aegis-os",
-            "gc",
-            "--keep-last",
-            "3",
-            "--max-gb",
-            "2.5",
-            "--compact-only",
-            "--yes",
-        ])
-        .unwrap();
-        assert!(matches!(
-            gc.command,
-            Commands::Gc {
-                keep_last: Some(3),
-                max_gb: Some(_),
-                compact_only: true,
-                yes: true,
-                ..
-            }
-        ));
     }
 }
