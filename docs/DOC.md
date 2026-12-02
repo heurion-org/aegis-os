@@ -193,9 +193,10 @@ Host User Space (Trusted Control Plane & Supervisor)
 
 | 模式 Mode | 启动命令 | 强制执行点 | 抵抗 `A1` | 抵抗 `A2` | 抵抗 `A3` | 抵抗 `A4` |
 |---|---|---|---|---|---|---|
-| **Advisory** | `aegis-os install` 后直接运行 Agent | Hook / MCP / Rules | ✅ | ⚠️ 部分 | ❌ | ❌ |
-| **Enforced** | `aegis-os run -- <agent>` 或 `install --enforce` Shim | 父进程内核沙箱 (`bwrap`/Seatbelt) + Broker + 代理 | ✅ | ✅ | ✅ | ⚠️ 主动绕过可检测 |
+| **Enforced** | `aegis-os run -- <agent>` 或 `aegis-os install`（默认启用 Enforced Shim） | 父进程内核沙箱 (`bwrap`/Seatbelt) + Broker + 代理 | ✅ | ✅ | ✅ | ⚠️ 主动绕过可检测 |
 | **Isolated** | `aegis-os run --isolated -- <agent>` / `explore run --isolated` / Aegis Cloud | 本地 Zero-NIC 硬件虚拟化 MicroVM (`vfkit` / `cloud-hypervisor` + `virtio-vsock`) 或远端云沙箱 | ✅ | ✅ | ✅ | ✅（独立内核/托管环境） |
+
+> **Break-glass 逃生开关（非安全边界）**：在 `$HOME` 根目录或临时兼容性排障需要绕过沙盒直跑宿主机时，可使用 `aegis-os run --unsandboxed -- <agent>` 或设置 `AOS_UNSANDBOXED=1`。
 
 **明确非目标 | Explicit Non-Goals**:
 - 不承诺在**本机用户拥有与 Supervisor 同等 UID 且主动关闭/卸载 Aegis** 的前提下阻止人工物理绕过；
@@ -268,11 +269,11 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap
 
 #### 2) 集成安装与体检 | Client Integration, Doctor & Security Audit
 ```bash
-# 模式 A：全局 Enforced PATH Shim（推荐，claude/opencode/agy/hermes/codex 自动经过 aegis-os run）
-aegis-os install --enforce
-
-# 模式 B：仅安装 Advisory Hooks/MCP 集成（降低弹窗疲劳，不提供内核隔离）
+# 模式 A（默认）：全局 Enforced PATH Shim + Hooks/MCP（claude/opencode/agy/hermes/codex 自动经过 aegis-os run）
 aegis-os install
+
+# 模式 B：仅安装 Hooks/MCP 集成不建 PATH Shim（需手动通过 `aegis-os run -- <agent>` 启动）
+aegis-os install --no-shim
 
 # 5 秒本地暴露扫描与强制级别检查
 aegis-os doctor

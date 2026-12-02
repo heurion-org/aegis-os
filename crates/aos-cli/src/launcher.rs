@@ -785,7 +785,7 @@ pub(crate) fn preflight_cow_workspace_with_limits(
         bail!(
             "aos run: workspace {} exceeds CoW copy preflight limits on a non-reflink filesystem \
              (>= {} files, >= {} MiB; limit: {} files / {} MiB). \
-             Run inside a specific project directory, use `AOS_ENFORCEMENT=advisory`, \
+             Run inside a specific project directory, use `AOS_UNSANDBOXED=1`, \
              or set `AOS_ALLOW_LARGE_WORKSPACE=1` (or adjust `AOS_MAX_COW_FILES` / `AOS_MAX_COW_BYTES`) to override.",
             project.display(),
             stats.file_count,
@@ -1257,11 +1257,19 @@ pub(super) async fn run_inner(
     ) {
         bail!("aos run: unknown profile '{profile}'");
     }
-    let enforcement = enforcement.to_ascii_lowercase();
+    let raw_enforcement = enforcement.to_ascii_lowercase();
+    let enforcement = if raw_enforcement == "advisory" {
+        eprintln!(
+            "Warning: `--enforcement advisory` is deprecated; use `--unsandboxed` or `AOS_UNSANDBOXED=1` for break-glass bypass."
+        );
+        "unsandboxed".to_string()
+    } else {
+        raw_enforcement
+    };
     let is_isolated = egress_opts.isolated || enforcement == "isolated";
-    if !matches!(enforcement.as_str(), "advisory" | "enforced" | "isolated") {
+    if !matches!(enforcement.as_str(), "unsandboxed" | "enforced" | "isolated") {
         bail!(
-            "aos run: enforcement '{enforcement}' is not implemented; use 'advisory', 'enforced', or 'isolated'"
+            "aos run: enforcement '{enforcement}' is not implemented; use 'enforced', 'isolated', or 'unsandboxed'"
         );
     }
 
@@ -1302,7 +1310,7 @@ pub(super) async fn run_inner(
         profile.to_ascii_lowercase()
     };
 
-    if enforcement == "advisory" {
+    if enforcement == "unsandboxed" {
         let audit_dir = runtime_dir.join("audit");
         let _ = std::fs::create_dir_all(&audit_dir);
         let _ = std::fs::OpenOptions::new()
@@ -1315,7 +1323,7 @@ pub(super) async fn run_inner(
                     "{}",
                     json!({
                         "event": "session.start",
-                        "enforcement": "advisory",
+                        "enforcement": "unsandboxed",
                         "org_id": identity.org_id.clone(),
                         "agent_id": identity.agent_id.clone(),
                         "workspace": project.display().to_string(),
@@ -1325,7 +1333,7 @@ pub(super) async fn run_inner(
                 )
             });
         eprintln!(
-            "Aegis · advisory · {}/{} (NOT a security boundary; hooks/MCP only)",
+            "Aegis · UNSANDBOXED (break-glass) · {}/{} (WARNING: NOT a security boundary; running directly on host)",
             identity.org_id, identity.agent_id
         );
         eprintln!("  project: {}", project.display());
@@ -1333,7 +1341,8 @@ pub(super) async fn run_inner(
         let mut cmd = Command::new(&command[0]);
         cmd.args(&command[1..])
             .current_dir(&project)
-            .env("AOS_ENFORCEMENT", "advisory")
+            .env("AOS_ENFORCEMENT", "unsandboxed")
+            .env("AOS_UNSANDBOXED", "1")
             .env("AOS_MODE", &mode)
             .env("AOS_PROFILE", &profile)
             .env("AOS_ORG_ID", &identity.org_id)
@@ -4651,8 +4660,8 @@ mod tests {
                 "{agent} must run with host_home cwd, got:\n{recorded}"
             );
             assert!(
-                recorded.contains("enforce=advisory"),
-                "{agent} must set AOS_ENFORCEMENT=advisory, got:\n{recorded}"
+                recorded.contains("enforce=unsandboxed"),
+                "{agent} must set AOS_ENFORCEMENT=unsandboxed, got:\n{recorded}"
             );
             assert!(
                 recorded.contains(&format!("args={expected_args}")),

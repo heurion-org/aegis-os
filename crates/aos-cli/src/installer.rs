@@ -1003,7 +1003,7 @@ If you or a repository collaborator do not have `aegis-os` installed locally, in
 ```bash
 brew tap heurion-org/aegis-os https://github.com/heurion-org/aegis-os.git
 brew install aegis-os
-aegis-os install --enforce
+aegis-os install
 aegis-os audit-me
 ```
 "#
@@ -1026,7 +1026,7 @@ This repository uses **[Aegis OS](https://github.com/heurion-org/aegis-os)** so 
 ```bash
 brew tap heurion-org/aegis-os https://github.com/heurion-org/aegis-os.git
 brew install aegis-os
-aegis-os install --enforce
+aegis-os install
 aegis-os audit-me
 ```
 "#

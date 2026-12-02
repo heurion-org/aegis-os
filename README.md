@@ -97,14 +97,14 @@ Or try the **10-second safe red-team demo** inside a disposable `mktemp -d` fixt
 ```
 
 <details>
-<summary><strong>More setup options: transparent PATH shims, Advisory mode, build from source, upgrade &amp; uninstall</strong></summary>
+<summary><strong>More setup options: transparent PATH shims, --no-shim, build from source, upgrade &amp; uninstall</strong></summary>
 
 ```bash
-# Transparent PATH shims so running `claude` / `codex` / `opencode` / `agy` / `hermes` enforces Aegis automatically
-aegis-os install --enforce
-
-# Advisory compatibility mode (hooks / MCP / rules only — reduces prompt fatigue, NOT a security boundary)
+# Default global setup: client hooks/MCP + transparent ~/.aegis/bin PATH shims (enforced automatically)
 aegis-os install
+
+# Hooks/MCP only without PATH shims (launch enforced sessions explicitly via `aegis-os run -- <agent>`)
+aegis-os install --no-shim
 
 # Build from source
 git clone https://github.com/heurion-org/aegis-os.git && cd aegis-os
@@ -147,9 +147,10 @@ aegis-os uninstall           # or: aegis-os uninstall --workspace-clean --purge 
 
 | Mode | Entrypoint | Security Boundary? | Protects Against | Status |
 |---|---|---|---|---|
-| **Advisory** | `aegis-os install` | No (compatibility only) | Honest agent mistakes, accidental reads, prompt fatigue | Available |
-| **Enforced** | `aegis-os run -- <agent>` / `install --enforce` | **Yes (OS Kernel)** | Prompt-injected scripts (`V1`–`V6`), host writes, `.ssh`/Keychain/API-key theft, config & `.git/config` RCE, TOCTOU commit swaps | Verified on Linux `bwrap` & macOS Seatbelt |
+| **Enforced** | `aegis-os run -- <agent>` / `aegis-os install` | **Yes (OS Kernel)** | Prompt-injected scripts (`V1`–`V6`), host writes, `.ssh`/Keychain/API-key theft, config & `.git/config` RCE, TOCTOU commit swaps | Verified on Linux `bwrap` & macOS Seatbelt |
 | **Isolated** | `aegis-os run --isolated -- <agent>` / Cloud | **Yes (Hardware VM)** | Untrusted repositories, multi-tenant teams, host isolation | 64GB Cloud live; local microVM Phase 4 |
+
+> **Break-glass bypass (NOT a security boundary):** Pass `--unsandboxed` to `aegis-os run` or set `AOS_UNSANDBOXED=1` when bypassing a PATH shim to run directly on the host (e.g., `$HOME` root or temporary OS compatibility workaround).
 
 **Known enforced-runtime limits (fail-closed, never silently degraded):**
 - **macOS `cwd` vs. Linux path-remapping**: Linux `bwrap --bind-fd` mounts the CoW shadow at the exact original host path; macOS Seatbelt runs with the shadow directory as `cwd` and mounts the host repo read-only (FUSE/NFSv3 path-remapping is Phase 4).

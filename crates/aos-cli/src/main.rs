@@ -567,7 +567,7 @@ async fn main() -> anyhow::Result<()> {
             profile,
             read_only,
             enforcement,
-            no_enforce,
+            unsandboxed,
             budget_usd,
             max_tokens,
             dlp_mode,
@@ -583,8 +583,10 @@ async fn main() -> anyhow::Result<()> {
             internal_detached_host,
             cmd,
         } => {
-            if isolated && no_enforce {
-                anyhow::bail!("aos run: --isolated and --no-enforce are mutually exclusive");
+            if isolated && unsandboxed {
+                anyhow::bail!(
+                    "aos run: --isolated and --unsandboxed (--no-enforce) are mutually exclusive"
+                );
             }
             if let Some(ref tp) = tool_profile {
                 let norm = tp.trim().to_ascii_lowercase();
@@ -603,8 +605,8 @@ async fn main() -> anyhow::Result<()> {
             };
             let enforcement = if isolated {
                 "isolated".to_string()
-            } else if no_enforce {
-                "advisory".to_string()
+            } else if unsandboxed {
+                "unsandboxed".to_string()
             } else {
                 enforcement
             };
@@ -641,7 +643,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Install {
             home_dir,
             dry_run,
-            enforce,
+            enforce: _,
+            no_shim,
             quiet,
         } => {
             let target_home = home_dir.unwrap_or_else(|| {
@@ -656,7 +659,7 @@ async fn main() -> anyhow::Result<()> {
                 quiet,
             )
             .await?;
-            if enforce {
+            if !no_shim {
                 installer::install_enforced_shims_with_options(&target_home, dry_run, None, quiet)?;
             }
             if !dry_run {

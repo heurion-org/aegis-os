@@ -59,7 +59,7 @@ pub(crate) fn install_enforced_shims_with_options(
         };
         let script = format!(
             "#!/bin/sh\n\
-             if [ \"${{AOS_ENFORCEMENT:-}}\" = \"advisory\" ]; then\n\
+             if [ \"${{AOS_UNSANDBOXED:-}}\" = \"1\" ] || [ \"${{AOS_ENFORCEMENT:-}}\" = \"unsandboxed\" ] || [ \"${{AOS_ENFORCEMENT:-}}\" = \"advisory\" ]; then\n\
                exec \"{}\" \"$@\"\n\
              fi\n\
              exec \"{}\" --workspace \"$PWD\" run -- \"{}\" \"$@\"\n",
@@ -243,7 +243,9 @@ pub(crate) async fn run_doctor(home_dir: &Path) -> anyhow::Result<()> {
         .unwrap_or(false);
     println!("\nEnforcement:");
     if shims.is_empty() {
-        println!("  - mode: advisory (no PATH shims; run `aegis-os install --enforce`)");
+        println!(
+            "  - mode: unconfined for direct CLI launch (no PATH shims; run `aegis-os install` or launch via `aegis-os run -- <agent>`)"
+        );
     } else if shim_first {
         println!(
             "  - mode: enforced available via PATH shim ({})",

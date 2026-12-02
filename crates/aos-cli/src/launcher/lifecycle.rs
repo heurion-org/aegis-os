@@ -501,7 +501,8 @@ pub(super) async fn run_host_lifecycle_command(
     }
     let mut cmd = Command::new(&bin);
     cmd.args(&command[1..])
-        .env("AOS_ENFORCEMENT", "advisory")
+        .env("AOS_ENFORCEMENT", "unsandboxed")
+        .env("AOS_UNSANDBOXED", "1")
         .env_remove("AOS_SESSION_ID")
         .env_remove("AOS_CONTROL_SOCKET");
     if host_home.is_dir() {

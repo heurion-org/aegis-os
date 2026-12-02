@@ -888,7 +888,10 @@ fn resolve_effective_routing_mode(
         return mode;
     }
     if std::env::var("AOS_CONTROL_SOCKET").is_ok_and(|s| !s.trim().is_empty())
-        || std::env::var("AOS_ENFORCEMENT").as_deref() == Ok("enforced")
+        || matches!(
+            std::env::var("AOS_ENFORCEMENT").as_deref(),
+            Ok("enforced") | Ok("isolated")
+        )
     {
         return mode;
     }
@@ -1140,7 +1143,10 @@ pub(crate) async fn evaluate_broker_hook(
         .unwrap_or_else(|| {
             payload.get("tool_name").is_some() || client.eq_ignore_ascii_case("claude")
         });
-    let session_enforced = !state.session.enforcement.eq_ignore_ascii_case("advisory");
+    let session_enforced = !matches!(
+        state.session.enforcement.to_ascii_lowercase().as_str(),
+        "advisory" | "unsandboxed"
+    );
     let routing_mode = if session_enforced {
         routing::RoutingMode::Enforce
     } else {
@@ -1991,8 +1997,10 @@ pub(crate) async fn handle_agy_hook(
 
     let session_key = aos_core::session::client_session_key();
     let host_home = std::env::var_os("HOME").map(PathBuf::from);
-    let enforced = std::env::var("AOS_ENFORCEMENT").as_deref() == Ok("enforced")
-        || std::env::var("AOS_CONTROL_SOCKET").is_ok_and(|s| !s.trim().is_empty());
+    let enforced = matches!(
+        std::env::var("AOS_ENFORCEMENT").as_deref(),
+        Ok("enforced") | Ok("isolated")
+    ) || std::env::var("AOS_CONTROL_SOCKET").is_ok_and(|s| !s.trim().is_empty());
 
     let kernel = match AegisRuntimeKernel::new(&cli.runtime_dir).await {
         Ok(k) => k,
@@ -2158,7 +2166,10 @@ mod tests {
         assert!(!client_has_aegis_mcp_configured(false, &ws, Some(&home)));
         if std::env::var_os("AOS_ROUTING").is_none()
             && std::env::var_os("AOS_CONTROL_SOCKET").is_none()
-            && std::env::var("AOS_ENFORCEMENT").as_deref() != Ok("enforced")
+            && !matches!(
+                std::env::var("AOS_ENFORCEMENT").as_deref(),
+                Ok("enforced") | Ok("isolated")
+            )
         {
             assert_eq!(
                 resolve_effective_routing_mode(false, &ws, Some(&home)),

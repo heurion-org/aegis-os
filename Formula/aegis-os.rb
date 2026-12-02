@@ -51,9 +51,9 @@ class AegisOs < Formula
            aegis-os diff                   # inspect shadow changes (--json supported)
            aegis-os commit                 # SHA-256 TOCTOU-pinned promotion to host
 
-      3. Optional: wire transparent shims & advisory integrations:
-           aegis-os install --enforce      # create ~/.aegis/bin shims
-           aegis-os install                # advisory hooks / MCP / rules only
+      3. Optional: wire transparent enforced shims & client integrations (default):
+           aegis-os install                # install ~/.aegis/bin enforced shims + hooks/MCP
+           aegis-os install --no-shim      # client hooks/MCP only (launch via `aegis-os run`)
     EOS
   end
 

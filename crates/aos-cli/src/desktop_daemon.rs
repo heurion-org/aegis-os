@@ -980,9 +980,8 @@ fn truncate_log(raw: &str, max_bytes: usize) -> String {
 
 fn normalize_task_enforcement(raw: Option<&str>) -> String {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("advisory") => "advisory".to_string(),
         Some("isolated") => "isolated".to_string(),
-        Some("direct") => "direct".to_string(),
+        Some("direct") | Some("unsandboxed") => "direct".to_string(),
         _ => "enforced".to_string(),
     }
 }
@@ -4674,5 +4673,14 @@ echo "Second streamed chunk"
             "unexpected warning step summary: {}",
             warn_sync_step.summary
         );
+    }
+
+    #[test]
+    fn normalize_task_enforcement_retires_advisory_and_maps_unsandboxed_to_direct() {
+        assert_eq!(normalize_task_enforcement(None), "enforced");
+        assert_eq!(normalize_task_enforcement(Some("advisory")), "enforced");
+        assert_eq!(normalize_task_enforcement(Some("isolated")), "isolated");
+        assert_eq!(normalize_task_enforcement(Some("unsandboxed")), "direct");
+        assert_eq!(normalize_task_enforcement(Some("direct")), "direct");
     }
 }

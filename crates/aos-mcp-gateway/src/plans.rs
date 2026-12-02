@@ -1638,7 +1638,7 @@ impl AegisRuntimeKernel {
             .read()
             .await
             .clone()
-            .context("host_exec is only available inside an enforced Aegis OS session (`aegis-os run`); run your command directly in a host terminal when using Advisory mode")?;
+            .context("host_exec is only available inside an enforced Aegis OS session (`aegis-os run`); run your command directly in a host terminal when running outside an enforced session")?;
 
         let raw_program = args
             .get("program")

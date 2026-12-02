@@ -196,9 +196,12 @@ pub(crate) enum Commands {
         /// Only print what would be configured without writing files
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-        /// Create ~/.aegis/bin shims so `claude` / `opencode` / ... launch through `aos run`
+        /// Install ~/.aegis/bin shims so agents launch through `aos run` (enabled by default; kept for compatibility)
         #[arg(long, default_value_t = false)]
         enforce: bool,
+        /// Skip ~/.aegis/bin PATH shims (only configure client hooks/MCP; use `aegis-os run -- <agent>` manually)
+        #[arg(long, default_value_t = false, conflicts_with = "enforce")]
+        no_shim: bool,
         /// Suppress detailed per-client installation output
         #[arg(long, short = 'q', default_value_t = false)]
         quiet: bool,
@@ -243,12 +246,12 @@ pub(crate) enum Commands {
         /// Alias for `--mode observe`
         #[arg(long, default_value_t = false)]
         read_only: bool,
-        /// Enforcement level (`advisory` or `enforced`)
+        /// Enforcement level (`enforced` or `isolated`; `unsandboxed` for break-glass bypass)
         #[arg(long, default_value = "enforced")]
         enforcement: String,
-        /// Explicitly downgrade to advisory mode (recorded in the session metadata)
-        #[arg(long, default_value_t = false)]
-        no_enforce: bool,
+        /// Break-glass bypass: run directly on host without OS sandbox (NOT a security boundary)
+        #[arg(long, visible_alias = "no-enforce", default_value_t = false)]
+        unsandboxed: bool,
         /// Session spend cap in USD for L7 model API calls
         #[arg(long)]
         budget_usd: Option<f64>,
@@ -1344,6 +1347,67 @@ mod tests {
                             max_gb: Some(_),
                             compact_only: true,
                             yes: true,
+                            ..
+                        }
+                    ));
+                }
+
+                {
+                    let install_default = Cli::try_parse_from(["aegis-os", "install"]).unwrap();
+                    assert!(matches!(
+                        install_default.command,
+                        Commands::Install {
+                            enforce: false,
+                            no_shim: false,
+                            ..
+                        }
+                    ));
+
+                    let install_no_shim =
+                        Cli::try_parse_from(["aegis-os", "install", "--no-shim"]).unwrap();
+                    assert!(matches!(
+                        install_no_shim.command,
+                        Commands::Install {
+                            enforce: false,
+                            no_shim: true,
+                            ..
+                        }
+                    ));
+
+                    let install_enforce =
+                        Cli::try_parse_from(["aegis-os", "install", "--enforce"]).unwrap();
+                    assert!(matches!(
+                        install_enforce.command,
+                        Commands::Install {
+                            enforce: true,
+                            no_shim: false,
+                            ..
+                        }
+                    ));
+
+                    assert!(
+                        Cli::try_parse_from(["aegis-os", "install", "--enforce", "--no-shim"])
+                            .is_err()
+                    );
+
+                    let run_unsandboxed =
+                        Cli::try_parse_from(["aegis-os", "run", "--unsandboxed", "--", "claude"])
+                            .unwrap();
+                    assert!(matches!(
+                        run_unsandboxed.command,
+                        Commands::Run {
+                            unsandboxed: true,
+                            ..
+                        }
+                    ));
+
+                    let run_no_enforce =
+                        Cli::try_parse_from(["aegis-os", "run", "--no-enforce", "--", "claude"])
+                            .unwrap();
+                    assert!(matches!(
+                        run_no_enforce.command,
+                        Commands::Run {
+                            unsandboxed: true,
                             ..
                         }
                     ));

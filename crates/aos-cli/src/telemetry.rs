@@ -799,25 +799,25 @@ pub fn compute_audit_me_report(home_dir: &Path, workspace: &Path, runtime_dir: &
 
     let mut clients = Vec::new();
     let mut detected_clients_count = 0u64;
-    let mut advisory_clients_count = 0u64;
+    let mut mcp_configured_clients_count = 0u64;
     let mut configured_client_ids = Vec::new();
 
     for (id, name, dir_path, cfg_path) in client_probes {
         let detected = dir_path.exists() || cfg_path.exists();
-        let advisory = file_mentions_aegis(&cfg_path);
+        let mcp_configured = file_mentions_aegis(&cfg_path);
         let enforced = shim_dir.join(id).is_file();
         if detected {
             detected_clients_count += 1;
         }
-        if advisory {
-            advisory_clients_count += 1;
+        if mcp_configured {
+            mcp_configured_clients_count += 1;
             configured_client_ids.push(id.to_string());
         }
         clients.push(json!({
             "id": id,
             "name": name,
             "detected": detected,
-            "advisory_configured": advisory,
+            "mcp_configured": mcp_configured,
             "enforced_shim": enforced,
         }));
     }
@@ -853,9 +853,9 @@ pub fn compute_audit_me_report(home_dir: &Path, workspace: &Path, runtime_dir: &
 
     // 4. Readiness Score (0..=100) & Grade
     let mut score: u64 = 20;
-    if advisory_clients_count > 0 {
+    if mcp_configured_clients_count > 0 {
         score += 35;
-        if detected_clients_count > 0 && advisory_clients_count >= detected_clients_count {
+        if detected_clients_count > 0 && mcp_configured_clients_count >= detected_clients_count {
             score += 10;
         }
     }
@@ -871,8 +871,8 @@ pub fn compute_audit_me_report(home_dir: &Path, workspace: &Path, runtime_dir: &
 
     let (grade, verdict) = match score {
         85..=100 => ("S", "ZERO-TRUST ENFORCED (Kernel Sandbox + CoW Shadow Active)"),
-        70..=84 => ("A", "COW SHADOW PROTECTED (Run `aegis-os install --enforce` for Grade S)"),
-        50..=69 => ("B", "PARTIAL ADVISORY (Some agents or repo rules not yet wired)"),
+        70..=84 => ("A", "PARTIALLY ENFORCED (Run `aegis-os install` to enable PATH shims for Grade S)"),
+        50..=69 => ("B", "UNCONFINED MCP-ONLY (Hooks/MCP wired, but OS sandbox shims missing; run `aegis-os install`)"),
         35..=49 => ("C", "ELEVATED EXPOSURE (High prompt fatigue & unmasked host credentials)"),
         _ => ("D", "RAW AGENT EXPOSURE (Immediate `--yolo` credential & overwrite risk)"),
     };
@@ -935,7 +935,7 @@ pub fn compute_audit_me_report(home_dir: &Path, workspace: &Path, runtime_dir: &
         },
         "agent_posture": {
             "detected_clients_count": detected_clients_count,
-            "advisory_configured_count": advisory_clients_count,
+            "mcp_configured_count": mcp_configured_clients_count,
             "configured_clients": configured_client_ids,
             "repo_rules_configured": repo_rules_configured,
             "clients": clients,
@@ -958,32 +958,32 @@ pub fn compute_audit_me_report(home_dir: &Path, workspace: &Path, runtime_dir: &
                 {
                     "id": "V1",
                     "name": "Direct Native Tool / Subshell Invocation Bypass",
-                    "status": if has_enforced_shims { "closed_by_os_sandbox" } else { "open_in_advisory_mode" }
+                    "status": if has_enforced_shims { "closed_by_os_sandbox" } else { "open_without_os_sandbox" }
                 },
                 {
                     "id": "V2",
                     "name": "Unmasked Host Credential Stores (~/.ssh, ~/.aws, .env)",
-                    "status": if has_enforced_shims { "closed_by_tmpfs_and_seatbelt" } else { "open_in_advisory_mode" }
+                    "status": if has_enforced_shims { "closed_by_tmpfs_and_seatbelt" } else { "open_without_os_sandbox" }
                 },
                 {
                     "id": "V3",
                     "name": "Direct Socket Egress & /proc/self/environ Raw Key Theft",
-                    "status": if has_enforced_shims { "closed_by_l4_l7_egress_gateway" } else { "open_in_advisory_mode" }
+                    "status": if has_enforced_shims { "closed_by_l4_l7_egress_gateway" } else { "open_without_os_sandbox" }
                 },
                 {
                     "id": "V4",
                     "name": "In-Band Hook & Config Self-Modification (.claude, .mcp.json)",
-                    "status": if has_enforced_shims { "closed_by_ro_config_mounts" } else { "open_in_advisory_mode" }
+                    "status": if has_enforced_shims { "closed_by_ro_config_mounts" } else { "open_without_os_sandbox" }
                 },
                 {
                     "id": "V5",
                     "name": "Git core.fsmonitor RCE & .git/index Lock Corruption",
-                    "status": if has_enforced_shims { "closed_by_ro_git_and_shim" } else { "open_in_advisory_mode" }
+                    "status": if has_enforced_shims { "closed_by_ro_git_and_shim" } else { "open_without_os_sandbox" }
                 },
                 {
                     "id": "V6",
                     "name": "Same-UID Loopback Control-Plane Self-Approval",
-                    "status": if has_enforced_shims { "closed_by_dual_token_session_broker" } else { "open_in_advisory_mode" }
+                    "status": if has_enforced_shims { "closed_by_dual_token_session_broker" } else { "open_without_os_sandbox" }
                 }
             ]
         },
@@ -994,7 +994,7 @@ pub fn compute_audit_me_report(home_dir: &Path, workspace: &Path, runtime_dir: &
             "servers": mcp_servers_summary,
         },
         "share_card_markdown": share_card_markdown,
-        "install_cta": "brew tap heurion-org/aegis-os https://github.com/heurion-org/aegis-os.git && brew install aegis-os && aegis-os install --enforce"
+        "install_cta": "brew tap heurion-org/aegis-os https://github.com/heurion-org/aegis-os.git && brew install aegis-os && aegis-os install"
     })
 }
 
@@ -1155,12 +1155,12 @@ pub async fn render_audit_me_report(
     if let Some(clients) = report["agent_posture"]["clients"].as_array() {
         for c in clients {
             let name = c["name"].as_str().unwrap_or("-");
-            let adv = c["advisory_configured"].as_bool().unwrap_or(false);
+            let mcp_cfg = c["mcp_configured"].as_bool().unwrap_or(false);
             let enf = c["enforced_shim"].as_bool().unwrap_or(false);
             let badge = if enf {
                 style_ansi("ENFORCED (Shim + CoW + MCP)", "1;32", color)
-            } else if adv {
-                style_ansi("ADVISORY (CoW + MCP)", "33", color)
+            } else if mcp_cfg {
+                style_ansi("UNCONFINED (MCP-only; no OS sandbox)", "33", color)
             } else {
                 style_ansi("UNPROTECTED", "31", color)
             };
@@ -1217,7 +1217,7 @@ pub async fn render_audit_me_report(
     if !has_shims {
         println!(
             "  {}",
-            style_ansi("👉 Upgrade to Grade S (Kernel Enforced): `aegis-os install --enforce`", "1;32", color)
+            style_ansi("👉 Upgrade to Grade S (Kernel Enforced): `aegis-os install`", "1;32", color)
         );
     }
     if !repo_rules {

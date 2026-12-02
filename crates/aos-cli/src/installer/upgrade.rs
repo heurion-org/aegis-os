@@ -424,6 +424,10 @@ pub(crate) fn binary_supports_install_quiet(bin: &Path) -> bool {
     binary_install_help_contains(bin, "--quiet")
 }
 
+pub(crate) fn binary_supports_install_no_shim(bin: &Path) -> bool {
+    binary_install_help_contains(bin, "--no-shim")
+}
+
 pub(crate) fn is_candidate_binary_regression(
     cand_bin: &Path,
     current_version: &str,
@@ -983,6 +987,7 @@ pub(crate) fn refresh_via_upgraded_binary_with_options(
     quiet: bool,
 ) -> anyhow::Result<()> {
     let pass_enforce = had_shims && binary_supports_install_enforce(new_exe);
+    let pass_no_shim = !had_shims && binary_supports_install_no_shim(new_exe);
     let pass_quiet = quiet && binary_supports_install_quiet(new_exe);
     let mut cmd = std::process::Command::new(new_exe);
     cmd.arg("--runtime-dir")
@@ -992,6 +997,9 @@ pub(crate) fn refresh_via_upgraded_binary_with_options(
         .arg(home_dir);
     if pass_enforce {
         cmd.arg("--enforce");
+    }
+    if pass_no_shim {
+        cmd.arg("--no-shim");
     }
     if pass_quiet {
         cmd.arg("--quiet");
