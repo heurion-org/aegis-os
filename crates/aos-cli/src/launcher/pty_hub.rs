@@ -825,8 +825,21 @@ mod tests {
             }
         };
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), wait_handle).await;
-        let (_, _, snap) = hub.snapshot_ring();
-        assert!(String::from_utf8_lossy(&snap).contains("REAL_PTY_OK"));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut snap = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            let (_, _, cur) = hub.snapshot_ring();
+            snap = cur;
+            if String::from_utf8_lossy(&snap).contains("REAL_PTY_OK") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            String::from_utf8_lossy(&snap).contains("REAL_PTY_OK"),
+            "expected REAL_PTY_OK in PTY ring snapshot, got: {:?}",
+            String::from_utf8_lossy(&snap)
+        );
         hub.shutdown();
     }
 }
