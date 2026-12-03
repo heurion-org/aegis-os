@@ -587,15 +587,47 @@ impl AegisRuntimeKernel {
 
     async fn execute_egress_http_request(
         &self,
+        env: &AgentEnvironment,
         identity: &AgentIdentity,
         args: &Value,
     ) -> anyhow::Result<Value> {
-        const MAX_EGRESS_RESPONSE_BYTES: usize = 256 * 1024;
+        const EGRESS_INLINE_BODY_CAP_BYTES: usize = 32 * 1024;
+        const EGRESS_PREVIEW_BYTES: usize = 4 * 1024;
+        const MAX_EGRESS_SAVED_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
         let raw_url = args
             .get("url")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let requested_save_to = args
+            .get("save_to")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pre_resolved_save = if let Some(raw_save) = requested_save_to {
+            let (scope, clean, _full_path) = fs_transfer::resolve_fs_path_for_write(
+                env.workspace.shadow_root(),
+                &env.sandbox.config().agent_home_dir,
+                raw_save,
+            )?;
+            if scope == fs_transfer::FsScope::Shadow {
+                if let Some(msg) = self
+                    .claim_conflict_for_paths(identity, std::slice::from_ref(&clean))
+                    .await?
+                {
+                    bail!("{msg}");
+                }
+            }
+            let (base_root, rel_in_base) = fs_transfer::anchored_root_and_rel(
+                scope,
+                &clean,
+                env.workspace.shadow_root(),
+                &env.sandbox.config().agent_home_dir,
+            )?;
+            Some((clean, base_root, rel_in_base))
+        } else {
+            None
+        };
         let method = args
             .get("method")
             .and_then(|v| v.as_str())
@@ -830,8 +862,8 @@ impl AegisRuntimeKernel {
         )
         .await?;
 
-        let truncated = resp_bytes.len() > MAX_EGRESS_RESPONSE_BYTES;
-        let capped = &resp_bytes[..resp_bytes.len().min(MAX_EGRESS_RESPONSE_BYTES)];
+        let truncated = resp_bytes.len() > MAX_EGRESS_SAVED_RESPONSE_BYTES;
+        let capped = &resp_bytes[..resp_bytes.len().min(MAX_EGRESS_SAVED_RESPONSE_BYTES)];
         let raw_body = String::from_utf8_lossy(capped);
         let (redacted_body, body_dlp) = aos_egress::redact_dlp_secrets(&raw_body);
 
@@ -846,6 +878,60 @@ impl AegisRuntimeKernel {
             let (hv_clean, _) = aos_egress::redact_dlp_secrets(&hv);
             sanitized_headers.insert(hk, json!(hv_clean));
         }
+
+        let spill_target = if let Some((clean, base_root, rel_in_base)) = pre_resolved_save {
+            Some((clean, base_root, rel_in_base, false))
+        } else if redacted_body.len() > EGRESS_INLINE_BODY_CAP_BYTES {
+            let spill_raw = format!("$TMPDIR/egress-{}.txt", &Uuid::new_v4().to_string()[..12]);
+            let (scope, clean, _full_path) = fs_transfer::resolve_fs_path_for_write(
+                env.workspace.shadow_root(),
+                &env.sandbox.config().agent_home_dir,
+                &spill_raw,
+            )?;
+            let (base_root, rel_in_base) = fs_transfer::anchored_root_and_rel(
+                scope,
+                &clean,
+                env.workspace.shadow_root(),
+                &env.sandbox.config().agent_home_dir,
+            )?;
+            Some((clean, base_root, rel_in_base, true))
+        } else {
+            None
+        };
+
+        let saved_meta = if let Some((clean, base_root, rel_in_base, spilled_to_file)) = spill_target
+        {
+            let body_bytes = redacted_body.as_bytes().to_vec();
+            let saved_bytes = body_bytes.len();
+            let saved_sha256 = hex::encode(Sha256::digest(&body_bytes));
+            tokio::task::spawn_blocking(move || {
+                aos_core::security::write_file_no_symlink_under_root(
+                    &base_root,
+                    &rel_in_base,
+                    &body_bytes,
+                )
+            })
+            .await
+            .context("egress_http_request save_to write task failed")??;
+
+            let inline_body = if redacted_body.len() > EGRESS_PREVIEW_BYTES {
+                let mut end = EGRESS_PREVIEW_BYTES;
+                while end > 0 && !redacted_body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!(
+                    "{}\n...[saved full {} bytes to {}; read directly in proc_exec or fs_read without fs_import_file]",
+                    &redacted_body[..end],
+                    saved_bytes,
+                    clean
+                )
+            } else {
+                redacted_body.clone()
+            };
+            Some((clean, saved_bytes, saved_sha256, spilled_to_file, inline_body))
+        } else {
+            None
+        };
 
         let _ = self
             .recorder
@@ -864,12 +950,37 @@ impl AegisRuntimeKernel {
                     "status_code": status_code,
                     "truncated": truncated,
                     "secrets_injected_count": secrets_injected.len(),
+                    "saved_to": saved_meta.as_ref().map(|m| m.0.as_str()),
+                    "spilled_to_file": saved_meta.as_ref().map(|m| m.3),
+                    "saved_bytes": saved_meta.as_ref().map(|m| m.1),
                 }),
                 task_id: self.active_task_id(identity).await,
                 prev_hash: None,
                 event_hash: None,
             })
             .await;
+
+        if let Some((clean, saved_bytes, saved_sha256, spilled_to_file, inline_body)) = saved_meta {
+            return Ok(json!({
+                "executed": true,
+                "status_code": status_code,
+                "target_domain": target_domain,
+                "path": injected_path,
+                "headers": sanitized_headers,
+                "body": inline_body,
+                "truncated": truncated,
+                "dlp_redacted_types": body_dlp,
+                "secrets_injected": secrets_injected,
+                "saved_to": clean,
+                "saved_bytes": saved_bytes,
+                "saved_sha256": format!("sha256:{saved_sha256}"),
+                "spilled_to_file": spilled_to_file,
+                "hint": format!(
+                    "Full DLP-redacted response ({} bytes) saved to '{}'. Read it directly with proc_exec ($TMPDIR/...) or fs_read — do NOT use fs_import_file.",
+                    saved_bytes, clean
+                ),
+            }));
+        }
 
         Ok(json!({
             "executed": true,
@@ -2749,6 +2860,87 @@ impl AegisRuntimeKernel {
                             }
                         }
                         let skip_cap = name == "workspace_commit" && include_source_files;
+                        const MCP_AUTO_SPILL_BYTES: usize = 40 * 1024;
+                        const MCP_AUTO_SPILL_PREVIEW_BYTES: usize = 4 * 1024;
+                        if !skip_cap && name != "fs_read" {
+                            let compact = serde_json::to_string(&val)?;
+                            if compact.len() > MCP_AUTO_SPILL_BYTES {
+                                let key = Self::agent_key(&identity.org_id, &identity.agent_id);
+                                let agent_home_opt = self
+                                    .agents
+                                    .read()
+                                    .await
+                                    .get(&key)
+                                    .map(|e| e.sandbox.config().agent_home_dir.clone());
+                                if let Some(agent_home_dir) = agent_home_opt {
+                                    let tmp_root = fs_transfer::ensure_agent_tmp_dir_no_symlink(
+                                        &agent_home_dir,
+                                    )?;
+                                    let safe_name: String = name
+                                        .chars()
+                                        .map(|c| {
+                                            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                                c
+                                            } else {
+                                                '_'
+                                            }
+                                        })
+                                        .collect();
+                                    let rel_name = format!(
+                                        "mcp-{safe_name}-{}.json",
+                                        &Uuid::new_v4().to_string()[..8]
+                                    );
+                                    let rel_path = PathBuf::from(&rel_name);
+                                    let full_bytes = compact.as_bytes().to_vec();
+                                    let original_bytes = full_bytes.len();
+                                    tokio::task::spawn_blocking(move || {
+                                        aos_core::security::write_file_no_symlink_under_root(
+                                            &tmp_root,
+                                            &rel_path,
+                                            &full_bytes,
+                                        )
+                                    })
+                                    .await
+                                    .context("mcp_jsonrpc auto-spill write task failed")??;
+                                    let mut end = MCP_AUTO_SPILL_PREVIEW_BYTES.min(original_bytes);
+                                    while end > 0 && !compact.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    let saved_to_label = format!("$TMPDIR/{rel_name}");
+                                    let mut summary = json!({
+                                        "_spilled_to_file": true,
+                                        "tool": name,
+                                        "full_result_saved_to": saved_to_label,
+                                        "original_bytes": original_bytes,
+                                        "preview": &compact[..end],
+                                        "hint": format!(
+                                            "Full MCP '{}' result ({} bytes) saved to '{}'. Inspect with fs_read (supports start_line/end_line) or proc_exec — do NOT use fs_import_file.",
+                                            name, original_bytes, saved_to_label
+                                        )
+                                    });
+                                    if let (Some(src_obj), Some(dst_obj)) =
+                                        (val.as_object(), summary.as_object_mut())
+                                    {
+                                        for k in [
+                                            "status",
+                                            "exit_code",
+                                            "pid",
+                                            "mode",
+                                            "repo",
+                                            "executed",
+                                            "status_code",
+                                            "saved_to",
+                                            "_aegis_inbox",
+                                        ] {
+                                            if let Some(v) = src_obj.get(k) {
+                                                dst_obj.insert(k.to_string(), v.clone());
+                                            }
+                                        }
+                                    }
+                                    val = summary;
+                                }
+                            }
+                        }
                         let text = format_capped_mcp_tool_text(
                             val,
                             MAX_MCP_TOOL_RESPONSE_BYTES,
@@ -10339,6 +10531,414 @@ time.sleep(60)
             .unwrap();
         assert_eq!(unlisted["status"], "approval_required");
         assert_eq!(seen_requests.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn egress_http_request_supports_save_to_and_auto_spills_large_responses_to_tmpdir() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let seen_requests = Arc::new(tokio::sync::Mutex::new(0usize));
+        let seen_srv = seen_requests.clone();
+        let listener = bind_test_loopback_listener().await;
+        let upstream_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let seen = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    *seen.lock().await += 1;
+                    let body = if req.contains("GET /large") {
+                        format!(
+                            "{{\"rows\":\"{}\",\"token\":\"ghp_abcdefghijklmnopqrstuvwxyz1234567890\"}}",
+                            "A".repeat(64 * 1024)
+                        )
+                    } else {
+                        r#"{"batch":"b12","token":"ghp_abcdefghijklmnopqrstuvwxyz1234567890"}"#
+                            .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap();
+        let agent = AgentIdentity::new("acme", "coder-egress-spill", "Engineer");
+        let env = kernel
+            .ensure_agent_environment(
+                agent.clone(),
+                &repo,
+                aos_core::IsolationTier::NativeOsSandbox,
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+        kernel
+            .egress
+            .allow_domains("acme", vec!["api.example.com".to_string()])
+            .await;
+        kernel
+            .egress
+            .set_upstream_override("api.example.com", &upstream_addr.to_string(), false)
+            .await;
+
+        // 1. Explicit `save_to` writes DLP-redacted body directly to `$TMPDIR/batch12.json`.
+        let saved_res = kernel
+            .call_tool(
+                &agent,
+                "egress_http_request",
+                json!({
+                    "url": "https://api.example.com/small",
+                    "save_to": "$TMPDIR/batch12.json"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved_res["saved_to"], "$TMPDIR/batch12.json");
+        assert_eq!(saved_res["spilled_to_file"], false);
+        let read_saved = kernel
+            .call_tool(&agent, "fs_read", json!({ "path": "$TMPDIR/batch12.json" }))
+            .await
+            .unwrap();
+        let saved_content = read_saved["content"].as_str().unwrap();
+        assert!(saved_content.contains("\"batch\":\"b12\""));
+        assert!(!saved_content.contains("ghp_abcdefghijklmnopqrstuvwxyz1234567890"));
+        let expected_sha = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(saved_content.as_bytes()))
+        );
+        assert_eq!(saved_res["saved_sha256"], expected_sha);
+
+        // 2. Large (>32 KiB) response without `save_to` automatically spills to `$TMPDIR/egress-*.txt`
+        //    and returns a compact preview inline so the client never writes host `tool-results/`.
+        let large_res = kernel
+            .call_tool(
+                &agent,
+                "egress_http_request",
+                json!({ "url": "https://api.example.com/large" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(large_res["spilled_to_file"], true);
+        let spill_path = large_res["saved_to"].as_str().unwrap();
+        assert!(spill_path.starts_with("$TMPDIR/egress-"), "{spill_path}");
+        assert!(large_res["saved_bytes"].as_u64().unwrap() > 64 * 1024);
+        assert!(
+            large_res["body"].as_str().unwrap().len() < 8192,
+            "inline preview must stay compact"
+        );
+        let read_spill = kernel
+            .call_tool(&agent, "fs_read", json!({ "path": spill_path }))
+            .await
+            .unwrap();
+        assert_eq!(read_spill["truncated"], true);
+        assert!(read_spill["size_bytes"].as_u64().unwrap() > 64 * 1024);
+        assert!(read_spill["content"].as_str().unwrap().len() <= 40 * 1024);
+        let disk_path = env
+            .sandbox
+            .config()
+            .agent_home_dir
+            .join("tmp")
+            .join(spill_path.strip_prefix("$TMPDIR/").unwrap());
+        let spill_content = std::fs::read_to_string(&disk_path).unwrap();
+        assert!(spill_content.len() > 64 * 1024);
+        assert!(!spill_content.contains("ghp_abcdefghijklmnopqrstuvwxyz1234567890"));
+        assert_eq!(*seen_requests.lock().await, 2);
+
+        // 3. Invalid `save_to` fails fast before hitting upstream.
+        for bad_path in ["../escape.txt", ".env"] {
+            let err = kernel
+                .call_tool(
+                    &agent,
+                    "egress_http_request",
+                    json!({
+                        "url": "https://api.example.com/small",
+                        "save_to": bad_path
+                    }),
+                )
+                .await;
+            assert!(err.is_err(), "expected rejection for save_to={bad_path}");
+        }
+        assert_eq!(*seen_requests.lock().await, 2);
+    }
+
+    #[tokio::test]
+    async fn sync_proc_exec_auto_spills_large_stdout_to_tmpdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("rt");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let kernel = AegisRuntimeKernel::new(&rt_dir).await.unwrap();
+        let agent = AgentIdentity::new("acme", "coder-proc-spill", "Engineer");
+        let env = kernel
+            .ensure_agent_environment(
+                agent.clone(),
+                &repo,
+                aos_core::IsolationTier::NativeOsSandbox,
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+
+        let res = kernel
+            .call_tool(
+                &agent,
+                "proc_exec",
+                json!({
+                    "command": "sh",
+                    "args": [
+                        "-c",
+                        "awk 'BEGIN { for (i = 0; i < 1500; i++) printf \"line_%04d_%040d\\n\", i, i }'"
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["exit_code"], 0);
+        assert_eq!(res["stdout_truncated"], true);
+        let saved_to = res["stdout_saved_to"].as_str().unwrap();
+        assert!(saved_to.starts_with("$TMPDIR/proc-"), "{saved_to}");
+        let total_bytes = res["stdout_bytes"].as_u64().unwrap();
+        assert!(total_bytes > 60_000, "expected >60KB stdout, got {total_bytes}");
+        let inline_stdout = res["stdout"].as_str().unwrap();
+        assert!(inline_stdout.len() < 16 * 1024, "inline tail must stay compact");
+        assert!(inline_stdout.contains("line_1499_"));
+
+        let disk_path = env
+            .sandbox
+            .config()
+            .agent_home_dir
+            .join("tmp")
+            .join(saved_to.strip_prefix("$TMPDIR/").unwrap());
+        let full = std::fs::read_to_string(&disk_path).unwrap();
+        assert_eq!(full.len() as u64, total_bytes);
+        assert!(full.contains("line_0000_"));
+    }
+
+    #[tokio::test]
+    async fn fs_read_supports_line_slicing_and_caps_oversized_inline_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("rt");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let kernel = AegisRuntimeKernel::new(&rt_dir).await.unwrap();
+        let agent = AgentIdentity::new("acme", "coder-fs-slice", "Engineer");
+        kernel
+            .ensure_agent_environment(
+                agent.clone(),
+                &repo,
+                aos_core::IsolationTier::NativeOsSandbox,
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+
+        let mut big = String::new();
+        for i in 1..=1200 {
+            big.push_str(&format!("row-{i:04}:{}\n", "Z".repeat(52)));
+        }
+        kernel
+            .call_tool(
+                &agent,
+                "fs_write",
+                json!({ "path": "big_log.txt", "content": big }),
+            )
+            .await
+            .unwrap();
+
+        let capped = kernel
+            .call_tool(&agent, "fs_read", json!({ "path": "big_log.txt" }))
+            .await
+            .unwrap();
+        assert_eq!(capped["truncated"], true);
+        assert_eq!(capped["total_lines"], 1200);
+        assert_eq!(capped["start_line"], 1);
+        assert!(capped["size_bytes"].as_u64().unwrap() > 40 * 1024);
+        assert!(capped["content"].as_str().unwrap().len() <= 40 * 1024);
+
+        let slice = kernel
+            .call_tool(
+                &agent,
+                "fs_read",
+                json!({ "path": "big_log.txt", "start_line": 500, "end_line": 505 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(slice["truncated"], false);
+        assert_eq!(slice["start_line"], 500);
+        assert_eq!(slice["end_line"], 505);
+        let slice_text = slice["content"].as_str().unwrap();
+        assert!(slice_text.starts_with("row-0500:"));
+        assert!(slice_text.contains("row-0505:"));
+        assert!(!slice_text.contains("row-0499:"));
+        assert!(!slice_text.contains("row-0506:"));
+    }
+
+    #[tokio::test]
+    async fn mcp_jsonrpc_auto_spills_oversized_tool_response_to_tmpdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("rt");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let kernel = AegisRuntimeKernel::new(&rt_dir).await.unwrap();
+        let agent = AgentIdentity::new("acme", "coder-jsonrpc-spill", "Engineer");
+        let env = kernel
+            .ensure_agent_environment(
+                agent.clone(),
+                &repo,
+                aos_core::IsolationTier::NativeOsSandbox,
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+
+        // Emit 25 KiB stdout + 25 KiB stderr: each stream stays <32 KiB individually,
+        // while the combined JSON-RPC result exceeds the 40 KiB global MCP auto-spill cap.
+        let rpc_res = kernel
+            .handle_jsonrpc_message(
+                &agent,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "proc_exec",
+                        "arguments": {
+                            "command": "sh",
+                            "args": [
+                                "-c",
+                                "awk 'BEGIN { for (i = 0; i < 500; i++) printf \"out_%04d_%040d\\n\", i, i; for (i = 0; i < 500; i++) printf \"err_%04d_%040d\\n\", i, i > \"/dev/stderr\" }'"
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let text = rpc_res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() < 8192, "spilled JSON-RPC envelope must stay compact, got {} bytes", text.len());
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["_spilled_to_file"], true);
+        assert_eq!(parsed["tool"], "proc_exec");
+        assert_eq!(parsed["exit_code"], 0);
+        let saved_to = parsed["full_result_saved_to"].as_str().unwrap();
+        assert!(saved_to.starts_with("$TMPDIR/mcp-proc_exec-"), "{saved_to}");
+
+        let disk_path = env
+            .sandbox
+            .config()
+            .agent_home_dir
+            .join("tmp")
+            .join(saved_to.strip_prefix("$TMPDIR/").unwrap());
+        let full_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&disk_path).unwrap()).unwrap();
+        assert!(full_json["stdout"].as_str().unwrap().contains("out_0499_"));
+        assert!(full_json["stderr"].as_str().unwrap().contains("err_0499_"));
+    }
+
+    #[tokio::test]
+    async fn fs_import_file_batch_imports_multiple_files_under_single_approval_and_blocks_toctou() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let repo = tmp.path().join("repo");
+        let external = tmp.path().join("external");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+
+        let file_a = external.join("a.txt");
+        let file_b = external.join("b.txt");
+        let file_c = external.join("c.txt");
+        let secret_file = external.join(".env.secret");
+        std::fs::write(&file_a, "alpha-data").unwrap();
+        std::fs::write(&file_b, "beta-data").unwrap();
+        std::fs::write(&file_c, "gamma-data").unwrap();
+        std::fs::write(&secret_file, "API_KEY=secret").unwrap();
+
+        let kernel = Arc::new(AegisRuntimeKernel::new(&rt).await.unwrap());
+        let agent = AgentIdentity::new("aegis-os", "coder-batch-import", "Engineer");
+        let env = kernel
+            .ensure_agent_environment(
+                agent.clone(),
+                &repo,
+                IsolationTier::NativeOsSandbox,
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+
+        // 1. Batch containing any forbidden secret file is hard-rejected before approval.
+        assert!(kernel
+            .call_tool(
+                &agent,
+                "fs_import_file",
+                json!({
+                    "files": [
+                        { "src_host_path": &file_a },
+                        { "src_host_path": &secret_file }
+                    ]
+                })
+            )
+            .await
+            .is_err());
+
+        // 2. Batch of 3 regular files escalates ONCE, and mutating one file invalidates the pin
+        //    without writing ANY file from the batch.
+        let batch_args = json!({
+            "files": [
+                { "src_host_path": &file_a },
+                { "src_host_path": &file_b, "dst_path": "sub/b_renamed.txt" },
+                { "src_host_path": &file_c }
+            ]
+        });
+        let ask1 = kernel
+            .call_tool(&agent, "fs_import_file", batch_args.clone())
+            .await
+            .unwrap();
+        assert_eq!(ask1["status"], "approval_required");
+        let esc1 = ask1["escalation_id"].as_str().unwrap().to_string();
+        kernel.policy.approve_escalation(&esc1, 0, "user").await.unwrap();
+
+        std::fs::write(&file_b, "beta-tampered").unwrap();
+        let re_ask = kernel
+            .call_tool(&agent, "fs_import_file", batch_args.clone())
+            .await
+            .unwrap();
+        assert_eq!(re_ask["status"], "approval_required");
+        let imports_dir = env.sandbox.config().agent_home_dir.join("imports");
+        assert!(!imports_dir.join("a.txt").exists());
+        assert!(!imports_dir.join("sub/b_renamed.txt").exists());
+        assert!(!imports_dir.join("c.txt").exists());
+
+        // 3. Approve once on current hashes -> all 3 files land in a single call.
+        let esc2 = re_ask["escalation_id"].as_str().unwrap().to_string();
+        kernel.policy.approve_escalation(&esc2, 0, "user").await.unwrap();
+        let done = kernel
+            .call_tool(&agent, "fs_import_file", batch_args)
+            .await
+            .unwrap();
+        assert_eq!(done["status"], "imported_from_host");
+        assert_eq!(done["files_count"], 3);
+        assert_eq!(std::fs::read_to_string(imports_dir.join("a.txt")).unwrap(), "alpha-data");
+        assert_eq!(
+            std::fs::read_to_string(imports_dir.join("sub/b_renamed.txt")).unwrap(),
+            "beta-tampered"
+        );
+        assert_eq!(std::fs::read_to_string(imports_dir.join("c.txt")).unwrap(), "gamma-data");
     }
 
     #[tokio::test]

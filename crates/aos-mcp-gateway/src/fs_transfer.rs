@@ -701,12 +701,18 @@ pub(crate) async fn export_file_atomic_from_cas_or_bytes_with_overwrite(
     .await?
 }
 
-pub(crate) struct ImportFilePlan {
+pub(crate) struct ImportFileItem {
     pub(crate) canon_src: PathBuf,
     pub(crate) src_sha256: String,
-    pub(crate) import_to: String,
+    pub(crate) size_bytes: u64,
     pub(crate) clean_dst_rel: String,
     pub(crate) dst_full_path: PathBuf,
+}
+
+pub(crate) struct ImportFilePlan {
+    pub(crate) items: Vec<ImportFileItem>,
+    pub(crate) import_to: String,
+    pub(crate) is_batch: bool,
     pub(crate) evidence_hash: String,
 }
 

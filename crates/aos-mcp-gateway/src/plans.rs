@@ -846,75 +846,63 @@ impl AegisRuntimeKernel {
         identity: &AgentIdentity,
         args: &Value,
     ) -> anyhow::Result<(ImportFilePlan, String, Vec<aos_core::FileDiffEntry>, Value)> {
-        let raw_src = args
+        const MAX_BATCH_IMPORT_FILES: usize = 64;
+        const MAX_BATCH_IMPORT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+        let single_src = args
             .get("src_host_path")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .context("Missing 'src_host_path'")?;
-        if raw_src.contains('\0') {
-            bail!("Invalid 'src_host_path' containing NUL byte");
-        }
-        let expanded = expand_home_tilde(raw_src);
-        if !expanded.is_absolute() {
-            bail!("'src_host_path' must be an absolute path (or ~/...): '{}'", raw_src);
-        }
-        if expanded
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
-        {
-            bail!("Path traversal ('..') is forbidden in 'src_host_path': '{}'", raw_src);
-        }
-        let expanded_s = expanded.to_string_lossy().to_string();
-        if AegisPolicyKernel::is_forbidden_import_source(raw_src)
-            || AegisPolicyKernel::is_forbidden_import_source(&expanded_s)
-        {
-            bail!(
-                "Blocked by Aegis OS policy: importing protected credential or dotenv secret '{}' is forbidden",
-                raw_src
-            );
-        }
+            .map(str::to_string);
+        let batch_files = args.get("files").and_then(|v| v.as_array());
 
-        let sym_meta = std::fs::symlink_metadata(&expanded)
-            .with_context(|| format!("Host source file '{}' not found", expanded.display()))?;
-        if sym_meta.file_type().is_symlink() {
-            bail!(
-                "Refusing to import trailing symlink '{}' from host",
-                expanded.display()
-            );
-        }
-        if !sym_meta.is_file() {
-            bail!(
-                "Host source '{}' is not a regular file",
-                expanded.display()
-            );
-        }
-        if sym_meta.len() > MAX_BINARY_EXPORT_BYTES {
-            bail!(
-                "Host source file '{}' ({} bytes) exceeds maximum import size ({} bytes)",
-                expanded.display(),
-                sym_meta.len(),
-                MAX_BINARY_EXPORT_BYTES
-            );
-        }
-
-        let canon_src = std::fs::canonicalize(&expanded)
-            .with_context(|| format!("Canonicalizing host source '{}'", expanded.display()))?;
-        let canon_src_s = canon_src.to_string_lossy().to_string();
-        if AegisPolicyKernel::is_forbidden_import_source(&canon_src_s) {
-            bail!(
-                "Blocked by Aegis OS policy: canonical source '{}' is a protected credential/secret path",
-                canon_src.display()
-            );
-        }
-        let canon_rt = std::fs::canonicalize(&self.runtime_data_root)
-            .unwrap_or_else(|_| self.runtime_data_root.clone());
-        if canon_src.starts_with(&canon_rt) {
-            bail!(
-                "Blocked by Aegis OS Ring-0 policy: importing directly from Aegis runtime directory '{}' is forbidden",
-                canon_src.display()
-            );
-        }
+        let (is_batch, specs): (bool, Vec<(String, Option<String>)>) = match (single_src, batch_files)
+        {
+            (Some(_), Some(_)) => {
+                bail!("Pass either 'src_host_path' (single) or 'files' (batch), not both")
+            }
+            (Some(src), None) => {
+                let dst = args
+                    .get("dst_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                (false, vec![(src, dst)])
+            }
+            (None, Some(arr)) => {
+                if arr.is_empty() {
+                    bail!("'files' batch array must not be empty");
+                }
+                if arr.len() > MAX_BATCH_IMPORT_FILES {
+                    bail!(
+                        "Batch fs_import_file supports at most {} files per request (got {})",
+                        MAX_BATCH_IMPORT_FILES,
+                        arr.len()
+                    );
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let src = item
+                        .get("src_host_path")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .with_context(|| format!("files[{idx}] missing 'src_host_path'"))?
+                        .to_string();
+                    let dst = item
+                        .get("dst_path")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    out.push((src, dst));
+                }
+                (true, out)
+            }
+            (None, None) => bail!("Missing 'src_host_path' or 'files'"),
+        };
 
         let import_to = match args
             .get("import_to")
@@ -931,37 +919,9 @@ impl AegisRuntimeKernel {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
 
-        let default_name = canon_src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty())
-            .context("Host source path has no valid file name")?
-            .to_string();
-        let raw_dst = args
-            .get("dst_path")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&default_name);
-        let rel_dst = shadow_relative(raw_dst)?;
-        let clean_dst_rel = rel_dst.to_string_lossy().replace('\\', "/");
-
-        let dst_full_path = if import_to == "shadow" {
-            if AegisPolicyKernel::is_commit_poisoning_path(&clean_dst_rel) {
-                bail!(
-                    "Blocked by Aegis OS policy: cannot import external file directly onto sensitive build/hook path '{}'",
-                    clean_dst_rel
-                );
-            }
-            if let Some(msg) = self
-                .claim_conflict_for_paths(identity, std::slice::from_ref(&clean_dst_rel))
-                .await?
-            {
-                bail!("{}", msg);
-            }
-            let (_clean, full) = shadow_path_for_write(env.workspace.shadow_root(), &clean_dst_rel)?;
-            full
-        } else {
+        let canon_rt = std::fs::canonicalize(&self.runtime_data_root)
+            .unwrap_or_else(|_| self.runtime_data_root.clone());
+        if import_to == "imports" {
             let imports_root = env.sandbox.config().agent_home_dir.join("imports");
             if let Ok(meta) = std::fs::symlink_metadata(&imports_root) {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -973,118 +933,284 @@ impl AegisRuntimeKernel {
             } else {
                 std::fs::create_dir_all(&imports_root)?;
             }
-            let (_clean, full) = shadow_path_for_write(&imports_root, &clean_dst_rel)?;
-            full
-        };
-
-        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst_full_path) {
-            if dst_meta.file_type().is_symlink() || dst_meta.is_dir() {
-                bail!(
-                    "Import destination '{}' is a symlink or directory",
-                    dst_full_path.display()
-                );
-            }
-            if !overwrite {
-                bail!(
-                    "Import destination '{}' already exists and overwrite=false",
-                    dst_full_path.display()
-                );
-            }
         }
 
-        let src_parent = canon_src
-            .parent()
-            .context("Invalid host source parent")?
-            .to_path_buf();
-        let src_name = PathBuf::from(
-            canon_src
+        let mut seen_dsts = BTreeSet::new();
+        let mut items = Vec::with_capacity(specs.len());
+        let mut diffs = Vec::with_capacity(specs.len());
+        let mut total_bytes: u64 = 0;
+
+        for (raw_src, opt_dst) in specs {
+            if raw_src.contains('\0') {
+                bail!("Invalid 'src_host_path' containing NUL byte");
+            }
+            let expanded = expand_home_tilde(&raw_src);
+            if !expanded.is_absolute() {
+                bail!("'src_host_path' must be an absolute path (or ~/...): '{}'", raw_src);
+            }
+            if expanded.components().any(|c| {
+                matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_))
+            }) {
+                bail!("Path traversal ('..') is forbidden in 'src_host_path': '{}'", raw_src);
+            }
+            let expanded_s = expanded.to_string_lossy().to_string();
+            if AegisPolicyKernel::is_forbidden_import_source(&raw_src)
+                || AegisPolicyKernel::is_forbidden_import_source(&expanded_s)
+            {
+                bail!(
+                    "Blocked by Aegis OS policy: importing protected credential or dotenv secret '{}' is forbidden",
+                    raw_src
+                );
+            }
+
+            let sym_meta = std::fs::symlink_metadata(&expanded)
+                .with_context(|| format!("Host source file '{}' not found", expanded.display()))?;
+            if sym_meta.file_type().is_symlink() {
+                bail!(
+                    "Refusing to import trailing symlink '{}' from host",
+                    expanded.display()
+                );
+            }
+            if !sym_meta.is_file() {
+                bail!(
+                    "Host source '{}' is not a regular file",
+                    expanded.display()
+                );
+            }
+            if sym_meta.len() > MAX_BINARY_EXPORT_BYTES {
+                bail!(
+                    "Host source file '{}' ({} bytes) exceeds maximum import size ({} bytes)",
+                    expanded.display(),
+                    sym_meta.len(),
+                    MAX_BINARY_EXPORT_BYTES
+                );
+            }
+
+            let canon_src = std::fs::canonicalize(&expanded)
+                .with_context(|| format!("Canonicalizing host source '{}'", expanded.display()))?;
+            let canon_src_s = canon_src.to_string_lossy().to_string();
+            if AegisPolicyKernel::is_forbidden_import_source(&canon_src_s) {
+                bail!(
+                    "Blocked by Aegis OS policy: canonical source '{}' is a protected credential/secret path",
+                    canon_src.display()
+                );
+            }
+            if canon_src.starts_with(&canon_rt) {
+                bail!(
+                    "Blocked by Aegis OS Ring-0 policy: importing directly from Aegis runtime directory '{}' is forbidden",
+                    canon_src.display()
+                );
+            }
+
+            let default_name = canon_src
                 .file_name()
-                .context("Invalid host source file name")?,
-        );
-        let bytes = tokio::task::spawn_blocking(move || {
-            aos_core::security::read_file_no_symlink_under_root(&src_parent, &src_name)
-        })
-        .await
-        .context("fs_import_file plan read task failed")??;
-        if (bytes.len() as u64) > MAX_BINARY_EXPORT_BYTES {
-            bail!(
-                "Host source '{}' exceeded maximum import size while reading",
-                canon_src.display()
-            );
-        }
-        let src_sha256 = hex::encode(Sha256::digest(&bytes));
-        let preview = match std::str::from_utf8(&bytes) {
-            Ok(txt) => {
-                let (scrubbed, _) = redact_dlp_secrets(txt);
-                let snippet: String = scrubbed.lines().take(60).collect::<Vec<_>>().join("\n");
-                let (capped, _) = truncate_utf8_bytes(&snippet, 8 * 1024);
-                format!(
-                    "Authorized Host Import ({} bytes, sha256:{})\n{}",
-                    bytes.len(),
-                    &src_sha256[..16],
-                    capped
-                )
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .context("Host source path has no valid file name")?
+                .to_string();
+            let raw_dst = opt_dst.as_deref().unwrap_or(&default_name);
+            let rel_dst = shadow_relative(raw_dst)?;
+            let clean_dst_rel = rel_dst.to_string_lossy().replace('\\', "/");
+            if !seen_dsts.insert(clean_dst_rel.clone()) {
+                bail!("Duplicate import destination path '{}' in batch", clean_dst_rel);
             }
-            Err(_) => format!(
-                "Authorized Host Binary Import -> {} ({} bytes, sha256:{})",
-                clean_dst_rel,
-                bytes.len(),
-                &src_sha256[..16]
-            ),
-        };
 
-        let canonical_plan = serde_json::to_vec(&json!({
-            "src_host_path": canon_src.display().to_string(),
-            "src_sha256": src_sha256,
-            "size_bytes": bytes.len(),
-            "import_to": import_to,
-            "dst_path": clean_dst_rel,
-            "overwrite": overwrite,
-        }))?;
-        let evidence_hash = hex::encode(Sha256::digest(&canonical_plan));
-
-        let diff_entry = aos_core::FileDiffEntry {
-            relative_path: format!("{import_to}:{clean_dst_rel}"),
-            change_type: if dst_full_path.exists() {
-                DiffChangeType::Modified
+            let dst_full_path = if import_to == "shadow" {
+                if AegisPolicyKernel::is_commit_poisoning_path(&clean_dst_rel) {
+                    bail!(
+                        "Blocked by Aegis OS policy: cannot import external file directly onto sensitive build/hook path '{}'",
+                        clean_dst_rel
+                    );
+                }
+                if let Some(msg) = self
+                    .claim_conflict_for_paths(identity, std::slice::from_ref(&clean_dst_rel))
+                    .await?
+                {
+                    bail!("{}", msg);
+                }
+                let (_clean, full) = shadow_path_for_write(env.workspace.shadow_root(), &clean_dst_rel)?;
+                full
             } else {
-                DiffChangeType::Added
-            },
-            old_size: None,
-            new_size: Some(bytes.len() as u64),
-            preview_diff: Some(preview),
-            old_sha256: Some(format!("sha256:{src_sha256}")),
-            new_sha256: Some(format!("sha256:{src_sha256}")),
-        };
+                let imports_root = env.sandbox.config().agent_home_dir.join("imports");
+                let (_clean, full) = shadow_path_for_write(&imports_root, &clean_dst_rel)?;
+                full
+            };
 
-        let target_resource = canon_src.display().to_string();
-        let meta = json!({
-            "src_host_path": target_resource,
-            "src_sha256": src_sha256,
-            "size_bytes": bytes.len(),
-            "import_to": import_to,
-            "dst_path": clean_dst_rel,
-            "overwrite": overwrite,
-            "evidence_hash": evidence_hash,
-            "evidence": {
-                "src_host_path": target_resource,
-                "src_sha256": src_sha256,
-                "size_bytes": bytes.len(),
+            if let Ok(dst_meta) = std::fs::symlink_metadata(&dst_full_path) {
+                if dst_meta.file_type().is_symlink() || dst_meta.is_dir() {
+                    bail!(
+                        "Import destination '{}' is a symlink or directory",
+                        dst_full_path.display()
+                    );
+                }
+                if !overwrite {
+                    bail!(
+                        "Import destination '{}' already exists and overwrite=false",
+                        dst_full_path.display()
+                    );
+                }
+            }
+
+            let src_parent = canon_src
+                .parent()
+                .context("Invalid host source parent")?
+                .to_path_buf();
+            let src_name = PathBuf::from(
+                canon_src
+                    .file_name()
+                    .context("Invalid host source file name")?,
+            );
+            let bytes = tokio::task::spawn_blocking(move || {
+                aos_core::security::read_file_no_symlink_under_root(&src_parent, &src_name)
+            })
+            .await
+            .context("fs_import_file plan read task failed")??;
+            let size_bytes = bytes.len() as u64;
+            if size_bytes > MAX_BINARY_EXPORT_BYTES {
+                bail!(
+                    "Host source '{}' exceeded maximum import size while reading",
+                    canon_src.display()
+                );
+            }
+            total_bytes = total_bytes.saturating_add(size_bytes);
+            if total_bytes > MAX_BATCH_IMPORT_TOTAL_BYTES {
+                bail!(
+                    "Batch fs_import_file total size ({} bytes) exceeds limit ({} bytes)",
+                    total_bytes,
+                    MAX_BATCH_IMPORT_TOTAL_BYTES
+                );
+            }
+            let src_sha256 = hex::encode(Sha256::digest(&bytes));
+            let preview = match std::str::from_utf8(&bytes) {
+                Ok(txt) => {
+                    let (scrubbed, _) = redact_dlp_secrets(txt);
+                    let snippet: String = scrubbed.lines().take(60).collect::<Vec<_>>().join("\n");
+                    let (capped, _) = truncate_utf8_bytes(&snippet, 8 * 1024);
+                    format!(
+                        "Authorized Host Import ({} bytes, sha256:{})\n{}",
+                        bytes.len(),
+                        &src_sha256[..16],
+                        capped
+                    )
+                }
+                Err(_) => format!(
+                    "Authorized Host Binary Import -> {} ({} bytes, sha256:{})",
+                    clean_dst_rel,
+                    bytes.len(),
+                    &src_sha256[..16]
+                ),
+            };
+
+            diffs.push(aos_core::FileDiffEntry {
+                relative_path: format!("{import_to}:{clean_dst_rel}"),
+                change_type: if dst_full_path.exists() {
+                    DiffChangeType::Modified
+                } else {
+                    DiffChangeType::Added
+                },
+                old_size: None,
+                new_size: Some(size_bytes),
+                preview_diff: Some(preview),
+                old_sha256: Some(format!("sha256:{src_sha256}")),
+                new_sha256: Some(format!("sha256:{src_sha256}")),
+            });
+            items.push(ImportFileItem {
+                canon_src,
+                src_sha256,
+                size_bytes,
+                clean_dst_rel,
+                dst_full_path,
+            });
+        }
+
+        let src_host_paths: Vec<String> = items
+            .iter()
+            .map(|i| i.canon_src.display().to_string())
+            .collect();
+        let dst_paths: Vec<String> = items.iter().map(|i| i.clean_dst_rel.clone()).collect();
+
+        let (evidence_hash, target_resource, meta) = if !is_batch {
+            let item = &items[0];
+            let canonical_plan = serde_json::to_vec(&json!({
+                "src_host_path": item.canon_src.display().to_string(),
+                "src_sha256": item.src_sha256,
+                "size_bytes": item.size_bytes,
                 "import_to": import_to,
-                "dst_path": clean_dst_rel,
+                "dst_path": item.clean_dst_rel,
+                "overwrite": overwrite,
+            }))?;
+            let evidence_hash = hex::encode(Sha256::digest(&canonical_plan));
+            let target_resource = item.canon_src.display().to_string();
+            let meta = json!({
+                "src_host_path": target_resource,
+                "src_host_paths": src_host_paths,
+                "src_sha256": item.src_sha256,
+                "size_bytes": item.size_bytes,
+                "files_count": 1,
+                "import_to": import_to,
+                "dst_path": item.clean_dst_rel,
+                "dst_paths": dst_paths,
                 "overwrite": overwrite,
                 "evidence_hash": evidence_hash,
-            },
-        });
+                "evidence": {
+                    "src_host_path": target_resource,
+                    "src_sha256": item.src_sha256,
+                    "size_bytes": item.size_bytes,
+                    "import_to": import_to,
+                    "dst_path": item.clean_dst_rel,
+                    "overwrite": overwrite,
+                    "evidence_hash": evidence_hash,
+                },
+            });
+            (evidence_hash, target_resource, meta)
+        } else {
+            let files_manifest: Vec<Value> = items
+                .iter()
+                .map(|i| {
+                    json!({
+                        "src_host_path": i.canon_src.display().to_string(),
+                        "src_sha256": i.src_sha256,
+                        "size_bytes": i.size_bytes,
+                        "dst_path": i.clean_dst_rel,
+                    })
+                })
+                .collect();
+            let canonical_plan = serde_json::to_vec(&json!({
+                "import_to": import_to,
+                "overwrite": overwrite,
+                "files": files_manifest,
+            }))?;
+            let evidence_hash = hex::encode(Sha256::digest(&canonical_plan));
+            let target_resource = format!("batch:{}files:{}", items.len(), &evidence_hash[..12]);
+            let meta = json!({
+                "src_host_path": src_host_paths[0],
+                "src_host_paths": src_host_paths,
+                "size_bytes": total_bytes,
+                "files_count": items.len(),
+                "import_to": import_to,
+                "dst_path": dst_paths[0],
+                "dst_paths": dst_paths,
+                "overwrite": overwrite,
+                "evidence_hash": evidence_hash,
+                "evidence": {
+                    "files_count": items.len(),
+                    "total_size_bytes": total_bytes,
+                    "import_to": import_to,
+                    "overwrite": overwrite,
+                    "evidence_hash": evidence_hash,
+                    "files": files_manifest,
+                },
+            });
+            (evidence_hash, target_resource, meta)
+        };
+
         let plan = ImportFilePlan {
-            canon_src,
-            src_sha256,
+            items,
             import_to,
-            clean_dst_rel,
-            dst_full_path,
+            is_batch,
             evidence_hash,
         };
-        Ok((plan, target_resource, vec![diff_entry], meta))
+        Ok((plan, target_resource, diffs, meta))
     }
 
     pub(crate) fn prepare_github_inspect_context(

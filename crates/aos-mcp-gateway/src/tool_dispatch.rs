@@ -715,6 +715,7 @@ impl AegisRuntimeKernel {
             // ----------------------------------------------------------------
             "fs_read" => {
                 const MAX_FS_READ_BYTES: u64 = 16 * 1024 * 1024;
+                const FS_READ_INLINE_CAP_BYTES: usize = 40 * 1024;
                 let rel_path = args
                     .get("path")
                     .and_then(|v| v.as_str())
@@ -723,6 +724,31 @@ impl AegisRuntimeKernel {
                     .get("encoding")
                     .and_then(|v| v.as_str())
                     .unwrap_or("utf8");
+                let start_line = match args.get("start_line").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let n = v
+                            .as_u64()
+                            .filter(|&n| n >= 1)
+                            .context("Invalid 'start_line': must be a positive integer >= 1")?;
+                        Some(usize::try_from(n).unwrap_or(usize::MAX))
+                    }
+                    None => None,
+                };
+                let end_line = match args.get("end_line").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let n = v
+                            .as_u64()
+                            .filter(|&n| n >= 1)
+                            .context("Invalid 'end_line': must be a positive integer >= 1")?;
+                        Some(usize::try_from(n).unwrap_or(usize::MAX))
+                    }
+                    None => None,
+                };
+                if let (Some(s), Some(e)) = (start_line, end_line) {
+                    if e < s {
+                        bail!("Invalid line range: end_line ({e}) < start_line ({s})");
+                    }
+                }
                 let (scope, clean, full_path) = resolve_fs_path_for_read(
                     env.workspace.shadow_root(),
                     env.workspace.host_source_root(),
@@ -796,11 +822,83 @@ impl AegisRuntimeKernel {
                         "workspace_mode": workspace_mode
                     })),
                     "utf8" => match String::from_utf8(raw_bytes) {
-                        Ok(content) => Ok(json!({
-                            "path": clean,
-                            "content": content,
-                            "workspace_mode": workspace_mode
-                        })),
+                        Ok(content) => {
+                            let size_bytes = content.len();
+                            let lines: Vec<&str> = content.lines().collect();
+                            let total_lines = lines.len();
+                            if start_line.is_none()
+                                && end_line.is_none()
+                                && size_bytes <= FS_READ_INLINE_CAP_BYTES
+                            {
+                                Ok(json!({
+                                    "path": clean,
+                                    "content": content,
+                                    "workspace_mode": workspace_mode,
+                                    "total_lines": total_lines,
+                                    "size_bytes": size_bytes
+                                }))
+                            } else {
+                                let returned_start_line = start_line.unwrap_or(1);
+                                let start_idx = returned_start_line.saturating_sub(1);
+                                let max_end_idx = end_line
+                                    .map(|e| e.min(total_lines))
+                                    .unwrap_or(total_lines);
+                                let mut sliced = String::new();
+                                let mut returned_end_line = returned_start_line.saturating_sub(1);
+                                let mut truncated = false;
+                                if start_idx < max_end_idx {
+                                    for (offset, line) in
+                                        lines[start_idx..max_end_idx].iter().enumerate()
+                                    {
+                                        let sep_len = if sliced.is_empty() { 0 } else { 1 };
+                                        if sliced.len() + sep_len + line.len()
+                                            > FS_READ_INLINE_CAP_BYTES
+                                        {
+                                            if sliced.is_empty() {
+                                                let mut end = FS_READ_INLINE_CAP_BYTES;
+                                                while end > 0 && !line.is_char_boundary(end) {
+                                                    end -= 1;
+                                                }
+                                                sliced.push_str(&line[..end]);
+                                                returned_end_line = start_idx + offset + 1;
+                                            }
+                                            truncated = true;
+                                            break;
+                                        }
+                                        if sep_len > 0 {
+                                            sliced.push('\n');
+                                        }
+                                        sliced.push_str(line);
+                                        returned_end_line = start_idx + offset + 1;
+                                    }
+                                }
+                                let hint = if truncated {
+                                    Some(format!(
+                                        "Truncated at {} bytes (showing lines {}-{} of {}). Pass start_line/end_line to read more or use proc_exec.",
+                                        FS_READ_INLINE_CAP_BYTES,
+                                        returned_start_line,
+                                        returned_end_line,
+                                        total_lines
+                                    ))
+                                } else {
+                                    None
+                                };
+                                let mut resp = json!({
+                                    "path": clean,
+                                    "content": sliced,
+                                    "workspace_mode": workspace_mode,
+                                    "start_line": returned_start_line,
+                                    "end_line": returned_end_line,
+                                    "total_lines": total_lines,
+                                    "size_bytes": size_bytes,
+                                    "truncated": truncated
+                                });
+                                if let (Some(h), Some(obj)) = (hint, resp.as_object_mut()) {
+                                    obj.insert("hint".to_string(), json!(h));
+                                }
+                                Ok(resp)
+                            }
+                        }
                         Err(e) => {
                             let size = e.into_bytes().len();
                             bail!(
@@ -892,52 +990,59 @@ impl AegisRuntimeKernel {
 
             "fs_import_file" => {
                 let plan = pre_import_plan.context("Missing pre-staged fs_import_file plan")?;
-                let sym = std::fs::symlink_metadata(&plan.canon_src)
-                    .with_context(|| format!("Host source '{}' disappeared", plan.canon_src.display()))?;
-                if sym.file_type().is_symlink() || !sym.is_file() {
-                    bail!(
-                        "Refusing import: host source '{}' is no longer a regular file",
-                        plan.canon_src.display()
+                let mut verified_payloads: Vec<(&ImportFileItem, Vec<u8>)> =
+                    Vec::with_capacity(plan.items.len());
+                for item in &plan.items {
+                    let sym = std::fs::symlink_metadata(&item.canon_src).with_context(|| {
+                        format!("Host source '{}' disappeared", item.canon_src.display())
+                    })?;
+                    if sym.file_type().is_symlink() || !sym.is_file() {
+                        bail!(
+                            "Refusing import: host source '{}' is no longer a regular file",
+                            item.canon_src.display()
+                        );
+                    }
+                    if sym.len() > MAX_BINARY_EXPORT_BYTES {
+                        bail!(
+                            "Host source '{}' ({} bytes) exceeds maximum import size ({} bytes)",
+                            item.canon_src.display(),
+                            sym.len(),
+                            MAX_BINARY_EXPORT_BYTES
+                        );
+                    }
+                    let src_parent = item
+                        .canon_src
+                        .parent()
+                        .context("Invalid host source parent")?
+                        .to_path_buf();
+                    let src_name = PathBuf::from(
+                        item.canon_src
+                            .file_name()
+                            .context("Invalid host source file name")?,
                     );
+                    let bytes = tokio::task::spawn_blocking(move || {
+                        aos_core::security::read_file_no_symlink_under_root(&src_parent, &src_name)
+                    })
+                    .await
+                    .context("fs_import_file read task failed")??;
+                    if (bytes.len() as u64) > MAX_BINARY_EXPORT_BYTES {
+                        bail!(
+                            "Host source '{}' exceeded maximum import size while reading",
+                            item.canon_src.display()
+                        );
+                    }
+                    let actual_sha = hex::encode(Sha256::digest(&bytes));
+                    if actual_sha != item.src_sha256 {
+                        bail!(
+                            "TOCTOU integrity error: host source file '{}' changed after approval (expected sha256:{}, got sha256:{})",
+                            item.canon_src.display(),
+                            item.src_sha256,
+                            actual_sha
+                        );
+                    }
+                    verified_payloads.push((item, bytes));
                 }
-                if sym.len() > MAX_BINARY_EXPORT_BYTES {
-                    bail!(
-                        "Host source '{}' ({} bytes) exceeds maximum import size ({} bytes)",
-                        plan.canon_src.display(),
-                        sym.len(),
-                        MAX_BINARY_EXPORT_BYTES
-                    );
-                }
-                let src_parent = plan
-                    .canon_src
-                    .parent()
-                    .context("Invalid host source parent")?
-                    .to_path_buf();
-                let src_name = PathBuf::from(
-                    plan.canon_src
-                        .file_name()
-                        .context("Invalid host source file name")?,
-                );
-                let bytes = tokio::task::spawn_blocking(move || {
-                    aos_core::security::read_file_no_symlink_under_root(&src_parent, &src_name)
-                })
-                .await
-                .context("fs_import_file read task failed")??;
-                if (bytes.len() as u64) > MAX_BINARY_EXPORT_BYTES {
-                    bail!(
-                        "Host source '{}' exceeded maximum import size while reading",
-                        plan.canon_src.display()
-                    );
-                }
-                let actual_sha = hex::encode(Sha256::digest(&bytes));
-                if actual_sha != plan.src_sha256 {
-                    bail!(
-                        "TOCTOU integrity error: host source file '{}' changed after approval (expected sha256:{}, got sha256:{})",
-                        plan.canon_src.display(),
-                        plan.src_sha256,
-                        actual_sha
-                    );
-                }
+
                 let dst_root = if plan.import_to == "shadow" {
                     env.workspace.shadow_root().to_path_buf()
                 } else {
@@ -954,25 +1059,54 @@ impl AegisRuntimeKernel {
                     }
                     imports_root
                 };
-                let dst_rel = PathBuf::from(&plan.clean_dst_rel);
-                let byte_len = bytes.len();
-                tokio::task::spawn_blocking(move || {
-                    aos_core::security::write_file_no_symlink_under_root(
-                        &dst_root, &dst_rel, &bytes,
-                    )
-                })
-                .await
-                .context("fs_import_file write task failed")??;
-                Ok(json!({
-                    "status": "imported_from_host",
-                    "src_host_path": plan.canon_src,
-                    "import_to": plan.import_to,
-                    "dst_path": plan.clean_dst_rel,
-                    "dst_full_path": plan.dst_full_path,
-                    "size_bytes": byte_len,
-                    "sha256": plan.src_sha256,
-                    "evidence_hash": plan.evidence_hash,
-                }))
+
+                let mut imported_records = Vec::with_capacity(verified_payloads.len());
+                let mut total_size_bytes: u64 = 0;
+                for (item, bytes) in verified_payloads {
+                    let dst_root_clone = dst_root.clone();
+                    let dst_rel = PathBuf::from(&item.clean_dst_rel);
+                    let byte_len = bytes.len();
+                    total_size_bytes = total_size_bytes.saturating_add(byte_len as u64);
+                    tokio::task::spawn_blocking(move || {
+                        aos_core::security::write_file_no_symlink_under_root(
+                            &dst_root_clone,
+                            &dst_rel,
+                            &bytes,
+                        )
+                    })
+                    .await
+                    .context("fs_import_file write task failed")??;
+                    imported_records.push(json!({
+                        "src_host_path": item.canon_src,
+                        "dst_path": item.clean_dst_rel,
+                        "dst_full_path": item.dst_full_path,
+                        "size_bytes": byte_len,
+                        "sha256": item.src_sha256,
+                    }));
+                }
+
+                if !plan.is_batch {
+                    let item = &plan.items[0];
+                    Ok(json!({
+                        "status": "imported_from_host",
+                        "src_host_path": item.canon_src,
+                        "import_to": plan.import_to,
+                        "dst_path": item.clean_dst_rel,
+                        "dst_full_path": item.dst_full_path,
+                        "size_bytes": total_size_bytes,
+                        "sha256": item.src_sha256,
+                        "evidence_hash": plan.evidence_hash,
+                    }))
+                } else {
+                    Ok(json!({
+                        "status": "imported_from_host",
+                        "import_to": plan.import_to,
+                        "files_count": plan.items.len(),
+                        "total_size_bytes": total_size_bytes,
+                        "evidence_hash": plan.evidence_hash,
+                        "imported_files": imported_records,
+                    }))
+                }
             }
 
             "workspace_switch" => {
@@ -1848,6 +1982,64 @@ impl AegisRuntimeKernel {
                     None
                 };
                 let mut out_val = serde_json::to_value(out)?;
+                if !background {
+                    const SYNC_PROC_EXEC_INLINE_CAP_BYTES: usize = 32 * 1024;
+                    const SYNC_PROC_EXEC_TAIL_BYTES: usize = 12 * 1024;
+                    let pid_tag = out_val
+                        .get("pid")
+                        .and_then(|v| v.as_u64())
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()[..8].to_string());
+                    for stream in ["stdout", "stderr"] {
+                        let raw_opt = out_val
+                            .get(stream)
+                            .and_then(|v| v.as_str())
+                            .filter(|s| s.len() > SYNC_PROC_EXEC_INLINE_CAP_BYTES)
+                            .map(str::to_string);
+                        if let Some(raw) = raw_opt {
+                            let total = raw.len();
+                            let spill_raw = format!("$TMPDIR/proc-{pid_tag}-{stream}.log");
+                            let (scope, clean, _full_path) = resolve_fs_path_for_write(
+                                env.workspace.shadow_root(),
+                                &env.sandbox.config().agent_home_dir,
+                                &spill_raw,
+                            )?;
+                            let (base_root, rel_in_base) = anchored_root_and_rel(
+                                scope,
+                                &clean,
+                                env.workspace.shadow_root(),
+                                &env.sandbox.config().agent_home_dir,
+                            )?;
+                            let stream_bytes = raw.as_bytes().to_vec();
+                            tokio::task::spawn_blocking(move || {
+                                aos_core::security::write_file_no_symlink_under_root(
+                                    &base_root,
+                                    &rel_in_base,
+                                    &stream_bytes,
+                                )
+                            })
+                            .await
+                            .context("proc_exec spill write task failed")??;
+                            let mut start = total.saturating_sub(SYNC_PROC_EXEC_TAIL_BYTES);
+                            while start < total && !raw.is_char_boundary(start) {
+                                start += 1;
+                            }
+                            let preview = format!(
+                                "[...truncated {} bytes; full {} saved to '{}'; inspect with fs_read (supports start_line/end_line) or proc_exec...]\n{}",
+                                total,
+                                stream,
+                                clean,
+                                &raw[start..]
+                            );
+                            if let Some(obj) = out_val.as_object_mut() {
+                                obj.insert(stream.to_string(), json!(preview));
+                                obj.insert(format!("{stream}_saved_to"), json!(clean));
+                                obj.insert(format!("{stream}_bytes"), json!(total));
+                                obj.insert(format!("{stream}_truncated"), json!(true));
+                            }
+                        }
+                    }
+                }
                 if let Some((cat, hint, streak)) = diag {
                     if let Some(obj) = out_val.as_object_mut() {
                         obj.insert("friction_category".to_string(), json!(cat.as_str()));
@@ -2579,7 +2771,7 @@ impl AegisRuntimeKernel {
             }
 
             "egress_http_request" => {
-                match self.execute_egress_http_request(identity, &args).await {
+                match self.execute_egress_http_request(&env, identity, &args).await {
                     Ok(val) => Ok(val),
                     Err(err) => {
                         self.record_kernel_friction(

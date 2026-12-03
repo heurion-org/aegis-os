@@ -179,11 +179,21 @@ impl AegisRuntimeKernel {
             "tools": [
                 {
                     "name": "fs_read",
-                    "description": "[Zero-Prompt] Read a file inside the Agent's Copy-on-Write shadow workspace or `$TMPDIR/...` scratch dir.",
+                    "description": "[Zero-Prompt] Read a file inside the Agent's Copy-on-Write shadow workspace or `$TMPDIR/...` scratch dir. Supports optional 1-based `start_line`/`end_line` slicing; UTF-8 reads default to a 40 KiB cap so large files can be paginated cleanly.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
+                            "start_line": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Optional 1-based inclusive starting line number."
+                            },
+                            "end_line": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Optional 1-based inclusive ending line number."
+                            },
                             "encoding": {
                                 "type": "string",
                                 "enum": ["utf8", "base64"],
@@ -268,17 +278,29 @@ impl AegisRuntimeKernel {
                 },
                 {
                     "name": "fs_import_file",
-                    "description": "[Lease-Gated] Request human approval (SHA-256 pinned) to import a regular host file from outside the workspace (e.g. ~/Documents, ~/Downloads) into `<agent_home>/imports/` (default, keeps git diff clean) or explicitly into your CoW shadow (`import_to: 'shadow'`). Credential paths and `.env*` secrets are strictly blocked.",
+                    "description": "[Lease-Gated] Request human approval (SHA-256 pinned) to import one or a batch of regular host files from outside the workspace (e.g. ~/Documents, ~/Downloads) into `<agent_home>/imports/` (default, keeps git diff clean) or explicitly into your CoW shadow (`import_to: 'shadow'`). Pass `src_host_path` (single) OR `files: [{ src_host_path, dst_path? }]` (batch under a single approval). Credential paths and `.env*` secrets are strictly blocked.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "src_host_path": {
                                 "type": "string",
-                                "description": "Absolute host file path (or ~/...) to import."
+                                "description": "Absolute host file path (or ~/...) to import (for single-file import)."
                             },
                             "dst_path": {
                                 "type": "string",
                                 "description": "Optional relative filename/subpath at destination (defaults to source file basename)."
+                            },
+                            "files": {
+                                "type": "array",
+                                "description": "Optional batch list (up to 64 files) to import under a single human approval.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "src_host_path": { "type": "string" },
+                                        "dst_path": { "type": "string" }
+                                    },
+                                    "required": ["src_host_path"]
+                                }
                             },
                             "import_to": {
                                 "type": "string",
@@ -293,8 +315,7 @@ impl AegisRuntimeKernel {
                                 "type": "string",
                                 "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
                             }
-                        },
-                        "required": ["src_host_path"]
+                        }
                     }
                 },
                 {
@@ -1159,7 +1180,7 @@ impl AegisRuntimeKernel {
                 },
                 {
                     "name": "egress_http_request",
-                    "description": "[Boundary-Sanitized Host Proxy] Execute an approved outbound HTTP/HTTPS request from the host broker (since `proc_exec` has no internet). Supports full `url` (defaults `execute: true`) or legacy `target_domain`/`path` inspection (`execute: false`). Applies Org domain allowlists, Vault secret injection, and response DLP redaction.",
+                    "description": "[Boundary-Sanitized Host Proxy] Execute an approved outbound HTTP/HTTPS request from the host broker (since `proc_exec` has no internet). Supports full `url` (defaults `execute: true`) or legacy `target_domain`/`path` inspection (`execute: false`). Applies Org domain allowlists, Vault secret injection, and response DLP redaction. Pass `save_to` (`$TMPDIR/...` or shadow-relative path) to save large responses directly inside the sandbox; responses >32 KiB automatically spill to `$TMPDIR/egress-*.txt` so `proc_exec`/`fs_read` can read them directly without `fs_import_file`.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1170,7 +1191,8 @@ impl AegisRuntimeKernel {
                             "headers": { "type": "object" },
                             "body": { "type": "string", "description": "Optional request body string (e.g., JSON-RPC payload)." },
                             "execute": { "type": "boolean", "description": "Forward upstream over HTTP/HTTPS (default true when `url` is passed, false for legacy `target_domain`-only checks)." },
-                            "timeout_ms": { "type": "integer", "description": "Request timeout in ms (1000..=60000, default 15000)." }
+                            "timeout_ms": { "type": "integer", "description": "Request timeout in ms (1000..=60000, default 15000)." },
+                            "save_to": { "type": "string", "description": "Optional sandbox path (`$TMPDIR/...` or shadow-relative path) to save the full DLP-redacted response body (up to 4 MiB) directly so `proc_exec`/`fs_read` can process it without `fs_import_file`. Responses >32 KiB automatically spill to `$TMPDIR/egress-*.txt`." }
                         }
                     }
                 },

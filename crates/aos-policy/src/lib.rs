@@ -1201,23 +1201,40 @@ impl PolicyEngine for AegisPolicyKernel {
             }
         }
         if ctx.action == "fs_import_file" {
-            let src_path = ctx
-                .metadata
-                .get("src_host_path")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&ctx.target_resource);
-            if Self::is_forbidden_import_source(&ctx.target_resource)
-                || Self::is_forbidden_import_source(src_path)
-            {
-                return Ok(PolicyDecision::Deny {
-                    reason: format!(
-                        "Importing protected host credential or secret file '{}' is strictly forbidden by Aegis OS policy",
-                        src_path
-                    ),
-                });
+            let mut src_candidates: Vec<&str> = vec![ctx.target_resource.as_str()];
+            if let Some(src_path) = ctx.metadata.get("src_host_path").and_then(|v| v.as_str()) {
+                src_candidates.push(src_path);
+            }
+            if let Some(arr) = ctx.metadata.get("src_host_paths").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        src_candidates.push(s);
+                    }
+                }
+            }
+            for src_path in src_candidates {
+                if Self::is_forbidden_import_source(src_path) {
+                    return Ok(PolicyDecision::Deny {
+                        reason: format!(
+                            "Importing protected host credential or secret file '{}' is strictly forbidden by Aegis OS policy",
+                            src_path
+                        ),
+                    });
+                }
             }
             if ctx.metadata.get("import_to").and_then(|v| v.as_str()) == Some("shadow") {
+                let mut dst_candidates: Vec<&str> = Vec::new();
                 if let Some(dst_rel) = ctx.metadata.get("dst_path").and_then(|v| v.as_str()) {
+                    dst_candidates.push(dst_rel);
+                }
+                if let Some(arr) = ctx.metadata.get("dst_paths").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            dst_candidates.push(s);
+                        }
+                    }
+                }
+                for dst_rel in dst_candidates {
                     let slash_norm = format!("/{}", dst_rel.trim_start_matches("./").trim_start_matches('/'))
                         .to_lowercase();
                     if Self::is_commit_poisoning_path(dst_rel)
@@ -1916,6 +1933,11 @@ impl PolicyEngine for AegisPolicyKernel {
             }
 
             "fs_import_file" => {
+                let files_count = ctx
+                    .metadata
+                    .get("files_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1);
                 let src_label = ctx
                     .metadata
                     .get("src_host_path")
@@ -1936,12 +1958,25 @@ impl PolicyEngine for AegisPolicyKernel {
                     .get("dst_path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("imported_file");
-                self.record_escalation(
-                    ctx,
+                let reason = if files_count > 1 {
+                    format!(
+                        "Agent '{}' requests to import {} host files ({} bytes total) into '{}' (first: '{}' -> '{}')",
+                        ctx.principal.agent_id,
+                        files_count,
+                        size_bytes,
+                        import_to,
+                        src_label,
+                        dst_label
+                    )
+                } else {
                     format!(
                         "Agent '{}' requests to import host file '{}' ({} bytes) into '{}' ('{}')",
                         ctx.principal.agent_id, src_label, size_bytes, import_to, dst_label
-                    ),
+                    )
+                };
+                self.record_escalation(
+                    ctx,
+                    reason,
                     format!("action=fs_import_file, resource={}", ctx.target_resource),
                 )
                 .await
