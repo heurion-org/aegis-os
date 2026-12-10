@@ -316,6 +316,9 @@ pub(super) async fn print_exit_summary(
         } else {
             eprintln!();
         }
+        for line in format_registry_summary_lines(snap) {
+            eprintln!("{line}");
+        }
     };
 
     let pending = match CoWWorkspace::diff_dirs(project, shadow, None).await {

@@ -1154,6 +1154,7 @@ impl NativeOsSandboxInstance {
         ".local/share/pyenv",
         ".local/share/virtualenv",
         ".local/share/claude",
+        ".local/share/scarb",
         ".bun/bin",
         ".bun/install",
         ".volta/bin",
@@ -1165,6 +1166,19 @@ impl NativeOsSandboxInstance {
         ".pyenv/versions",
         "go/bin",
         "go/pkg",
+        ".cache/uv",
+        ".cache/pip",
+        ".cache/go-build",
+        ".cache/yarn",
+        ".cache/pnpm",
+        ".cache/bun",
+        ".m2/repository",
+        ".gradle/caches/modules-2",
+        ".gradle/wrapper/dists",
+        ".pub-cache",
+        ".deno/deps",
+        ".foundry/bin",
+        ".scarb",
         ".config/opencode/node_modules",
         ".opencode/bin",
         ".hermes/hermes-agent",
@@ -1172,6 +1186,11 @@ impl NativeOsSandboxInstance {
         ".hermes/tools",
         ".antigravity",
         "Library/pnpm",
+        "Library/Caches/TectonicProject.Tectonic",
+        "Library/Caches/pip",
+        "Library/Caches/uv",
+        "Library/Caches/Homebrew",
+        "Library/Caches/go-build",
     ];
 
     fn macos_candidate_homes() -> Vec<PathBuf> {
@@ -3536,5 +3555,33 @@ t.join(timeout=2)
             drop(lease);
         }
         assert!(sbx.allocated_loopback_ports().is_empty());
+    }
+
+    #[test]
+    fn safe_toolchain_subdirs_never_expose_secret_files() {
+        let forbidden = [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".npmrc",
+            ".pypirc",
+            ".netrc",
+            ".git-credentials",
+            ".config/gh",
+            ".cargo/credentials",
+        ];
+        for subdir in NativeOsSandboxInstance::SAFE_TOOLCHAIN_SUBDIRS {
+            assert!(!subdir.starts_with('/') && !subdir.contains(".."));
+            for bad in &forbidden {
+                assert!(
+                    !subdir.contains(bad),
+                    "SAFE_TOOLCHAIN_SUBDIRS must not expose sensitive path '{bad}': found '{subdir}'"
+                );
+            }
+        }
+        assert!(NativeOsSandboxInstance::SAFE_TOOLCHAIN_SUBDIRS.contains(&".m2/repository"));
+        assert!(NativeOsSandboxInstance::SAFE_TOOLCHAIN_SUBDIRS.contains(&".cache/uv"));
+        assert!(NativeOsSandboxInstance::SAFE_TOOLCHAIN_SUBDIRS.contains(&".scarb"));
     }
 }

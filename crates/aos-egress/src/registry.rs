@@ -1,0 +1,3143 @@
+use crate::breaker::EgressGuardEvent;
+use crate::dlp::{detect_dlp_patterns, has_bound_secret_placeholder, is_forbidden_outbound_ip};
+use crate::lockfile::{LockfileAllowlist, normalize_git_repo_url};
+use crate::{EgressEventSink, SecretVaultEntry};
+use aos_core::AgentIdentity;
+use anyhow::bail;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::RwLock;
+use tokio_rustls::rustls::ClientConfig;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::TlsConnector;
+
+const MAX_REDIRECT_HOPS: usize = 5;
+const DEFAULT_MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+const DEFAULT_MISS_THRESHOLD: usize = 20;
+const MISS_WINDOW: Duration = Duration::from_secs(60);
+const MISS_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_BUFFERED_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const UPSTREAM_IO_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Policy mode governing the Plane 3 L7 Read-Only Registry & Artifact Proxy (`/__aegis/reg/...`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegistryMode {
+    Off,
+    Lockfile,
+    #[default]
+    OpenRo,
+}
+
+impl RegistryMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" | "none" => Some(Self::Off),
+            "lockfile" | "locked" | "strict" => Some(Self::Lockfile),
+            "open-ro" | "open_ro" | "openro" | "open" => Some(Self::OpenRo),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Lockfile => "lockfile",
+            Self::OpenRo => "open-ro",
+        }
+    }
+}
+
+impl std::fmt::Display for RegistryMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How upstream text/JSON/HTML metadata links are rewritten so package managers route follow-up
+/// tarball/wheel/archive downloads back through `/__aegis/reg/...` without MITM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MetadataRewriteMode {
+    #[default]
+    None,
+    CargoSparseConfig,
+    NpmTarball,
+    PypiSimple,
+    PubArchive,
+    NugetServiceIndex,
+    ComposerPackagist,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryRouteSpec {
+    pub eco: String,
+    pub upstream_host: String,
+    #[serde(default = "default_https_port")]
+    pub upstream_port: u16,
+    #[serde(default = "default_true")]
+    pub upstream_tls: bool,
+    /// Optional fixed base path prepended when forwarding to upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_base_path: Option<String>,
+    /// Lockfile canonical ecosystem key (e.g. `"npm"`, `"pypi"`, `"cargo"`, `"go"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile_eco: Option<String>,
+    #[serde(default)]
+    pub rewrite: MetadataRewriteMode,
+    /// Whether normal matched `200 OK` artifacts are eligible for immutable `0444` disk cache.
+    #[serde(default)]
+    pub cache_artifacts: bool,
+    /// Optional path prefix restriction within `upstream_host` (leading `/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_path_prefix: Option<String>,
+    /// Optional secret binding for private Artifactory / Nexus / GitHub Packages / private PyPI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_secret_placeholder: Option<String>,
+    /// Optional `Basic` username if `auth_header` is not specified or alongside token.
+    #[serde(default)]
+    pub is_custom: bool,
+}
+
+fn default_https_port() -> u16 {
+    443
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Optional `.aegis/registries.json` schema checked in repo/host config.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectRegistriesFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RegistryMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss_threshold: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_install_scripts: Option<bool>,
+    #[serde(default)]
+    pub routes: BTreeMap<String, ProjectCustomRoute>,
+    #[serde(default)]
+    pub extra_git_hosts: Vec<String>,
+    #[serde(default)]
+    pub allow_ecosystems: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectCustomRoute {
+    pub upstream: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile_eco: Option<String>,
+    #[serde(default)]
+    pub rewrite: MetadataRewriteMode,
+    #[serde(default)]
+    pub auth_header: Option<String>,
+    #[serde(default)]
+    pub auth_secret: Option<String>,
+    #[serde(default = "default_true")]
+    pub cache_artifacts: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryFetchRecord {
+    pub eco: String,
+    pub target: String,
+    pub status: u16,
+    pub cached: bool,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryUsageSnapshot {
+    pub mode: String,
+    pub requests_total: u64,
+    pub cache_hits: u64,
+    pub bytes_served: u64,
+    pub bytes_saved_by_cache: u64,
+    pub blocked_requests: u64,
+    pub miss_trips: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_fetches: Vec<RegistryFetchRecord>,
+}
+
+#[derive(Debug, Default)]
+struct MissBreakerState {
+    recent_404s: VecDeque<Instant>,
+    tripped_until: Option<Instant>,
+    trips: u32,
+}
+
+#[derive(Debug, Default)]
+struct RegistryCounters {
+    requests_total: u64,
+    cache_hits: u64,
+    bytes_served: u64,
+    bytes_saved_by_cache: u64,
+    blocked_requests: u64,
+    recent_fetches: Vec<RegistryFetchRecord>,
+    seen_targets: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegistryProxyConfig {
+    pub mode: RegistryMode,
+    pub cache_dir: Option<PathBuf>,
+    pub max_cache_bytes: u64,
+    pub miss_threshold: usize,
+    pub explicit_allow_routes: HashSet<String>,
+    pub extra_git_hosts: HashSet<String>,
+    pub custom_routes: BTreeMap<String, RegistryRouteSpec>,
+    pub lockfiles: LockfileAllowlist,
+}
+
+impl Default for RegistryProxyConfig {
+    fn default() -> Self {
+        Self {
+            mode: RegistryMode::OpenRo,
+            cache_dir: None,
+            max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
+            miss_threshold: DEFAULT_MISS_THRESHOLD,
+            explicit_allow_routes: HashSet::new(),
+            extra_git_hosts: HashSet::new(),
+            custom_routes: BTreeMap::new(),
+            lockfiles: LockfileAllowlist::new(),
+        }
+    }
+}
+
+impl RegistryProxyConfig {
+    /// Loads optional `<workspace>/.aegis/registries.json` and merges it into `self`.
+    pub fn merge_project_file(&mut self, workspace_root: &Path) -> anyhow::Result<Option<ProjectRegistriesFile>> {
+        let cfg_path = workspace_root.join(".aegis").join("registries.json");
+        if !cfg_path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&cfg_path)?;
+        let parsed: ProjectRegistriesFile = serde_json::from_str(&raw)?;
+        if let Some(m) = parsed.mode {
+            self.mode = m;
+        }
+        if let Some(mb) = parsed.max_cache_mb {
+            self.max_cache_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        if let Some(thresh) = parsed.miss_threshold {
+            self.miss_threshold = thresh.max(1);
+        }
+        for eco in &parsed.allow_ecosystems {
+            self.explicit_allow_routes
+                .insert(eco.trim().to_ascii_lowercase());
+        }
+        for host in &parsed.extra_git_hosts {
+            let h = host.trim().to_ascii_lowercase();
+            if !h.is_empty() && is_safe_hostname(&h) {
+                self.extra_git_hosts.insert(h);
+            }
+        }
+        for (route_name, spec) in &parsed.routes {
+            let route_key = route_name.trim().to_ascii_lowercase();
+            if !is_valid_route_segment(&route_key) {
+                bail!("Invalid custom registry route name '{route_name}'");
+            }
+            let (host, port, base_path) = parse_https_upstream_url(&spec.upstream)?;
+            self.explicit_allow_routes.insert(route_key.clone());
+            self.custom_routes.insert(
+                route_key.clone(),
+                RegistryRouteSpec {
+                    eco: route_key,
+                    upstream_host: host,
+                    upstream_port: port,
+                    upstream_tls: true,
+                    upstream_base_path: base_path,
+                    lockfile_eco: spec.lockfile_eco.clone(),
+                    rewrite: spec.rewrite,
+                    cache_artifacts: spec.cache_artifacts,
+                    required_path_prefix: None,
+                    auth_header: spec.auth_header.clone(),
+                    auth_secret_placeholder: spec.auth_secret.clone(),
+                    is_custom: true,
+                },
+            );
+        }
+        Ok(Some(parsed))
+    }
+}
+
+/// Stateful host-side Plane 3 Read-Only Registry & Artifact Proxy engine.
+pub struct RegistryProxyEngine {
+    pub config: RegistryProxyConfig,
+    routes: HashMap<String, RegistryRouteSpec>,
+    counters: Mutex<RegistryCounters>,
+    miss_breakers: Mutex<HashMap<String, MissBreakerState>>,
+}
+
+impl RegistryProxyEngine {
+    pub fn new(config: RegistryProxyConfig) -> Self {
+        let mut routes: HashMap<String, RegistryRouteSpec> = builtin_registry_routes()
+            .into_iter()
+            .map(|r| (r.eco.clone(), r))
+            .collect();
+        for (k, v) in &config.custom_routes {
+            routes.insert(k.clone(), v.clone());
+        }
+        if let Some(ref dir) = config.cache_dir {
+            let _ = std::fs::create_dir_all(dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        Self {
+            config,
+            routes,
+            counters: Mutex::new(RegistryCounters::default()),
+            miss_breakers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn mode(&self) -> RegistryMode {
+        self.config.mode
+    }
+
+    pub fn route_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.routes.keys().cloned().collect();
+        names.push("git-ro".to_string());
+        names.sort();
+        names
+    }
+
+    pub fn snapshot(&self) -> RegistryUsageSnapshot {
+        let c = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mb = self.miss_breakers.lock().unwrap_or_else(|e| e.into_inner());
+        let miss_trips = mb.values().map(|s| s.trips).sum();
+        RegistryUsageSnapshot {
+            mode: self.config.mode.as_str().to_string(),
+            requests_total: c.requests_total,
+            cache_hits: c.cache_hits,
+            bytes_served: c.bytes_served,
+            bytes_saved_by_cache: c.bytes_saved_by_cache,
+            blocked_requests: c.blocked_requests,
+            miss_trips,
+            recent_fetches: c.recent_fetches.clone(),
+        }
+    }
+
+    fn record_blocked(&self) {
+        let mut c = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        c.requests_total += 1;
+        c.blocked_requests += 1;
+    }
+
+    fn record_success(&self, eco: &str, target: &str, status: u16, cached: bool, bytes: u64) {
+        let mut c = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        c.requests_total += 1;
+        c.bytes_served += bytes;
+        if cached {
+            c.cache_hits += 1;
+            c.bytes_saved_by_cache += bytes;
+        }
+        let key = format!("{eco}:{target}");
+        if status == 200 && c.seen_targets.insert(key) && c.recent_fetches.len() < 200 {
+            c.recent_fetches.push(RegistryFetchRecord {
+                eco: eco.to_string(),
+                target: target.to_string(),
+                status,
+                cached,
+                bytes,
+            });
+        }
+    }
+
+    fn check_miss_breaker(&self, agent_key: &str) -> bool {
+        let mut map = self.miss_breakers.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let entry = map.entry(agent_key.to_string()).or_default();
+        if let Some(until) = entry.tripped_until {
+            if now < until {
+                return false;
+            }
+            entry.tripped_until = None;
+            entry.recent_404s.clear();
+        }
+        true
+    }
+
+    fn record_upstream_status(&self, agent_key: &str, status: u16) -> Option<u32> {
+        if status != 404 {
+            return None;
+        }
+        let mut map = self.miss_breakers.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let entry = map.entry(agent_key.to_string()).or_default();
+        while let Some(front) = entry.recent_404s.front() {
+            if now.duration_since(*front) > MISS_WINDOW {
+                entry.recent_404s.pop_front();
+            } else {
+                break;
+            }
+        }
+        entry.recent_404s.push_back(now);
+        if entry.recent_404s.len() >= self.config.miss_threshold {
+            entry.tripped_until = Some(now + MISS_COOLDOWN);
+            entry.trips = entry.trips.saturating_add(1);
+            return Some(entry.trips);
+        }
+        None
+    }
+
+    /// Resolves `/__aegis/reg/<eco>/<rest...>` into a target route + normalized upstream path.
+    pub fn parse_registry_route(raw_target: &str) -> Option<(String, String)> {
+        let origin = extract_origin_path_and_query(raw_target);
+        let rest = origin.strip_prefix("/__aegis/reg/")?;
+        let (eco_part, tail_with_q) = match rest.find(['/', '?']) {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let eco = eco_part.trim().to_ascii_lowercase();
+        if !is_valid_route_segment(&eco) {
+            return None;
+        }
+        let normalized_tail = if tail_with_q.is_empty() {
+            "/".to_string()
+        } else if tail_with_q.starts_with('?') {
+            format!("/{tail_with_q}")
+        } else {
+            tail_with_q.to_string()
+        };
+        Some((eco, normalized_tail))
+    }
+
+    /// Evaluates method, path safety, lockfile allowlist, and DLP rules without performing network I/O.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_request(
+        &self,
+        identity: &AgentIdentity,
+        eco: &str,
+        upstream_subpath: &str,
+        method: &str,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+        vault_entries: &[(&String, &SecretVaultEntry)],
+    ) -> Result<AuthorizedRegistryTarget, RegistryDenyReason> {
+        if self.config.mode == RegistryMode::Off {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "registry_proxy_disabled",
+                "Plane 3 Read-Only Registry Proxy is disabled (--registry-mode off)",
+            ));
+        }
+
+        // Check CR/LF/NUL and path traversal on request target
+        if upstream_subpath
+            .chars()
+            .any(|c| matches!(c, '\r' | '\n' | '\0'))
+        {
+            return Err(RegistryDenyReason::denied(
+                400,
+                "invalid_registry_path",
+                "Control bytes rejected in registry path",
+            ));
+        }
+        if has_path_traversal(upstream_subpath) {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "path_traversal_blocked",
+                "Path traversal segments rejected by Plane 3 registry proxy",
+            ));
+        }
+
+        // Check MissBreaker cooldown before outbound call
+        if !self.check_miss_breaker(&identity.fqn()) {
+            return Err(RegistryDenyReason::denied(
+                429,
+                "registry_miss_breaker_tripped",
+                "Repeated 404 package probes detected; registry access temporarily rate-limited",
+            ));
+        }
+
+        if eco == "git-ro" {
+            return self.authorize_git_ro(
+                identity,
+                upstream_subpath,
+                method,
+                headers,
+                body,
+                vault_entries,
+            );
+        }
+
+        // All non-git registry routes strictly accept GET and HEAD only.
+        if !matches!(method, "GET" | "HEAD") {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "registry_read_only_method_blocked",
+                format!("Method '{method}' blocked on read-only registry route '{eco}' (GET/HEAD only)"),
+            ));
+        }
+
+        let Some(route) = self.routes.get(eco).cloned() else {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "unknown_registry_route",
+                format!("Registry route '/__aegis/reg/{eco}' is not configured"),
+            ));
+        };
+
+        let upstream_path = combine_upstream_path(&route, upstream_subpath);
+        if let Some(ref prefix) = route.required_path_prefix {
+            if !upstream_path.starts_with(prefix) {
+                return Err(RegistryDenyReason::denied(
+                    403,
+                    "registry_path_prefix_blocked",
+                    format!(
+                        "Path '{upstream_path}' is outside allowed prefix '{prefix}' for route '{eco}'"
+                    ),
+                ));
+            }
+        }
+        // Special narrow guard for `github-zipball`: only read-only archive tarball/zipball paths
+        if eco == "github-zipball" && !is_safe_github_archive_path(&upstream_path) {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "github_api_non_archive_blocked",
+                "Only read-only /repos/<owner>/<repo>/{zipball,tarball}/... routes are permitted",
+            ));
+        }
+
+        // DLP inspect URL query/path & incoming non-host headers
+        check_outbound_dlp(
+            &identity.org_id,
+            &route.upstream_host,
+            &upstream_path,
+            headers,
+            body,
+            vault_entries,
+        )?;
+
+        // Enforce Lockfile mode if active (unless route was explicitly exempted)
+        if self.config.mode == RegistryMode::Lockfile
+            && !self.config.explicit_allow_routes.contains(eco)
+            && !route.is_custom
+        {
+            self.enforce_lockfile_for_route(&route, &upstream_path)?;
+        }
+
+        Ok(AuthorizedRegistryTarget {
+            route,
+            upstream_path,
+            canonical_git_repo: None,
+        })
+    }
+
+    fn authorize_git_ro(
+        &self,
+        identity: &AgentIdentity,
+        upstream_subpath: &str,
+        method: &str,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+        vault_entries: &[(&String, &SecretVaultEntry)],
+    ) -> Result<AuthorizedRegistryTarget, RegistryDenyReason> {
+        // Expect `/{host}/{owner}/{repo}...`
+        let trimmed = upstream_subpath.trim_start_matches('/');
+        let (path_only, query) = match trimmed.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (trimmed, None),
+        };
+        let Some((git_host_raw, repo_tail)) = path_only.split_once('/') else {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "git_ro_invalid_path",
+                "Expected /__aegis/reg/git-ro/<host>/<owner>/<repo>/...",
+            ));
+        };
+        let git_host = git_host_raw.to_ascii_lowercase();
+        if !is_allowed_git_ro_host(&git_host, &self.config.extra_git_hosts) {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "git_ro_host_blocked",
+                format!("Git host '{git_host}' is not in the read-only Git host allowlist"),
+            ));
+        }
+
+        let repo_tail_with_slash = format!("/{repo_tail}");
+        let is_info_refs = repo_tail.ends_with("/info/refs");
+        let is_upload_pack = repo_tail.ends_with("/git-upload-pack");
+        let is_head = repo_tail.ends_with("/HEAD");
+        let is_objects = repo_tail.contains("/objects/");
+        let is_archive = repo_tail.contains("/archive/")
+            && (repo_tail.ends_with(".tar.gz")
+                || repo_tail.ends_with(".tgz")
+                || repo_tail.ends_with(".zip"));
+
+        match method {
+            "GET" | "HEAD" => {
+                if !(is_info_refs || is_head || is_objects || is_archive) {
+                    return Err(RegistryDenyReason::denied(
+                        403,
+                        "git_ro_endpoint_blocked",
+                        format!("Git endpoint '/{repo_tail}' is not permitted in git-ro"),
+                    ));
+                }
+                if let Some(q) = query {
+                    if q.to_ascii_lowercase().contains("git-receive-pack") {
+                        return Err(RegistryDenyReason::denied(
+                            403,
+                            "git_push_blocked",
+                            "git-receive-pack is strictly forbidden on git-ro",
+                        ));
+                    }
+                    if is_info_refs {
+                        let lower_q = q.to_ascii_lowercase();
+                        if !lower_q.contains("service=git-upload-pack") {
+                            return Err(RegistryDenyReason::denied(
+                                403,
+                                "git_ro_service_required",
+                                "info/refs requires service=git-upload-pack",
+                            ));
+                        }
+                    }
+                } else if is_info_refs {
+                    // Reject dumb HTTP or ambiguous info/refs without service=git-upload-pack
+                    return Err(RegistryDenyReason::denied(
+                        403,
+                        "git_ro_service_required",
+                        "info/refs requires ?service=git-upload-pack",
+                    ));
+                }
+            }
+            "POST" => {
+                if !is_upload_pack {
+                    return Err(RegistryDenyReason::denied(
+                        403,
+                        "git_push_blocked",
+                        format!("POST '{repo_tail}' rejected; only git-upload-pack is permitted"),
+                    ));
+                }
+                // Inspect payload head so push / git-receive-pack smuggling cannot disguise as upload-pack
+                let sample = &body[..body.len().min(4096)];
+                if sample.starts_with(b"PACK")
+                    || contains_ascii_ci(sample, b"git-receive-pack")
+                {
+                    return Err(RegistryDenyReason::denied(
+                        403,
+                        "git_push_payload_blocked",
+                        "Push/receive-pack payload rejected on git-upload-pack",
+                    ));
+                }
+            }
+            _ => {
+                return Err(RegistryDenyReason::denied(
+                    403,
+                    "git_ro_method_blocked",
+                    format!("Method '{method}' rejected on git-ro"),
+                ));
+            }
+        }
+
+        // Canonicalize repo slug `<owner>/<repo>` before suffix to verify lockfile if needed.
+        let repo_root_rel = extract_git_repo_slug(repo_tail).ok_or_else(|| {
+            RegistryDenyReason::denied(
+                403,
+                "git_ro_invalid_repo",
+                "Unable to identify <owner>/<repo> from git-ro URL",
+            )
+        })?;
+        let canonical_repo = normalize_git_repo_url(&format!("https://{git_host}/{repo_root_rel}"))
+            .ok_or_else(|| {
+                RegistryDenyReason::denied(
+                    403,
+                    "git_ro_invalid_repo",
+                    "Invalid canonical git repository URL",
+                )
+            })?;
+
+        let full_upstream_path = match query {
+            Some(q) => format!("{repo_tail_with_slash}?{q}"),
+            None => repo_tail_with_slash,
+        };
+
+        check_outbound_dlp(
+            &identity.org_id,
+            &git_host,
+            &full_upstream_path,
+            headers,
+            body,
+            vault_entries,
+        )?;
+
+        if self.config.mode == RegistryMode::Lockfile
+            && !self.config.explicit_allow_routes.contains("git-ro")
+            && !self.config.lockfiles.is_git_repo_allowed(&canonical_repo)
+        {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "lockfile_git_repo_not_allowed",
+                format!(
+                    "Repository '{canonical_repo}' is not referenced in workspace lockfiles (Lockfile mode)"
+                ),
+            ));
+        }
+
+        Ok(AuthorizedRegistryTarget {
+            route: RegistryRouteSpec {
+                eco: "git-ro".to_string(),
+                upstream_host: git_host,
+                upstream_port: 443,
+                upstream_tls: true,
+                upstream_base_path: None,
+                lockfile_eco: Some("git".to_string()),
+                rewrite: MetadataRewriteMode::None,
+                cache_artifacts: is_archive,
+                required_path_prefix: None,
+                auth_header: None,
+                auth_secret_placeholder: None,
+                is_custom: false,
+            },
+            upstream_path: full_upstream_path,
+            canonical_git_repo: Some(canonical_repo),
+        })
+    }
+
+    fn enforce_lockfile_for_route(
+        &self,
+        route: &RegistryRouteSpec,
+        upstream_path: &str,
+    ) -> Result<(), RegistryDenyReason> {
+        let Some(ref lock_eco) = route.lockfile_eco else {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "lockfile_route_not_governed",
+                format!(
+                    "Registry route '{}' requires --registry-mode open-ro or explicit --registry-allow {}",
+                    route.eco, route.eco
+                ),
+            ));
+        };
+        if !self.config.lockfiles.has_ecosystem(lock_eco) {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "lockfile_missing_for_ecosystem",
+                format!(
+                    "No lockfile entries loaded for ecosystem '{lock_eco}' in Lockfile mode"
+                ),
+            ));
+        }
+
+        let path_no_q = upstream_path.split('?').next().unwrap_or(upstream_path);
+        let full_url = format!("https://{}{}", route.upstream_host, path_no_q);
+        if self.config.lockfiles.is_url_allowed(&full_url) {
+            return Ok(());
+        }
+
+        let allowed = match route.eco.as_str() {
+            "cargo-index" => {
+                if path_no_q == "/config.json" {
+                    true
+                } else if let Some(crate_name) = path_no_q.rsplit('/').next().filter(|s| !s.is_empty()) {
+                    self.config.lockfiles.is_package_allowed("cargo", crate_name)
+                } else {
+                    false
+                }
+            }
+            "cargo-dl" | "cargo-api" => {
+                if let Some((pkg, ver)) = parse_cargo_dl_pkg_ver(path_no_q) {
+                    self.config.lockfiles.is_version_allowed("cargo", &pkg, &ver)
+                } else {
+                    false
+                }
+            }
+            "npm" | "yarn" | "jsr-npm" => {
+                if let Some((pkg, ver)) = parse_npm_tarball_pkg_ver(path_no_q) {
+                    self.config.lockfiles.is_version_allowed("npm", &pkg, &ver)
+                } else if let Some(pkg) = parse_npm_metadata_pkg(path_no_q) {
+                    self.config.lockfiles.is_package_allowed("npm", &pkg)
+                } else {
+                    false
+                }
+            }
+            "pypi" => {
+                if let Some((pkg, ver)) = parse_pypi_json_pkg_ver(path_no_q) {
+                    self.config.lockfiles.is_version_allowed("pypi", &pkg, &ver)
+                } else if let Some(pkg) = parse_pypi_pkg(path_no_q) {
+                    self.config.lockfiles.is_package_allowed("pypi", &pkg)
+                } else {
+                    false
+                }
+            }
+            "pypi-files" => {
+                if let Some((pkg, ver)) = parse_pypi_file_pkg_ver(path_no_q) {
+                    self.config.lockfiles.is_version_allowed("pypi", &pkg, &ver)
+                } else {
+                    false
+                }
+            }
+            "goproxy" => {
+                if let Some((mod_path, maybe_ver)) = parse_goproxy_mod_ver(path_no_q) {
+                    match maybe_ver {
+                        Some(ver) => self.config.lockfiles.is_version_allowed("go", &mod_path, &ver),
+                        None => self.config.lockfiles.is_package_allowed("go", &mod_path),
+                    }
+                } else {
+                    false
+                }
+            }
+            "gosum" => {
+                if let Some(rest) = path_no_q.strip_prefix("/lookup/") {
+                    if let Some((m, v)) = rest.rsplit_once('@') {
+                        self.config.lockfiles.is_version_allowed("go", m, v)
+                    } else {
+                        false
+                    }
+                } else {
+                    path_no_q.starts_with("/tile/")
+                }
+            }
+            "pub" => {
+                if let Some((pkg, ver)) = parse_pub_archive_pkg_ver(path_no_q) {
+                    self.config.lockfiles.is_version_allowed("pub", &pkg, &ver)
+                } else if let Some(pkg) = path_no_q.strip_prefix("/api/packages/").map(|s| s.trim_matches('/')) {
+                    !pkg.is_empty() && !pkg.contains('/') && self.config.lockfiles.is_package_allowed("pub", pkg)
+                } else {
+                    false
+                }
+            }
+            "rubygems" => {
+                if let Some((gem, ver)) = parse_rubygems_pkg_ver(path_no_q) {
+                    self.config.lockfiles.is_version_allowed("rubygems", &gem, &ver)
+                } else if let Some(gem) = path_no_q.strip_prefix("/info/").filter(|s| !s.is_empty()) {
+                    self.config.lockfiles.is_package_allowed("rubygems", gem)
+                } else {
+                    matches!(path_no_q, "/versions" | "/specs.4.8.gz" | "/latest_specs.4.8.gz")
+                }
+            }
+            "composer" => {
+                if let Some(pkg) = path_no_q
+                    .strip_prefix("/p2/")
+                    .and_then(|s| s.strip_suffix(".json"))
+                {
+                    self.config.lockfiles.is_package_allowed("composer", pkg)
+                } else {
+                    path_no_q == "/packages.json"
+                }
+            }
+            "nuget" => {
+                if path_no_q == "/v3/index.json" {
+                    true
+                } else if let Some((id, maybe_ver)) = parse_nuget_pkg_ver(path_no_q) {
+                    match maybe_ver {
+                        Some(v) => self.config.lockfiles.is_version_allowed("nuget", &id, &v),
+                        None => self.config.lockfiles.is_package_allowed("nuget", &id),
+                    }
+                } else {
+                    false
+                }
+            }
+            "scarb" => {
+                if let Some((pkg, maybe_ver)) = parse_scarb_pkg_ver(path_no_q) {
+                    match maybe_ver {
+                        Some(v) => self.config.lockfiles.is_version_allowed("scarb", &pkg, &v),
+                        None => self.config.lockfiles.is_package_allowed("scarb", &pkg),
+                    }
+                } else {
+                    path_no_q == "/config.json"
+                }
+            }
+            _ => false,
+        };
+
+        if allowed {
+            Ok(())
+        } else {
+            Err(RegistryDenyReason::denied(
+                403,
+                "lockfile_package_not_pinned",
+                format!(
+                    "Requested path '{path_no_q}' on route '{}' is not pinned in workspace lockfiles (Lockfile mode)",
+                    route.eco
+                ),
+            ))
+        }
+    }
+
+    /// Executes an authorized Plane 3 read-only registry fetch with disk cache, SSRF-safe redirects,
+    /// response metadata rewriting, and immutable artifact storage (`0444`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_http_request(
+        &self,
+        stream: &mut TcpStream,
+        identity: &AgentIdentity,
+        eco: &str,
+        upstream_subpath: &str,
+        method: &str,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+        local_host_fallback: &str,
+        tls_config: &Arc<ClientConfig>,
+        upstream_overrides: &Arc<RwLock<HashMap<String, (String, bool)>>>,
+        vault: &Arc<RwLock<HashMap<String, SecretVaultEntry>>>,
+        event_sink: &Arc<RwLock<Option<EgressEventSink>>>,
+    ) {
+        let vault_guard = vault.read().await;
+        let vault_entries: Vec<(&String, &SecretVaultEntry)> = vault_guard.iter().collect();
+        let authorized = match self.authorize_request(
+            identity,
+            eco,
+            upstream_subpath,
+            method,
+            headers,
+            body,
+            &vault_entries,
+        ) {
+            Ok(target) => target,
+            Err(deny) => {
+                drop(vault_guard);
+                self.record_blocked();
+                emit_event(
+                    event_sink,
+                    EgressGuardEvent::RegistryBlocked {
+                        org_id: identity.org_id.clone(),
+                        agent_id: identity.agent_id.clone(),
+                        route: eco.to_string(),
+                        method: method.to_string(),
+                        path: upstream_subpath.to_string(),
+                        reason: deny.reason.clone(),
+                    },
+                )
+                .await;
+                if deny.code == "dlp_violation" {
+                    emit_event(
+                        event_sink,
+                        EgressGuardEvent::DlpBlocked {
+                            org_id: identity.org_id.clone(),
+                            agent_id: identity.agent_id.clone(),
+                            domain: format!("__aegis/reg/{eco}"),
+                            placeholder: deny.reason.clone(),
+                        },
+                    )
+                    .await;
+                }
+                write_json_error(
+                    stream,
+                    deny.status,
+                    json!({
+                        "egress": deny.code,
+                        "route": eco,
+                        "method": method,
+                        "path": upstream_subpath,
+                        "reason": deny.reason,
+                    }),
+                )
+                .await;
+                return;
+            }
+        };
+
+        // Resolve optional boundary secret for private custom routes BEFORE dropping vault_guard.
+        let mut custom_auth: Option<(String, String)> = None;
+        if let Some(ref placeholder) = authorized.route.auth_secret_placeholder {
+            let key = format!("{}::{}", identity.org_id, placeholder);
+            let Some(entry) = vault_guard.get(&key) else {
+                drop(vault_guard);
+                self.record_blocked();
+                write_json_error(
+                    stream,
+                    403,
+                    json!({
+                        "egress": "missing_registry_secret",
+                        "route": eco,
+                        "placeholder": placeholder,
+                    }),
+                )
+                .await;
+                return;
+            };
+            if !entry
+                .allowed_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&authorized.route.upstream_host))
+            {
+                drop(vault_guard);
+                self.record_blocked();
+                write_json_error(
+                    stream,
+                    403,
+                    json!({
+                        "egress": "blocked_secret_exfiltration",
+                        "placeholder": placeholder,
+                        "unauthorized_domain": authorized.route.upstream_host,
+                    }),
+                )
+                .await;
+                return;
+            }
+            let hdr_name = authorized
+                .route
+                .auth_header
+                .clone()
+                .unwrap_or_else(|| "Authorization".to_string());
+            custom_auth = Some((hdr_name, entry.real_secret_value.clone()));
+        }
+        drop(vault_guard);
+
+        let local_proxy_base = build_local_proxy_base(headers, local_host_fallback);
+        let upstream_url = format!(
+            "{}://{}{}",
+            if authorized.route.upstream_tls {
+                "https"
+            } else {
+                "http"
+            },
+            format_authority(&authorized.route.upstream_host, authorized.route.upstream_port),
+            authorized.upstream_path
+        );
+
+        let is_cacheable = method == "GET"
+            && authorized.route.cache_artifacts
+            && is_immutable_artifact_path(&authorized.route, &authorized.upstream_path);
+        let cache_key = sha256_hex(&upstream_url);
+
+        if is_cacheable {
+            if let Some(ref cache_dir) = self.config.cache_dir {
+                if let Some((ctype, cached_bytes)) = read_cached_artifact(cache_dir, &cache_key) {
+                    let n = cached_bytes.len() as u64;
+                    self.record_success(eco, &authorized.upstream_path, 200, true, n);
+                    let _ = write_ok_binary_response(stream, 200, "OK", &ctype, &cached_bytes).await;
+                    return;
+                }
+            }
+        }
+
+        // Perform outbound HTTPS fetch (with controlled CDN redirects, OCI anonymous token,
+        // and streaming fast-path for >64 MiB non-rewritten artifacts).
+        let direct_stream = if authorized.route.rewrite == MetadataRewriteMode::None
+            && method == "GET"
+        {
+            Some(&mut *stream)
+        } else {
+            None
+        };
+        match fetch_upstream_with_redirects(
+            &authorized.route,
+            &authorized.upstream_path,
+            method,
+            headers,
+            body,
+            custom_auth.as_ref(),
+            tls_config,
+            upstream_overrides,
+            direct_stream,
+        )
+        .await
+        {
+            Ok(FetchOutcome::Streamed { status, bytes_sent }) => {
+                self.record_success(eco, &authorized.upstream_path, status, false, bytes_sent);
+            }
+            Ok(FetchOutcome::Buffered(mut fetched)) => {
+                if let Some(trips) = self.record_upstream_status(&identity.fqn(), fetched.status) {
+                    emit_event(
+                        event_sink,
+                        EgressGuardEvent::RegistryAnomaly {
+                            org_id: identity.org_id.clone(),
+                            agent_id: identity.agent_id.clone(),
+                            route: eco.to_string(),
+                            reason: format!(
+                                "{} consecutive/windowed 404 misses (trip #{trips})",
+                                self.config.miss_threshold
+                            ),
+                        },
+                    )
+                    .await;
+                }
+
+                // Perform metadata rewriting if needed on HTTP 200 text/JSON/HTML payloads
+                if fetched.status == 200 && authorized.route.rewrite != MetadataRewriteMode::None {
+                    fetched.body = rewrite_metadata_body(
+                        authorized.route.rewrite,
+                        &authorized.route.eco,
+                        &authorized.upstream_path,
+                        &local_proxy_base,
+                        fetched.body,
+                    );
+                }
+
+                // Persist immutable cache artifact on 200 OK GET
+                if is_cacheable
+                    && fetched.status == 200
+                    && !fetched.body.is_empty()
+                    && fetched.body.len() <= MAX_BUFFERED_RESPONSE_BYTES
+                {
+                    if let Some(ref cache_dir) = self.config.cache_dir {
+                        let ctype = fetched
+                            .content_type
+                            .as_deref()
+                            .unwrap_or("application/octet-stream");
+                        let _ = write_cached_artifact(
+                            cache_dir,
+                            &cache_key,
+                            ctype,
+                            &fetched.body,
+                            self.config.max_cache_bytes,
+                        );
+                    }
+                }
+
+                self.record_success(
+                    eco,
+                    &authorized.upstream_path,
+                    fetched.status,
+                    false,
+                    fetched.body.len() as u64,
+                );
+                let _ = write_upstream_response(stream, &fetched, method).await;
+            }
+            Err(FetchError::BlockedRedirect(msg)) => {
+                self.record_blocked();
+                emit_event(
+                    event_sink,
+                    EgressGuardEvent::RegistryBlocked {
+                        org_id: identity.org_id.clone(),
+                        agent_id: identity.agent_id.clone(),
+                        route: eco.to_string(),
+                        method: method.to_string(),
+                        path: upstream_subpath.to_string(),
+                        reason: msg.clone(),
+                    },
+                )
+                .await;
+                write_json_error(
+                    stream,
+                    403,
+                    json!({
+                        "egress": "blocked_registry_redirect",
+                        "route": eco,
+                        "reason": msg,
+                    }),
+                )
+                .await;
+            }
+            Err(FetchError::Upstream(err)) => {
+                write_json_error(
+                    stream,
+                    502,
+                    json!({
+                        "egress": "registry_upstream_error",
+                        "route": eco,
+                        "upstream": authorized.route.upstream_host,
+                        "reason": err.to_string(),
+                    }),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthorizedRegistryTarget {
+    pub route: RegistryRouteSpec,
+    pub upstream_path: String,
+    pub canonical_git_repo: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegistryDenyReason {
+    pub status: u16,
+    pub code: &'static str,
+    pub reason: String,
+}
+
+impl RegistryDenyReason {
+    fn denied(status: u16, code: &'static str, reason: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            reason: reason.into(),
+        }
+    }
+}
+
+enum FetchError {
+    BlockedRedirect(String),
+    Upstream(anyhow::Error),
+}
+
+struct FetchedHttpResponse {
+    status: u16,
+    reason_phrase: String,
+    content_type: Option<String>,
+    extra_headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+enum FetchOutcome {
+    Buffered(FetchedHttpResponse),
+    Streamed { status: u16, bytes_sent: u64 },
+}
+
+/// Complete built-in route catalog covering 18+ software ecosystems in strict read-only mode.
+pub fn builtin_registry_routes() -> Vec<RegistryRouteSpec> {
+    let mk = |eco: &str,
+              host: &str,
+              lock_eco: Option<&str>,
+              rewrite: MetadataRewriteMode,
+              cache_artifacts: bool,
+              required_path_prefix: Option<&str>| RegistryRouteSpec {
+        eco: eco.to_string(),
+        upstream_host: host.to_string(),
+        upstream_port: 443,
+        upstream_tls: true,
+        upstream_base_path: None,
+        lockfile_eco: lock_eco.map(str::to_string),
+        rewrite,
+        cache_artifacts,
+        required_path_prefix: required_path_prefix.map(str::to_string),
+        auth_header: None,
+        auth_secret_placeholder: None,
+        is_custom: false,
+    };
+
+    vec![
+        // JavaScript / TypeScript
+        mk("npm", "registry.npmjs.org", Some("npm"), MetadataRewriteMode::NpmTarball, true, None),
+        mk("yarn", "registry.yarnpkg.com", Some("npm"), MetadataRewriteMode::NpmTarball, true, None),
+        mk("jsr", "jsr.io", Some("npm"), MetadataRewriteMode::None, true, None),
+        mk("jsr-npm", "npm.jsr.io", Some("npm"), MetadataRewriteMode::NpmTarball, true, None),
+        mk("deno", "deno.land", None, MetadataRewriteMode::None, true, None),
+        // Python
+        mk("pypi", "pypi.org", Some("pypi"), MetadataRewriteMode::PypiSimple, false, None),
+        mk("pypi-files", "files.pythonhosted.org", Some("pypi"), MetadataRewriteMode::None, true, None),
+        // Rust
+        mk("cargo-index", "index.crates.io", Some("cargo"), MetadataRewriteMode::CargoSparseConfig, false, None),
+        mk("cargo-dl", "static.crates.io", Some("cargo"), MetadataRewriteMode::None, true, None),
+        mk("cargo-api", "crates.io", Some("cargo"), MetadataRewriteMode::None, true, Some("/api/v1/crates/")),
+        mk("rustup-dist", "static.rust-lang.org", None, MetadataRewriteMode::None, true, None),
+        // Go
+        mk("goproxy", "proxy.golang.org", Some("go"), MetadataRewriteMode::None, true, None),
+        mk("gosum", "sum.golang.org", Some("go"), MetadataRewriteMode::None, false, None),
+        // JVM / Android / Gradle
+        mk("maven-central", "repo1.maven.org", None, MetadataRewriteMode::None, true, None),
+        mk("apache-maven", "repo.maven.apache.org", None, MetadataRewriteMode::None, true, None),
+        mk("google-maven", "dl.google.com", None, MetadataRewriteMode::None, true, Some("/dl/android/")),
+        mk("gradle-plugins", "plugins.gradle.org", None, MetadataRewriteMode::None, true, None),
+        mk("gradle-dists", "services.gradle.org", None, MetadataRewriteMode::None, true, Some("/distributions/")),
+        // Dart / Flutter
+        mk("pub", "pub.dev", Some("pub"), MetadataRewriteMode::PubArchive, true, None),
+        mk("flutter-storage", "storage.googleapis.com", None, MetadataRewriteMode::None, true, Some("/flutter_infra")),
+        // Ruby / PHP / .NET / Elixir / Apple
+        mk("rubygems", "rubygems.org", Some("rubygems"), MetadataRewriteMode::None, true, None),
+        mk("composer", "repo.packagist.org", Some("composer"), MetadataRewriteMode::ComposerPackagist, false, None),
+        mk("nuget", "api.nuget.org", Some("nuget"), MetadataRewriteMode::NugetServiceIndex, true, None),
+        mk("hex", "repo.hex.pm", None, MetadataRewriteMode::None, true, None),
+        mk("cocoapods", "cdn.cocoapods.org", None, MetadataRewriteMode::None, true, None),
+        // Web3 (Cairo Scarb & Foundry) + SwiftPM binary toolchains
+        mk("scarb", "scarbs.xyz", Some("scarb"), MetadataRewriteMode::None, true, None),
+        mk("foundry-solc", "binaries.soliditylang.org", None, MetadataRewriteMode::None, true, None),
+        mk("foundry-releases", "releases.foundry.paradigm.xyz", None, MetadataRewriteMode::None, true, None),
+        mk("swift", "download.swift.org", None, MetadataRewriteMode::None, true, None),
+        // OCI Container Registries (Read-only pull GET/HEAD)
+        mk("oci-docker", "registry-1.docker.io", None, MetadataRewriteMode::None, true, Some("/v2/")),
+        mk("oci-ghcr", "ghcr.io", None, MetadataRewriteMode::None, true, Some("/v2/")),
+        mk("oci-quay", "quay.io", None, MetadataRewriteMode::None, true, Some("/v2/")),
+        mk("oci-mcr", "mcr.microsoft.com", None, MetadataRewriteMode::None, true, Some("/v2/")),
+        mk("oci-gcr", "gcr.io", None, MetadataRewriteMode::None, true, Some("/v2/")),
+        mk("oci-ecr-public", "public.ecr.aws", None, MetadataRewriteMode::None, true, Some("/v2/")),
+        // Homebrew
+        mk("brew-api", "formulae.brew.sh", None, MetadataRewriteMode::None, false, Some("/api/")),
+        mk("brew-bottles", "ghcr.io", None, MetadataRewriteMode::None, true, Some("/v2/homebrew/")),
+        // TeX / Typst / Documents
+        mk("tectonic", "relay.fullyjustified.net", None, MetadataRewriteMode::None, true, None),
+        mk("typst", "packages.typst.org", None, MetadataRewriteMode::None, true, None),
+        // Linux Distro Read-Only Mirrors
+        mk("apt-ubuntu", "archive.ubuntu.com", None, MetadataRewriteMode::None, true, Some("/ubuntu/")),
+        mk("apt-ubuntu-sec", "security.ubuntu.com", None, MetadataRewriteMode::None, true, Some("/ubuntu/")),
+        mk("apt-debian", "deb.debian.org", None, MetadataRewriteMode::None, true, Some("/debian")),
+        mk("apk-alpine", "dl-cdn.alpinelinux.org", None, MetadataRewriteMode::None, true, Some("/alpine/")),
+        // AI Weights / Datasets Read-Only Hub
+        mk("hf", "huggingface.co", None, MetadataRewriteMode::None, true, None),
+        // GitHub archive/tarball read-only mirrors (used by Composer/SwiftPM/redirects)
+        mk("codeload", "codeload.github.com", None, MetadataRewriteMode::None, true, None),
+        mk("github-zipball", "api.github.com", None, MetadataRewriteMode::None, true, Some("/repos/")),
+    ]
+}
+
+/// Checks if a route's metadata rewriting transforms JSON/HTML links to local `/__aegis/reg/...`.
+pub fn rewrite_metadata_body(
+    mode: MetadataRewriteMode,
+    eco: &str,
+    upstream_path: &str,
+    local_proxy_base: &str,
+    body: Vec<u8>,
+) -> Vec<u8> {
+    let base = local_proxy_base.trim_end_matches('/');
+    let path_no_q = upstream_path.split('?').next().unwrap_or(upstream_path);
+    match mode {
+        MetadataRewriteMode::None => body,
+        MetadataRewriteMode::CargoSparseConfig => {
+            if path_no_q != "/config.json" {
+                return body;
+            }
+            let Ok(text) = std::str::from_utf8(&body) else {
+                return body;
+            };
+            if let Ok(mut json_val) = serde_json::from_str::<serde_json::Value>(text) {
+                if let Some(obj) = json_val.as_object_mut() {
+                    obj.insert(
+                        "dl".to_string(),
+                        serde_json::Value::String(format!("{base}/__aegis/reg/cargo-dl/crates")),
+                    );
+                    // Remove writable "api" endpoint so cargo cannot attempt publish/owner ops here.
+                    obj.remove("api");
+                }
+                return serde_json::to_vec(&json_val).unwrap_or(body);
+            }
+            body
+        }
+        MetadataRewriteMode::NpmTarball => {
+            let Ok(text) = std::str::from_utf8(&body) else {
+                return body;
+            };
+            let route = if eco == "yarn" { "yarn" } else if eco == "jsr-npm" { "jsr-npm" } else { eco };
+            let out = text
+                .replace(
+                    "https://registry.npmjs.org/",
+                    &format!("{base}/__aegis/reg/{route}/"),
+                )
+                .replace(
+                    "https://registry.yarnpkg.com/",
+                    &format!("{base}/__aegis/reg/yarn/"),
+                )
+                .replace(
+                    "https://npm.jsr.io/",
+                    &format!("{base}/__aegis/reg/jsr-npm/"),
+                );
+            out.into_bytes()
+        }
+        MetadataRewriteMode::PypiSimple => {
+            let Ok(text) = std::str::from_utf8(&body) else {
+                return body;
+            };
+            let out = text
+                .replace(
+                    "https://files.pythonhosted.org/",
+                    &format!("{base}/__aegis/reg/pypi-files/"),
+                )
+                .replace(
+                    "https://pypi.org/simple/",
+                    &format!("{base}/__aegis/reg/pypi/simple/"),
+                );
+            out.into_bytes()
+        }
+        MetadataRewriteMode::PubArchive => {
+            let Ok(text) = std::str::from_utf8(&body) else {
+                return body;
+            };
+            let out = text.replace("https://pub.dev/", &format!("{base}/__aegis/reg/pub/"));
+            out.into_bytes()
+        }
+        MetadataRewriteMode::NugetServiceIndex => {
+            let Ok(text) = std::str::from_utf8(&body) else {
+                return body;
+            };
+            let out = text.replace("https://api.nuget.org/", &format!("{base}/__aegis/reg/nuget/"));
+            out.into_bytes()
+        }
+        MetadataRewriteMode::ComposerPackagist => {
+            let Ok(text) = std::str::from_utf8(&body) else {
+                return body;
+            };
+            let out = text
+                .replace(
+                    "https://repo.packagist.org/",
+                    &format!("{base}/__aegis/reg/composer/"),
+                )
+                .replace(
+                    "https://codeload.github.com/",
+                    &format!("{base}/__aegis/reg/codeload/"),
+                )
+                .replace(
+                    "https://api.github.com/repos/",
+                    &format!("{base}/__aegis/reg/github-zipball/repos/"),
+                );
+            out.into_bytes()
+        }
+    }
+}
+
+/// Validates whether a redirect target host on `GET`/`HEAD` is safe CDN infrastructure.
+pub fn is_allowed_cdn_redirect(route_host: &str, target_host: &str) -> bool {
+    let target = target_host.trim().to_ascii_lowercase();
+    if target.eq_ignore_ascii_case(route_host) {
+        return true;
+    }
+    const EXACT_CDNS: &[&str] = &[
+        "static.crates.io",
+        "files.pythonhosted.org",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "pkg-containers.githubusercontent.com",
+        "codeload.github.com",
+        "production.cloudflare.docker.com",
+        "storage.googleapis.com",
+        "cas-bridge.xethub.hf.co",
+        "cdn-lfs.hf.co",
+        "cdn-lfs-us-1.hf.co",
+        "cdn-lfs.huggingface.co",
+        "repo.maven.apache.org",
+        "repo1.maven.org",
+        "dl.google.com",
+        "services.gradle.org",
+        "fastly.rubygems.org",
+        "proxy.golang.org",
+        "cdn.jsdelivr.net",
+        "pub.dev",
+    ];
+    if EXACT_CDNS.iter().any(|d| *d == target) {
+        return true;
+    }
+    const SUFFIX_CDNS: &[&str] = &[
+        ".githubusercontent.com",
+        ".cloudfront.net",
+        ".fastly.net",
+        ".fastlylb.net",
+        ".akamaized.net",
+        ".akamaihd.net",
+        ".r2.cloudflarestorage.com",
+        ".s3.amazonaws.com",
+        ".storage.googleapis.com",
+        ".blob.core.windows.net",
+        ".archive.org",
+        ".rubygems.org",
+        ".crates.io",
+        ".hf.co",
+        ".docker.io",
+    ];
+    // Prefix check `.amazonaws.com` only for `s3.*.amazonaws.com`
+    if target.starts_with("s3.") && target.ends_with(".amazonaws.com") {
+        return true;
+    }
+    SUFFIX_CDNS.iter().any(|sfx| target.ends_with(sfx))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_upstream_with_redirects(
+    initial_route: &RegistryRouteSpec,
+    initial_path: &str,
+    method: &str,
+    client_headers: &HashMap<String, String>,
+    body: &[u8],
+    custom_auth: Option<&(String, String)>,
+    tls_config: &Arc<ClientConfig>,
+    upstream_overrides: &Arc<RwLock<HashMap<String, (String, bool)>>>,
+    mut client_stream: Option<&mut TcpStream>,
+) -> Result<FetchOutcome, FetchError> {
+    let mut cur_host = initial_route.upstream_host.clone();
+    let mut cur_port = initial_route.upstream_port;
+    let mut cur_tls = initial_route.upstream_tls;
+    let mut cur_path = initial_path.to_string();
+    let mut cur_method = method.to_string();
+    let mut cur_body = body;
+    let mut is_cross_host = false;
+    let mut bearer_token_override: Option<String> = None;
+
+    for _hop in 0..=MAX_REDIRECT_HOPS {
+        // Resolve test upstream override if configured by host harness.
+        let override_cfg = {
+            let map = upstream_overrides.read().await;
+            map.get(&cur_host).cloned()
+        };
+        let (dial_addr, use_tls, allow_local) = match override_cfg {
+            Some((addr, ov_tls)) => (addr, ov_tls, true),
+            None => (format_authority(&cur_host, cur_port), cur_tls, false),
+        };
+
+        let mut req_headers: Vec<(String, String)> = Vec::new();
+        // Force uncompressed upstream payloads when gateway may rewrite metadata text.
+        let force_identity = initial_route.rewrite != MetadataRewriteMode::None && !is_cross_host;
+
+        for (k, v) in client_headers {
+            let low = k.to_ascii_lowercase();
+            // Strip sensitive, hop-by-hop, encoding, or injection headers at the proxy boundary.
+            if matches!(
+                low.as_str(),
+                "host"
+                    | "connection"
+                    | "proxy-connection"
+                    | "proxy-authorization"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "cookie"
+                    | "set-cookie"
+                    | "authorization"
+                    | "x-forwarded-for"
+                    | "x-forwarded-host"
+                    | "x-forwarded-proto"
+                    | "x-real-ip"
+            ) || low.starts_with("x-aegis-")
+            {
+                continue;
+            }
+            if force_identity && low == "accept-encoding" {
+                continue;
+            }
+            req_headers.push((k.clone(), v.clone()));
+        }
+        if force_identity {
+            req_headers.push(("Accept-Encoding".to_string(), "identity".to_string()));
+        }
+        if !is_cross_host {
+            if let Some((hdr_name, secret_val)) = custom_auth {
+                req_headers.push((hdr_name.clone(), secret_val.clone()));
+            }
+        }
+        if let Some(ref tok) = bearer_token_override {
+            req_headers.push(("Authorization".to_string(), format!("Bearer {tok}")));
+        }
+
+        let outcome = send_single_http_request(
+            &dial_addr,
+            allow_local,
+            use_tls,
+            &cur_host,
+            &cur_method,
+            &cur_path,
+            &req_headers,
+            cur_body,
+            tls_config,
+            client_stream.as_deref_mut(),
+        )
+        .await
+        .map_err(FetchError::Upstream)?;
+
+        let resp = match outcome {
+            streamed @ FetchOutcome::Streamed { .. } => return Ok(streamed),
+            FetchOutcome::Buffered(r) => r,
+        };
+
+        // Handle 401 anonymous public OCI Bearer challenge transparently (1-shot per hop).
+        if resp.status == 401
+            && bearer_token_override.is_none()
+            && !is_cross_host
+            && initial_route.eco.starts_with("oci-")
+        {
+            if let Some(www_auth) = resp
+                .extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("www-authenticate"))
+                .map(|(_, v)| v.as_str())
+            {
+                if let Some(tok) =
+                    try_fetch_oci_anonymous_token(www_auth, tls_config, upstream_overrides).await
+                {
+                    bearer_token_override = Some(tok);
+                    continue;
+                }
+            }
+        }
+
+        // Handle HTTP 301/302/303/307/308 redirects inside the gateway.
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = resp
+                .extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                .map(|(_, v)| v.trim().to_string())
+            else {
+                return Ok(FetchOutcome::Buffered(resp));
+            };
+            let (next_host, next_port, next_tls, next_path) =
+                resolve_redirect_location(&cur_host, cur_port, cur_tls, &location)
+                    .map_err(FetchError::BlockedRedirect)?;
+            // Only validate CDN allowlist on cross-host jumps unless test override exists for target host
+            let target_has_override = upstream_overrides.read().await.contains_key(&next_host);
+            if !next_tls && !target_has_override {
+                return Err(FetchError::BlockedRedirect(format!(
+                    "Downgrade redirect to non-HTTPS location '{location}' blocked"
+                )));
+            }
+            if !target_has_override && !is_allowed_cdn_redirect(&initial_route.upstream_host, &next_host) {
+                return Err(FetchError::BlockedRedirect(format!(
+                    "Redirect target '{next_host}' is not an allowed CDN for '{}'",
+                    initial_route.eco
+                )));
+            }
+            if next_host != initial_route.upstream_host {
+                is_cross_host = true;
+                bearer_token_override = None;
+            }
+            if resp.status == 303 {
+                cur_method = "GET".to_string();
+                cur_body = &[];
+            }
+            cur_host = next_host;
+            cur_port = next_port;
+            cur_tls = next_tls;
+            cur_path = next_path;
+            continue;
+        }
+
+        return Ok(FetchOutcome::Buffered(resp));
+    }
+
+    Err(FetchError::BlockedRedirect(format!(
+        "Exceeded maximum {MAX_REDIRECT_HOPS} CDN redirect hops"
+    )))
+}
+
+async fn try_fetch_oci_anonymous_token(
+    www_authenticate: &str,
+    tls_config: &Arc<ClientConfig>,
+    upstream_overrides: &Arc<RwLock<HashMap<String, (String, bool)>>>,
+) -> Option<String> {
+    let bearer_params = www_authenticate
+        .strip_prefix("Bearer ")
+        .or_else(|| www_authenticate.strip_prefix("bearer "))?;
+    let realm = extract_auth_param(bearer_params, "realm")?;
+    let (host, port, _base) = parse_https_upstream_url(&realm).ok()?;
+    let lower_host = host.to_ascii_lowercase();
+    if !matches!(
+        lower_host.as_str(),
+        "auth.docker.io" | "ghcr.io" | "quay.io" | "public.ecr.aws" | "mcr.microsoft.com"
+    ) && !upstream_overrides.read().await.contains_key(&lower_host)
+    {
+        return None;
+    }
+    let service = extract_auth_param(bearer_params, "service");
+    let scope = extract_auth_param(bearer_params, "scope");
+    let base_path = realm
+        .strip_prefix("https://")
+        .and_then(|s| s.find('/').map(|i| &s[i..]))
+        .unwrap_or("/token");
+    let mut url_path = base_path.to_string();
+    let mut sep = if url_path.contains('?') { '&' } else { '?' };
+    if let Some(svc) = service {
+        url_path.push(sep);
+        url_path.push_str("service=");
+        url_path.push_str(&pct_encode_query_val(&svc));
+        sep = '&';
+    }
+    if let Some(scp) = scope {
+        url_path.push(sep);
+        url_path.push_str("scope=");
+        url_path.push_str(&pct_encode_query_val(&scp));
+    }
+
+    let ov = upstream_overrides.read().await.get(&lower_host).cloned();
+    let (dial_addr, use_tls, allow_local) = match ov {
+        Some((addr, t)) => (addr, t, true),
+        None => (format_authority(&lower_host, port), true, false),
+    };
+    let outcome = send_single_http_request(
+        &dial_addr,
+        allow_local,
+        use_tls,
+        &lower_host,
+        "GET",
+        &url_path,
+        &[("Accept".to_string(), "application/json".to_string())],
+        &[],
+        tls_config,
+        None,
+    )
+    .await
+    .ok()?;
+    let FetchOutcome::Buffered(resp) = outcome else {
+        return None;
+    };
+    if resp.status != 200 {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&resp.body).ok()?;
+    val.get("token")
+        .or_else(|| val.get("access_token"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_single_http_request(
+    dial_addr: &str,
+    allow_override_local: bool,
+    use_tls: bool,
+    server_name: &str,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    tls_config: &Arc<ClientConfig>,
+    client_stream: Option<&mut TcpStream>,
+) -> anyhow::Result<FetchOutcome> {
+    let mut addrs: Vec<SocketAddr> =
+        tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, tokio::net::lookup_host(dial_addr))
+            .await
+            .map_err(|_| anyhow::anyhow!("DNS lookup timed out for '{dial_addr}'"))??
+            .filter(|a| allow_override_local || !is_forbidden_outbound_ip(a.ip()))
+            .collect();
+    if addrs.is_empty() {
+        bail!("no permitted public addresses resolved for '{dial_addr}'");
+    }
+    addrs.sort_by_key(|a| a.is_ipv6());
+
+    let mut tcp = None;
+    let mut last_err = None;
+    for addr in addrs.iter().take(3) {
+        match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                tcp = Some(s);
+                break;
+            }
+            Ok(Err(e)) => last_err = Some(anyhow::Error::from(e)),
+            Err(_) => {
+                last_err = Some(anyhow::anyhow!("TCP connect to {addr} timed out"));
+            }
+        }
+    }
+    let tcp = match tcp {
+        Some(s) => s,
+        None => {
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed connecting to {dial_addr}")));
+        }
+    };
+
+    let mut raw_req = format!("{method} {path} HTTP/1.1\r\nHost: {server_name}\r\n");
+    let mut has_ua = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("user-agent") {
+            has_ua = true;
+        }
+        if k.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+            || v.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+        {
+            continue;
+        }
+        raw_req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_ua {
+        raw_req.push_str("User-Agent: aegis-os-registry-proxy/0.16\r\n");
+    }
+    if !body.is_empty() {
+        raw_req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    } else if matches!(method, "POST") {
+        raw_req.push_str("Content-Length: 0\r\n");
+    }
+    raw_req.push_str("Connection: close\r\n\r\n");
+
+    if use_tls {
+        let sni: ServerName<'static> = ServerName::try_from(server_name.to_string())
+            .map_err(|_| anyhow::anyhow!("invalid TLS server name '{server_name}'"))?;
+        let connector = TlsConnector::from(tls_config.clone());
+        let mut tls = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connector.connect(sni, tcp))
+            .await
+            .map_err(|_| anyhow::anyhow!("TLS handshake timed out for '{server_name}'"))??;
+        execute_http_exchange(&mut tls, raw_req.as_bytes(), body, method, client_stream).await
+    } else {
+        let mut plain = tcp;
+        execute_http_exchange(&mut plain, raw_req.as_bytes(), body, method, client_stream).await
+    }
+}
+
+async fn execute_http_exchange<S>(
+    stream: &mut S,
+    req_head: &[u8],
+    req_body: &[u8],
+    method: &str,
+    client_stream: Option<&mut TcpStream>,
+) -> anyhow::Result<FetchOutcome>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(UPSTREAM_IO_TIMEOUT, async {
+        stream.write_all(req_head).await?;
+        if !req_body.is_empty() {
+            stream.write_all(req_body).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("upstream HTTP write timed out"))??;
+
+    // Read response headers up to `\r\n\r\n` (cap 128 KiB).
+    let mut raw = Vec::with_capacity(8192);
+    let mut buf = [0u8; 8192];
+    let header_end;
+    loop {
+        if raw.len() > 128 * 1024 {
+            bail!("upstream HTTP response headers exceed 128 KiB");
+        }
+        let n = tokio::time::timeout(UPSTREAM_IO_TIMEOUT, stream.read(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("upstream HTTP response read timed out"))??;
+        if n == 0 {
+            bail!("upstream closed connection before completing HTTP headers");
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = find_double_crlf(&raw) {
+            header_end = pos;
+            break;
+        }
+    }
+
+    let header_bytes = &raw[..header_end];
+    let remainder = raw[header_end + 4..].to_vec();
+    let header_text = String::from_utf8_lossy(header_bytes);
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let (status, reason_phrase) = parse_status_line(status_line)?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut content_type: Option<String> = None;
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        let low = key.to_ascii_lowercase();
+        if low == "content-length" {
+            if let Ok(n) = val.parse::<usize>() {
+                content_length = Some(n);
+            }
+        } else if low == "transfer-encoding" {
+            if val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        } else if low == "content-type" {
+            content_type = Some(val.to_string());
+        } else if matches!(
+            low.as_str(),
+            "location"
+                | "www-authenticate"
+                | "etag"
+                | "content-encoding"
+                | "docker-content-digest"
+                | "cache-control"
+        ) {
+            extra_headers.push((key.to_string(), val.to_string()));
+        }
+    }
+
+    if let (Some(client), Some(cl)) = (client_stream, content_length) {
+        if status == 200 && !is_chunked && method != "HEAD" && cl > MAX_BUFFERED_RESPONSE_BYTES {
+            let mut head = format!("HTTP/1.1 {status} {reason_phrase}\r\n");
+            if let Some(ref ct) = content_type {
+                head.push_str(&format!("Content-Type: {ct}\r\n"));
+            }
+            for (k, v) in &extra_headers {
+                if !k.eq_ignore_ascii_case("location") && !k.eq_ignore_ascii_case("set-cookie") {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+            }
+            head.push_str(&format!(
+                "Content-Length: {cl}\r\nX-Aegis-Registry-Proxy: read-only\r\nConnection: close\r\n\r\n"
+            ));
+            client.write_all(head.as_bytes()).await?;
+            let initial_len = remainder.len().min(cl);
+            if initial_len > 0 {
+                client.write_all(&remainder[..initial_len]).await?;
+            }
+            let remaining = (cl - initial_len) as u64;
+            if remaining > 0 {
+                let mut capped = stream.take(remaining);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(600),
+                    tokio::io::copy(&mut capped, client),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("streaming large registry artifact timed out"))??;
+            }
+            client.flush().await?;
+            return Ok(FetchOutcome::Streamed {
+                status,
+                bytes_sent: cl as u64,
+            });
+        }
+    }
+
+    let body = if method == "HEAD" || matches!(status, 204 | 304) || (100..200).contains(&status) {
+        Vec::new()
+    } else if is_chunked {
+        let mut wire = remainder;
+        read_to_cap(stream, &mut wire, MAX_BUFFERED_RESPONSE_BYTES + 1024 * 1024).await?;
+        decode_chunked_body(&wire)?
+    } else if let Some(cl) = content_length {
+        if cl > MAX_BUFFERED_RESPONSE_BYTES {
+            bail!("upstream artifact size {cl} exceeds {MAX_BUFFERED_RESPONSE_BYTES} byte buffer limit");
+        }
+        let mut body_buf = remainder;
+        while body_buf.len() < cl {
+            let need = cl - body_buf.len();
+            let take = need.min(buf.len());
+            let n = tokio::time::timeout(UPSTREAM_IO_TIMEOUT, stream.read(&mut buf[..take]))
+                .await
+                .map_err(|_| anyhow::anyhow!("upstream HTTP body read timed out"))??;
+            if n == 0 {
+                break;
+            }
+            body_buf.extend_from_slice(&buf[..n]);
+        }
+        body_buf.truncate(cl);
+        body_buf
+    } else {
+        let mut body_buf = remainder;
+        read_to_cap(stream, &mut body_buf, MAX_BUFFERED_RESPONSE_BYTES).await?;
+        body_buf
+    };
+
+    Ok(FetchOutcome::Buffered(FetchedHttpResponse {
+        status,
+        reason_phrase,
+        content_type,
+        extra_headers,
+        body,
+    }))
+}
+
+async fn read_to_cap<S>(stream: &mut S, out: &mut Vec<u8>, cap: usize) -> anyhow::Result<()>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buf = [0u8; 16384];
+    loop {
+        if out.len() >= cap {
+            bail!("upstream response exceeded buffer cap of {cap} bytes");
+        }
+        let n = tokio::time::timeout(UPSTREAM_IO_TIMEOUT, stream.read(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("upstream HTTP body read timed out"))??;
+        if n == 0 {
+            break;
+        }
+        let allow = (cap - out.len()).min(n);
+        out.extend_from_slice(&buf[..allow]);
+    }
+    Ok(())
+}
+
+async fn write_upstream_response(
+    stream: &mut TcpStream,
+    resp: &FetchedHttpResponse,
+    method: &str,
+) -> std::io::Result<()> {
+    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason_phrase);
+    if let Some(ref ct) = resp.content_type {
+        head.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    for (k, v) in &resp.extra_headers {
+        // Never leak upstream cookies or Location back as external links.
+        if !k.eq_ignore_ascii_case("location") && !k.eq_ignore_ascii_case("set-cookie") {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    if method != "HEAD" {
+        head.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
+    } else {
+        head.push_str("Content-Length: 0\r\n");
+    }
+    head.push_str("X-Aegis-Registry-Proxy: read-only\r\nConnection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    if method != "HEAD" && !resp.body.is_empty() {
+        stream.write_all(&resp.body).await?;
+    }
+    stream.flush().await
+}
+
+async fn write_ok_binary_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Aegis-Registry-Proxy: read-only\r\nX-Aegis-Registry-Cache: HIT\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
+
+async fn write_json_error(stream: &mut TcpStream, status: u16, payload: serde_json::Value) {
+    let body = payload.to_string();
+    let reason = match status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        502 => "Bad Gateway",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(body.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+async fn emit_event(sink: &Arc<RwLock<Option<EgressEventSink>>>, ev: EgressGuardEvent) {
+    if let Some(cb) = sink.read().await.clone() {
+        cb(ev);
+    }
+}
+
+fn check_outbound_dlp(
+    org_id: &str,
+    target_host: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+    vault_entries: &[(&String, &SecretVaultEntry)],
+) -> Result<(), RegistryDenyReason> {
+    let org_prefix = format!("{org_id}::");
+    let inspect_str = |text: &str| -> Option<String> {
+        if text.is_empty() {
+            return None;
+        }
+        if has_bound_secret_placeholder(text).is_some() {
+            return Some("$AOS_SECRET_*".to_string());
+        }
+        for &(k, entry) in vault_entries {
+            if k.starts_with(&org_prefix)
+                && !entry.real_secret_value.is_empty()
+                && text.contains(&entry.real_secret_value)
+            {
+                return Some(entry.placeholder.clone());
+            }
+        }
+        detect_dlp_patterns(text)
+            .into_iter()
+            .next()
+            .map(str::to_string)
+    };
+
+    if let Some(hit) = inspect_str(path) {
+        return Err(RegistryDenyReason::denied(
+            403,
+            "dlp_violation",
+            format!("Outbound credential pattern '{hit}' blocked on {target_host}"),
+        ));
+    }
+    for (k, v) in headers {
+        let low = k.to_ascii_lowercase();
+        if matches!(low.as_str(), "host" | "authorization" | "cookie") {
+            continue;
+        }
+        if let Some(hit) = inspect_str(v) {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "dlp_violation",
+                format!("Outbound credential pattern '{hit}' blocked in header '{k}'"),
+            ));
+        }
+    }
+    if !body.is_empty() {
+        let text = String::from_utf8_lossy(body);
+        if let Some(hit) = inspect_str(&text) {
+            return Err(RegistryDenyReason::denied(
+                403,
+                "dlp_violation",
+                format!("Outbound credential pattern '{hit}' blocked in request body"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn build_local_proxy_base(headers: &HashMap<String, String>, fallback: &str) -> String {
+    let host = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.trim())
+        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'[' | b']' | b'-')))
+        .unwrap_or(fallback);
+    format!("http://{host}")
+}
+
+fn format_authority(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn combine_upstream_path(route: &RegistryRouteSpec, subpath: &str) -> String {
+    match route.upstream_base_path {
+        Some(ref base) if !base.is_empty() => {
+            let trimmed_base = base.trim_end_matches('/');
+            if subpath.starts_with('/') {
+                format!("{trimmed_base}{subpath}")
+            } else {
+                format!("{trimmed_base}/{subpath}")
+            }
+        }
+        _ => subpath.to_string(),
+    }
+}
+
+fn is_valid_route_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_safe_hostname(h: &str) -> bool {
+    !h.is_empty()
+        && !h.contains("..")
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+fn has_path_traversal(path: &str) -> bool {
+    let no_q = path.split('?').next().unwrap_or(path);
+    let decoded = no_q
+        .replace("%2e", ".")
+        .replace("%2E", ".")
+        .replace("%2f", "/")
+        .replace("%2F", "/")
+        .replace('\\', "/");
+    decoded
+        .split('/')
+        .any(|seg| seg == ".." || seg == "\0")
+}
+
+fn is_safe_github_archive_path(path: &str) -> bool {
+    let no_q = path.split('?').next().unwrap_or(path);
+    let mut parts = no_q.trim_start_matches('/').split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("repos"), Some(owner), Some(repo), Some("zipball" | "tarball"))
+        if !owner.is_empty() && !repo.is_empty()
+    )
+}
+
+fn is_allowed_git_ro_host(host: &str, extra_hosts: &HashSet<String>) -> bool {
+    matches!(
+        host,
+        "github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org" | "git.sr.ht"
+    ) || extra_hosts.contains(host)
+}
+
+fn extract_git_repo_slug(repo_tail: &str) -> Option<&str> {
+    let markers = [
+        "/info/refs",
+        "/git-upload-pack",
+        "/HEAD",
+        "/objects/",
+        "/archive/",
+    ];
+    for m in markers {
+        if let Some(pos) = repo_tail.find(m) {
+            let prefix = &repo_tail[..pos];
+            let clean = prefix.strip_suffix(".git").unwrap_or(prefix);
+            if clean.contains('/') {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn extract_origin_path_and_query(raw_target: &str) -> String {
+    let s = raw_target.trim();
+    if let Some(rest) = s
+        .strip_prefix("http://")
+        .or_else(|| s.strip_prefix("https://"))
+    {
+        match rest.find('/') {
+            Some(idx) => rest[idx..].to_string(),
+            None => "/".to_string(),
+        }
+    } else if s.starts_with('/') {
+        s.to_string()
+    } else {
+        format!("/{s}")
+    }
+}
+
+fn parse_https_upstream_url(raw: &str) -> anyhow::Result<(String, u16, Option<String>)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| anyhow::anyhow!("Custom registry upstream must use https://: {raw}"))?;
+    let (authority, base_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], Some(rest[idx..].to_string())),
+        None => (rest, None),
+    };
+    let (host, port) = if let Some((h, ps)) = authority.rsplit_once(':') {
+        let p = ps.parse::<u16>()?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), 443)
+    };
+    if !is_safe_hostname(&host) {
+        bail!("Unsafe custom registry hostname '{host}'");
+    }
+    Ok((host.to_ascii_lowercase(), port, base_path))
+}
+
+fn resolve_redirect_location(
+    cur_host: &str,
+    cur_port: u16,
+    cur_tls: bool,
+    location: &str,
+) -> Result<(String, u16, bool, String), String> {
+    if location.starts_with('/') {
+        return Ok((cur_host.to_string(), cur_port, cur_tls, location.to_string()));
+    }
+    let (tls, default_port, rest) = if let Some(r) = location.strip_prefix("https://") {
+        (true, 443, r)
+    } else if let Some(r) = location.strip_prefix("http://") {
+        (false, 80, r)
+    } else {
+        return Err(format!("Unsupported redirect URL '{location}'"));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = if let Some((h, ps)) = authority.rsplit_once(':') {
+        let p = ps
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid port in redirect '{location}'"))?;
+        (h.to_ascii_lowercase(), p)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    if !is_safe_hostname(&host) {
+        return Err(format!("Unsafe hostname in redirect '{location}'"));
+    }
+    Ok((host, port, tls, path.to_string()))
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_status_line(line: &str) -> anyhow::Result<(u16, String)> {
+    let mut parts = line.splitn(3, ' ');
+    let _proto = parts.next().unwrap_or("");
+    let code_str = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("malformed upstream HTTP status line: {line}"))?;
+    let code: u16 = code_str.parse()?;
+    let phrase = parts.next().unwrap_or("OK").to_string();
+    Ok((code, phrase))
+}
+
+fn decode_chunked_body(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex_part, 16)?;
+        pos += rel_end + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size > raw.len() {
+            bail!("truncated HTTP chunked response");
+        }
+        if out.len() + size > MAX_BUFFERED_RESPONSE_BYTES {
+            bail!("chunked response exceeds maximum buffer size");
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+fn extract_auth_param(params: &str, key: &str) -> Option<String> {
+    let pat = format!("{key}=\"");
+    let idx = params.find(&pat)?;
+    let after = &params[idx + pat.len()..];
+    let end = after.find('"')?;
+    Some(after[..end].to_string())
+}
+
+fn pct_encode_query_val(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn is_immutable_artifact_path(route: &RegistryRouteSpec, upstream_path: &str) -> bool {
+    let path_no_q = upstream_path.split('?').next().unwrap_or(upstream_path);
+    if matches!(route.eco.as_str(), "pypi-files" | "cargo-dl" | "codeload") {
+        return true;
+    }
+    if path_no_q.contains("/blobs/sha256:") || path_no_q.contains("/@v/v") {
+        return path_no_q.ends_with(".zip")
+            || path_no_q.ends_with(".mod")
+            || path_no_q.ends_with(".info")
+            || path_no_q.contains("/blobs/sha256:");
+    }
+    [
+        ".crate", ".tgz", ".tar.gz", ".tar.xz", ".tar.zst", ".whl", ".zip", ".gem", ".nupkg",
+        ".jar", ".aar", ".pom", ".module", ".deb", ".apk", ".bottle.tar.gz", ".tar",
+    ]
+    .iter()
+    .any(|ext| path_no_q.ends_with(ext))
+}
+
+fn read_cached_artifact(cache_dir: &Path, key: &str) -> Option<(String, Vec<u8>)> {
+    let sub = cache_dir.join(&key[..2]);
+    let body_path = sub.join(format!("{key}.body"));
+    let ctype_path = sub.join(format!("{key}.ctype"));
+    let bytes = std::fs::read(&body_path).ok()?;
+    let ctype = std::fs::read_to_string(&ctype_path)
+        .unwrap_or_else(|_| "application/octet-stream".to_string());
+    Some((ctype.trim().to_string(), bytes))
+}
+
+fn write_cached_artifact(
+    cache_dir: &Path,
+    key: &str,
+    ctype: &str,
+    bytes: &[u8],
+    max_cache_bytes: u64,
+) -> anyhow::Result<()> {
+    let sub = cache_dir.join(&key[..2]);
+    std::fs::create_dir_all(&sub)?;
+    let tmp_body = sub.join(format!("{key}.body.tmp.{}", std::process::id()));
+    let tmp_ctype = sub.join(format!("{key}.ctype.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_body, bytes)?;
+    std::fs::write(&tmp_ctype, ctype.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_body, std::fs::Permissions::from_mode(0o444));
+        let _ = std::fs::set_permissions(&tmp_ctype, std::fs::Permissions::from_mode(0o444));
+    }
+    std::fs::rename(&tmp_body, sub.join(format!("{key}.body")))?;
+    std::fs::rename(&tmp_ctype, sub.join(format!("{key}.ctype")))?;
+    if max_cache_bytes > 0 {
+        enforce_cache_budget(cache_dir, max_cache_bytes);
+    }
+    Ok(())
+}
+
+fn enforce_cache_budget(cache_dir: &Path, max_bytes: u64) {
+    let Ok(buckets) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for b in buckets.flatten() {
+        let bp = b.path();
+        if !bp.is_dir() {
+            continue;
+        }
+        let Ok(items) = std::fs::read_dir(&bp) else {
+            continue;
+        };
+        for item in items.flatten() {
+            let p = item.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("body") {
+                continue;
+            }
+            if let Ok(meta) = item.metadata() {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total = total.saturating_add(len);
+                files.push((mtime, len, p));
+            }
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(m, _, _)| *m);
+    for (_mtime, len, body_path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        let _ = std::fs::remove_file(&body_path);
+        let ctype_path = body_path.with_extension("ctype");
+        let _ = std::fs::remove_file(ctype_path);
+        total = total.saturating_sub(len);
+    }
+}
+
+// ---------- Ecosystem lockfile URL/path parsers ----------
+
+fn parse_cargo_dl_pkg_ver(path: &str) -> Option<(String, String)> {
+    // `/crates/{name}/{name}-{ver}.crate` OR `/api/v1/crates/{name}/{ver}/download`
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if parts.len() >= 5 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "crates" {
+        return Some((parts[3].to_string(), parts[4].to_string()));
+    }
+    if parts.len() >= 3 && parts[0] == "crates" {
+        let pkg = parts[1];
+        let file = parts[2];
+        if let Some(rest) = file.strip_prefix(&format!("{pkg}-")) {
+            if let Some(ver) = rest.strip_suffix(".crate") {
+                return Some((pkg.to_string(), ver.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn parse_npm_metadata_pkg(path: &str) -> Option<String> {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() || trimmed.contains("/-/") {
+        return None;
+    }
+    let decoded = trimmed.replace("%2f", "/").replace("%2F", "/");
+    if decoded.starts_with('@') {
+        let segs: Vec<&str> = decoded.split('/').collect();
+        if segs.len() == 2 && !segs[0].is_empty() && !segs[1].is_empty() {
+            return Some(decoded);
+        }
+        return None;
+    }
+    if !decoded.contains('/') {
+        return Some(decoded);
+    }
+    None
+}
+
+fn parse_npm_tarball_pkg_ver(path: &str) -> Option<(String, String)> {
+    // `/lodash/-/lodash-4.17.21.tgz` or `/@types/node/-/node-22.5.4.tgz`
+    let trimmed = path.trim_start_matches('/');
+    let (pkg_raw, file) = trimmed.split_once("/-/")?;
+    let pkg = pkg_raw.replace("%2f", "/").replace("%2F", "/");
+    let unscoped = pkg.rsplit('/').next().unwrap_or(&pkg);
+    let stem = file.strip_suffix(".tgz")?;
+    let ver = stem.strip_prefix(&format!("{unscoped}-"))?;
+    if !ver.is_empty() {
+        Some((pkg, ver.to_string()))
+    } else {
+        None
+    }
+}
+
+fn parse_pypi_pkg(path: &str) -> Option<String> {
+    let trimmed = path.trim_matches('/');
+    if let Some(pkg) = trimmed.strip_prefix("simple/") {
+        if !pkg.is_empty() && !pkg.contains('/') {
+            return Some(pkg.to_string());
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("pypi/") {
+        if let Some(pkg) = rest.strip_suffix("/json") {
+            if !pkg.is_empty() && !pkg.contains('/') {
+                return Some(pkg.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_pypi_json_pkg_ver(path: &str) -> Option<(String, String)> {
+    let rest = path.trim_matches('/').strip_prefix("pypi/")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() == 3 && parts[2] == "json" {
+        Some((parts[0].to_string(), parts[1].to_string()))
+    } else {
+        None
+    }
+}
+
+fn parse_pypi_file_pkg_ver(path: &str) -> Option<(String, String)> {
+    let file = path.rsplit('/').next()?;
+    if let Some(stem) = file.strip_suffix(".whl") {
+        // Wheel filename: `{distribution}-{version}(-{build tag})?-{python tag}-{abi tag}-{platform tag}.whl`
+        let parts: Vec<&str> = stem.split('-').collect();
+        if parts.len() >= 5 {
+            return Some((parts[0].to_string(), parts[1].to_string()));
+        }
+    }
+    for ext in [".tar.gz", ".tar.bz2", ".zip", ".tgz"] {
+        if let Some(stem) = file.strip_suffix(ext) {
+            if let Some((pkg, ver)) = split_name_dash_version(stem) {
+                return Some((pkg.to_string(), ver.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn parse_goproxy_mod_ver(path: &str) -> Option<(String, Option<String>)> {
+    let trimmed = path.trim_start_matches('/');
+    let (mod_escaped, tail) = trimmed.split_once("/@v/")?;
+    let mod_path = crate::lockfile::unescape_go_path(mod_escaped);
+    if tail == "list" {
+        return Some((mod_path, None));
+    }
+    for ext in [".info", ".mod", ".zip"] {
+        if let Some(ver) = tail.strip_suffix(ext) {
+            return Some((mod_path, Some(ver.to_string())));
+        }
+    }
+    None
+}
+
+fn parse_pub_archive_pkg_ver(path: &str) -> Option<(String, String)> {
+    if let Some(rest) = path.strip_prefix("/api/archives/") {
+        let stem = rest.strip_suffix(".tar.gz")?;
+        let (p, v) = split_name_dash_version(stem)?;
+        return Some((p.to_string(), v.to_string()));
+    }
+    // `/packages/{pkg}/versions/{ver}.tar.gz`
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if parts.len() == 4 && parts[0] == "packages" && parts[2] == "versions" {
+        if let Some(ver) = parts[3].strip_suffix(".tar.gz") {
+            return Some((parts[1].to_string(), ver.to_string()));
+        }
+    }
+    None
+}
+
+fn parse_rubygems_pkg_ver(path: &str) -> Option<(String, String)> {
+    let file = path
+        .strip_prefix("/gems/")
+        .or_else(|| path.strip_prefix("/downloads/"))?;
+    let stem = file.strip_suffix(".gem")?;
+    let (gem, ver) = split_name_dash_version(stem)?;
+    Some((gem.to_string(), ver.to_string()))
+}
+
+fn parse_nuget_pkg_ver(path: &str) -> Option<(String, Option<String>)> {
+    let rest = path.strip_prefix("/v3-flatcontainer/")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() == 2 && parts[1] == "index.json" {
+        return Some((parts[0].to_string(), None));
+    }
+    if parts.len() >= 3 {
+        return Some((parts[0].to_string(), Some(parts[1].to_string())));
+    }
+    None
+}
+
+fn parse_scarb_pkg_ver(path: &str) -> Option<(String, Option<String>)> {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if parts.len() >= 5 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "packages" {
+        if parts[4] == "download" {
+            return None;
+        }
+        return Some((parts[3].to_string(), Some(parts[4].to_string())));
+    }
+    if parts.len() == 4 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "packages" {
+        return Some((parts[3].to_string(), None));
+    }
+    None
+}
+
+fn split_name_dash_version(stem: &str) -> Option<(&str, &str)> {
+    for (idx, _) in stem.match_indices('-') {
+        let ver = &stem[idx + 1..];
+        if ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            let name = &stem[..idx];
+            if !name.is_empty() {
+                return Some((name, ver));
+            }
+        }
+    }
+    None
+}
+
+fn write_readonly_staged_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::write(path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444))?;
+    }
+    Ok(())
+}
+
+/// Stages read-only (`0444`) ecosystem configuration files in `agent_home` so Git, Maven, Gradle,
+/// and NuGet transparently route read-only artifact/repo fetches through `/__aegis/reg/<eco>`.
+/// Returns the path to `<agent_home>/.aegis/git-ro.gitconfig` for `GIT_CONFIG_GLOBAL`.
+pub fn stage_readonly_registry_configs(
+    agent_home: &Path,
+    proxy_addr: &str,
+    extra_git_hosts: &[String],
+) -> anyhow::Result<PathBuf> {
+    // 1. Read-only Git URL rewriting config (`GIT_CONFIG_GLOBAL`)
+    let git_cfg_path = agent_home.join(".aegis").join("git-ro.gitconfig");
+    let mut git_hosts: Vec<String> = vec![
+        "github.com".to_string(),
+        "gitlab.com".to_string(),
+        "bitbucket.org".to_string(),
+        "codeberg.org".to_string(),
+        "git.sr.ht".to_string(),
+    ];
+    for h in extra_git_hosts {
+        let norm = h.trim().to_ascii_lowercase();
+        if !norm.is_empty() && is_safe_hostname(&norm) && !git_hosts.contains(&norm) {
+            git_hosts.push(norm);
+        }
+    }
+    let mut gitcfg = String::from("# Auto-generated by Aegis OS Plane 3 (Read-Only Git Proxy)\n");
+    for h in &git_hosts {
+        gitcfg.push_str(&format!(
+            "[url \"http://{proxy_addr}/__aegis/reg/git-ro/{h}/\"]\n\
+             \tinsteadOf = https://{h}/\n\
+             \tinsteadOf = git://{h}/\n\
+             \tinsteadOf = ssh://git@{h}/\n\
+             \tinsteadOf = git@{h}:\n"
+        ));
+    }
+    write_readonly_staged_file(&git_cfg_path, &gitcfg)?;
+
+    // 2. Maven Central read-only mirror (`~/.m2/settings.xml`)
+    let m2_settings = format!(
+        "<settings>\n  <mirrors>\n    <mirror>\n      <id>aegis-ro-central</id>\n      <mirrorOf>*</mirrorOf>\n      <url>http://{proxy_addr}/__aegis/reg/maven-central/maven2</url>\n    </mirror>\n  </mirrors>\n</settings>\n"
+    );
+    write_readonly_staged_file(&agent_home.join(".m2").join("settings.xml"), &m2_settings)?;
+
+    // 3. Gradle init script (`~/.gradle/init.d/aegis-registry.gradle`)
+    let gradle_init = format!(
+        "allprojects {{\n\
+             buildscript {{\n\
+                 repositories {{\n\
+                     all {{ repo ->\n\
+                         if (repo instanceof MavenArtifactRepository) {{\n\
+                             def u = repo.url.toString()\n\
+                             if (u.startsWith('https://repo.maven.apache.org/maven2') || u.startsWith('https://repo1.maven.org/maven2')) {{\n\
+                                 repo.url = uri('http://{proxy_addr}/__aegis/reg/maven-central/maven2')\n\
+                                 repo.allowInsecureProtocol = true\n\
+                             }} else if (u.startsWith('https://dl.google.com/dl/android/maven2')) {{\n\
+                                 repo.url = uri('http://{proxy_addr}/__aegis/reg/google-maven/dl/android/maven2')\n\
+                                 repo.allowInsecureProtocol = true\n\
+                             }} else if (u.startsWith('https://plugins.gradle.org/m2')) {{\n\
+                                 repo.url = uri('http://{proxy_addr}/__aegis/reg/gradle-plugins/m2')\n\
+                                 repo.allowInsecureProtocol = true\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             repositories {{\n\
+                 all {{ repo ->\n\
+                     if (repo instanceof MavenArtifactRepository) {{\n\
+                         def u = repo.url.toString()\n\
+                         if (u.startsWith('https://repo.maven.apache.org/maven2') || u.startsWith('https://repo1.maven.org/maven2')) {{\n\
+                             repo.url = uri('http://{proxy_addr}/__aegis/reg/maven-central/maven2')\n\
+                             repo.allowInsecureProtocol = true\n\
+                         }} else if (u.startsWith('https://dl.google.com/dl/android/maven2')) {{\n\
+                             repo.url = uri('http://{proxy_addr}/__aegis/reg/google-maven/dl/android/maven2')\n\
+                             repo.allowInsecureProtocol = true\n\
+                         }} else if (u.startsWith('https://plugins.gradle.org/m2')) {{\n\
+                             repo.url = uri('http://{proxy_addr}/__aegis/reg/gradle-plugins/m2')\n\
+                             repo.allowInsecureProtocol = true\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}\n"
+    );
+    write_readonly_staged_file(
+        &agent_home
+            .join(".gradle")
+            .join("init.d")
+            .join("aegis-registry.gradle"),
+        &gradle_init,
+    )?;
+
+    // 4. NuGet config (`~/.nuget/NuGet/NuGet.Config`)
+    let nuget_cfg = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <configuration>\n\
+           <packageSources>\n\
+             <clear />\n\
+             <add key=\"aegis-nuget\" value=\"http://{proxy_addr}/__aegis/reg/nuget/v3/index.json\" allowInsecureConnections=\"true\" />\n\
+           </packageSources>\n\
+         </configuration>\n"
+    );
+    write_readonly_staged_file(
+        &agent_home.join(".nuget").join("NuGet").join("NuGet.Config"),
+        &nuget_cfg,
+    )?;
+
+    Ok(git_cfg_path)
+}
+
+/// Builds environment variables wiring package managers and build tools across all ecosystems
+/// to the Plane 3 L7 Read-Only Registry Proxy (`http://<proxy_addr>/__aegis/reg/<eco>`).
+pub fn build_registry_proxy_envs(
+    proxy_addr: &str,
+    mode: RegistryMode,
+    allow_install_scripts: bool,
+    git_ro_config_path: Option<&Path>,
+) -> Vec<(String, String)> {
+    if mode == RegistryMode::Off {
+        return Vec::new();
+    }
+    let host_only = proxy_addr
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(proxy_addr)
+        .trim_matches(['[', ']'])
+        .to_string();
+    let reg_root = format!("http://{proxy_addr}/__aegis/reg");
+    let mut envs = vec![
+        ("AOS_REGISTRY_PROXY_URL".to_string(), reg_root.clone()),
+        ("AOS_REGISTRY_MODE".to_string(), mode.as_str().to_string()),
+        // Rust / Cargo / Rustup
+        ("CARGO_REGISTRIES_CRATES_IO_PROTOCOL".to_string(), "sparse".to_string()),
+        (
+            "CARGO_REGISTRIES_CRATES_IO_INDEX".to_string(),
+            format!("sparse+{reg_root}/cargo-index/"),
+        ),
+        ("RUSTUP_DIST_SERVER".to_string(), format!("{reg_root}/rustup-dist")),
+        (
+            "RUSTUP_UPDATE_ROOT".to_string(),
+            format!("{reg_root}/rustup-dist/rustup"),
+        ),
+        // JavaScript / TypeScript (npm / pnpm / yarn / bun)
+        ("NPM_CONFIG_REGISTRY".to_string(), format!("{reg_root}/npm")),
+        ("npm_config_registry".to_string(), format!("{reg_root}/npm")),
+        ("YARN_NPM_REGISTRY_SERVER".to_string(), format!("{reg_root}/yarn")),
+        ("BUN_CONFIG_REGISTRY".to_string(), format!("{reg_root}/npm")),
+        // Python (pip / uv / poetry)
+        ("PIP_INDEX_URL".to_string(), format!("{reg_root}/pypi/simple/")),
+        ("PIP_TRUSTED_HOST".to_string(), host_only.clone()),
+        ("UV_DEFAULT_INDEX".to_string(), format!("{reg_root}/pypi/simple/")),
+        ("UV_ALLOW_INSECURE_HOST".to_string(), host_only),
+        // Go
+        ("GOPROXY".to_string(), format!("{reg_root}/goproxy,off")),
+        ("GOSUMDB".to_string(), format!("sum.golang.org {reg_root}/gosum")),
+        // Dart / Flutter
+        ("PUB_HOSTED_URL".to_string(), format!("{reg_root}/pub")),
+        (
+            "FLUTTER_STORAGE_BASE_URL".to_string(),
+            format!("{reg_root}/flutter-storage"),
+        ),
+        // RubyGems / Elixir Hex
+        (
+            "BUNDLE_MIRROR__HTTPS___RUBYGEMS__ORG".to_string(),
+            format!("{reg_root}/rubygems"),
+        ),
+        ("HEX_MIRROR".to_string(), format!("{reg_root}/hex")),
+        // Homebrew
+        ("HOMEBREW_API_DOMAIN".to_string(), format!("{reg_root}/brew-api/api")),
+        (
+            "HOMEBREW_BOTTLE_DOMAIN".to_string(),
+            format!("{reg_root}/brew-bottles/v2/homebrew/core"),
+        ),
+        // Hugging Face / Scarb (Cairo) / Tectonic
+        ("HF_ENDPOINT".to_string(), format!("{reg_root}/hf")),
+        ("SCARB_REGISTRY_URL".to_string(), format!("{reg_root}/scarb")),
+        (
+            "TECTONIC_BUNDLE_URL".to_string(),
+            format!("{reg_root}/tectonic/default_bundle_v33.tar"),
+        ),
+    ];
+    if !allow_install_scripts {
+        envs.push(("npm_config_ignore_scripts".to_string(), "true".to_string()));
+        envs.push(("NPM_CONFIG_IGNORE_SCRIPTS".to_string(), "true".to_string()));
+        envs.push(("PNPM_CONFIG_IGNORE_SCRIPTS".to_string(), "true".to_string()));
+        envs.push(("YARN_ENABLE_SCRIPTS".to_string(), "false".to_string()));
+    }
+    if let Some(git_cfg) = git_ro_config_path {
+        envs.push((
+            "GIT_CONFIG_GLOBAL".to_string(),
+            git_cfg.display().to_string(),
+        ));
+    }
+    envs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn parses_builtin_routes_including_cairo_foundry_swift() {
+        let engine = RegistryProxyEngine::new(RegistryProxyConfig::default());
+        let names = engine.route_names();
+        for expected in [
+            "npm",
+            "yarn",
+            "jsr",
+            "pypi",
+            "pypi-files",
+            "cargo-index",
+            "cargo-dl",
+            "rustup-dist",
+            "goproxy",
+            "gosum",
+            "maven-central",
+            "google-maven",
+            "gradle-plugins",
+            "pub",
+            "rubygems",
+            "composer",
+            "nuget",
+            "hex",
+            "cocoapods",
+            "scarb",
+            "foundry-solc",
+            "foundry-releases",
+            "swift",
+            "oci-docker",
+            "oci-ghcr",
+            "brew-api",
+            "brew-bottles",
+            "tectonic",
+            "typst",
+            "apt-ubuntu",
+            "apk-alpine",
+            "hf",
+            "git-ro",
+        ] {
+            assert!(names.contains(&expected.to_string()), "missing route {expected}");
+        }
+    }
+
+    #[test]
+    fn rewrites_metadata_without_touching_tarball_paths() {
+        let cargo_cfg = br#"{"dl":"https://static.crates.io/crates","api":"https://crates.io"}"#;
+        let rewritten = rewrite_metadata_body(
+            MetadataRewriteMode::CargoSparseConfig,
+            "cargo-index",
+            "/config.json",
+            "http://127.0.0.1:45678",
+            cargo_cfg.to_vec(),
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(
+            parsed["dl"].as_str(),
+            Some("http://127.0.0.1:45678/__aegis/reg/cargo-dl/crates")
+        );
+        assert!(parsed.get("api").is_none());
+
+        let npm_meta = br#"{"dist":{"tarball":"https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz"}}"#;
+        let npm_rewritten = rewrite_metadata_body(
+            MetadataRewriteMode::NpmTarball,
+            "npm",
+            "/lodash",
+            "http://127.0.0.1:45678",
+            npm_meta.to_vec(),
+        );
+        assert_eq!(
+            std::str::from_utf8(&npm_rewritten).unwrap(),
+            r#"{"dist":{"tarball":"http://127.0.0.1:45678/__aegis/reg/npm/lodash/-/lodash-4.17.21.tgz"}}"#
+        );
+
+        let pypi_html = br#"<a href="https://files.pythonhosted.org/packages/a/b/pyyaml-6.0.2.whl">pyyaml</a>"#;
+        let pypi_rewritten = rewrite_metadata_body(
+            MetadataRewriteMode::PypiSimple,
+            "pypi",
+            "/simple/pyyaml/",
+            "http://127.0.0.1:18080",
+            pypi_html.to_vec(),
+        );
+        assert!(std::str::from_utf8(&pypi_rewritten)
+            .unwrap()
+            .contains("http://127.0.0.1:18080/__aegis/reg/pypi-files/packages/a/b/pyyaml-6.0.2.whl"));
+    }
+
+    #[test]
+    fn enforces_lockfile_mode_and_read_only_methods() {
+        let mut cfg = RegistryProxyConfig {
+            mode: RegistryMode::Lockfile,
+            ..Default::default()
+        };
+        cfg.lockfiles.add_package("cargo", "serde", "1.0.215");
+        cfg.lockfiles
+            .add_git_repo("https://github.com/acme/allowed-lib.git");
+
+        let engine = RegistryProxyEngine::new(cfg);
+        let id = AgentIdentity::new("org1", "agent1", "Engineer");
+        let empty_headers = HashMap::new();
+
+        // Allowed crate version
+        assert!(engine
+            .authorize_request(
+                &id,
+                "cargo-dl",
+                "/crates/serde/serde-1.0.215.crate",
+                "GET",
+                &empty_headers,
+                &[],
+                &[],
+            )
+            .is_ok());
+
+        // Unpinned crate version denied in lockfile mode
+        assert!(engine
+            .authorize_request(
+                &id,
+                "cargo-dl",
+                "/crates/serde/serde-1.0.214.crate",
+                "GET",
+                &empty_headers,
+                &[],
+                &[],
+            )
+            .is_err());
+
+        // POST / npm publish style mutation strictly denied
+        assert!(engine
+            .authorize_request(
+                &id,
+                "npm",
+                "/lodash",
+                "PUT",
+                &empty_headers,
+                br#"{"publish":true}"#,
+                &[],
+            )
+            .is_err());
+
+        // git-ro upload-pack allowed for locked repo, git-receive-pack blocked
+        assert!(engine
+            .authorize_request(
+                &id,
+                "git-ro",
+                "/github.com/acme/allowed-lib.git/info/refs?service=git-upload-pack",
+                "GET",
+                &empty_headers,
+                &[],
+                &[],
+            )
+            .is_ok());
+        assert!(engine
+            .authorize_request(
+                &id,
+                "git-ro",
+                "/github.com/acme/allowed-lib.git/info/refs?service=git-receive-pack",
+                "GET",
+                &empty_headers,
+                &[],
+                &[],
+            )
+            .is_err());
+        assert!(engine
+            .authorize_request(
+                &id,
+                "git-ro",
+                "/github.com/acme/allowed-lib.git/git-receive-pack",
+                "POST",
+                &empty_headers,
+                b"PACK\x00\x00\x00\x02",
+                &[],
+            )
+            .is_err());
+    }
+
+    fn test_bind_addr(slot: usize) -> String {
+        if let Ok(ports_str) = std::env::var("AOS_LOOPBACK_PORTS") {
+            let ports: Vec<&str> = ports_str
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(p) = ports.get(slot) {
+                return format!("127.0.0.1:{p}");
+            }
+        }
+        "127.0.0.1:0".to_string()
+    }
+
+    #[test]
+    fn stages_readonly_configs_and_envs() {
+        let tmp = std::env::temp_dir().join(format!("aos-reg-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let git_cfg = stage_readonly_registry_configs(
+            &tmp,
+            "127.0.0.1:18080",
+            &["git.internal.corp".to_string()],
+        )
+        .unwrap();
+        let git_text = std::fs::read_to_string(&git_cfg).unwrap();
+        assert!(git_text.contains("http://127.0.0.1:18080/__aegis/reg/git-ro/github.com/"));
+        assert!(git_text.contains("http://127.0.0.1:18080/__aegis/reg/git-ro/git.internal.corp/"));
+        assert!(tmp.join(".m2/settings.xml").is_file());
+        assert!(tmp.join(".gradle/init.d/aegis-registry.gradle").is_file());
+        assert!(tmp.join(".nuget/NuGet/NuGet.Config").is_file());
+
+        let envs = build_registry_proxy_envs(
+            "127.0.0.1:18080",
+            RegistryMode::OpenRo,
+            false,
+            Some(&git_cfg),
+        );
+        let map: HashMap<String, String> = envs.into_iter().collect();
+        assert_eq!(map["CARGO_REGISTRIES_CRATES_IO_PROTOCOL"], "sparse");
+        assert_eq!(map["npm_config_ignore_scripts"], "true");
+        assert_eq!(map["PIP_TRUSTED_HOST"], "127.0.0.1");
+        assert_eq!(map["SCARB_REGISTRY_URL"], "http://127.0.0.1:18080/__aegis/reg/scarb");
+        assert_eq!(map["GIT_CONFIG_GLOBAL"], git_cfg.display().to_string());
+        assert!(build_registry_proxy_envs("127.0.0.1:18080", RegistryMode::Off, false, None).is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn local_roundtrip_rewrite_cache_and_miss_breaker() {
+        let upstream = TcpListener::bind(&test_bind_addr(0)).await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(&mut s);
+                    let mut line = String::new();
+                    let _ = r.read_line(&mut line).await;
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                    }
+                    if line.starts_with("GET /missing") {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                        let _ = r.get_mut().write_all(resp.as_bytes()).await;
+                    } else if line.starts_with("GET /redirect-tarball") {
+                        // Redirect to an allowed CDN host mapped via host upstream_override onto this mock server
+                        let loc = "https://static.crates.io/cdn/artifact.tgz";
+                        let resp = format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        let _ = r.get_mut().write_all(resp.as_bytes()).await;
+                    } else if line.starts_with("GET /cdn/artifact.tgz") {
+                        let payload = b"TARBALL_BYTES";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = r.get_mut().write_all(resp.as_bytes()).await;
+                        let _ = r.get_mut().write_all(payload).await;
+                    } else {
+                        let body = r#"{"dist":{"tarball":"https://registry.npmjs.org/foo/-/foo-1.0.0.tgz"}}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = r.get_mut().write_all(resp.as_bytes()).await;
+                    }
+                    let _ = r.get_mut().flush().await;
+                    let _ = r.get_mut().shutdown().await;
+                });
+            }
+        });
+
+        let gw = crate::AegisEgressGateway::new();
+        gw.set_upstream_override("registry.npmjs.org", &up_addr.to_string(), false)
+            .await;
+        gw.set_upstream_override("static.crates.io", &up_addr.to_string(), false)
+            .await;
+
+        let tmp = std::env::temp_dir().join(format!("aos-reg-test-{}", std::process::id()));
+        let cfg = RegistryProxyConfig {
+            mode: RegistryMode::OpenRo,
+            cache_dir: Some(tmp.clone()),
+            miss_threshold: 2,
+            ..Default::default()
+        };
+        let engine = Arc::new(RegistryProxyEngine::new(cfg));
+        let gw = Arc::new(gw);
+        gw.set_registry_engine(Some(engine.clone())).await;
+
+        let id = AgentIdentity::new("org", "agent", "Engineer");
+        let (addr, _jh) = gw
+            .clone()
+            .start_local_proxy_abortable(&test_bind_addr(1), Some(id))
+            .await
+            .unwrap();
+
+        // 1. Metadata fetch rewrites tarball URL
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        let req1 = format!("GET /__aegis/reg/npm/foo HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        c1.write_all(req1.as_bytes()).await.unwrap();
+        let mut resp1 = String::new();
+        c1.read_to_string(&mut resp1).await.unwrap();
+        assert!(resp1.contains(&format!("http://{addr}/__aegis/reg/npm/foo/-/foo-1.0.0.tgz")), "got: {resp1}");
+
+        // 2. Artifact fetch follows CDN redirect and caches 0444 on disk
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        let req2 = format!("GET /__aegis/reg/npm/redirect-tarball.tgz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        c2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = String::new();
+        c2.read_to_string(&mut resp2).await.unwrap();
+        assert!(resp2.ends_with("TARBALL_BYTES"), "got: {resp2}");
+
+        // Second fetch must hit local disk cache
+        let mut c3 = TcpStream::connect(addr).await.unwrap();
+        c3.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp3 = String::new();
+        c3.read_to_string(&mut resp3).await.unwrap();
+        assert!(resp3.contains("X-Aegis-Registry-Cache: HIT"));
+
+        // 3. Repeated 404s trip the MissBreaker -> 429
+        for _ in 0..2 {
+            let mut cm = TcpStream::connect(addr).await.unwrap();
+            let reqm = format!("GET /__aegis/reg/npm/missing HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            cm.write_all(reqm.as_bytes()).await.unwrap();
+            let mut rm = String::new();
+            cm.read_to_string(&mut rm).await.unwrap();
+            assert!(rm.starts_with("HTTP/1.1 404"));
+        }
+        let mut c_trip = TcpStream::connect(addr).await.unwrap();
+        let req_trip = format!("GET /__aegis/reg/npm/foo HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        c_trip.write_all(req_trip.as_bytes()).await.unwrap();
+        let mut r_trip = String::new();
+        c_trip.read_to_string(&mut r_trip).await.unwrap();
+        assert!(r_trip.starts_with("HTTP/1.1 429"), "expected 429 after 2 misses, got: {r_trip}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

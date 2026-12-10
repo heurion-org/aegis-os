@@ -1925,6 +1925,16 @@ impl AegisRuntimeKernel {
                     .unwrap_or(0)
                     .min(8);
                 let mut exec_env = HashMap::new();
+                if let Some(ref reg_proxy_addr) = env.registry_proxy_addr {
+                    for (k, v) in aos_egress::build_registry_proxy_envs(
+                        reg_proxy_addr,
+                        env.registry_mode,
+                        false,
+                        env.registry_git_config.as_deref(),
+                    ) {
+                        exec_env.insert(k, v);
+                    }
+                }
                 if loopback_ports > 0 {
                     exec_env.insert(
                         "AOS_REQUEST_LOOPBACK_PORTS".to_string(),

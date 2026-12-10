@@ -928,9 +928,37 @@ pub fn registry_domains_for_ecosystem(ecosystem: &str) -> Option<&'static [&'sta
         "npm" | "pnpm" | "yarn" | "bun" | "node" => {
             Some(&["registry.npmjs.org", "registry.yarnpkg.com"])
         }
-        "pip" | "uv" | "python" => Some(&["pypi.org", "files.pythonhosted.org"]),
+        "jsr" => Some(&["jsr.io", "npm.jsr.io"]),
+        "deno" => Some(&["deno.land", "jsr.io"]),
+        "pip" | "uv" | "python" | "poetry" | "pipx" => Some(&["pypi.org", "files.pythonhosted.org"]),
         "cargo" | "rust" => Some(&["crates.io", "static.crates.io", "index.crates.io"]),
+        "rustup" => Some(&["static.rust-lang.org"]),
         "go" | "golang" => Some(&["proxy.golang.org", "sum.golang.org", "storage.googleapis.com"]),
+        "maven" | "mvn" => Some(&["repo1.maven.org", "repo.maven.apache.org"]),
+        "gradle" => Some(&["plugins.gradle.org", "services.gradle.org", "repo1.maven.org", "dl.google.com"]),
+        "pub" | "dart" | "flutter" => Some(&["pub.dev", "storage.googleapis.com"]),
+        "gem" | "rubygems" | "bundler" | "ruby" => Some(&["rubygems.org"]),
+        "composer" | "packagist" | "php" => Some(&["repo.packagist.org", "codeload.github.com"]),
+        "nuget" | "dotnet" | "csharp" => Some(&["api.nuget.org"]),
+        "hex" | "mix" | "elixir" | "erlang" => Some(&["repo.hex.pm"]),
+        "cocoapods" | "pod" => Some(&["cdn.cocoapods.org"]),
+        "scarb" | "cairo" => Some(&["scarbs.xyz"]),
+        "foundry" | "forge" | "solc" => Some(&["binaries.soliditylang.org", "releases.foundry.paradigm.xyz"]),
+        "swift" | "swiftpm" => Some(&["download.swift.org", "github.com"]),
+        "brew" | "homebrew" => Some(&["formulae.brew.sh", "ghcr.io"]),
+        "tectonic" => Some(&["relay.fullyjustified.net"]),
+        "typst" => Some(&["packages.typst.org"]),
+        "apt" | "apt-get" => Some(&["archive.ubuntu.com", "security.ubuntu.com", "deb.debian.org"]),
+        "apk" | "alpine" => Some(&["dl-cdn.alpinelinux.org"]),
+        "hf" | "huggingface" => Some(&["huggingface.co", "cas-bridge.xethub.hf.co", "cdn-lfs.hf.co"]),
+        "oci" | "docker" | "podman" | "oras" => Some(&[
+            "registry-1.docker.io",
+            "ghcr.io",
+            "quay.io",
+            "mcr.microsoft.com",
+            "gcr.io",
+            "public.ecr.aws",
+        ]),
         _ => None,
     }
 }

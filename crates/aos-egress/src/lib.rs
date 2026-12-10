@@ -11,15 +11,24 @@
 //! provider over TLS while streaming the provider response back to the agent.
 
 pub mod breaker;
+pub mod lockfile;
 pub mod pricing;
 pub mod pseudonym;
+pub mod registry;
 
 pub use breaker::{
     BudgetPolicy, CircuitTripReason, EgressGuardEvent, PreFlightReservation, SessionBreakerState,
     SharedBudgetPool, UsageReport, UsageSnapshot,
 };
+pub use lockfile::LockfileAllowlist;
 pub use pricing::{ModelPricingTable, ModelRate};
 pub use pseudonym::{CustomRedactionRule, PseudonymMode, PseudonymSessionTable};
+pub use registry::{
+    MetadataRewriteMode, ProjectCustomRoute, ProjectRegistriesFile, RegistryFetchRecord,
+    RegistryMode, RegistryProxyConfig, RegistryProxyEngine, RegistryRouteSpec,
+    RegistryUsageSnapshot, build_registry_proxy_envs, builtin_registry_routes,
+    is_allowed_cdn_redirect, stage_readonly_registry_configs,
+};
 
 use aos_core::AgentIdentity;
 use anyhow::bail;
@@ -138,6 +147,7 @@ pub struct AegisEgressGateway {
     pricing: Arc<RwLock<ModelPricingTable>>,
     event_sink: Arc<RwLock<Option<EgressEventSink>>>,
     local_mcp_broker_endpoint: Arc<RwLock<Option<String>>>,
+    registry_engine: Arc<RwLock<Option<Arc<RegistryProxyEngine>>>>,
     tls_config: Arc<ClientConfig>,
 }
 
@@ -172,12 +182,23 @@ impl AegisEgressGateway {
             pricing: Arc::new(RwLock::new(ModelPricingTable::new())),
             event_sink: Arc::new(RwLock::new(None)),
             local_mcp_broker_endpoint: Arc::new(RwLock::new(None)),
+            registry_engine: Arc::new(RwLock::new(None)),
             tls_config,
         }
     }
 
+    /// Attaches or clears the Plane 3 Zero-MITM Read-Only Registry & Artifact Proxy engine
+    /// (`/__aegis/reg/<eco>/...`).
+    pub async fn set_registry_engine(&self, engine: Option<Arc<RegistryProxyEngine>>) {
+        *self.registry_engine.write().await = engine;
+    }
+
+    pub async fn registry_engine(&self) -> Option<Arc<RegistryProxyEngine>> {
+        self.registry_engine.read().await.clone()
+    }
+
     /// Binds or clears the local `SessionBroker` control endpoint (`tcp://127.0.0.1:<port>` or Unix
-    /// socket path) so confined agents (including `--isolated` MicroVM guests over `AF_VSOCK:18080`)
+    /// socket path) so confined agents (including `--isolated` MicroVM guests over `AF_VSOCK:18080`
     /// can call `/__aegis/mcp/<server_id>` and `/__aegis/mcp/_kernel` through this gateway.
     pub async fn set_local_mcp_broker_endpoint(&self, endpoint: Option<String>) {
         *self.local_mcp_broker_endpoint.write().await = endpoint;
@@ -260,13 +281,17 @@ impl AegisEgressGateway {
                 .map(|t| t.snapshot_stats())
                 .unwrap_or((0, 0))
         };
+        let registry_snap = self.registry_engine().await.map(|e| e.snapshot());
         let breakers = self.breakers.read().await;
         if let Some(b) = breakers.get(&fqn) {
-            b.snapshot(active, replacements)
+            let mut snap = b.snapshot(active, replacements);
+            snap.registry = registry_snap;
+            snap
         } else {
             UsageSnapshot {
                 pseudonyms_active: active,
                 pseudonym_replacements: replacements,
+                registry: registry_snap,
                 ..UsageSnapshot::default()
             }
         }
@@ -2299,6 +2324,54 @@ impl AegisEgressGateway {
                             .unwrap_or_else(|| "sandbox-agent".to_string());
                         AgentIdentity::new(org_id, agent_id, "Sandboxed Process")
                     };
+
+                    // Plane 3 Zero-MITM All-Ecosystem Read-Only Registry & Artifact Proxy (`/__aegis/reg/<eco>/...`).
+                    let reg_origin = Self::extract_origin_path_and_query(&raw_target);
+                    let reg_origin_path = reg_origin.split('?').next().unwrap_or(reg_origin.as_str());
+                    if reg_origin_path == "/__aegis/reg" || reg_origin_path.starts_with("/__aegis/reg/") {
+                        let Some(reg_engine) = gw_conn.registry_engine().await else {
+                            write_proxy_json_error(
+                                &mut stream,
+                                "HTTP/1.1 403 Forbidden",
+                                json!({
+                                    "egress": "registry_proxy_disabled",
+                                    "reason": "Plane 3 Read-Only Registry Proxy is disabled"
+                                }),
+                            )
+                            .await;
+                            return;
+                        };
+                        let Some((eco, subpath)) = RegistryProxyEngine::parse_registry_route(&raw_target) else {
+                            write_proxy_json_error(
+                                &mut stream,
+                                "HTTP/1.1 400 Bad Request",
+                                json!({
+                                    "egress": "invalid_registry_route",
+                                    "target": raw_target
+                                }),
+                            )
+                            .await;
+                            return;
+                        };
+                        let local_host_fallback = local_addr.to_string();
+                        reg_engine
+                            .handle_http_request(
+                                &mut stream,
+                                &identity,
+                                &eco,
+                                &subpath,
+                                &method,
+                                &headers,
+                                &req_body,
+                                &local_host_fallback,
+                                &gw_conn.tls_config,
+                                &gw_conn.upstream_overrides,
+                                &gw_conn.vault,
+                                &gw_conn.event_sink,
+                            )
+                            .await;
+                        return;
+                    }
 
                     // Internal local MCP broker relay (`/__aegis/mcp/_kernel` and `/__aegis/mcp/<server_id>`).
                     let mcp_origin = Self::extract_origin_path_and_query(&raw_target);

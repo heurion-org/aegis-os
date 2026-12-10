@@ -62,7 +62,11 @@ pub(crate) use credentials::{backfill_host_agy_credentials_from_sessions, restor
 #[cfg(test)]
 pub(crate) use credentials::extract_agy_conversation_id;
 use egress::*;
-pub(crate) use egress::{build_egress_event_sink, default_egress_allow_domains, harvest_host_secrets, l7_base_url_envs, register_boundary_secrets, resolve_session_dlp_settings};
+pub(crate) use egress::{
+    build_configured_registry_engine, build_egress_event_sink,
+    default_egress_allow_domains_with_registry, harvest_host_secrets, l7_base_url_envs,
+    register_boundary_secrets, resolve_session_dlp_settings,
+};
 #[cfg(test)]
 pub(crate) use egress::resolve_session_dlp_settings_with_env;
 use lifecycle::*;
@@ -104,6 +108,10 @@ pub(super) const PROTECTED_AGENT_CONFIGS: &[&str] = &[
     ".cursor/mcp.json",
     ".hermes/config.yaml",
     ".run/aegis-broker.json",
+    ".aegis/git-ro.gitconfig",
+    ".m2/settings.xml",
+    ".gradle/init.d/aegis-registry.gradle",
+    ".nuget/NuGet/NuGet.Config",
 ];
 
 pub(super) const PROTECTED_AGENT_PLUGIN_DIRS: &[&str] = &[
@@ -128,6 +136,7 @@ pub(super) const PROJECT_PROTECTED_CONFIGS: &[&str] = &[
     ".gemini/config/hooks.json",
     ".gemini/settings.json",
     ".cursor/mcp.json",
+    ".aegis/registries.json",
 ];
 
 /// Agent state/config roots seeded from the host home into the session home. Writes stay in the
@@ -231,6 +240,9 @@ pub(crate) struct RunEgressOptions {
     pub budget_usd: Option<f64>,
     pub max_tokens: Option<u64>,
     pub max_loop_streak: Option<u32>,
+    pub registry_mode: aos_egress::RegistryMode,
+    pub registry_allow: Vec<String>,
+    pub allow_install_scripts: bool,
     pub seed_from_cow_base: Option<PathBuf>,
     pub isolated: bool,
     pub vcpus: u32,
@@ -240,6 +252,30 @@ pub(crate) struct RunEgressOptions {
     pub local_only: bool,
     pub detach: bool,
     pub internal_detached_host: bool,
+}
+
+pub(super) async fn stage_registry_for_gateway(
+    gateway: &AegisEgressGateway,
+    agent_home: &Path,
+    proxy_for_agent: &str,
+) -> Option<(aos_egress::RegistryMode, PathBuf)> {
+    let engine = gateway.registry_engine().await?;
+    let extra_git_hosts: Vec<String> = engine.config.extra_git_hosts.iter().cloned().collect();
+    let host_git_cfg =
+        aos_egress::stage_readonly_registry_configs(agent_home, proxy_for_agent, &extra_git_hosts)
+            .ok()?;
+    Some((engine.mode(), host_git_cfg))
+}
+
+pub(super) fn format_registry_banner_line(
+    mode: aos_egress::RegistryMode,
+    allow_scripts: bool,
+) -> String {
+    format!(
+        "  registry: mode={}, ro-proxy=/__aegis/reg/<eco> (install-scripts={})",
+        mode,
+        if allow_scripts { "allowed" } else { "blocked" }
+    )
 }
 
 /// Seeds a fresh session's `dst_cow_base` zero-copy from an existing CoW workspace base
@@ -1491,9 +1527,11 @@ pub(super) async fn run_inner(
             matches!(name, "aegis-os" | "aos" | "aegis-os.exe") || name.starts_with("aegis-os-")
         })
         .unwrap_or(false);
-    let (egress_guard, proxy, bridge_token, network_shared, command) = if egress_enabled {
+    let (egress_guard, proxy, bridge_token, network_shared, command, staged_reg) = if egress_enabled {
         let (guard, proxy, token) = start_egress(
             &identity,
+            &project,
+            runtime_dir,
             &session_dir,
             &agent_home,
             host_home,
@@ -1501,8 +1539,11 @@ pub(super) async fn run_inner(
             &harvested_secrets,
             &dlp_cfg,
             &pricing_overrides,
+            egress_opts.registry_mode,
+            &egress_opts.registry_allow,
         )
         .await?;
+        let staged_reg = stage_registry_for_gateway(&guard.gateway, &agent_home, &proxy).await;
         rewrite_hermes_config_for_l7(&agent_home, &proxy, None);
         rewrite_opencode_config_for_l7(&agent_home, &proxy);
         let exe_name = exe
@@ -1519,9 +1560,9 @@ pub(super) async fn run_inner(
             "--".to_string(),
         ];
         wrapped.extend(command);
-        (Some(guard), Some(proxy), Some(token), false, wrapped)
+        (Some(guard), Some(proxy), Some(token), false, wrapped, staged_reg)
     } else {
-        (None, None, None, true, command)
+        (None, None, None, true, command, None)
     };
     let egress_gateway_opt = egress_guard.as_ref().map(|g| g.gateway.clone());
     let exit_telemetry = egress_gateway_opt
@@ -1765,6 +1806,12 @@ pub(super) async fn run_inner(
     } else {
         eprintln!("  network: egress allowlist (CONNECT for general traffic; model API Base URL L7 DLP)");
     }
+    if let Some((reg_mode, _)) = staged_reg {
+        eprintln!(
+            "{}",
+            format_registry_banner_line(reg_mode, egress_opts.allow_install_scripts)
+        );
+    }
     eprintln!("  profile: {profile}");
     eprintln!(
         "  mode:    {mode}{}",
@@ -1829,6 +1876,16 @@ pub(super) async fn run_inner(
         &harvested_secrets,
         &orig_command,
     );
+    if let (Some(ref p), Some((reg_mode, _))) = (&proxy, &staged_reg) {
+        let sandbox_git_cfg = PathBuf::from(format!("{AGENT_STAGE}/.aegis/git-ro.gitconfig"));
+        envs.retain(|(k, _)| k != "GIT_CONFIG_GLOBAL");
+        envs.extend(aos_egress::build_registry_proxy_envs(
+            p,
+            *reg_mode,
+            egress_opts.allow_install_scripts,
+            Some(&sandbox_git_cfg),
+        ));
+    }
 
     // Real terminals get a PTY so TUI clients keep raw mode, mouse input and window resizing.
     // Pipes / CI keep the inherited-stdio path to avoid injecting terminal control sequences.
@@ -2034,6 +2091,8 @@ pub(super) async fn run_isolated_inner(
 
     let (egress_guard, proxy, _bridge_token) = start_egress(
         identity,
+        project,
+        runtime_dir,
         &session_dir,
         &agent_home,
         host_home,
@@ -2041,6 +2100,8 @@ pub(super) async fn run_isolated_inner(
         &harvested_secrets,
         dlp_cfg,
         pricing_overrides,
+        egress_opts.registry_mode,
+        &egress_opts.registry_allow,
     )
     .await?;
     let exit_telemetry = ExitTelemetryContext {
@@ -2130,6 +2191,8 @@ pub(super) async fn run_isolated_inner(
     .await;
     rewrite_hermes_config_for_l7(&agent_home, &guest_proxy, None);
     rewrite_opencode_config_for_l7(&agent_home, &guest_proxy);
+    let staged_reg =
+        stage_registry_for_gateway(&exit_telemetry.gateway, &agent_home, &guest_proxy).await;
 
     let mut env = std::collections::HashMap::new();
     let mut cred_envs = Vec::new();
@@ -2169,6 +2232,16 @@ pub(super) async fn run_isolated_inner(
     env.insert("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string());
     env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
     env.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
+    if let Some((reg_mode, ref git_cfg)) = staged_reg {
+        for (k, v) in aos_egress::build_registry_proxy_envs(
+            &guest_proxy,
+            reg_mode,
+            egress_opts.allow_install_scripts,
+            Some(git_cfg),
+        ) {
+            env.insert(k, v);
+        }
+    }
 
     let (launcher_pid, launcher_start_time) = current_launcher_process_info();
     let meta = json!({
@@ -2208,6 +2281,12 @@ pub(super) async fn run_isolated_inner(
     eprintln!("  session: {session_id}");
     eprintln!("  shadow:  {}", shadow.display());
     eprintln!("  network: zero-NIC virtio-vsock -> Stage 1 egress + L7 DLP gateway");
+    if let Some((reg_mode, _)) = staged_reg {
+        eprintln!(
+            "{}",
+            format_registry_banner_line(reg_mode, egress_opts.allow_install_scripts)
+        );
+    }
     print_mcp_startup_banner(&broker.kernel, &identity.org_id, &project).await;
 
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
@@ -2456,6 +2535,8 @@ pub(super) async fn run_macos_inner(
 
     let (egress_guard, proxy, _bridge_token) = start_egress(
         identity,
+        project,
+        runtime_dir,
         &session_dir,
         &agent_home,
         host_home,
@@ -2463,6 +2544,8 @@ pub(super) async fn run_macos_inner(
         &harvested_secrets,
         dlp_cfg,
         pricing_overrides,
+        egress_opts.registry_mode,
+        &egress_opts.registry_allow,
     )
     .await?;
     let exit_telemetry = ExitTelemetryContext {
@@ -2471,6 +2554,7 @@ pub(super) async fn run_macos_inner(
     };
     rewrite_hermes_config_for_l7(&agent_home, &proxy, hermes_pinned_port);
     rewrite_opencode_config_for_l7(&agent_home, &proxy);
+    let staged_reg = stage_registry_for_gateway(&egress_guard.gateway, &agent_home, &proxy).await;
     let broker = crate::session_broker::SessionBroker::start_with_egress(
         runtime_dir,
         &session_dir,
@@ -2752,6 +2836,17 @@ pub(super) async fn run_macos_inner(
     push(&mut envs, "NO_PROXY", "127.0.0.1,localhost".to_string());
     push(&mut envs, "no_proxy", "127.0.0.1,localhost".to_string());
     append_credential_and_tls_envs(&mut envs, Some(&proxy), &harvested_secrets, command);
+    if let Some((reg_mode, ref git_cfg)) = staged_reg {
+        envs.retain(|(k, _)| k != "GIT_CONFIG_GLOBAL");
+        for (k, v) in aos_egress::build_registry_proxy_envs(
+            &proxy,
+            reg_mode,
+            egress_opts.allow_install_scripts,
+            Some(git_cfg),
+        ) {
+            push(&mut envs, &k, v);
+        }
+    }
 
     let (launcher_pid, launcher_start_time) = current_launcher_process_info();
     let meta = json!({
@@ -2793,6 +2888,12 @@ pub(super) async fn run_macos_inner(
     eprintln!("  host:    {} (read-only; use AOS_HOST_ROOT)", project.display());
     eprintln!("  git:     {}", if host_git.is_dir() { "host .git read-only + session index" } else { "unavailable" });
     eprintln!("  network: egress allowlist (CONNECT + model API Base URL L7)");
+    if let Some((reg_mode, _)) = staged_reg {
+        eprintln!(
+            "{}",
+            format_registry_banner_line(reg_mode, egress_opts.allow_install_scripts)
+        );
+    }
     if dlp_cfg.pseudonym_mode != PseudonymMode::Block || dlp_cfg.budget.is_some() {
         eprintln!(
             "  dlp:     mode={:?}, budget={}",

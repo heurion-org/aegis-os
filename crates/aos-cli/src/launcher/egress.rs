@@ -192,6 +192,10 @@ pub(super) async fn persist_egress_usage(
         || snap.dlp_blocks > 0
         || snap.pseudonym_replacements > 0
         || snap.tripped.is_some()
+        || snap
+            .registry
+            .as_ref()
+            .is_some_and(|r| r.requests_total > 0 || r.blocked_requests > 0)
         || usage_path.exists();
     if !has_activity {
         return None;
@@ -571,6 +575,98 @@ pub(crate) fn default_egress_allow_domains() -> Vec<String> {
     domains
 }
 
+/// Tightens `default_egress_allow_domains()` when Plane 3 (`/__aegis/reg/<eco>`) is active by
+/// removing writable registry/API hosts from the opaque `CONNECT` allowlist while keeping LLM API,
+/// OAuth, and immutable static CDN download hosts.
+pub(crate) fn default_egress_allow_domains_with_registry(registry_enabled: bool) -> Vec<String> {
+    let mut domains = default_egress_allow_domains();
+    if !registry_enabled {
+        return domains;
+    }
+    const TIGHTENED_WRITABLE_HOSTS: &[&str] = &[
+        "registry.npmjs.org",
+        "pypi.org",
+        "crates.io",
+        "index.crates.io",
+        "github.com",
+        "huggingface.co",
+    ];
+    domains.retain(|d| {
+        !TIGHTENED_WRITABLE_HOSTS
+            .iter()
+            .any(|w| d.eq_ignore_ascii_case(w))
+    });
+    domains
+}
+
+pub(crate) async fn build_configured_registry_engine(
+    workspace_root: &Path,
+    runtime_dir: &Path,
+    mode: aos_egress::RegistryMode,
+    explicit_allow: &[String],
+) -> anyhow::Result<Option<Arc<aos_egress::RegistryProxyEngine>>> {
+    if mode == aos_egress::RegistryMode::Off {
+        return Ok(None);
+    }
+    let mut cfg = aos_egress::RegistryProxyConfig {
+        mode,
+        cache_dir: Some(runtime_dir.join("cache").join("reg")),
+        lockfiles: aos_egress::LockfileAllowlist::from_workspace_root(workspace_root),
+        ..Default::default()
+    };
+    for route in explicit_allow {
+        let norm = route.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            cfg.explicit_allow_routes.insert(norm);
+        }
+    }
+    if let Err(err) = cfg.merge_project_file(workspace_root) {
+        eprintln!("aos run: warning: failed loading .aegis/registries.json: {err}");
+    }
+    if cfg.mode == aos_egress::RegistryMode::Off {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(aos_egress::RegistryProxyEngine::new(cfg))))
+}
+
+pub(crate) fn format_registry_summary_lines(snap: &UsageSnapshot) -> Vec<String> {
+    let Some(ref reg) = snap.registry else {
+        return Vec::new();
+    };
+    if reg.requests_total == 0 && reg.blocked_requests == 0 {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "  registry:  mode={}, {} req(s), {} cache hit(s) ({:.1} KB saved), {} blocked{}",
+        reg.mode,
+        reg.requests_total,
+        reg.cache_hits,
+        reg.bytes_saved_by_cache as f64 / 1024.0,
+        reg.blocked_requests,
+        if reg.miss_trips > 0 {
+            format!(", {} miss trip(s)", reg.miss_trips)
+        } else {
+            String::new()
+        }
+    )];
+    for rec in reg.recent_fetches.iter().take(10) {
+        lines.push(format!(
+            "    fetched: [{}] {} ({} bytes{})",
+            rec.eco,
+            rec.target,
+            rec.bytes,
+            if rec.cached { ", cached" } else { "" }
+        ));
+    }
+    if reg.recent_fetches.len() > 10 {
+        lines.push(format!(
+            "    ... {} more registry fetch(es)",
+            reg.recent_fetches.len() - 10
+        ));
+    }
+    lines
+}
+
 pub(crate) fn build_egress_event_sink(
     sink_session_dir: PathBuf,
 ) -> aos_egress::EgressEventSink {
@@ -607,6 +703,8 @@ pub(crate) fn build_egress_event_sink(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn start_egress(
     identity: &AgentIdentity,
+    workspace_root: &Path,
+    runtime_dir: &Path,
     session_dir: &Path,
     agent_home: &Path,
     host_home: &Path,
@@ -614,6 +712,8 @@ pub(super) async fn start_egress(
     harvested_secrets: &std::collections::HashMap<String, String>,
     dlp_cfg: &DlpGatewayConfig,
     pricing_overrides: &std::collections::HashMap<String, ModelRate>,
+    registry_mode: aos_egress::RegistryMode,
+    registry_allow: &[String],
 ) -> anyhow::Result<(EgressGuard, String, String)> {
     let gateway = Arc::new(AegisEgressGateway::new());
     if !pricing_overrides.is_empty() {
@@ -630,8 +730,22 @@ pub(super) async fn start_egress(
     gateway
         .set_event_sink(build_egress_event_sink(session_dir.to_path_buf()))
         .await;
+    let reg_engine = build_configured_registry_engine(
+        workspace_root,
+        runtime_dir,
+        registry_mode,
+        registry_allow,
+    )
+    .await?;
+    let registry_enabled = reg_engine.is_some();
+    if reg_engine.is_some() {
+        gateway.set_registry_engine(reg_engine).await;
+    }
     gateway
-        .allow_domains(&identity.org_id, default_egress_allow_domains())
+        .allow_domains(
+            &identity.org_id,
+            default_egress_allow_domains_with_registry(registry_enabled),
+        )
         .await;
     register_boundary_secrets(&gateway, identity, harvested_secrets).await;
     let watch_enabled = is_claude_command(command)
@@ -990,5 +1104,20 @@ mod tests {
             cfg_override.pseudonym_mode,
             aos_egress::PseudonymMode::Off
         );
+    }
+
+    #[test]
+    fn registry_enabled_tightens_writable_registries_from_connect_allowlist() {
+        let legacy = default_egress_allow_domains();
+        let tightened = default_egress_allow_domains_with_registry(true);
+        assert!(legacy.iter().any(|d| d == "registry.npmjs.org"));
+        assert!(legacy.iter().any(|d| d == "github.com"));
+        assert!(!tightened.iter().any(|d| d == "registry.npmjs.org"));
+        assert!(!tightened.iter().any(|d| d == "pypi.org"));
+        assert!(!tightened.iter().any(|d| d == "crates.io"));
+        assert!(!tightened.iter().any(|d| d == "github.com"));
+        assert!(tightened.iter().any(|d| d == "api.anthropic.com"));
+        assert!(tightened.iter().any(|d| d == "static.crates.io"));
+        assert!(tightened.iter().any(|d| d == "files.pythonhosted.org"));
     }
 }

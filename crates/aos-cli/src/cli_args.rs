@@ -267,6 +267,15 @@ pub(crate) enum Commands {
         /// Consecutive identical/failing tool turns before tripping loop breaker (`0` disables)
         #[arg(long)]
         max_loop_streak: Option<u32>,
+        /// Plane 3 read-only registry proxy mode (`open-ro`, `lockfile`, `off`)
+        #[arg(long, default_value = "open-ro")]
+        registry_mode: String,
+        /// Additional registry ecosystem routes explicitly permitted in `lockfile` mode
+        #[arg(long = "registry-allow")]
+        registry_allow: Vec<String>,
+        /// Allow npm/pnpm/yarn lifecycle install scripts (`preinstall`/`postinstall`; disabled by default)
+        #[arg(long, default_value_t = false)]
+        allow_install_scripts: bool,
         /// Run inside a dedicated hardware-virtualized zero-NIC MicroVM (`vfkit` / `cloud-hypervisor`, fail-closed)
         #[arg(long, default_value_t = false)]
         isolated: bool,

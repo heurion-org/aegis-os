@@ -85,6 +85,8 @@ pub struct UsageSnapshot {
     pub dlp_blocks: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tripped: Option<CircuitTripReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<crate::registry::RegistryUsageSnapshot>,
 }
 
 /// Structured event emitted to host runtime/audit sinks when the gateway intervenes.
@@ -117,6 +119,20 @@ pub enum EgressGuardEvent {
         path: String,
         labels: Vec<String>,
         redacted_fields: usize,
+    },
+    RegistryBlocked {
+        org_id: String,
+        agent_id: String,
+        route: String,
+        method: String,
+        path: String,
+        reason: String,
+    },
+    RegistryAnomaly {
+        org_id: String,
+        agent_id: String,
+        route: String,
+        reason: String,
     },
 }
 
@@ -438,6 +454,7 @@ impl SessionBreakerState {
             pseudonym_replacements,
             dlp_blocks: self.dlp_blocks.load(Ordering::Relaxed),
             tripped: g.tripped.clone(),
+            registry: None,
         }
     }
 
@@ -745,6 +762,7 @@ impl SessionBreakerState {
             pseudonym_replacements: 0,
             dlp_blocks: self.dlp_blocks.load(Ordering::Relaxed),
             tripped: g.tripped.clone(),
+            registry: None,
         }
     }
 }

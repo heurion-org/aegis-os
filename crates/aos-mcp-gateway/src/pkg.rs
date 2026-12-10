@@ -364,21 +364,61 @@ pub(crate) async fn execute_pkg_install(
         other => bail!("Unsupported package manager '{}'", other),
     };
 
-    let (_proxy_guard, egress_proxy_addr) = if !plan.offline {
+    let (_proxy_guard, egress_proxy_addr, reg_git_cfg, raw_proxy_addr) = if !plan.offline {
         let egress = Arc::new(AegisEgressGateway::new());
         egress
             .allow_domains(&identity.org_id, plan.registry_domains.clone())
             .await;
+        let mut reg_cfg = aos_egress::RegistryProxyConfig {
+            mode: aos_egress::RegistryMode::OpenRo,
+            cache_dir: plan
+                .agent_home_dir
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|r| r.join("cache").join("reg")),
+            lockfiles: aos_egress::LockfileAllowlist::from_workspace_root(&plan.host_root),
+            ..Default::default()
+        };
+        let _ = reg_cfg.merge_project_file(&plan.host_root);
+        let extra_git_hosts: Vec<String> = reg_cfg.extra_git_hosts.iter().cloned().collect();
+        egress
+            .set_registry_engine(Some(Arc::new(aos_egress::RegistryProxyEngine::new(
+                reg_cfg,
+            ))))
+            .await;
         let (addr, handle) = egress
             .start_local_proxy_abortable("127.0.0.1:0", Some(identity.clone()))
             .await?;
+        let raw_addr = addr.to_string();
+        let git_cfg = aos_egress::stage_readonly_registry_configs(
+            &plan.agent_home_dir,
+            &raw_addr,
+            &extra_git_hosts,
+        )
+        .ok();
         (
             Some(ProxyAbortGuard(Some(handle))),
-            Some(format!("http://{}", addr)),
+            Some(format!("http://{}", raw_addr)),
+            git_cfg,
+            Some(raw_addr),
         )
     } else {
-        (None, None)
+        (None, None, None, None)
     };
+    if let Some(ref raw_addr) = raw_proxy_addr {
+        for (k, v) in aos_egress::build_registry_proxy_envs(
+            raw_addr,
+            aos_egress::RegistryMode::OpenRo,
+            plan.allow_scripts,
+            reg_git_cfg.as_deref(),
+        ) {
+            env.insert(k, v);
+        }
+        env.insert(
+            "UV_INDEX_URL".to_string(),
+            format!("http://{raw_addr}/__aegis/reg/pypi/simple/"),
+        );
+    }
 
     let sbx = NativeOsSandboxDriver
         .create_sandbox(SandboxConfig {

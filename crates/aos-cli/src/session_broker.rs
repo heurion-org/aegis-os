@@ -309,6 +309,9 @@ impl SessionBroker {
             .and_then(|p| p.trim_end_matches('/').parse::<u16>().ok())
             .into_iter()
             .collect();
+        let reg_git_cfg = PathBuf::from(&session.agent_home).join(".aegis/git-ro.gitconfig");
+        let has_reg_cfg = reg_git_cfg.is_file();
+        let reg_proxy_for_proc = egress_proxy.clone().filter(|_| has_reg_cfg);
         let sandbox = NativeOsSandboxDriver
             .create_sandbox(SandboxConfig {
                 identity: identity.clone(),
@@ -335,6 +338,14 @@ impl SessionBroker {
                     identity: identity.clone(),
                     workspace,
                     sandbox,
+                    registry_proxy_addr: reg_proxy_for_proc,
+                    registry_mode: if has_reg_cfg {
+                        aos_egress::RegistryMode::OpenRo
+                    } else {
+                        aos_egress::RegistryMode::Off
+                    },
+                    registry_git_config: has_reg_cfg.then_some(reg_git_cfg),
+                    registry_proxy_task: None,
                 },
             )
             .await;

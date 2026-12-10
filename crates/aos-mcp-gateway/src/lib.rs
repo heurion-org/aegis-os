@@ -85,6 +85,18 @@ pub struct AgentEnvironment {
     pub identity: AgentIdentity,
     pub workspace: Arc<dyn TransactionalWorkspace>,
     pub sandbox: Box<dyn SandboxInstance>,
+    pub registry_proxy_addr: Option<String>,
+    pub registry_mode: aos_egress::RegistryMode,
+    pub registry_git_config: Option<PathBuf>,
+    pub registry_proxy_task: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for AgentEnvironment {
+    fn drop(&mut self) {
+        if let Some(handle) = self.registry_proxy_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2150,6 +2162,66 @@ impl AegisRuntimeKernel {
         )
         .await;
 
+        let proc_reg_mode = std::env::var("AOS_PROC_EXEC_REGISTRY_MODE")
+            .ok()
+            .and_then(|s| aos_egress::RegistryMode::parse(&s))
+            .unwrap_or(aos_egress::RegistryMode::Lockfile);
+        let (registry_proxy_addr, registry_mode, registry_git_config, registry_proxy_task) =
+            if proc_reg_mode != aos_egress::RegistryMode::Off {
+                let mut reg_cfg = aos_egress::RegistryProxyConfig {
+                    mode: proc_reg_mode,
+                    cache_dir: Some(self.runtime_data_root.join("cache").join("reg")),
+                    lockfiles: aos_egress::LockfileAllowlist::from_workspace_root(
+                        ws.host_source_root(),
+                    ),
+                    ..Default::default()
+                };
+                let _ = reg_cfg.merge_project_file(ws.host_source_root());
+                let extra_git_hosts: Vec<String> =
+                    reg_cfg.extra_git_hosts.iter().cloned().collect();
+                let effective_mode = reg_cfg.mode;
+                if effective_mode == aos_egress::RegistryMode::Off {
+                    (None, aos_egress::RegistryMode::Off, None, None)
+                } else {
+                    let gw = Arc::new(aos_egress::AegisEgressGateway::new());
+                    // Zero-CONNECT mode: do NOT call `allow_domains`; only `/__aegis/reg/<eco>/...`
+                    // read-only routes are served on this loopback listener.
+                    gw.set_registry_engine(Some(Arc::new(
+                        aos_egress::RegistryProxyEngine::new(reg_cfg),
+                    )))
+                    .await;
+                    match gw
+                        .start_local_proxy_abortable("127.0.0.1:0", Some(identity.clone()))
+                        .await
+                    {
+                        Ok((addr, handle)) => {
+                            let addr_str = addr.to_string();
+                            let git_cfg = aos_egress::stage_readonly_registry_configs(
+                                &agent_home,
+                                &addr_str,
+                                &extra_git_hosts,
+                            )
+                            .ok();
+                            (
+                                Some(addr_str),
+                                effective_mode,
+                                git_cfg,
+                                Some(handle.abort_handle()),
+                            )
+                        }
+                        Err(_) => (None, effective_mode, None, None),
+                    }
+                }
+            } else {
+                (None, aos_egress::RegistryMode::Off, None, None)
+            };
+
+        let exclude_ports: Vec<u16> = registry_proxy_addr
+            .as_deref()
+            .and_then(|s| s.rsplit(':').next())
+            .and_then(|p| p.parse::<u16>().ok())
+            .into_iter()
+            .collect();
         let sbx_config = SandboxConfig {
             identity: identity.clone(),
             tier,
@@ -2158,10 +2230,10 @@ impl AegisRuntimeKernel {
             agent_home_dir: agent_home,
             org_shared_ro_dir: org_shared_ro,
             org_agent_pub_dir: org_agent_pub,
-            egress_proxy_addr: None,
+            egress_proxy_addr: registry_proxy_addr.clone(),
             host_source_dir: Some(ws.host_source_root().to_path_buf()),
             tighten_home_read: true,
-            allowed_loopback_ports: aos_sandbox::allocate_loopback_ports(2, &[]),
+            allowed_loopback_ports: aos_sandbox::allocate_loopback_ports(2, &exclude_ports),
             isolate_loopback_only: true,
         };
 
@@ -2189,6 +2261,10 @@ impl AegisRuntimeKernel {
             identity,
             workspace: ws,
             sandbox,
+            registry_proxy_addr,
+            registry_mode,
+            registry_git_config,
+            registry_proxy_task,
         });
 
         self.agents.write().await.insert(key, env.clone());
@@ -8206,6 +8282,10 @@ Path("reports/out.json").write_text(json.dumps({"helper": "v1-ok", "leaked": lea
                     identity: agent.clone(),
                     workspace: Arc::new(cow),
                     sandbox,
+                    registry_proxy_addr: None,
+                    registry_mode: aos_egress::RegistryMode::Off,
+                    registry_git_config: None,
+                    registry_proxy_task: None,
                 },
             )
             .await;

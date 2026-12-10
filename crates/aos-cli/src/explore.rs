@@ -778,8 +778,22 @@ async fn run_single_path(
     gateway
         .set_event_sink(launcher::build_egress_event_sink(session_dir.clone()))
         .await;
+    let reg_engine = launcher::build_configured_registry_engine(
+        &spec.host_source_root,
+        runtime_dir,
+        aos_egress::RegistryMode::OpenRo,
+        &[],
+    )
+    .await?;
+    let registry_enabled = reg_engine.is_some();
+    if reg_engine.is_some() {
+        gateway.set_registry_engine(reg_engine.clone()).await;
+    }
     gateway
-        .allow_domains(&path_identity.org_id, launcher::default_egress_allow_domains())
+        .allow_domains(
+            &path_identity.org_id,
+            launcher::default_egress_allow_domains_with_registry(registry_enabled),
+        )
         .await;
     launcher::register_boundary_secrets(&gateway, &path_identity, &harvested_secrets).await;
 
@@ -792,6 +806,12 @@ async fn run_single_path(
 
     launcher::rewrite_hermes_config_for_l7(&agent_home, &proxy, None);
     launcher::rewrite_opencode_config_for_l7(&agent_home, &proxy);
+    let reg_git_cfg = if let Some(ref engine) = reg_engine {
+        let extra_hosts: Vec<String> = engine.config.extra_git_hosts.iter().cloned().collect();
+        aos_egress::stage_readonly_registry_configs(&agent_home, &proxy, &extra_hosts).ok()
+    } else {
+        None
+    };
 
     let session_meta = json!({
         "session_id": session_id,
@@ -862,6 +882,16 @@ async fn run_single_path(
     );
     for (k, v) in cred_envs {
         env.insert(k, v);
+    }
+    if reg_engine.is_some() {
+        for (k, v) in aos_egress::build_registry_proxy_envs(
+            &proxy,
+            aos_egress::RegistryMode::OpenRo,
+            false,
+            reg_git_cfg.as_deref(),
+        ) {
+            env.insert(k, v);
+        }
     }
 
     let sandbox = create_explore_sandbox(

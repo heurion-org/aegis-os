@@ -562,6 +562,9 @@ pub(crate) fn status(
             line.push_str(&format!(" [TRIPPED: {:?}]", tripped));
         }
         println!("{line}");
+        for rline in format_registry_summary_lines(snap) {
+            println!("{rline}");
+        }
     }
     println!("Dir:       {}", dir.display());
     Ok(())

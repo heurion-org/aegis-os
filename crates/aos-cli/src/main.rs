@@ -573,6 +573,9 @@ async fn main() -> anyhow::Result<()> {
             dlp_mode,
             dlp_config,
             max_loop_streak,
+            registry_mode,
+            registry_allow,
+            allow_install_scripts,
             isolated,
             vcpus,
             mem_mb,
@@ -588,6 +591,12 @@ async fn main() -> anyhow::Result<()> {
                     "aos run: --isolated and --unsandboxed (--no-enforce) are mutually exclusive"
                 );
             }
+            let parsed_registry_mode = aos_egress::RegistryMode::parse(&registry_mode).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "aos run: invalid --registry-mode '{}' (expected open-ro, lockfile, or off)",
+                    registry_mode
+                )
+            })?;
             if let Some(ref tp) = tool_profile {
                 let norm = tp.trim().to_ascii_lowercase();
                 if !matches!(norm.as_str(), "minimal" | "collab" | "standard") {
@@ -616,6 +625,9 @@ async fn main() -> anyhow::Result<()> {
                 budget_usd,
                 max_tokens,
                 max_loop_streak,
+                registry_mode: parsed_registry_mode,
+                registry_allow,
+                allow_install_scripts,
                 seed_from_cow_base: None,
                 isolated: isolated || enforcement.eq_ignore_ascii_case("isolated"),
                 vcpus,
