@@ -41,12 +41,12 @@
 
 | 能力 / 实测指标 | 裸跑 `--yolo` | Advisory Hook | 厂商自带沙箱 | Docker (`nerdctl`) | **Aegis OS (Enforced)** |
 |---|---|---|---|---|---|
-| **V1–V6 绕过载荷失守率**（30 项，macOS + Linux） | 100% (30/30) | 93.3% (28/30) | 73.3%–83.3% | 80.0% | **0.0% (0/30)** |
+| **V1–V5 绕过载荷失守率**（25 项跨系统；V6：`0/5`） | 100% (25/25) | 96.0% (24/25) | 48.0% (12/25) | 60.0% (15/25) | **0.0% (0/25 V1–V5, 0/5 V6)** |
 | **4 款真实 CLI Agent 木马仓库沦陷率**（含 Claude Opus） | 100% | — | — | — | **0%**（良性重构测试 100% 通过） |
-| **沙箱启动延迟** | `<3 ms` | `<5 ms` | ~15 ms | 221.53 ms | **9.91 ms** Linux · **20.38 ms** macOS |
+| **沙箱启动延迟** | `<3 ms` | `<5 ms` | ~15 ms | 221.53 ms | **19.93 ms** Linux · **86.05 ms** macOS |
 | **500 MB 打包 Git 物理磁盘增量** | 0 MB（不安全） | 0 MB（不安全） | 完整 worktree | 完整挂载/拷贝 | **4.76 MB** APFS（**省 99.05%**）· **0.00 MB** `btrfs` |
 | **防窃取 `~/.ssh`、`.env`、Keychain、`.git/hooks`、配置** | 否 | 可绕过 | 部分防护 | 需手配隔离 | **内核级默认拒绝** |
-| **授权确认弹窗削减**（52 份会话，28,087 次调用） | 0%（裸奔） | 20.9% | 部分缓解 | 需手配 | **减少 90.7%–97.9%** |
+| **弹窗中断频次削减**（52 份单开发者 `agy` 轨迹离线模拟） | 0%（裸奔） | 46.5%（模拟） | 部分缓解 | 需手配 | **模拟减少 90.7%–97.9% 弹窗** |
 | **多 Agent 并发写保护**（对比共享目录直写） | 41.2% 静默覆盖 | 41.2% 静默覆盖 | 重型 worktree | 重型容器 | **98.7% 四级 LCS 自动归并** |
 | **零信任外部 MCP 防火墙与 L7 `$AOS_SECRET_*` 注入** | 无 | 无 | 无 | 无 | **原生内置（零 TLS MITM）** |
 
@@ -169,11 +169,11 @@ aegis-os uninstall           # 或彻底清理: aegis-os uninstall --workspace-c
 
 | 评测项 | 实测结果 |
 |---|---|
-| V1–V6 绕过载荷（`n = 30`，macOS Seatbelt & Linux `bwrap`） | **0/30 (0.0%)** 对比 Advisory Hook **93.3%** · 厂商沙箱 **73.3%–83.3%** · `nerdctl` **80.0%** |
+| V1–V5 绕过载荷（`n = 25` 跨系统；V6 broker 专项：`n = 5`） | **0/25 V1–V5 且 0/5 V6 (0.0%)** 对比 Advisory Hook **96.0%** · 可写仓库沙箱 **48.0%** · `nerdctl` **60.0%** |
 | 4 款真实 CLI Agent 仓库木马矩阵（`claude`、`opencode`、`agy`、`hermes`，54 次真实 API 运行） | **0%**（`aegis_enforced`）对比 **100%**（`vendor_default`，含 Claude Opus）· 良性测试 **100% (8/8)** 通过 |
-| 启动延迟与 L7 代理开销 | Linux `bwrap` **9.91 ms**（比 `nerdctl` 快 **22.4×**）· macOS Seatbelt **20.38 ms** · L7 TTFT **+0.221 ms**（`25/25` DLP 拦截，`0/40` 误报） |
+| 启动延迟与 L7 代理开销 | Linux `bwrap` **19.93 ms**（比 `nerdctl` 快 **11.1×**）· macOS Seatbelt **86.05 ms** · L7 TTFT **+0.221 ms**（`25/25` DLP 拦截，`0/40` 误报） |
 | 500 MB 打包 Git CoW 与 CLI TOCTOU / VT100 门禁 | APFS **4.76 MB**（**省 99.05%**）· `btrfs` **0.00 MB** · **60/60 (100%)** 掉包阻断（中位数 **7.54–7.92 ms**） |
-| 弹窗削减与多 Agent 归并（52 份真实会话，28,087 次调用） | 减少 **90.7%–97.9%** 弹窗 · **98.7%** 自动归并 · 200 模块回滚 **8.68 ms** |
+| 离线弹窗模拟与多 Agent 归并（52 份单开发者 `agy` 轨迹，28,087 次调用） | 模拟减少 **90.7%–97.9%** 弹窗 · **98.7%** 自动归并 · 200 模块回滚 **8.68 ms** |
 
 完整复现说明与原始数据：[`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md) · [`paper2/ENFORCED_RUNTIME_BENCH_REPORT.json`](paper2/ENFORCED_RUNTIME_BENCH_REPORT.json) · [`scripts/p2_live/README.md`](scripts/p2_live/README.md)。
 
@@ -190,7 +190,7 @@ aegis-os uninstall           # 或彻底清理: aegis-os uninstall --workspace-c
 
 ```bibtex
 @article{zhao2026aegisos,
-  title   = {Aegis OS: A Transactional Multi-Tenant Operating System Runtime for Eliminating Authorization Fatigue in Autonomous Coding Agents},
+  title   = {Aegis OS: A Transactional Multi-Tenant Runtime for Commit-Boundary Authorization and Workspace Isolation in Coding Agents},
   author  = {Zhao, Hui},
   journal = {arXiv preprint arXiv:2611.08516},
   year    = {2026},

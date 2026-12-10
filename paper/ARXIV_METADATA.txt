@@ -1,5 +1,5 @@
 ================================================================================
-ARXIV SUBMISSION METADATA (Published at https://arxiv.org/abs/2611.08516)
+ARXIV SUBMISSION METADATA (v2 update for https://arxiv.org/abs/2611.08516)
 ================================================================================
 
 [arXiv Identifier]
@@ -15,15 +15,16 @@ cs.MA (Multiagent Systems)
 cs.SE (Software Engineering)
 
 [Title]
-Aegis OS: A Transactional Multi-Tenant Operating System Runtime for Eliminating Authorization Fatigue in Autonomous Coding Agents
+Aegis OS: A Transactional Multi-Tenant Runtime for Commit-Boundary Authorization and Workspace Isolation in Coding Agents
 
 [Authors]
 Hui Zhao (huizhao@heurion.org)
 
 [Comments]
-19 pages, 3 TikZ figures, 13 tables. Open-source Rust implementation and reproducible benchmark suite available at https://github.com/heurion-org/aegis-os
+Preprint v2 (supersedes v1). 13 pages, 2 TikZ figures, 10 tables. Open-source Rust implementation and reproducible benchmark suite available at https://github.com/heurion-org/aegis-os (Companion kernel-enforced study at DOI: 10.5281/zenodo.24170505)
 
-[Abstract (Plain Text for arXiv Web Form — 1914 characters, strictly under the 1,920-character limit)]
-Autonomous coding agents such as Google Antigravity (agy), Anthropic Claude Code (claude), and OpenAI Codex CLI (codex) execute multi-step software engineering workflows on workstations and cloud hosts. Existing agent environments face a Security-Autonomy Dilemma: operators must choose between per-action confirmation prompts, which interrupt workflows on 45%-57% of tool calls and induce authorization fatigue, or unconfined execution (--yolo / --dangerously-skip-permissions), which exposes host files, SSH/cloud credentials, and API tokens to prompt injection and hallucination risks. Furthermore, concurrent agents editing a shared working tree clobber one another's changes, while passing large artifacts inline through LLM context windows incurs high token overhead.
+[Abstract (Plain Text for arXiv Web Form -- pure ASCII, strictly < 1,920 characters)]
+Autonomous coding agents execute iterative file edits, shell commands, and test suites on local workstations. Existing execution environments face a Security-Autonomy Dilemma: per-action confirmation prompts frequently interrupt exploratory workflows, whereas unconfined execution (--yolo / --dangerously-skip-permissions) exposes host files, SSH/cloud credentials, and API tokens to indirect prompt injection or hallucinated commands. Meanwhile, concurrent agents sharing a live working tree risk silently overwriting one another's edits.
 
-We present Aegis OS (aegis-os), a transactional, multi-tenant Agent Operating System Runtime in Rust exposed via the Model Context Protocol (MCP) and Google Agent2Agent (A2A) protocol. Aegis OS shifts the authorization boundary from individual tool calls to transactional workspace boundaries. Each agent runs inside a kernel-enforced OS sandbox (macOS Seatbelt and Linux Bubblewrap with default-deny --tmpfs $HOME isolation and a Unix-socket egress bridge) backed by a Copy-on-Write (CoW) shadow workspace (APFS clonefile; single-open Linux FICLONE reflinks), an identity-pinned HTTP Egress Proxy with L7 method/path-scoped secret injection and outbound DLP, and an A2A IPC bus with Content-Addressable Storage (CAS). Across 1,500 controlled calls and 28,087 real calls across 52 coding-agent sessions, Aegis OS reduces prompts by 94.19%-99.88% (controlled) and 90.7%-97.9% (real sessions, 1.12% IPR), lowers attack success rate across 80 attacks in eight categories from 100.0% to 0.0% on macOS and Linux, clones 1,000-file (78.1 MB) repos in 6.3 ms on APFS and 15.6 ms on btrfs, and catches 10/10 syntactic and semantic merge conflicts.
+We present Aegis OS (aegis-os), a transactional, multi-tenant runtime in Rust exposed via the Model Context Protocol (MCP) that shifts authorization prompts from intermediate tool calls to transactional workspace commit boundaries. Each agent works inside an isolated Copy-on-Write (CoW) shadow workspace (APFS clonefile on macOS; FICLONE reflinks on Linux) paired with kernel process confinement (Seatbelt and Bubblewrap with --tmpfs $HOME masking) and an L7 capability-scoped egress proxy with outbound DLP. Inside its CoW workspace, an agent edits, builds, and rolls back with zero confirmation prompts; human approval (or an optional TTL lease on non-sensitive paths) gates host promotion via two-phase LCS Diff3 merging and optional pre-commit build verification (verify_cmd). Across a 50-trajectory synthetic MCP microbenchmark (1,500 calls, 0 shell commands), per-commit gating reduces interruption prompt rate (IPR) from 45.3%-57.3% to 3.33% (0.07% when a 1h lease skips commit review); in offline rule-based simulation over 52 single-developer Antigravity traces (28,087 calls), simulated IPR drops from 53.31% to 4.97% (1.12% leased). Aegis OS blocks 80/80 author-constructed attacks on macOS and Linux, provisions 1,000-file trees in 6.3 ms (APFS) and 15.6 ms (btrfs), and catches 10/10 syntactic and compilation conflicts on a scripted Rust fixture.
+================================================================================

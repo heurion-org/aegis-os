@@ -22,6 +22,13 @@ Devdatta Akhawe and Adrienne~Porter Felt.
   {AI} applications to external systems.
 \newblock \url{https://modelcontextprotocol.io}, 2024.
 
+\bibitem{anthropic2025blog}
+{Anthropic Engineering}.
+\newblock Beyond permission prompts: Making {Claude Code} more secure and
+  autonomous.
+\newblock \url{https://www.anthropic.com/engineering/claude-code-sandboxing},
+  October 2025.
+
 \bibitem{apel2011semistructured}
 Sven Apel, J{\"o}rg Liebig, Benjamin Brandl, Christian Lengauer, and Christian
   K{\"a}stner.
@@ -29,6 +36,13 @@ Sven Apel, J{\"o}rg Liebig, Benjamin Brandl, Christian Lengauer, and Christian
 \newblock In {\em Proceedings of the 19th ACM SIGSOFT Symposium and the 13th
   European Conference on Foundations of Software Engineering (ESEC/FSE)}, pages
   190--200, Szeged, Hungary, 2011. ACM.
+
+\bibitem{brun2011proactive}
+Yuriy Brun, Reid Holmes, Michael~D. Ernst, and David Notkin.
+\newblock Proactive detection of collaboration conflicts.
+\newblock In {\em Proceedings of the 19th ACM SIGSOFT Symposium and the 13th
+  European Conference on Foundations of Software Engineering (ESEC/FSE)}, pages
+  168--178, Szeged, Hungary, 2011. ACM.
 
 \bibitem{costa2025fides}
 Manuel Costa, Boris K{\"o}pf, Aashish Kolluri, Andrew Paverd, Mark Russinovich,
@@ -46,6 +60,12 @@ Joseph~W. Cutler, Craig Disselkoen, Aaron Eline, Shaobo He, Kyle Headley,
   authorization.
 \newblock {\em Proceedings of the ACM on Programming Languages},
   8(OOPSLA1):118:1--118:28, 2024.
+
+\bibitem{dagger2025containeruse}
+{Dagger}.
+\newblock {Container Use} ({\texttt{container-use}}): Isolated container and
+  {Git} worktree environments for coding agents.
+\newblock \url{https://github.com/dagger/container-use}, 2025.
 
 \bibitem{debenedetti2025camel}
 Edoardo Debenedetti, Ilia Shumailov, Tianqi Fan, Jamie Hayes, Nicholas Carlini,
@@ -130,6 +150,13 @@ Edmund~B. Nightingale, Peter~M. Chen, and Jason Flinn.
   Systems Principles (SOSP)}, pages 191--205, Brighton, United Kingdom, 2005.
   ACM.
 
+\bibitem{patil2024goex}
+Shishir~G. Patil, Tianjun Zhang, Vivian Fang, {Noppapon C.}, Roy Huang, Aaron
+  Hao, Martin Casado, Joseph~E. Gonzalez, Raluca~Ada Popa, and Ion Stoica.
+\newblock {GoEX}: Perspectives and designs towards a runtime for autonomous
+  {LLM} applications.
+\newblock {\em arXiv preprint arXiv:2404.06921}, 2024.
+
 \bibitem{porter2009txos}
 Donald~E. Porter, Owen~S. Hofmann, Christopher~J. Rossbach, Alexander Benn, and
   Emmett Witchel.
@@ -204,5 +231,11 @@ Qiusi Zhan, Zhixiang Liang, Zifan Ying, and Daniel Kang.
 \newblock In {\em Findings of the Association for Computational Linguistics:
   ACL 2024}, pages 10471--10506, Bangkok, Thailand, 2024. Association for
   Computational Linguistics.
+
+\bibitem{zhao2026enforced}
+Hui Zhao.
+\newblock Why agent plugins are not a security boundary: Inverting control from
+  in-process hooks to a kernel-enforced agent runtime.
+\newblock Zenodo Preprint, DOI: 10.5281/zenodo.24170505, November 2026.
 
 \end{thebibliography}

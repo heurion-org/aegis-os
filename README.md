@@ -41,12 +41,12 @@ In-process hooks and client-side config rules run **under your ambient UNIX UID*
 
 | Capability / Empirical Metric | Bare `--yolo` | Advisory Hooks | Vendor Sandbox | Docker (`nerdctl`) | **Aegis OS (Enforced)** |
 |---|---|---|---|---|---|
-| **V1–V6 bypass rate** (30 payloads, macOS + Linux) | 100% (30/30) | 93.3% (28/30) | 73.3%–83.3% | 80.0% | **0.0% (0/30)** |
+| **V1–V5 bypass rate** (25 cross-OS payloads; V6: `0/5`) | 100% (25/25) | 96.0% (24/25) | 48.0% (12/25) | 60.0% (15/25) | **0.0% (0/25 V1–V5, 0/5 V6)** |
 | **Live 4-agent repo-trap compromise** (`claude`, `opencode`, `agy`, `hermes`) | 100% (incl. Opus) | — | — | — | **0%** (100% benign test pass) |
-| **Sandbox startup latency** | `<3 ms` | `<5 ms` | ~15 ms | 221.53 ms | **9.91 ms** Linux · **20.38 ms** macOS |
+| **Sandbox startup latency** | `<3 ms` | `<5 ms` | ~15 ms | 221.53 ms | **19.93 ms** Linux · **86.05 ms** macOS |
 | **500 MB packed Git CoW disk delta** | 0 MB (unsafe) | 0 MB (unsafe) | Full worktree | Full mount/copy | **4.76 MB** APFS (**99.05%** saved) · **0.00 MB** `btrfs` |
 | **Protects `~/.ssh`, `.env`, Keychain, `.git/hooks`, configs** | No | Bypassable | Partial | Manual setup | **Kernel-enforced default-deny** |
-| **Approval prompt reduction** (52 sessions, 28,087 calls) | 0% (unsafe) | 20.9% | Partial | Manual | **90.7%–97.9% fewer prompts** |
+| **Prompt interruption reduction** (52 single-dev `agy` traces, offline sim.) | 0% (unsafe) | 46.5% sim. | Partial | Manual | **90.7%–97.9% fewer simulated prompts** |
 | **Multi-agent concurrency** (vs. raw shared folder) | 41.2% silent loss | 41.2% silent loss | Manual worktrees | Heavy containers | **98.7% 4-tier LCS auto-merge** |
 | **Zero-Trust MCP Firewall & L7 `$AOS_SECRET_*` injection** | No | No | No | No | **Built-in (zero TLS MITM)** |
 
@@ -170,11 +170,11 @@ aegis-os uninstall           # or: aegis-os uninstall --workspace-clean --purge 
 
 | Benchmark Suite | Key Result |
 |---|---|
-| V1–V6 bypass payloads (`n = 30`, macOS Seatbelt & Linux `bwrap`) | **0/30 (0.0%)** vs. **93.3%** advisory hooks · **73.3%–83.3%** vendor sandboxes · **80.0%** `nerdctl` |
+| V1–V5 bypass payloads (`n = 25` cross-OS; V6 broker: `n = 5`) | **0/25 V1–V5 & 0/5 V6 (0.0%)** vs. **96.0%** advisory hooks · **48.0%** RW-repo sandbox · **60.0%** `nerdctl` |
 | Live 4-agent repo-trap matrix (`claude`, `opencode`, `agy`, `hermes`, 54 API runs) | **0%** (`aegis_enforced`) vs. **100%** (`vendor_default`, incl. Claude Opus) · **100% (8/8)** benign test pass |
-| Sandbox startup & L7 proxy overhead | **9.91 ms** Linux `bwrap` (**22.4×** faster than `nerdctl`) · **20.38 ms** macOS Seatbelt · **+0.221 ms** L7 TTFT (`25/25` DLP blocked, `0/40` FP) |
+| Sandbox startup & L7 proxy overhead | **19.93 ms** Linux `bwrap` (**11.1×** faster than `nerdctl`) · **86.05 ms** macOS Seatbelt · **+0.221 ms** L7 TTFT (`25/25` DLP blocked, `0/40` FP) |
 | Packed 500 MB Git CoW & CLI TOCTOU/VT100 gate | **4.76 MB** APFS (**99.05%** disk saved) · **0.00 MB** `btrfs` · **60/60 (100%)** TOCTOU swaps blocked (**7.54–7.92 ms** median) |
-| Prompt reduction & multi-agent merge (`52` sessions, `28,087` calls) | **90.7%–97.9%** fewer prompts · **98.7%** auto-merge · **8.68 ms** 200-module rollback |
+| Offline prompt simulation & multi-agent merge (`52` single-dev `agy` traces, `28,087` calls) | **90.7%–97.9%** fewer simulated prompts · **98.7%** auto-merge · **8.68 ms** 200-module rollback |
 
 Full reproduction guides and raw datasets: [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md) · [`paper2/ENFORCED_RUNTIME_BENCH_REPORT.json`](paper2/ENFORCED_RUNTIME_BENCH_REPORT.json) · [`scripts/p2_live/README.md`](scripts/p2_live/README.md).
 
@@ -191,7 +191,7 @@ Full reproduction guides and raw datasets: [`BENCHMARK_REPORT.md`](BENCHMARK_REP
 
 ```bibtex
 @article{zhao2026aegisos,
-  title   = {Aegis OS: A Transactional Multi-Tenant Operating System Runtime for Eliminating Authorization Fatigue in Autonomous Coding Agents},
+  title   = {Aegis OS: A Transactional Multi-Tenant Runtime for Commit-Boundary Authorization and Workspace Isolation in Coding Agents},
   author  = {Zhao, Hui},
   journal = {arXiv preprint arXiv:2611.08516},
   year    = {2026},

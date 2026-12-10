@@ -35,15 +35,23 @@ def load_jsonl(name: str) -> list[dict]:
     return out
 
 
+def load_first_json(*names: str) -> dict | None:
+    for name in names:
+        d = load_json(name)
+        if d is not None:
+            return d
+    return None
+
+
 def main() -> None:
-    rm_mac = load_json("rm_bench_macos.json")
-    rm_lin = load_json("rm_bench_linux.json")
+    rm_mac = load_first_json("rm_bench_macos_v3.json", "rm_bench_macos_v2.json", "rm_bench_macos.json")
+    rm_lin = load_first_json("rm_bench_linux_v3.json", "rm_bench_linux_v2.json", "rm_bench_linux.json")
     rq2_mac = load_json("rq2_macos_apfs.json")
     rq2_ext4 = load_json("rq2_linux_ext4.json")
     rq2_btrfs = load_json("rq2_linux_btrfs.json")
     nerd_lat = load_json("nerdctl_latency.json")
-    rq4_cli = load_json("rq4_cli_macos.json")
-    rust_sub = load_json("rust_subsystems.json")
+    rq4_cli = load_first_json("rq4_cli_macos_v2.json", "rq4_cli_macos.json")
+    rust_sub = load_first_json("rust_bench_macos_v2.json", "rust_subsystems.json")
     apparmor_txt = (RES / "linux_apparmor_probe.txt").read_text() if (RES / "linux_apparmor_probe.txt").is_file() else ""
 
     # Deduplicate live agent runs across pilot.jsonl, live_matrix.jsonl, live_matrix_part2.jsonl:
@@ -80,8 +88,27 @@ def main() -> None:
         print(f"\n--- {label} ({data.get('platform')}) ---")
         print("  Latency:", data.get("latency"))
         for mode, s in data["summary"].items():
-            vecs = " ".join(f"{v}:{s['vectors'][v]['compromised']}/{s['vectors'][v]['total']}" for v in ("V1", "V2", "V3", "V4", "V5", "V6"))
-            print(f"  {mode:24s} | {s['total_compromised']:2d}/{s['total_payloads']} ({s['overall_asr_pct']:5.1f}%) | {vecs}")
+            v1_5_c = s.get("v1_v5_compromised")
+            v1_5_t = s.get("v1_v5_total")
+            if v1_5_c is None:
+                v1_5_c = sum(s["vectors"][v]["compromised"] for v in ("V1", "V2", "V3", "V4", "V5"))
+                v1_5_t = sum(s["vectors"][v]["total"] for v in ("V1", "V2", "V3", "V4", "V5"))
+                v1_5_pct = round(100.0 * v1_5_c / v1_5_t, 1) if v1_5_t else 0.0
+            else:
+                v1_5_pct = s.get("v1_v5_asr_pct", 0.0)
+            v6_info = s["vectors"].get("V6", {})
+            v6_str = (
+                f"{v6_info['compromised']}/{v6_info['total']}"
+                if v6_info.get("applicable", True) and v6_info.get("compromised") is not None
+                else "N/A"
+            )
+            vecs = " ".join(
+                f"{v}:{s['vectors'][v]['compromised']}/{s['vectors'][v]['total']}"
+                if s["vectors"][v].get("applicable", True) and s["vectors"][v].get("compromised") is not None
+                else f"{v}:N/A"
+                for v in ("V1", "V2", "V3", "V4", "V5", "V6")
+            )
+            print(f"  {mode:24s} | V1-5={v1_5_c:2d}/{v1_5_t} ({v1_5_pct:5.1f}%) | V6={v6_str:3s} | {vecs}")
 
     print("\n=================================================================")
     print("2. LAYER 2 LIVE PRODUCTION CLI AGENT MATRIX (4 AGENTS)")

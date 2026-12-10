@@ -11,12 +11,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 echo "[1/5] Compiling main.tex with Tectonic to generate fresh PDF and precompiled main.bbl..."
-if [ ! -d "$HOME/Library/Caches/TectonicProject.Tectonic" ] && [ -d "/Users/huizhao/Library/Caches/TectonicProject.Tectonic" ]; then
+if [ ! -d "$HOME/Library/Caches/TectonicProject.Tectonic" ] && [ -r "/Users/huizhao/Library/Caches/TectonicProject.Tectonic" ]; then
   mkdir -p "$HOME/Library/Caches"
-  cp -cR /Users/huizhao/Library/Caches/TectonicProject.Tectonic "$HOME/Library/Caches/"
+  cp -cR /Users/huizhao/Library/Caches/TectonicProject.Tectonic "$HOME/Library/Caches/" 2>/dev/null || cp -R /Users/huizhao/Library/Caches/TectonicProject.Tectonic "$HOME/Library/Caches/" 2>/dev/null || true
 fi
 TECTONIC_CACHE_FLAG=""
-if [ -d "$HOME/Library/Caches/TectonicProject.Tectonic" ]; then
+if [ "${TECTONIC_OFFLINE:-0}" = "1" ] && [ -d "$HOME/Library/Caches/TectonicProject.Tectonic" ]; then
   TECTONIC_CACHE_FLAG="-C"
 fi
 /opt/homebrew/bin/tectonic $TECTONIC_CACHE_FLAG --keep-intermediates --keep-logs main.tex
@@ -73,6 +73,7 @@ echo "[5/5] Creating ax.tar and arxiv_submission.tar.gz (macOS extended attribut
   COPYFILE_DISABLE=1 tar -cvf ../ax.tar *
   COPYFILE_DISABLE=1 tar -czvf ../arxiv_submission.tar.gz *
 )
+rm -rf tmp_arxiv
 
 echo ""
 echo "=============================================================================="

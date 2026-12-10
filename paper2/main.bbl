@@ -28,6 +28,13 @@ James~P. Anderson.
   and network sandboxing for {CLI} agents.
 \newblock \url{https://github.com/anthropics/sandbox-runtime}, 2025.
 
+\bibitem{anthropic2025blog}
+{Anthropic Engineering}.
+\newblock Beyond permission prompts: Making {Claude Code} more secure and
+  autonomous.
+\newblock \url{https://www.anthropic.com/engineering/claude-code-sandboxing},
+  October 2025.
+
 \bibitem{costa2025fides}
 Manuel Costa, Boris K{\"o}pf, Aashish Kolluri, Andrew Paverd, Mark Russinovich,
   Ahmed Salem, Shruti Tople, Lukas Wutschitz, and Santiago
@@ -113,6 +120,13 @@ Edmund~B. Nightingale, Peter~M. Chen, and Jason Flinn.
 \newblock {OpenAI Codex CLI}: Terminal coding agent with {macOS} {Seatbelt} and
   {Linux} {Landlock} subprocess sandboxing.
 \newblock \url{https://github.com/openai/codex}, 2025.
+
+\bibitem{patil2024goex}
+Shishir~G. Patil, Tianjun Zhang, Vivian Fang, {Noppapon C.}, Roy Huang, Aaron
+  Hao, Martin Casado, Joseph~E. Gonzalez, Raluca~Ada Popa, and Ion Stoica.
+\newblock {GoEX}: Perspectives and designs towards a runtime for autonomous
+  {LLM} applications.
+\newblock {\em arXiv preprint arXiv:2404.06921}, 2024.
 
 \bibitem{porter2009txos}
 Donald~E. Porter, Owen~S. Hofmann, Christopher~J. Rossbach, Alexander Benn, and
@@ -212,8 +226,8 @@ Qiusi Zhan, Zhixiang Liang, Zifan Ying, and Daniel Kang.
 
 \bibitem{zhao2026aegisos}
 Hui Zhao.
-\newblock {Aegis OS}: A transactional multi-tenant operating system runtime for
-  eliminating authorization fatigue in autonomous coding agents.
+\newblock {Aegis OS}: A transactional multi-tenant runtime for commit-boundary
+  authorization and workspace isolation in coding agents.
 \newblock {\em arXiv preprint arXiv:2611.08516}, 2026.
 
 \end{thebibliography}
