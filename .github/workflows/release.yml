@@ -1,6 +1,6 @@
 name: release
 
-# Tag push -> build & test 4 targets -> [approval: release] sign, publish, Formula PR
+# Tag push -> build & test 4 targets -> [approval: release] sign, publish, Formula update
 #          -> [approval: production] deploy the signed Linux binary to the cloud node.
 on:
   push:
@@ -144,24 +144,34 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
 
-      - name: Open Homebrew formula PR
+      - name: Update Homebrew formula on main
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -D dist
           scripts/release/update_formula.py "$GITHUB_REF_NAME" dist/SHA256SUMS
-          branch="release/formula-$GITHUB_REF_NAME"
+          if git diff --quiet Formula/aegis-os.rb; then
+            echo "Formula/aegis-os.rb is already up to date for $GITHUB_REF_NAME"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$branch"
-          git commit -am "chore(formula): update to $GITHUB_REF_NAME"
-          git push origin "$branch"
-          # Needs Settings -> Actions -> "Allow GitHub Actions to create and approve pull requests".
+          git add Formula/aegis-os.rb
+          git commit -m "chore(formula): update to $GITHUB_REF_NAME"
+          if git push origin main || (git pull --rebase origin main && git push origin main); then
+            echo "Updated Formula/aegis-os.rb directly on main for $GITHUB_REF_NAME"
+            exit 0
+          fi
+          branch="release/formula-$GITHUB_REF_NAME"
+          git push --force-with-lease origin "HEAD:refs/heads/$branch"
+          # Fallback when main is branch-protected (requires Actions PR creation permission).
           gh pr create --base main --head "$branch" \
             --title "chore(formula): update to $GITHUB_REF_NAME" \
             --body "Points Formula/aegis-os.rb at the signed $GITHUB_REF_NAME release artifacts." \
-            || echo "::warning::Could not open the PR; open it from branch $branch"
+            || echo "::warning::Could not push to main or open PR; merge branch $branch manually"
 
   deploy:
     needs: release
