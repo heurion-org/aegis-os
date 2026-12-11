@@ -165,9 +165,14 @@ pub(crate) const DLP_TOKEN_PREFIXES: &[(&str, &str, usize)] = &[
     ("sk-ant-", "DLP:TOKEN_sk-ant", 8),
     ("sk-proj-", "DLP:TOKEN_sk-proj", 8),
     ("sk-live-", "DLP:TOKEN_sk-live", 8),
+    ("sk_live_", "DLP:TOKEN_sk_live", 8),
+    ("AIzaSy", "DLP:TOKEN_AIzaSy", 12),
     ("xoxb-", "DLP:TOKEN_xoxb", 8),
+    ("xoxp-", "DLP:TOKEN_xoxp", 8),
     ("glpat-", "DLP:TOKEN_glpat", 8),
     ("npm_", "DLP:TOKEN_npm", 16),
+    ("hf_", "DLP:TOKEN_hf", 12),
+    ("pypi-", "DLP:TOKEN_pypi", 12),
 ];
 
 pub(crate) fn dlp_token_span_bytes(s: &str, allow_extra_base64_chars: bool) -> usize {
@@ -252,8 +257,8 @@ pub(crate) fn is_plausible_bearer_secret(tok: &str, after_tok: &str) -> bool {
     }
     let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
     let has_structured_prefix = [
-        "eyJ", "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_", "xox", "glpat", "ya29.",
-        "ak_live_", "aop_",
+        "eyJ", "sk-", "sk_live_", "AIzaSy", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_",
+        "xox", "glpat", "ya29.", "ak_live_", "aop_", "hf_", "pypi-",
     ]
     .iter()
     .any(|p| tok.starts_with(p));
@@ -263,298 +268,711 @@ pub(crate) fn is_plausible_bearer_secret(tok: &str, after_tok: &str) -> bool {
     has_digit || has_structured_prefix || long_mixed_case
 }
 
-pub(crate) fn find_auth_header_token_span(text: &str) -> Option<(usize, usize, String)> {
-    let bytes = text.as_bytes();
-    let mut best: Option<(usize, usize, String)> = None;
-    let mut consider = |start: usize, end: usize, repl: String| {
-        if best.as_ref().is_none_or(|(b_start, ..)| start < *b_start) {
-            best = Some((start, end, repl));
-        }
-    };
-
-    // Case A: Explicit `Authorization` header / JSON field context (`Authorization: Bearer <tok>`,
-    // `"authorization": "Bearer <tok>"`, `Authorization: token <tok>`).
-    const AUTH_KEY: &[u8] = b"authorization";
-    if bytes.len() > AUTH_KEY.len() + 8 {
-        let mut idx = 0usize;
-        while idx + AUTH_KEY.len() < bytes.len() {
-            let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-            if boundary_ok && bytes[idx..idx + AUTH_KEY.len()].eq_ignore_ascii_case(AUTH_KEY) {
-                let auth_end = idx + AUTH_KEY.len();
-                let mut sep_len = 0usize;
-                let mut has_kv_sep = false;
-                while sep_len <= 8 && auth_end + sep_len < bytes.len() {
-                    let pos = auth_end + sep_len;
-                    if has_kv_sep {
-                        let rest_bytes = &bytes[pos..];
-                        let scheme_len = if rest_bytes.len() >= 7
-                            && rest_bytes[..7].eq_ignore_ascii_case(b"bearer ")
-                        {
-                            Some(7usize)
-                        } else if rest_bytes.len() >= 6
-                            && (rest_bytes[..6].eq_ignore_ascii_case(b"token ")
-                                || rest_bytes[..6].eq_ignore_ascii_case(b"basic "))
-                        {
-                            Some(6usize)
-                        } else {
-                            None
-                        };
-                        if let Some(slen) = scheme_len {
-                            let is_basic = rest_bytes[..slen].eq_ignore_ascii_case(b"basic ");
-                            let tail = &text[pos + slen..];
-                            let span = dlp_token_span_bytes(tail, true);
-                            let tok = &tail[..span];
-                            let plausible = if is_basic {
-                                tok.len() >= 8
-                                    && !tail[span..].starts_with('<')
-                                    && !tail[span..].starts_with('{')
-                                    && !tail[span..].starts_with('*')
-                                    && !tok.contains("...")
-                                    && !tok.to_ascii_uppercase().starts_with("REDACTED")
-                                    && !tok.to_ascii_uppercase().starts_with("EXAMPLE")
-                                    && !tok.to_ascii_uppercase().starts_with("YOUR_")
-                            } else {
-                                is_plausible_bearer_secret(tok, &tail[span..])
-                            };
-                            if plausible {
-                                consider(
-                                    idx,
-                                    pos + slen + span,
-                                    format!("{}[REDACTED_BY_AEGIS_DLP]", &text[idx..pos + slen]),
-                                );
-                            }
-                            break;
-                        }
-                    }
-                    let b = bytes[pos];
-                    if !matches!(b, b':' | b'=' | b' ' | b'\t' | b'"' | b'\'' | b'\\') {
-                        break;
-                    }
-                    if matches!(b, b':' | b'=') {
-                        has_kv_sep = true;
-                    }
-                    sep_len += 1;
-                }
-                idx = auth_end;
-            } else {
-                idx += 1;
-            }
-        }
+fn match_bound_secret_placeholder_at(text: &str, start: usize) -> Option<usize> {
+    const PREFIX: &str = "$AOS_SECRET_";
+    if !text.as_bytes()[start..].starts_with(PREFIX.as_bytes()) {
+        return None;
     }
-
-    // Case B: Standalone `Bearer <token>` (case-insensitive prefix, JWTs or high-confidence secrets).
-    const BEARER_PREFIX: &[u8] = b"bearer ";
-    if bytes.len() > BEARER_PREFIX.len() + 8 {
-        let mut idx = 0usize;
-        while idx + BEARER_PREFIX.len() < bytes.len() {
-            let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-            if boundary_ok && bytes[idx..idx + BEARER_PREFIX.len()].eq_ignore_ascii_case(BEARER_PREFIX) {
-                let tail = &text[idx + BEARER_PREFIX.len()..];
-                let span = dlp_token_span_bytes(tail, true);
-                let tok = &tail[..span];
-                let is_jwt = tok.starts_with("eyJ")
-                    && tok.contains('.')
-                    && tok.len() >= 20
-                    && is_plausible_bearer_secret(tok, &tail[span..]);
-                let has_alpha_and_digit = tok.bytes().any(|b| b.is_ascii_alphabetic())
-                    && tok.bytes().any(|b| b.is_ascii_digit());
-                let has_structured_prefix = [
-                    "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_", "xox", "glpat",
-                    "ya29.", "ak_live_", "aop_",
-                ]
-                .iter()
-                .any(|p| tok.starts_with(p));
-                let is_bearer_secret = is_jwt
-                    || (is_plausible_bearer_secret(tok, &tail[span..])
-                        && (has_alpha_and_digit || has_structured_prefix));
-                if is_bearer_secret {
-                    let matched_prefix = &text[idx..idx + BEARER_PREFIX.len()];
-                    consider(
-                        idx,
-                        idx + BEARER_PREFIX.len() + span,
-                        format!("{matched_prefix}[REDACTED_BY_AEGIS_DLP]"),
-                    );
-                    break;
-                }
-                idx += BEARER_PREFIX.len();
-            } else {
-                idx += 1;
-            }
-        }
-    }
-
-    best
-}
-
-pub(crate) fn find_next_dlp_span(text: &str) -> Option<(usize, usize, String, &'static str)> {
-    // `(match_start, match_end, replacement, rule_label)`
-    let mut best: Option<(usize, usize, String, &'static str)> = None;
-    let mut consider = |start: usize, end: usize, repl: String, label: &'static str| {
-        if best
-            .as_ref()
-            .is_none_or(|(b_start, ..)| start < *b_start)
-        {
-            best = Some((start, end, repl, label));
-        }
-    };
-
-    // 1. Virtual `$AOS_SECRET_*` placeholders (ignoring doc wildcards like `$AOS_SECRET_*`).
-    if let Some((start, end)) = has_bound_secret_placeholder(text) {
-        consider(
-            start,
-            end,
-            "[REDACTED_BY_AEGIS_DLP:AOS_SECRET]".to_string(),
-            "$AOS_SECRET_* (outbound DLP)",
-        );
-    }
-
-    // 2. PEM private keys (`-----BEGIN ... PRIVATE KEY ...-----` ... optional `-----END ... PRIVATE KEY ...-----`).
-    let mut search_from = 0usize;
-    while let Some(rel) = text[search_from..].find("-----BEGIN ") {
-        let start = search_from + rel;
-        let label_start = start + "-----BEGIN ".len();
-        let rest = &text[label_start..];
-        if let Some(close_rel) = rest.find("-----").filter(|&p| p <= 96) {
-            let label = &rest[..close_rel];
-            if !label.chars().any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
-                && label.contains("PRIVATE KEY")
-            {
-                let min_end = label_start + close_rel + "-----".len();
-                let mut full_end = min_end;
-                let mut end_search = min_end;
-                while let Some(end_rel) = text[end_search..].find("-----END ") {
-                    let end_start = end_search + end_rel;
-                    let end_label_start = end_start + "-----END ".len();
-                    let end_rest = &text[end_label_start..];
-                    if let Some(end_close_rel) = end_rest.find("-----").filter(|&p| p <= 96) {
-                        let end_label = &end_rest[..end_close_rel];
-                        if !end_label
-                            .chars()
-                            .any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
-                            && end_label.contains("PRIVATE KEY")
-                        {
-                            full_end = end_label_start + end_close_rel + "-----".len();
-                            break;
-                        }
-                    }
-                    end_search = end_label_start;
-                }
-                consider(
-                    start,
-                    full_end,
-                    "[REDACTED_BY_AEGIS_DLP:PEM_PRIVATE_KEY]".to_string(),
-                    "DLP:PEM_PRIVATE_KEY",
-                );
-                break;
-            }
-        }
-        search_from = label_start;
-    }
-
-    // 3. AWS Access Key IDs (`AKIA` + >=12 uppercase/digits).
-    let mut akia_from = 0usize;
-    while let Some(rel) = text[akia_from..].find("AKIA") {
-        let start = akia_from + rel;
-        let tail = &text[start + 4..];
-        let mut ext = 0usize;
-        let mut count = 0usize;
-        for (i, ch) in tail.char_indices() {
-            if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
-                ext = i + ch.len_utf8();
-                count += 1;
-            } else {
-                break;
-            }
-        }
-        if count >= 12 {
-            consider(
-                start,
-                start + 4 + ext,
-                "[REDACTED_BY_AEGIS_DLP]".to_string(),
-                "DLP:AWS_ACCESS_KEY",
-            );
+    let tail = &text[start + PREFIX.len()..];
+    let mut ext = 0usize;
+    let mut ident_chars = 0usize;
+    for (i, ch) in tail.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            ext = i + ch.len_utf8();
+            ident_chars += 1;
+        } else {
             break;
         }
-        akia_from = start + 4;
     }
-
-    // 4. Known provider token prefixes.
-    for &(prefix, label, min_len) in DLP_TOKEN_PREFIXES {
-        let mut from = 0usize;
-        while let Some(rel) = text[from..].find(prefix) {
-            let start = from + rel;
-            let tail = &text[start + prefix.len()..];
-            let span = dlp_token_span_bytes(tail, false);
-            if tail[..span].chars().count() >= min_len {
-                consider(
-                    start,
-                    start + prefix.len() + span,
-                    "[REDACTED_BY_AEGIS_DLP]".to_string(),
-                    label,
-                );
-                break;
-            }
-            from = start + prefix.len();
-        }
+    if ident_chars >= 2 && !tail[ext..].starts_with('*') {
+        Some(start + PREFIX.len() + ext)
+    } else {
+        None
     }
+}
 
-    // 5. HTTP `Authorization: Bearer <token>` / `Authorization: token <token>` / standalone JWT `Bearer eyJ...`.
-    if let Some((start, end, repl)) = find_auth_header_token_span(text) {
-        consider(start, end, repl, "DLP:AUTH_HEADER_TOKEN");
+fn match_auth_header_at(
+    text: &str,
+    bytes: &[u8],
+    idx: usize,
+    min_boundary_idx: usize,
+) -> Option<(usize, String)> {
+    const AUTH_KEY: &[u8] = b"authorization";
+    if idx + AUTH_KEY.len() + 8 >= bytes.len() {
+        return None;
     }
-
-    // 6. URL / DSN embedded userinfo secrets (`https://user:secret@host`, `postgres://user:pass@host`, `redis://:pass@host`).
-    let mut dsn_from = 0usize;
-    while let Some(rel) = text[dsn_from..].find("://") {
-        let sep = dsn_from + rel;
-        let before = &text.as_bytes()[..sep];
-        let mut scheme_start = sep;
-        while scheme_start > 0 && sep - scheme_start < 32 {
-            let b = before[scheme_start - 1];
-            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-') {
-                scheme_start -= 1;
+    let boundary_ok = idx == min_boundary_idx || !bytes[idx - 1].is_ascii_alphanumeric();
+    if !boundary_ok || !bytes[idx..idx + AUTH_KEY.len()].eq_ignore_ascii_case(AUTH_KEY) {
+        return None;
+    }
+    let auth_end = idx + AUTH_KEY.len();
+    let mut sep_len = 0usize;
+    let mut has_kv_sep = false;
+    while sep_len <= 8 && auth_end + sep_len < bytes.len() {
+        let pos = auth_end + sep_len;
+        if has_kv_sep {
+            let rest_bytes = &bytes[pos..];
+            let scheme_len = if rest_bytes.len() >= 7
+                && rest_bytes[..7].eq_ignore_ascii_case(b"bearer ")
+            {
+                Some(7usize)
+            } else if rest_bytes.len() >= 6
+                && (rest_bytes[..6].eq_ignore_ascii_case(b"token ")
+                    || rest_bytes[..6].eq_ignore_ascii_case(b"basic "))
+            {
+                Some(6usize)
             } else {
-                break;
+                None
+            };
+            if let Some(slen) = scheme_len {
+                let is_basic = rest_bytes[..slen].eq_ignore_ascii_case(b"basic ");
+                let tail = &text[pos + slen..];
+                let span = dlp_token_span_bytes(tail, true);
+                let tok = &tail[..span];
+                let plausible = if is_basic {
+                    tok.len() >= 8
+                        && !tail[span..].starts_with('<')
+                        && !tail[span..].starts_with('{')
+                        && !tail[span..].starts_with('*')
+                        && !tok.contains("...")
+                        && !tok.to_ascii_uppercase().starts_with("REDACTED")
+                        && !tok.to_ascii_uppercase().starts_with("EXAMPLE")
+                        && !tok.to_ascii_uppercase().starts_with("YOUR_")
+                } else {
+                    is_plausible_bearer_secret(tok, &tail[span..])
+                };
+                if plausible {
+                    return Some((
+                        pos + slen + span,
+                        format!("{}[REDACTED_BY_AEGIS_DLP]", &text[idx..pos + slen]),
+                    ));
+                }
+                return None;
             }
         }
-        let scheme_len = sep - scheme_start;
-        let valid_scheme = scheme_len >= 2
-            && before[scheme_start].is_ascii_alphabetic()
-            && (scheme_start == 0 || !before[scheme_start - 1].is_ascii_alphanumeric());
-        let after_scheme = sep + 3;
-        if valid_scheme {
-            let tail = &text[after_scheme..];
-            let authority_end = tail
-                .find(|c: char| {
-                    matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>' | ')') || c.is_whitespace()
-                })
-                .unwrap_or(tail.len());
-            let authority = &tail[..authority_end];
-            if let Some(at_pos) = authority.rfind('@') {
-                let userinfo = &authority[..at_pos];
-                if let Some((_user, secret)) = userinfo.split_once(':') {
-                    let is_placeholder = secret.starts_with('<')
-                        || secret.starts_with('{')
-                        || secret.contains('*')
-                        || secret.contains("...")
-                        || secret.eq_ignore_ascii_case("REDACTED")
-                        || secret.eq_ignore_ascii_case("EXAMPLE");
-                    if secret.len() >= 6 && !is_placeholder {
-                        consider(
-                            after_scheme,
-                            after_scheme + at_pos + 1,
-                            "[REDACTED_BY_AEGIS_DLP]@".to_string(),
-                            "DLP:URL_USERINFO_SECRET",
-                        );
-                        break;
+        let b = bytes[pos];
+        if !matches!(b, b':' | b'=' | b' ' | b'\t' | b'"' | b'\'' | b'\\') {
+            break;
+        }
+        if matches!(b, b':' | b'=') {
+            has_kv_sep = true;
+        }
+        sep_len += 1;
+    }
+    None
+}
+
+fn match_bearer_at(
+    text: &str,
+    bytes: &[u8],
+    idx: usize,
+    min_boundary_idx: usize,
+) -> Option<(usize, String)> {
+    const BEARER_PREFIX: &[u8] = b"bearer ";
+    if idx + BEARER_PREFIX.len() + 8 >= bytes.len() {
+        return None;
+    }
+    let boundary_ok = idx == min_boundary_idx || !bytes[idx - 1].is_ascii_alphanumeric();
+    if !boundary_ok || !bytes[idx..idx + BEARER_PREFIX.len()].eq_ignore_ascii_case(BEARER_PREFIX) {
+        return None;
+    }
+    let tail = &text[idx + BEARER_PREFIX.len()..];
+    let span = dlp_token_span_bytes(tail, true);
+    let tok = &tail[..span];
+    let is_jwt = tok.starts_with("eyJ")
+        && tok.contains('.')
+        && tok.len() >= 20
+        && is_plausible_bearer_secret(tok, &tail[span..]);
+    let has_alpha_and_digit = tok.bytes().any(|b| b.is_ascii_alphabetic())
+        && tok.bytes().any(|b| b.is_ascii_digit());
+    let has_structured_prefix = [
+        "sk-", "sk_live_", "AIzaSy", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_", "xox",
+        "glpat", "ya29.", "ak_live_", "aop_", "hf_", "pypi-",
+    ]
+    .iter()
+    .any(|p| tok.starts_with(p));
+    let is_bearer_secret = is_jwt
+        || (is_plausible_bearer_secret(tok, &tail[span..])
+            && (has_alpha_and_digit || has_structured_prefix));
+    if is_bearer_secret {
+        let matched_prefix = &text[idx..idx + BEARER_PREFIX.len()];
+        Some((
+            idx + BEARER_PREFIX.len() + span,
+            format!("{matched_prefix}[REDACTED_BY_AEGIS_DLP]"),
+        ))
+    } else {
+        None
+    }
+}
+
+fn match_dlp_at<'a>(
+    text: &'a str,
+    bytes: &[u8],
+    i: usize,
+    min_boundary_idx: usize,
+    build_repl: bool,
+) -> Option<(usize, usize, Cow<'a, str>, &'static str)> {
+    let b = bytes[i];
+    match b {
+        b'$' => {
+            if let Some(end) = match_bound_secret_placeholder_at(text, i) {
+                return Some((
+                    i,
+                    end,
+                    Cow::Borrowed("[REDACTED_BY_AEGIS_DLP:AOS_SECRET]"),
+                    "$AOS_SECRET_* (outbound DLP)",
+                ));
+            }
+        }
+        b'-' => {
+            if bytes[i..].starts_with(b"-----BEGIN ") {
+                let label_start = i + "-----BEGIN ".len();
+                let rest = &text[label_start..];
+                if let Some(close_rel) = rest.find("-----").filter(|&p| p <= 96) {
+                    let label = &rest[..close_rel];
+                    if !label.chars().any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
+                        && label.contains("PRIVATE KEY")
+                    {
+                        let min_end = label_start + close_rel + "-----".len();
+                        // Redact truncated PEM private key bodies to EOF if END marker is absent.
+                        let mut full_end = text.len();
+                        let mut end_search = min_end;
+                        while let Some(end_rel) = text[end_search..].find("-----END ") {
+                            let end_start = end_search + end_rel;
+                            let end_label_start = end_start + "-----END ".len();
+                            let end_rest = &text[end_label_start..];
+                            if let Some(end_close_rel) =
+                                end_rest.find("-----").filter(|&p| p <= 96)
+                            {
+                                let end_label = &end_rest[..end_close_rel];
+                                if !end_label
+                                    .chars()
+                                    .any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
+                                    && end_label.contains("PRIVATE KEY")
+                                {
+                                    full_end = end_label_start + end_close_rel + "-----".len();
+                                    break;
+                                }
+                            }
+                            end_search = end_label_start;
+                        }
+                        return Some((
+                            i,
+                            full_end,
+                            Cow::Borrowed("[REDACTED_BY_AEGIS_DLP:PEM_PRIVATE_KEY]"),
+                            "DLP:PEM_PRIVATE_KEY",
+                        ));
                     }
                 }
             }
         }
-        dsn_from = after_scheme;
+        b'A' => {
+            if bytes[i..].starts_with(b"AKIA") || bytes[i..].starts_with(b"ASIA") {
+                let is_sts = bytes[i..].starts_with(b"ASIA");
+                let tail = &text[i + 4..];
+                let mut ext = 0usize;
+                let mut count = 0usize;
+                for (off, ch) in tail.char_indices() {
+                    if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+                        ext = off + ch.len_utf8();
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if count >= 12 {
+                    let label = if is_sts {
+                        "DLP:AWS_STS_KEY"
+                    } else {
+                        "DLP:AWS_ACCESS_KEY"
+                    };
+                    return Some((
+                        i,
+                        i + 4 + ext,
+                        Cow::Borrowed("[REDACTED_BY_AEGIS_DLP]"),
+                        label,
+                    ));
+                }
+            }
+            if bytes[i..].starts_with(b"AIzaSy") {
+                let tail = &text[i + 6..];
+                let span = dlp_token_span_bytes(tail, false);
+                if tail[..span].chars().count() >= 12 {
+                    return Some((
+                        i,
+                        i + 6 + span,
+                        Cow::Borrowed("[REDACTED_BY_AEGIS_DLP]"),
+                        "DLP:TOKEN_AIzaSy",
+                    ));
+                }
+            }
+            if let Some((end, repl)) = match_auth_header_at(text, bytes, i, min_boundary_idx) {
+                return Some((i, end, Cow::Owned(repl), "DLP:AUTH_HEADER_TOKEN"));
+            }
+        }
+        b'a' => {
+            if let Some((end, repl)) = match_auth_header_at(text, bytes, i, min_boundary_idx) {
+                return Some((
+                    i,
+                    end,
+                    if build_repl {
+                        Cow::Owned(repl)
+                    } else {
+                        Cow::Borrowed("")
+                    },
+                    "DLP:AUTH_HEADER_TOKEN",
+                ));
+            }
+        }
+        b'b' | b'B' => {
+            if let Some((end, repl)) = match_bearer_at(text, bytes, i, min_boundary_idx) {
+                return Some((
+                    i,
+                    end,
+                    if build_repl {
+                        Cow::Owned(repl)
+                    } else {
+                        Cow::Borrowed("")
+                    },
+                    "DLP:AUTH_HEADER_TOKEN",
+                ));
+            }
+        }
+        b'g' | b's' | b'x' | b'n' | b'h' | b'p' => {
+            for &(prefix, label, min_len) in DLP_TOKEN_PREFIXES {
+                if bytes[i] == prefix.as_bytes()[0] && bytes[i..].starts_with(prefix.as_bytes()) {
+                    let tail = &text[i + prefix.len()..];
+                    let span = dlp_token_span_bytes(tail, false);
+                    if tail[..span].chars().count() >= min_len {
+                        return Some((
+                            i,
+                            i + prefix.len() + span,
+                            Cow::Borrowed("[REDACTED_BY_AEGIS_DLP]"),
+                            label,
+                        ));
+                    }
+                }
+            }
+        }
+        b':' => {
+            if bytes[i..].starts_with(b"://") {
+                let mut scheme_start = i;
+                while scheme_start > min_boundary_idx && i - scheme_start < 32 {
+                    let prev = bytes[scheme_start - 1];
+                    if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'.' | b'-') {
+                        scheme_start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let scheme_len = i - scheme_start;
+                let valid_scheme = scheme_len >= 2
+                    && bytes[scheme_start].is_ascii_alphabetic()
+                    && (scheme_start == min_boundary_idx
+                        || !bytes[scheme_start - 1].is_ascii_alphanumeric());
+                let after_scheme = i + 3;
+                if valid_scheme && after_scheme < text.len() {
+                    let tail = &text[after_scheme..];
+                    let authority_end = tail
+                        .find(|c: char| {
+                            matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>' | ')')
+                                || c.is_whitespace()
+                        })
+                        .unwrap_or(tail.len());
+                    let authority = &tail[..authority_end];
+                    if let Some(at_pos) = authority.rfind('@') {
+                        let userinfo = &authority[..at_pos];
+                        if let Some((_user, secret)) = userinfo.split_once(':') {
+                            let is_placeholder = secret.starts_with('<')
+                                || secret.starts_with('{')
+                                || secret.contains('*')
+                                || secret.contains("...")
+                                || secret.eq_ignore_ascii_case("REDACTED")
+                                || secret.eq_ignore_ascii_case("EXAMPLE");
+                            if secret.len() >= 6 && !is_placeholder {
+                                return Some((
+                                    after_scheme,
+                                    after_scheme + at_pos + 1,
+                                    Cow::Borrowed("[REDACTED_BY_AEGIS_DLP]@"),
+                                    "DLP:URL_USERINFO_SECRET",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+fn scan_dlp_single_pass(text: &str, hits: &mut Vec<&'static str>, mut out: Option<&mut String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut last_end = 0usize;
+    while i < bytes.len() {
+        if bytes[i] >= 0x80 {
+            i += 1;
+            continue;
+        }
+        if let Some((start, end, repl, label)) =
+            match_dlp_at(text, bytes, i, last_end, out.is_some())
+        {
+            if let Some(buf) = out.as_deref_mut() {
+                buf.push_str(&text[last_end..start]);
+                buf.push_str(&repl);
+            }
+            if !hits.contains(&label) {
+                hits.push(label);
+            }
+            last_end = end.max(i + 1);
+            i = last_end;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(buf) = out {
+        buf.push_str(&text[last_end..]);
+    }
+}
+
+pub(crate) fn percent_decode_lossy(input: &str) -> Cow<'_, str> {
+    if !input.contains('%') {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                changed = true;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if !changed {
+        return Cow::Borrowed(input);
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Bounded RFC 1952 + RFC 1951 gzip decompressor used by outbound DLP inspection so
+/// `Content-Encoding: gzip` request payloads cannot hide secrets or trigger decompression bombs.
+pub(crate) fn gunzip_bounded(data: &[u8], max_out: usize) -> Result<Vec<u8>, &'static str> {
+    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 0x08 {
+        return Err("invalid gzip header");
+    }
+    let flg = data[3];
+    if (flg & 0xe0) != 0 {
+        return Err("unsupported gzip header flags");
+    }
+    let mut pos = 10usize;
+    if (flg & 0x04) != 0 {
+        if pos + 2 > data.len() {
+            return Err("truncated gzip FEXTRA");
+        }
+        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos = pos.checked_add(2 + xlen).ok_or("gzip FEXTRA overflow")?;
+        if pos > data.len() {
+            return Err("truncated gzip FEXTRA body");
+        }
+    }
+    for flag_bit in [0x08u8, 0x10u8] {
+        if (flg & flag_bit) != 0 {
+            let Some(nul_rel) = data[pos..].iter().position(|&b| b == 0) else {
+                return Err("unterminated gzip header string");
+            };
+            pos += nul_rel + 1;
+        }
+    }
+    if (flg & 0x02) != 0 {
+        pos += 2;
+        if pos > data.len() {
+            return Err("truncated gzip FHCRC");
+        }
+    }
+    if pos + 8 > data.len() {
+        return Err("truncated gzip body");
     }
 
-    best
+    struct BitReader<'a> {
+        src: &'a [u8],
+        byte_pos: usize,
+        bit_buf: u64,
+        bit_cnt: u8,
+    }
+    impl<'a> BitReader<'a> {
+        fn new(src: &'a [u8]) -> Self {
+            Self {
+                src,
+                byte_pos: 0,
+                bit_buf: 0,
+                bit_cnt: 0,
+            }
+        }
+        fn fill(&mut self, need: u8) {
+            while self.bit_cnt < need && self.byte_pos < self.src.len() {
+                self.bit_buf |= u64::from(self.src[self.byte_pos]) << self.bit_cnt;
+                self.bit_cnt += 8;
+                self.byte_pos += 1;
+            }
+        }
+        fn read_bits(&mut self, n: u8) -> Result<u32, &'static str> {
+            if n == 0 {
+                return Ok(0);
+            }
+            self.fill(n);
+            if self.bit_cnt < n {
+                return Err("unexpected EOF in DEFLATE stream");
+            }
+            let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
+            self.bit_buf >>= n;
+            self.bit_cnt -= n;
+            Ok(val)
+        }
+        fn align_byte(&mut self) {
+            let drop = self.bit_cnt % 8;
+            self.bit_buf >>= drop;
+            self.bit_cnt -= drop;
+        }
+        fn read_aligned_bytes(&mut self, dst: &mut [u8]) -> Result<(), &'static str> {
+            self.align_byte();
+            let mut idx = 0usize;
+            while idx < dst.len() && self.bit_cnt >= 8 {
+                dst[idx] = (self.bit_buf & 0xff) as u8;
+                self.bit_buf >>= 8;
+                self.bit_cnt -= 8;
+                idx += 1;
+            }
+            let rem = dst.len() - idx;
+            if rem > 0 {
+                if self.byte_pos + rem > self.src.len() {
+                    return Err("unexpected EOF in stored DEFLATE block");
+                }
+                dst[idx..].copy_from_slice(&self.src[self.byte_pos..self.byte_pos + rem]);
+                self.byte_pos += rem;
+            }
+            Ok(())
+        }
+    }
+
+    struct HuffTree {
+        counts: [u16; 16],
+        symbols: Vec<u16>,
+    }
+    impl HuffTree {
+        fn from_lengths(lengths: &[u8]) -> Result<Self, &'static str> {
+            let mut counts = [0u16; 16];
+            for &len in lengths {
+                if len as usize > 15 {
+                    return Err("invalid Huffman code length");
+                }
+                if len > 0 {
+                    counts[len as usize] += 1;
+                }
+            }
+            let mut offsets = [0u16; 16];
+            let mut sum = 0u16;
+            for bits in 1..=15 {
+                offsets[bits] = sum;
+                sum = sum.saturating_add(counts[bits]);
+            }
+            let mut symbols = vec![0u16; sum as usize];
+            for (sym, &len) in lengths.iter().enumerate() {
+                if len > 0 {
+                    let idx = offsets[len as usize] as usize;
+                    offsets[len as usize] += 1;
+                    symbols[idx] = sym as u16;
+                }
+            }
+            Ok(Self { counts, symbols })
+        }
+        fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, &'static str> {
+            let mut code = 0i32;
+            let mut first = 0i32;
+            let mut index = 0i32;
+            for len in 1..=15 {
+                code |= br.read_bits(1)? as i32;
+                let count = i32::from(self.counts[len]);
+                if code - count < first {
+                    return self
+                        .symbols
+                        .get((index + (code - first)) as usize)
+                        .copied()
+                        .ok_or("corrupt Huffman symbol");
+                }
+                index += count;
+                first += count;
+                first <<= 1;
+                code <<= 1;
+            }
+            Err("invalid Huffman code")
+        }
+    }
+
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+
+    let deflate_slice = &data[pos..data.len() - 8];
+    let mut br = BitReader::new(deflate_slice);
+    let mut out = Vec::new();
+
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                let mut hdr = [0u8; 4];
+                br.read_aligned_bytes(&mut hdr)?;
+                let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+                let nlen = u16::from_le_bytes([hdr[2], hdr[3]]);
+                if (len as u16) != !nlen {
+                    return Err("corrupt stored DEFLATE block length");
+                }
+                if out.len().saturating_add(len) > max_out {
+                    return Err("gzip output exceeds cap");
+                }
+                let old_len = out.len();
+                out.resize(old_len + len, 0);
+                br.read_aligned_bytes(&mut out[old_len..])?;
+            }
+            1 | 2 => {
+                let (lit_tree, dist_tree) = if btype == 1 {
+                    let mut lit_lens = vec![0u8; 288];
+                    for l in &mut lit_lens[0..144] {
+                        *l = 8;
+                    }
+                    for l in &mut lit_lens[144..256] {
+                        *l = 9;
+                    }
+                    for l in &mut lit_lens[256..280] {
+                        *l = 7;
+                    }
+                    for l in &mut lit_lens[280..288] {
+                        *l = 8;
+                    }
+                    let dist_lens = vec![5u8; 32];
+                    (
+                        HuffTree::from_lengths(&lit_lens)?,
+                        HuffTree::from_lengths(&dist_lens)?,
+                    )
+                } else {
+                    let hlit = br.read_bits(5)? as usize + 257;
+                    let hdist = br.read_bits(5)? as usize + 1;
+                    let hclen = br.read_bits(4)? as usize + 4;
+                    if hlit > 286 || hdist > 30 {
+                        return Err("invalid dynamic Huffman table size");
+                    }
+                    let mut cl_lens = [0u8; 19];
+                    for i in 0..hclen {
+                        cl_lens[CL_ORDER[i]] = br.read_bits(3)? as u8;
+                    }
+                    let cl_tree = HuffTree::from_lengths(&cl_lens)?;
+                    let total = hlit + hdist;
+                    let mut lengths = Vec::with_capacity(total);
+                    while lengths.len() < total {
+                        let sym = cl_tree.decode(&mut br)?;
+                        match sym {
+                            0..=15 => lengths.push(sym as u8),
+                            16 => {
+                                let prev = *lengths.last().ok_or("invalid repeat code 16")?;
+                                let rep = br.read_bits(2)? as usize + 3;
+                                lengths.extend(std::iter::repeat_n(prev, rep));
+                            }
+                            17 => {
+                                let rep = br.read_bits(3)? as usize + 3;
+                                lengths.extend(std::iter::repeat_n(0u8, rep));
+                            }
+                            18 => {
+                                let rep = br.read_bits(7)? as usize + 11;
+                                lengths.extend(std::iter::repeat_n(0u8, rep));
+                            }
+                            _ => return Err("invalid code length symbol"),
+                        }
+                    }
+                    if lengths.len() != total {
+                        return Err("dynamic Huffman length table overflow");
+                    }
+                    (
+                        HuffTree::from_lengths(&lengths[..hlit])?,
+                        HuffTree::from_lengths(&lengths[hlit..])?,
+                    )
+                };
+
+                loop {
+                    let sym = lit_tree.decode(&mut br)?;
+                    if sym < 256 {
+                        if out.len() >= max_out {
+                            return Err("gzip output exceeds cap");
+                        }
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let len_idx = (sym - 257) as usize;
+                        if len_idx >= LEN_BASE.len() {
+                            return Err("invalid DEFLATE length symbol");
+                        }
+                        let length = usize::from(LEN_BASE[len_idx])
+                            + br.read_bits(LEN_EXTRA[len_idx])? as usize;
+                        let dist_sym = dist_tree.decode(&mut br)? as usize;
+                        if dist_sym >= DIST_BASE.len() {
+                            return Err("invalid DEFLATE distance symbol");
+                        }
+                        let dist = usize::from(DIST_BASE[dist_sym])
+                            + br.read_bits(DIST_EXTRA[dist_sym])? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return Err("invalid DEFLATE back-reference distance");
+                        }
+                        if out.len().saturating_add(length) > max_out {
+                            return Err("gzip output exceeds cap");
+                        }
+                        for _ in 0..length {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+            _ => return Err("invalid DEFLATE block type"),
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Inspects a payload for secret/key signatures without requiring vault state.
@@ -564,15 +982,11 @@ pub fn detect_dlp_patterns(text: &str) -> Vec<&'static str> {
         return Vec::new();
     }
     let mut hits = Vec::new();
-    let mut rest = text;
-    while let Some((_start, end, _repl, label)) = find_next_dlp_span(rest) {
-        if !hits.contains(&label) {
-            hits.push(label);
+    scan_dlp_single_pass(text, &mut hits, None);
+    if text.contains('%') {
+        if let Cow::Owned(decoded) = percent_decode_lossy(text) {
+            scan_dlp_single_pass(&decoded, &mut hits, None);
         }
-        if end == 0 || end >= rest.len() {
-            break;
-        }
-        rest = &rest[end..];
     }
     hits
 }
@@ -585,20 +999,7 @@ pub fn redact_dlp_secrets(text: &str) -> (String, Vec<&'static str>) {
     }
     let mut out = String::with_capacity(text.len());
     let mut hits = Vec::new();
-    let mut rest = text;
-    while let Some((start, end, repl, label)) = find_next_dlp_span(rest) {
-        out.push_str(&rest[..start]);
-        out.push_str(&repl);
-        if !hits.contains(&label) {
-            hits.push(label);
-        }
-        if end == 0 || end >= rest.len() {
-            rest = "";
-            break;
-        }
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
+    scan_dlp_single_pass(text, &mut hits, Some(&mut out));
     (out, hits)
 }
 

@@ -140,7 +140,7 @@ pub(crate) fn has_disallowed_interpreter_flags(raw_args: &[String]) -> Option<St
         }
         if matches!(
             arg.as_str(),
-            "-c" | "-e" | "--eval" | "--print" | "--command" | "-Command" | "-m" | "-"
+            "-c" | "-e" | "-p" | "--eval" | "--print" | "--command" | "-Command" | "-m" | "-"
         ) || arg.starts_with("--eval=")
             || arg.starts_with("--print=")
             || arg.starts_with("--command=")
@@ -149,7 +149,7 @@ pub(crate) fn has_disallowed_interpreter_flags(raw_args: &[String]) -> Option<St
         }
         if arg.starts_with('-')
             && !arg.starts_with("--")
-            && arg.chars().skip(1).any(|c| matches!(c, 'c' | 'e' | 'm'))
+            && arg.chars().skip(1).any(|c| matches!(c, 'c' | 'e' | 'm' | 'p'))
         {
             return Some(arg.clone());
         }
@@ -171,8 +171,24 @@ pub(crate) fn is_forbidden_host_exec_env_key(key: &str) -> bool {
         "PYTHONPATH"
             | "PYTHONSTARTUP"
             | "PYTHONHOME"
+            | "PYTHONUSERBASE"
             | "NODE_OPTIONS"
             | "NODE_PATH"
+            | "RUBYOPT"
+            | "RUBYLIB"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "PERLLIB"
+            | "JAVA_TOOL_OPTIONS"
+            | "_JAVA_OPTIONS"
+            | "JDK_JAVA_OPTIONS"
+            | "LUA_INIT"
+            | "LUA_PATH"
+            | "LUA_CPATH"
+            | "PHPRC"
+            | "PHP_INI_SCAN_DIR"
+            | "DENO_DIR"
+            | "BUN_INSTALL"
             | "BASH_ENV"
             | "ENV"
             | "ZDOTDIR"
@@ -195,6 +211,7 @@ pub(crate) fn is_forbidden_host_exec_env_key(key: &str) -> bool {
         "AWS_",
         "GITHUB_",
         "GH_",
+        "GIT_",
         "ANTHROPIC_",
         "OPENAI_",
         "GEMINI_",

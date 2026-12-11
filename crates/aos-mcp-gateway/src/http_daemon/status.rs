@@ -131,18 +131,22 @@ pub(super) async fn get_release(
     State(state): State<DaemonState>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    if !name.is_empty() && !name.contains("..") && !name.contains('/') {
+    if !name.is_empty() && !name.contains("..") && !name.contains('/') && !name.contains('\\') && !name.contains('\0') {
         let file_path = state.kernel.runtime_data_root.join("releases").join(&name);
-        if let Ok(bytes) = tokio::fs::read(&file_path).await {
-            return (
-                StatusCode::OK,
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/octet-stream"),
-                )],
-                bytes,
-            )
-                .into_response();
+        if let Ok(meta) = tokio::fs::symlink_metadata(&file_path).await {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                if let Ok(bytes) = tokio::fs::read(&file_path).await {
+                    return (
+                        StatusCode::OK,
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/octet-stream"),
+                        )],
+                        bytes,
+                    )
+                        .into_response();
+                }
+            }
         }
     }
     json_response(StatusCode::NOT_FOUND, json!({ "error": "Not found" }))
@@ -215,13 +219,8 @@ pub(super) async fn api_status(
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
     let k = &state.kernel;
-    let requested_scope = if let Some((_, after)) = ctx.full_target.split_once("org_id=") {
-        let val = after.split('&').next().unwrap_or("*").trim();
-        if val.is_empty() {
-            "*".to_string()
-        } else {
-            val.to_string()
-        }
+    let requested_scope = if let Some(val) = requested_org(&ctx.full_target, "") {
+        val
     } else if ctx.org_id == "default-org" {
         "*".to_string()
     } else {
@@ -266,7 +265,7 @@ pub(super) async fn api_status(
         k.ipc.list_peers(&effective_org).await.unwrap_or_default()
     };
     let global_peers = if effective_org == "*" {
-        k.ipc.list_all_peers().await.unwrap_or_default()
+        peers.clone()
     } else {
         Vec::new()
     };

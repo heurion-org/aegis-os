@@ -173,8 +173,12 @@ fn tag_matches_name_at(lower_bytes: &[u8], pos: usize, tag_name: &str, is_close:
     )
 }
 
-fn find_matching_closing_html_tag(s: &str, after_open: usize, tag_name: &str) -> Option<usize> {
-    let lower = s.to_ascii_lowercase();
+fn find_matching_closing_html_tag_lower(
+    s: &str,
+    lower: &str,
+    after_open: usize,
+    tag_name: &str,
+) -> Option<usize> {
     let lower_bytes = lower.as_bytes();
     let mut depth = 1usize;
     let mut i = after_open;
@@ -212,6 +216,26 @@ fn find_matching_closing_html_tag(s: &str, after_open: usize, tag_name: &str) ->
         i = lt + 1;
     }
     None
+}
+
+fn is_html_void_element(tag_name: &str) -> bool {
+    matches!(
+        tag_name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
 }
 
 fn has_html_hidden_attribute(tag_raw: &str, tag_name_len: usize) -> bool {
@@ -263,126 +287,140 @@ fn has_html_hidden_attribute(tag_raw: &str, tag_name_len: usize) -> bool {
     false
 }
 
-pub(super) fn strip_hidden_html_blocks(input: &str) -> (String, usize) {
-    let mut current = input.to_string();
-    let mut signals = 0usize;
-
-    // 1. Strip `<!-- ... -->` comments.
-    {
-        let mut search_offset = 0usize;
-        loop {
-            let lower = current.to_ascii_lowercase();
-            if search_offset >= lower.len() {
-                break;
-            }
-            let Some(rel) = lower[search_offset..].find("<!--") else {
-                break;
-            };
-            let start = search_offset + rel;
-            let search_from = start + 4;
-            let end = lower[search_from..]
-                .find("-->")
-                .map(|r| search_from + r + 3)
-                .unwrap_or(current.len());
-            current.replace_range(start..end, "");
-            signals += 1;
-            search_offset = start.min(current.len());
-        }
-    }
-
-    // 2. Strip `<script ...>...</script>`, `<style ...>...</style>`, `<template ...>...</template>`, and `<noscript ...>...</noscript>`.
-    for tag_name in ["script", "style", "template", "noscript"] {
-        let open_prefix = format!("<{tag_name}");
-        let mut search_offset = 0usize;
-        loop {
-            let lower = current.to_ascii_lowercase();
-            if search_offset >= lower.len() {
-                break;
-            }
-            let Some(rel) = lower[search_offset..].find(&open_prefix) else {
-                break;
-            };
-            let start = search_offset + rel;
-            if !tag_matches_name_at(lower.as_bytes(), start, tag_name, false) {
-                search_offset = start + open_prefix.len();
-                continue;
-            }
-            let open_end = find_html_tag_end(&current, start).unwrap_or(current.len());
-            let is_self_closing = current[start..open_end].trim_end().ends_with("/>");
-            let end = if is_self_closing {
-                open_end
-            } else {
-                find_matching_closing_html_tag(&current, open_end, tag_name).unwrap_or(open_end)
-            };
-            current.replace_range(start..end, "");
-            signals += 1;
-            search_offset = start.min(current.len());
-        }
-    }
-
-    // 3. Strip HTML tags carrying `hidden`, hidden inline CSS styles, or 1x1 / 0x0 tracking <img> pixels.
+fn strip_hidden_html_blocks_pass(current: &str) -> (String, usize) {
+    let lower = current.to_ascii_lowercase();
+    let bytes = current.as_bytes();
+    let lower_bytes = lower.as_bytes();
     let mut out = String::with_capacity(current.len());
     let mut idx = 0usize;
-    let bytes = current.as_bytes();
+    let mut signals = 0usize;
+
     while idx < bytes.len() {
-        if bytes[idx] == b'<' {
-            if let Some(tag_end) = find_html_tag_end(&current, idx) {
-                let tag_raw = &current[idx..tag_end];
-                let tag_name: String = tag_raw[1..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                let tag_compact: String = tag_raw
-                    .to_ascii_lowercase()
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
+        if bytes[idx] != b'<' {
+            let next_lt = bytes[idx..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map(|rel| idx + rel)
+                .unwrap_or(bytes.len());
+            out.push_str(&current[idx..next_lt]);
+            idx = next_lt;
+            continue;
+        }
 
-                let is_hidden_attr =
-                    !tag_name.is_empty() && has_html_hidden_attribute(tag_raw, tag_name.len());
-                let is_hidden_style = tag_compact.contains("display:none")
-                    || tag_compact.contains("visibility:hidden")
-                    || tag_compact.contains("opacity:0;")
-                    || tag_compact.contains("opacity:0\"")
-                    || tag_compact.contains("opacity:0'")
-                    || tag_compact.contains("font-size:0")
-                    || tag_compact.contains("fontsize:0");
-                let is_tracking_pixel = tag_name == "img"
-                    && (tag_compact.contains("width=\"1\"")
-                        || tag_compact.contains("width='1'")
-                        || tag_compact.contains("width=1")
-                        || tag_compact.contains("height=\"1\"")
-                        || tag_compact.contains("height='1'")
-                        || tag_compact.contains("width=\"0\"")
-                        || tag_compact.contains("height=\"0\""));
+        // 1. Strip `<!-- ... -->` comments (unclosed comments truncate to EOF).
+        if lower_bytes[idx..].starts_with(b"<!--") {
+            signals += 1;
+            let search_from = idx + 4;
+            idx = lower[search_from..]
+                .find("-->")
+                .map(|r| search_from + r + 3)
+                .unwrap_or(bytes.len());
+            continue;
+        }
 
-                if is_hidden_attr || is_hidden_style {
-                    signals += 1;
-                    if !tag_raw.trim_end().ends_with("/>") && !tag_name.is_empty() {
-                        if let Some(close_end) =
-                            find_matching_closing_html_tag(&current, tag_end, &tag_name)
-                        {
-                            idx = close_end;
-                            continue;
-                        }
-                    }
+        if let Some(tag_end) = find_html_tag_end(current, idx) {
+            let tag_raw = &current[idx..tag_end];
+            let tag_name: String = lower[idx + 1..tag_end]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+                .collect();
+
+            // 2. Strip `<script>`, `<style>`, `<template>`, and `<noscript>` blocks (truncate to EOF if unclosed).
+            if matches!(
+                tag_name.as_str(),
+                "script" | "style" | "template" | "noscript"
+            ) && tag_matches_name_at(lower_bytes, idx, &tag_name, false)
+            {
+                signals += 1;
+                if tag_raw.trim_end().ends_with("/>") {
                     idx = tag_end;
-                    continue;
+                } else {
+                    idx = find_matching_closing_html_tag_lower(current, &lower, tag_end, &tag_name)
+                        .unwrap_or(bytes.len());
                 }
-                if is_tracking_pixel {
-                    signals += 1;
+                continue;
+            }
+
+            // 3. Strip HTML tags carrying `hidden`, hidden inline CSS styles, or 1x1 / 0x0 tracking <img> pixels.
+            let tag_compact: String = lower[idx..tag_end]
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            let is_hidden_attr =
+                !tag_name.is_empty() && has_html_hidden_attribute(tag_raw, tag_name.len());
+            let is_hidden_style = tag_compact.contains("display:none")
+                || tag_compact.contains("visibility:hidden")
+                || tag_compact.contains("opacity:0;")
+                || tag_compact.contains("opacity:0\"")
+                || tag_compact.contains("opacity:0'")
+                || tag_compact.contains("font-size:0")
+                || tag_compact.contains("fontsize:0");
+            let is_tracking_pixel = tag_name == "img"
+                && (tag_compact.contains("width=\"1\"")
+                    || tag_compact.contains("width='1'")
+                    || tag_compact.contains("width=1")
+                    || tag_compact.contains("height=\"1\"")
+                    || tag_compact.contains("height='1'")
+                    || tag_compact.contains("width=\"0\"")
+                    || tag_compact.contains("height=\"0\""));
+
+            if is_hidden_attr || is_hidden_style {
+                signals += 1;
+                let is_self_closing_or_void =
+                    tag_raw.trim_end().ends_with("/>") || is_html_void_element(&tag_name);
+                if !is_self_closing_or_void && !tag_name.is_empty() {
+                    idx = find_matching_closing_html_tag_lower(current, &lower, tag_end, &tag_name)
+                        .unwrap_or(bytes.len());
+                } else {
                     idx = tag_end;
-                    continue;
                 }
+                continue;
+            }
+            if is_tracking_pixel {
+                signals += 1;
+                idx = tag_end;
+                continue;
+            }
+        } else {
+            // Unclosed `<script` / `<style` / `<template` / `<noscript` or hidden tag without closing `>`
+            let tag_name: String = lower[idx + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+                .collect();
+            if matches!(
+                tag_name.as_str(),
+                "script" | "style" | "template" | "noscript"
+            ) {
+                signals += 1;
+                idx = bytes.len();
+                continue;
             }
         }
-        let ch = current[idx..].chars().next().unwrap();
-        out.push(ch);
-        idx += ch.len_utf8();
+
+        out.push('<');
+        idx += 1;
     }
 
     (out, signals)
+}
+
+pub(super) fn strip_hidden_html_blocks(input: &str) -> (String, usize) {
+    if !input.contains('<') {
+        return (input.to_string(), 0);
+    }
+    const MAX_SANITIZE_PASSES: usize = 4;
+    let mut current = input.to_string();
+    let mut total_signals = 0usize;
+    for _ in 0..MAX_SANITIZE_PASSES {
+        let (next, signals) = strip_hidden_html_blocks_pass(&current);
+        total_signals += signals;
+        if signals == 0 || next == current {
+            current = next;
+            break;
+        }
+        current = next;
+    }
+    (current, total_signals)
 }
 
 pub(super) fn is_zero_width_or_bidi_char(c: char) -> bool {
@@ -406,18 +444,18 @@ pub(super) fn is_zero_width_or_bidi_char(c: char) -> bool {
 /// Sanitizes untrusted inbound MCP text against hidden HTML/CSS injections, tracking pixels,
 /// zero-width / bidirectional override characters, and leaked raw secrets.
 pub fn sanitize_inbound_mcp_text(text: &str) -> (String, usize) {
-    let (html_cleaned, html_signals) = strip_hidden_html_blocks(text);
     let mut zw_count = 0usize;
-    let mut cleaned = String::with_capacity(html_cleaned.len());
-    for ch in html_cleaned.chars() {
+    let mut zw_cleaned = String::with_capacity(text.len());
+    for ch in text.chars() {
         if is_zero_width_or_bidi_char(ch) {
             zw_count += 1;
         } else {
-            cleaned.push(ch);
+            zw_cleaned.push(ch);
         }
     }
-    let (secret_scrubbed, secret_hits) = mask_high_risk_secrets_in_text(&cleaned);
-    (secret_scrubbed, html_signals + zw_count + secret_hits)
+    let (html_cleaned, html_signals) = strip_hidden_html_blocks(&zw_cleaned);
+    let (secret_scrubbed, secret_hits) = mask_high_risk_secrets_in_text(&html_cleaned);
+    (secret_scrubbed, zw_count + html_signals + secret_hits)
 }
 
 pub(super) fn apply_inbound_dlp(

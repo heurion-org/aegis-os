@@ -612,6 +612,32 @@ impl AegisRuntimeKernel {
         }
 
         let mut policy_matched_rule: Option<String> = None;
+        if matches!(
+            tool_name,
+            "fs_read"
+                | "fs_write"
+                | "fs_edit"
+                | "fs_delete"
+                | "fs_list"
+                | "fs_glob"
+                | "fs_grep"
+                | "workspace_status"
+                | "workspace_snapshot"
+                | "workspace_diff"
+                | "workspace_rollback"
+                | "workspace_sync"
+                | "workspace_git_inspect"
+                | "github_ci_inspect"
+                | "github_pr_inspect"
+                | "github_issue_inspect"
+                | "proc_exec"
+                | "proc_manage"
+        ) {
+            if let Some(obj) = audit_metadata.as_object_mut() {
+                obj.entry("owner_agent_id".to_string())
+                    .or_insert_with(|| json!(identity.agent_id));
+            }
+        }
         if !matches!(
             tool_name,
             "policy_grant_lease" | "policy_approve_escalation" | "policy_list_escalations"
@@ -1867,15 +1893,15 @@ impl AegisRuntimeKernel {
                         .await
                         .ok()
                         .and_then(|s| s.trim().parse::<i32>().ok());
+                    let has_bg_marker = tokio::fs::try_exists(&out_path).await.unwrap_or(false)
+                        || tokio::fs::try_exists(&err_path).await.unwrap_or(false)
+                        || tokio::fs::try_exists(&exit_path).await.unwrap_or(false);
                     #[cfg(unix)]
-                    let running = recorded_exit.is_none() && {
-                        extern "C" {
-                            fn kill(pid: i32, sig: i32) -> i32;
-                        }
-                        unsafe { kill(pid as i32, 0) == 0 }
-                    };
+                    let running = recorded_exit.is_none()
+                        && has_bg_marker
+                        && unsafe { libc::kill(pid as i32, 0) == 0 };
                     #[cfg(not(unix))]
-                    let running = recorded_exit.is_none();
+                    let running = recorded_exit.is_none() && has_bg_marker;
                     // No `.exit` record while the pid is gone means the job outlived the gateway that
                     // started it (or is being reaped right now): its status is unknown, not success.
                     let exit_status = match (recorded_exit, running) {

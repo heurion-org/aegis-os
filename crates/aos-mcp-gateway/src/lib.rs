@@ -7576,7 +7576,7 @@ mod tests {
                 action: "github_ci_inspect".to_string(),
                 target_org_id: "aegis-os".to_string(),
                 target_resource: "/workspace".to_string(),
-                metadata: json!({}),
+                metadata: json!({ "owner_agent_id": "agy-agent" }),
             })
             .await
             .unwrap();
@@ -11883,7 +11883,8 @@ time.sleep(60)
                 .unwrap_err()
                 .to_string();
             assert!(
-                err_read.contains("Blocked by Aegis OS policy"),
+                err_read.contains("Blocked by Aegis OS policy")
+                    || err_read.contains("Policy Denied syscall"),
                 "fs_read({secret_rel}) unexpected err: {err_read}"
             );
             let err_write = kernel
@@ -11892,7 +11893,8 @@ time.sleep(60)
                 .unwrap_err()
                 .to_string();
             assert!(
-                err_write.contains("Blocked by Aegis OS policy"),
+                err_write.contains("Blocked by Aegis OS policy")
+                    || err_write.contains("Policy Denied syscall"),
                 "fs_write({secret_rel}) unexpected err: {err_write}"
             );
         }

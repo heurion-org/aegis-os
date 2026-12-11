@@ -18,6 +18,11 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
+const MAX_MAILBOX_MESSAGES: usize = 500;
+const ACKED_MSG_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const TERMINAL_TASK_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const MAX_TASKS_IN_STATE: usize = 5_000;
+
 #[derive(Default, Serialize, Deserialize)]
 struct PersistedIpcState {
     peers: HashMap<String, HashMap<String, PeerInfo>>,
@@ -536,22 +541,123 @@ impl AegisIpcBus {
         env: IpcEnvelope,
     ) -> anyhow::Result<()> {
         let key = Self::mailbox_key(org_id, target_agent)?;
-        self.mailboxes
-            .write()
-            .await
-            .entry(key.clone())
-            .or_default()
-            .push(env.clone());
+        let now_ms = env.created_at_ms;
+        let mut evicted_ids = Vec::new();
+        {
+            let mut mailboxes = self.mailboxes.write().await;
+            let inbox = mailboxes.entry(key.clone()).or_default();
+            inbox.push(env.clone());
+            Self::prune_single_mailbox(inbox, now_ms, &mut evicted_ids);
+        }
 
-        self.msg_index
-            .write()
-            .await
-            .insert(env.msg_id.clone(), env.clone());
+        {
+            let mut idx = self.msg_index.write().await;
+            for old_id in evicted_ids {
+                idx.remove(&old_id);
+            }
+            idx.insert(env.msg_id.clone(), env.clone());
+        }
 
         if let Some(tx) = self.wakeup_channels.read().await.get(&key) {
             let _ = tx.send(env);
         }
         Ok(())
+    }
+
+    fn prune_single_mailbox(
+        inbox: &mut Vec<IpcEnvelope>,
+        now_ms: i64,
+        evicted_ids: &mut Vec<String>,
+    ) -> bool {
+        let before = inbox.len();
+        inbox.retain(|m| {
+            let expired_acked = matches!(
+                m.status,
+                MessageDeliveryStatus::Acked | MessageDeliveryStatus::Replied
+            ) && now_ms.saturating_sub(m.created_at_ms) > ACKED_MSG_TTL_MS;
+            if expired_acked {
+                evicted_ids.push(m.msg_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        while inbox.len() > MAX_MAILBOX_MESSAGES {
+            if let Some(pos) = inbox.iter().position(|m| {
+                matches!(
+                    m.status,
+                    MessageDeliveryStatus::Acked | MessageDeliveryStatus::Replied
+                )
+            }) {
+                let removed = inbox.remove(pos);
+                evicted_ids.push(removed.msg_id);
+            } else {
+                let removed = inbox.remove(0);
+                evicted_ids.push(removed.msg_id);
+            }
+        }
+        inbox.len() != before
+    }
+
+    async fn prune_state_unlocked(&self, now_ms: i64) -> bool {
+        let mut dirty = false;
+        let mut evicted_ids = Vec::new();
+        {
+            let mut mailboxes = self.mailboxes.write().await;
+            mailboxes.retain(|_, inbox| {
+                if Self::prune_single_mailbox(inbox, now_ms, &mut evicted_ids) {
+                    dirty = true;
+                }
+                !inbox.is_empty()
+            });
+        }
+        if !evicted_ids.is_empty() {
+            let mut idx = self.msg_index.write().await;
+            for id in evicted_ids {
+                idx.remove(&id);
+            }
+        }
+        {
+            let mut tasks = self.tasks.write().await;
+            let before = tasks.len();
+            tasks.retain(|_, t| {
+                !(t.state.is_terminal()
+                    && now_ms.saturating_sub(t.updated_at_ms) > TERMINAL_TASK_TTL_MS)
+            });
+            if tasks.len() > MAX_TASKS_IN_STATE {
+                let mut terminal: Vec<(i64, String)> = tasks
+                    .iter()
+                    .filter(|(_, t)| t.state.is_terminal())
+                    .map(|(id, t)| (t.updated_at_ms, id.clone()))
+                    .collect();
+                terminal.sort_by_key(|(ts, _)| *ts);
+                let to_drop = tasks.len() - MAX_TASKS_IN_STATE;
+                for (_, id) in terminal.into_iter().take(to_drop) {
+                    tasks.remove(&id);
+                }
+            }
+            if tasks.len() != before {
+                dirty = true;
+            }
+        }
+        self.prune_dead_wakeup_channels().await;
+        dirty
+    }
+
+    async fn prune_dead_wakeup_channels(&self) {
+        let live_keys: std::collections::HashSet<String> = {
+            let peers = self.peers.read().await;
+            peers
+                .iter()
+                .flat_map(|(org, agents)| {
+                    agents
+                        .keys()
+                        .filter_map(move |agent| Self::mailbox_key(org, agent).ok())
+                })
+                .collect()
+        };
+        let mut channels = self.wakeup_channels.write().await;
+        channels.retain(|key, tx| tx.receiver_count() > 0 || live_keys.contains(key));
     }
 
     async fn refresh_and_prune_peers(
@@ -588,8 +694,11 @@ impl AegisIpcBus {
                 }
             }
         }
+        if self.prune_state_unlocked(now_ms).await {
+            dirty = true;
+        }
         if dirty {
-            let _ = self.flush_to_disk().await;
+            self.flush_to_disk().await?;
         }
         list.sort_by(|a, b| (&a.org_id, &a.agent_id).cmp(&(&b.org_id, &b.agent_id)));
         Ok(list)
@@ -866,17 +975,7 @@ impl AegisIpcBus {
         Ok(())
     }
 
-    /// Mark non-terminal tasks whose assignee is no longer an active peer as `stale`. This is
-    /// intentionally observation-only: it does not change task state, so a live assignee can
-    /// clear the flag by continuing to update the task.
-    pub async fn sweep_stale_tasks(
-        &self,
-        now_ms: i64,
-        threshold_ms: i64,
-    ) -> anyhow::Result<usize> {
-        let _state = self.state_guard().await;
-        let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+    async fn sweep_stale_tasks_unlocked(&self, now_ms: i64, threshold_ms: i64) -> usize {
         let active: std::collections::HashSet<(String, String)> = {
             let peers = self.peers.read().await;
             peers
@@ -908,7 +1007,23 @@ impl AegisIpcBus {
                 }
             }
         }
-        if count > 0 {
+        count
+    }
+
+    /// Mark non-terminal tasks whose assignee is no longer an active peer as `stale`. This is
+    /// intentionally observation-only: it does not change task state, so a live assignee can
+    /// clear the flag by continuing to update the task.
+    pub async fn sweep_stale_tasks(
+        &self,
+        now_ms: i64,
+        threshold_ms: i64,
+    ) -> anyhow::Result<usize> {
+        let _state = self.state_guard().await;
+        let _lock = self.state_lock().await?;
+        self.reload_from_disk().await;
+        let count = self.sweep_stale_tasks_unlocked(now_ms, threshold_ms).await;
+        let pruned = self.prune_state_unlocked(now_ms).await;
+        if count > 0 || pruned {
             self.flush_to_disk().await?;
         }
         Ok(count)
@@ -1124,14 +1239,15 @@ impl IpcBus for AegisIpcBus {
         org_id: Option<&str>,
         agent_id: Option<&str>,
     ) -> anyhow::Result<Vec<A2ATask>> {
-        let _ = self
-            .sweep_stale_tasks(
-                Utc::now().timestamp_millis(),
-                5 * 60 * 1000,
-            )
-            .await;
         let _state = self.state_guard().await;
+        let _lock = self.state_lock().await?;
         self.reload_from_disk().await;
+        let now_ms = Utc::now().timestamp_millis();
+        let swept = self.sweep_stale_tasks_unlocked(now_ms, 5 * 60 * 1000).await;
+        let pruned = self.prune_state_unlocked(now_ms).await;
+        if swept > 0 || pruned {
+            self.flush_to_disk().await?;
+        }
         let mut out: Vec<A2ATask> = self
             .tasks
             .read()

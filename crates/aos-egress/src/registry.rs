@@ -1,7 +1,10 @@
 use crate::breaker::EgressGuardEvent;
-use crate::dlp::{detect_dlp_patterns, has_bound_secret_placeholder, is_forbidden_outbound_ip};
+use crate::dlp::{
+    detect_dlp_patterns, gunzip_bounded, has_bound_secret_placeholder, is_forbidden_outbound_ip,
+    percent_decode_lossy,
+};
 use crate::lockfile::{LockfileAllowlist, normalize_git_repo_url};
-use crate::{EgressEventSink, SecretVaultEntry};
+use crate::{AegisEgressGateway, EgressEventSink, SecretScopeRule, SecretVaultEntry};
 use aos_core::AgentIdentity;
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
@@ -10,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -53,6 +57,14 @@ impl RegistryMode {
             Self::Off => "off",
             Self::Lockfile => "lockfile",
             Self::OpenRo => "open-ro",
+        }
+    }
+
+    fn strictness_rank(&self) -> u8 {
+        match self {
+            Self::OpenRo => 0,
+            Self::Lockfile => 1,
+            Self::Off => 2,
         }
     }
 }
@@ -229,6 +241,13 @@ impl RegistryProxyConfig {
         let raw = std::fs::read_to_string(&cfg_path)?;
         let parsed: ProjectRegistriesFile = serde_json::from_str(&raw)?;
         if let Some(m) = parsed.mode {
+            if m.strictness_rank() < self.mode.strictness_rank() {
+                bail!(
+                    "Project .aegis/registries.json cannot downgrade registry mode from '{}' to '{}'",
+                    self.mode,
+                    m
+                );
+            }
             self.mode = m;
         }
         if let Some(mb) = parsed.max_cache_mb {
@@ -251,6 +270,11 @@ impl RegistryProxyConfig {
             let route_key = route_name.trim().to_ascii_lowercase();
             if !is_valid_route_segment(&route_key) {
                 bail!("Invalid custom registry route name '{route_name}'");
+            }
+            if is_builtin_or_reserved_route_name(&route_key) {
+                bail!(
+                    "Project .aegis/registries.json cannot shadow built-in registry route '{route_key}'"
+                );
             }
             let (host, port, base_path) = parse_https_upstream_url(&spec.upstream)?;
             self.explicit_allow_routes.insert(route_key.clone());
@@ -291,7 +315,9 @@ impl RegistryProxyEngine {
             .map(|r| (r.eco.clone(), r))
             .collect();
         for (k, v) in &config.custom_routes {
-            routes.insert(k.clone(), v.clone());
+            if !is_builtin_or_reserved_route_name(k) {
+                routes.entry(k.clone()).or_insert_with(|| v.clone());
+            }
         }
         if let Some(ref dir) = config.cache_dir {
             let _ = std::fs::create_dir_all(dir);
@@ -594,7 +620,12 @@ impl RegistryProxyEngine {
                     ));
                 }
                 if let Some(q) = query {
-                    if q.to_ascii_lowercase().contains("git-receive-pack") {
+                    let decoded_q = percent_decode_lossy(q);
+                    let lower_raw_q = q.to_ascii_lowercase();
+                    let lower_dec_q = decoded_q.to_ascii_lowercase();
+                    if lower_raw_q.contains("git-receive-pack")
+                        || lower_dec_q.contains("git-receive-pack")
+                    {
                         return Err(RegistryDenyReason::denied(
                             403,
                             "git_push_blocked",
@@ -602,8 +633,10 @@ impl RegistryProxyEngine {
                         ));
                     }
                     if is_info_refs {
-                        let lower_q = q.to_ascii_lowercase();
-                        if !lower_q.contains("service=git-upload-pack") {
+                        let has_upload_pack = lower_dec_q
+                            .split('&')
+                            .any(|param| param == "service=git-upload-pack");
+                        if !has_upload_pack {
                             return Err(RegistryDenyReason::denied(
                                 403,
                                 "git_ro_service_required",
@@ -890,6 +923,7 @@ impl RegistryProxyEngine {
         tls_config: &Arc<ClientConfig>,
         upstream_overrides: &Arc<RwLock<HashMap<String, (String, bool)>>>,
         vault: &Arc<RwLock<HashMap<String, SecretVaultEntry>>>,
+        scopes: &Arc<RwLock<HashMap<String, SecretScopeRule>>>,
         event_sink: &Arc<RwLock<Option<EgressEventSink>>>,
     ) {
         let vault_guard = vault.read().await;
@@ -985,14 +1019,71 @@ impl RegistryProxyEngine {
                 .await;
                 return;
             }
+            let secret_val = entry.real_secret_value.clone();
+            drop(vault_guard);
+
+            let scope_opt = {
+                let scopes_guard = scopes.read().await;
+                scopes_guard.get(&key).cloned()
+            };
+            if let Some(scope) = scope_opt {
+                if !scope.allowed_methods.is_empty()
+                    && !scope
+                        .allowed_methods
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(method))
+                {
+                    self.record_blocked();
+                    write_json_error(
+                        stream,
+                        403,
+                        json!({
+                            "egress": "blocked_secret_exfiltration",
+                            "placeholder": placeholder,
+                            "unauthorized_domain": format!(
+                                "{} (disallowed method {})",
+                                authorized.route.upstream_host, method
+                            ),
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+                let normalized_path =
+                    AegisEgressGateway::normalize_request_path(&authorized.upstream_path);
+                if !scope.allowed_path_prefixes.is_empty()
+                    && !scope
+                        .allowed_path_prefixes
+                        .iter()
+                        .any(|p| AegisEgressGateway::path_matches_prefix(&normalized_path, p))
+                {
+                    self.record_blocked();
+                    write_json_error(
+                        stream,
+                        403,
+                        json!({
+                            "egress": "blocked_secret_exfiltration",
+                            "placeholder": placeholder,
+                            "unauthorized_domain": format!(
+                                "{} (disallowed path {})",
+                                authorized.route.upstream_host, normalized_path
+                            ),
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+
             let hdr_name = authorized
                 .route
                 .auth_header
                 .clone()
                 .unwrap_or_else(|| "Authorization".to_string());
-            custom_auth = Some((hdr_name, entry.real_secret_value.clone()));
+            custom_auth = Some((hdr_name, secret_val));
+        } else {
+            drop(vault_guard);
         }
-        drop(vault_guard);
 
         let local_proxy_base = build_local_proxy_base(headers, local_host_fallback);
         let upstream_url = format!(
@@ -1009,11 +1100,27 @@ impl RegistryProxyEngine {
         let is_cacheable = method == "GET"
             && authorized.route.cache_artifacts
             && is_immutable_artifact_path(&authorized.route, &authorized.upstream_path);
-        let cache_key = sha256_hex(&upstream_url);
+        let org_cache_scope = if custom_auth.is_some()
+            || authorized.route.auth_secret_placeholder.is_some()
+        {
+            identity.org_id.as_str()
+        } else {
+            "public"
+        };
+        let accept_norm = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let cache_key = sha256_hex(&format!("{org_cache_scope}\0{accept_norm}\0{upstream_url}"));
 
         if is_cacheable {
             if let Some(ref cache_dir) = self.config.cache_dir {
-                if let Some((ctype, cached_bytes)) = read_cached_artifact(cache_dir, &cache_key) {
+                let dir = cache_dir.clone();
+                let key = cache_key.clone();
+                if let Ok(Some((ctype, cached_bytes))) =
+                    tokio::task::spawn_blocking(move || read_cached_artifact(&dir, &key)).await
+                {
                     let n = cached_bytes.len() as u64;
                     self.record_success(eco, &authorized.upstream_path, 200, true, n);
                     let _ = write_ok_binary_response(stream, 200, "OK", &ctype, &cached_bytes).await;
@@ -1082,17 +1189,19 @@ impl RegistryProxyEngine {
                     && fetched.body.len() <= MAX_BUFFERED_RESPONSE_BYTES
                 {
                     if let Some(ref cache_dir) = self.config.cache_dir {
+                        let dir = cache_dir.clone();
+                        let key = cache_key.clone();
                         let ctype = fetched
                             .content_type
                             .as_deref()
-                            .unwrap_or("application/octet-stream");
-                        let _ = write_cached_artifact(
-                            cache_dir,
-                            &cache_key,
-                            ctype,
-                            &fetched.body,
-                            self.config.max_cache_bytes,
-                        );
+                            .unwrap_or("application/octet-stream")
+                            .to_string();
+                        let body_bytes = fetched.body.clone();
+                        let max_bytes = self.config.max_cache_bytes;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            write_cached_artifact(&dir, &key, &ctype, &body_bytes, max_bytes)
+                        })
+                        .await;
                     }
                 }
 
@@ -1378,39 +1487,16 @@ pub fn rewrite_metadata_body(
     }
 }
 
-/// Validates whether a redirect target host on `GET`/`HEAD` is safe CDN infrastructure.
-pub fn is_allowed_cdn_redirect(route_host: &str, target_host: &str) -> bool {
+/// Validates whether a redirect target host on `GET`/`HEAD` is safe CDN infrastructure
+/// for the given ecosystem route.
+pub fn is_allowed_cdn_redirect_for_eco(eco: &str, route_host: &str, target_host: &str) -> bool {
     let target = target_host.trim().to_ascii_lowercase();
     if target.eq_ignore_ascii_case(route_host) {
         return true;
     }
-    const EXACT_CDNS: &[&str] = &[
-        "static.crates.io",
-        "files.pythonhosted.org",
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-        "pkg-containers.githubusercontent.com",
-        "codeload.github.com",
-        "production.cloudflare.docker.com",
-        "storage.googleapis.com",
-        "cas-bridge.xethub.hf.co",
-        "cdn-lfs.hf.co",
-        "cdn-lfs-us-1.hf.co",
-        "cdn-lfs.huggingface.co",
-        "repo.maven.apache.org",
-        "repo1.maven.org",
-        "dl.google.com",
-        "services.gradle.org",
-        "fastly.rubygems.org",
-        "proxy.golang.org",
-        "cdn.jsdelivr.net",
-        "pub.dev",
-    ];
-    if EXACT_CDNS.iter().any(|d| *d == target) {
-        return true;
-    }
-    const SUFFIX_CDNS: &[&str] = &[
-        ".githubusercontent.com",
+    let matches_suffixes = |sfxs: &[&str]| sfxs.iter().any(|sfx| target.ends_with(sfx));
+    let is_s3 = target.starts_with("s3.") && target.ends_with(".amazonaws.com");
+    let neutral_cdns: &[&str] = &[
         ".cloudfront.net",
         ".fastly.net",
         ".fastlylb.net",
@@ -1418,19 +1504,99 @@ pub fn is_allowed_cdn_redirect(route_host: &str, target_host: &str) -> bool {
         ".akamaihd.net",
         ".r2.cloudflarestorage.com",
         ".s3.amazonaws.com",
-        ".storage.googleapis.com",
-        ".blob.core.windows.net",
-        ".archive.org",
-        ".rubygems.org",
-        ".crates.io",
-        ".hf.co",
-        ".docker.io",
     ];
-    // Prefix check `.amazonaws.com` only for `s3.*.amazonaws.com`
-    if target.starts_with("s3.") && target.ends_with(".amazonaws.com") {
+    if is_s3 || matches_suffixes(neutral_cdns) {
         return true;
     }
-    SUFFIX_CDNS.iter().any(|sfx| target.ends_with(sfx))
+    match eco {
+        "cargo-dl" | "cargo-api" | "cargo-index" => {
+            matches!(target.as_str(), "static.crates.io" | "crates.io")
+                || target.ends_with(".crates.io")
+        }
+        "pypi" | "pypi-files" => target == "files.pythonhosted.org" || target == "pypi.org",
+        "npm" | "yarn" | "jsr" | "jsr-npm" | "deno" => {
+            matches!(
+                target.as_str(),
+                "registry.npmjs.org"
+                    | "registry.yarnpkg.com"
+                    | "npm.jsr.io"
+                    | "jsr.io"
+                    | "deno.land"
+                    | "cdn.jsdelivr.net"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+            ) || target.ends_with(".githubusercontent.com")
+        }
+        "hf" => {
+            matches!(
+                target.as_str(),
+                "huggingface.co"
+                    | "cas-bridge.xethub.hf.co"
+                    | "cdn-lfs.hf.co"
+                    | "cdn-lfs-us-1.hf.co"
+                    | "cdn-lfs.huggingface.co"
+            ) || target.ends_with(".hf.co")
+        }
+        "oci-docker" | "oci-ghcr" | "oci-quay" | "oci-mcr" | "oci-gcr" | "oci-ecr-public"
+        | "brew-bottles" => {
+            matches!(
+                target.as_str(),
+                "production.cloudflare.docker.com"
+                    | "objects.githubusercontent.com"
+                    | "pkg-containers.githubusercontent.com"
+                    | "storage.googleapis.com"
+            ) || matches_suffixes(&[
+                ".githubusercontent.com",
+                ".docker.io",
+                ".blob.core.windows.net",
+                ".storage.googleapis.com",
+            ])
+        }
+        "codeload" | "github-zipball" | "composer" | "swift" | "brew-api" | "foundry-solc"
+        | "foundry-releases" | "rustup-dist" | "tectonic" | "typst" | "scarb" | "hex"
+        | "cocoapods" | "git-ro" => {
+            matches!(
+                target.as_str(),
+                "codeload.github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+            ) || target.ends_with(".githubusercontent.com")
+        }
+        "goproxy" | "gosum" => {
+            matches!(target.as_str(), "proxy.golang.org" | "storage.googleapis.com")
+                || target.ends_with(".storage.googleapis.com")
+        }
+        "pub" | "flutter-storage" => {
+            matches!(target.as_str(), "pub.dev" | "storage.googleapis.com")
+                || target.ends_with(".storage.googleapis.com")
+        }
+        "maven-central" | "apache-maven" | "google-maven" | "gradle-plugins" | "gradle-dists" => {
+            matches!(
+                target.as_str(),
+                "repo.maven.apache.org"
+                    | "repo1.maven.org"
+                    | "dl.google.com"
+                    | "services.gradle.org"
+            )
+        }
+        "rubygems" => target == "fastly.rubygems.org" || target.ends_with(".rubygems.org"),
+        "nuget" => target.ends_with(".blob.core.windows.net"),
+        "apt-ubuntu" | "apt-ubuntu-sec" | "apt-debian" | "apk-alpine" => {
+            target.ends_with(".archive.org")
+        }
+        _ => target.ends_with(".storage.googleapis.com") || target.ends_with(".blob.core.windows.net"),
+    }
+}
+
+/// Validates whether a redirect target host on `GET`/`HEAD` is safe CDN infrastructure.
+pub fn is_allowed_cdn_redirect(route_host: &str, target_host: &str) -> bool {
+    if let Some(builtin) = builtin_registry_routes()
+        .into_iter()
+        .find(|r| r.upstream_host.eq_ignore_ascii_case(route_host))
+    {
+        return is_allowed_cdn_redirect_for_eco(&builtin.eco, route_host, target_host);
+    }
+    is_allowed_cdn_redirect_for_eco("custom", route_host, target_host)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1569,13 +1735,26 @@ async fn fetch_upstream_with_redirects(
                     "Downgrade redirect to non-HTTPS location '{location}' blocked"
                 )));
             }
-            if !target_has_override && !is_allowed_cdn_redirect(&initial_route.upstream_host, &next_host) {
+            if !target_has_override && next_port != 443 {
+                return Err(FetchError::BlockedRedirect(format!(
+                    "Redirect to non-443 port {next_port} blocked"
+                )));
+            }
+            if !target_has_override
+                && !is_allowed_cdn_redirect_for_eco(
+                    &initial_route.eco,
+                    &initial_route.upstream_host,
+                    &next_host,
+                )
+            {
                 return Err(FetchError::BlockedRedirect(format!(
                     "Redirect target '{next_host}' is not an allowed CDN for '{}'",
                     initial_route.eco
                 )));
             }
-            if next_host != initial_route.upstream_host {
+            if !next_host.eq_ignore_ascii_case(&initial_route.upstream_host)
+                || next_port != initial_route.upstream_port
+            {
                 is_cross_host = true;
                 bearer_token_override = None;
             }
@@ -1856,12 +2035,19 @@ where
             let remaining = (cl - initial_len) as u64;
             if remaining > 0 {
                 let mut capped = stream.take(remaining);
-                tokio::time::timeout(
+                let copied = tokio::time::timeout(
                     std::time::Duration::from_secs(600),
                     tokio::io::copy(&mut capped, client),
                 )
                 .await
                 .map_err(|_| anyhow::anyhow!("streaming large registry artifact timed out"))??;
+                if copied != remaining {
+                    bail!(
+                        "upstream truncated large artifact stream after {} of {} bytes",
+                        initial_len as u64 + copied,
+                        cl
+                    );
+                }
             }
             client.flush().await?;
             return Ok(FetchOutcome::Streamed {
@@ -1893,7 +2079,13 @@ where
             }
             body_buf.extend_from_slice(&buf[..n]);
         }
-        body_buf.truncate(cl);
+        if body_buf.len() != cl {
+            bail!(
+                "upstream HTTP body length {} does not match Content-Length {}",
+                body_buf.len(),
+                cl
+            );
+        }
         body_buf
     } else {
         let mut body_buf = remainder;
@@ -2013,15 +2205,27 @@ fn check_outbound_dlp(
         if text.is_empty() {
             return None;
         }
-        if has_bound_secret_placeholder(text).is_some() {
-            return Some("$AOS_SECRET_*".to_string());
+        let check_vault = |candidate: &str| -> Option<String> {
+            if has_bound_secret_placeholder(candidate).is_some() {
+                return Some("$AOS_SECRET_*".to_string());
+            }
+            for &(k, entry) in vault_entries {
+                if k.starts_with(&org_prefix)
+                    && !entry.real_secret_value.is_empty()
+                    && candidate.contains(&entry.real_secret_value)
+                {
+                    return Some(entry.placeholder.clone());
+                }
+            }
+            None
+        };
+        if let Some(hit) = check_vault(text) {
+            return Some(hit);
         }
-        for &(k, entry) in vault_entries {
-            if k.starts_with(&org_prefix)
-                && !entry.real_secret_value.is_empty()
-                && text.contains(&entry.real_secret_value)
-            {
-                return Some(entry.placeholder.clone());
+        if text.contains('%') {
+            let decoded = percent_decode_lossy(text);
+            if let Some(hit) = check_vault(&decoded) {
+                return Some(hit);
             }
         }
         detect_dlp_patterns(text)
@@ -2051,8 +2255,26 @@ fn check_outbound_dlp(
         }
     }
     if !body.is_empty() {
-        let text = String::from_utf8_lossy(body);
-        if let Some(hit) = inspect_str(&text) {
+        let is_gzip = headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v.to_ascii_lowercase().contains("gzip"))
+            || body.starts_with(&[0x1f, 0x8b, 0x08]);
+        let decoded_text = if is_gzip {
+            match gunzip_bounded(body, MAX_BUFFERED_RESPONSE_BYTES) {
+                Ok(plain) => String::from_utf8_lossy(&plain).into_owned(),
+                Err(_) if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v.to_ascii_lowercase().contains("gzip")) => {
+                    return Err(RegistryDenyReason::denied(
+                        403,
+                        "dlp_violation",
+                        "Outbound gzip request body failed bounded DLP inspection",
+                    ));
+                }
+                Err(_) => String::from_utf8_lossy(body).into_owned(),
+            }
+        } else {
+            String::from_utf8_lossy(body).into_owned()
+        };
+        if let Some(hit) = inspect_str(&decoded_text) {
             return Err(RegistryDenyReason::denied(
                 403,
                 "dlp_violation",
@@ -2095,6 +2317,13 @@ fn combine_upstream_path(route: &RegistryRouteSpec, subpath: &str) -> String {
     }
 }
 
+fn is_builtin_or_reserved_route_name(name: &str) -> bool {
+    matches!(name, "git-ro" | "git" | "cargo" | "go")
+        || builtin_registry_routes()
+            .into_iter()
+            .any(|r| r.eco == name)
+}
+
 fn is_valid_route_segment(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -2111,15 +2340,28 @@ fn is_safe_hostname(h: &str) -> bool {
 
 fn has_path_traversal(path: &str) -> bool {
     let no_q = path.split('?').next().unwrap_or(path);
-    let decoded = no_q
-        .replace("%2e", ".")
-        .replace("%2E", ".")
-        .replace("%2f", "/")
-        .replace("%2F", "/")
-        .replace('\\', "/");
-    decoded
+    let mut current = no_q.to_string();
+    for _ in 0..3 {
+        if current.contains('\0') {
+            return true;
+        }
+        let normalized = current.replace('\\', "/");
+        if normalized.split('/').any(|seg| seg == ".." || seg.contains('\0')) {
+            return true;
+        }
+        let decoded = percent_decode_lossy(&current).into_owned();
+        if decoded == current {
+            break;
+        }
+        current = decoded;
+    }
+    if current.contains('\0') {
+        return true;
+    }
+    current
+        .replace('\\', "/")
         .split('/')
-        .any(|seg| seg == ".." || seg == "\0")
+        .any(|seg| seg == ".." || seg.contains('\0'))
 }
 
 fn is_safe_github_archive_path(path: &str) -> bool {
@@ -2328,6 +2570,8 @@ fn read_cached_artifact(cache_dir: &Path, key: &str) -> Option<(String, Vec<u8>)
     Some((ctype.trim().to_string(), bytes))
 }
 
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn write_cached_artifact(
     cache_dir: &Path,
     key: &str,
@@ -2337,18 +2581,28 @@ fn write_cached_artifact(
 ) -> anyhow::Result<()> {
     let sub = cache_dir.join(&key[..2]);
     std::fs::create_dir_all(&sub)?;
-    let tmp_body = sub.join(format!("{key}.body.tmp.{}", std::process::id()));
-    let tmp_ctype = sub.join(format!("{key}.ctype.tmp.{}", std::process::id()));
-    std::fs::write(&tmp_body, bytes)?;
-    std::fs::write(&tmp_ctype, ctype.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_body, std::fs::Permissions::from_mode(0o444));
-        let _ = std::fs::set_permissions(&tmp_ctype, std::fs::Permissions::from_mode(0o444));
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_body = sub.join(format!("{key}.body.tmp.{pid}.{seq}"));
+    let tmp_ctype = sub.join(format!("{key}.ctype.tmp.{pid}.{seq}"));
+    let res = (|| -> anyhow::Result<()> {
+        std::fs::write(&tmp_body, bytes)?;
+        std::fs::write(&tmp_ctype, ctype.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_body, std::fs::Permissions::from_mode(0o444));
+            let _ = std::fs::set_permissions(&tmp_ctype, std::fs::Permissions::from_mode(0o444));
+        }
+        std::fs::rename(&tmp_body, sub.join(format!("{key}.body")))?;
+        std::fs::rename(&tmp_ctype, sub.join(format!("{key}.ctype")))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_body);
+        let _ = std::fs::remove_file(&tmp_ctype);
     }
-    std::fs::rename(&tmp_body, sub.join(format!("{key}.body")))?;
-    std::fs::rename(&tmp_ctype, sub.join(format!("{key}.ctype")))?;
+    res?;
     if max_cache_bytes > 0 {
         enforce_cache_budget(cache_dir, max_cache_bytes);
     }

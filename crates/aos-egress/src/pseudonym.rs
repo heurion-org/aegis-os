@@ -66,6 +66,9 @@ struct PseudonymInner {
     max_pseudonym_len: usize,
 }
 
+const MAX_PSEUDONYM_ENTRIES: usize = 10_000;
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Thread-safe, session-scoped bidirectional mapping table backed by a zeroized CSPRNG salt.
 pub struct PseudonymSessionTable {
     salt: Zeroizing<[u8; 32]>,
@@ -132,6 +135,9 @@ impl PseudonymSessionTable {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.forward.get(raw) {
             return existing.clone();
+        }
+        if guard.reverse.len() >= MAX_PSEUDONYM_ENTRIES {
+            return format!("[REDACTED_{}_LIMIT]", kind.to_ascii_uppercase());
         }
 
         let mut chosen = String::new();
@@ -306,6 +312,15 @@ impl PseudonymSessionTable {
                 }
             }
             Value::Object(map) => {
+                if map
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| matches!(t, "thinking" | "redacted_thinking"))
+                    || map.get("thought").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    return;
+                }
+                let has_thought_sig = map.contains_key("thoughtSignature");
                 for (k, v) in map.iter_mut() {
                     let skip_key = matches!(
                         k.as_str(),
@@ -320,7 +335,12 @@ impl PseudonymSessionTable {
                             | "finish_reason"
                             | "encoding_format"
                             | "anthropic_version"
-                    );
+                            | "thinking"
+                            | "redacted_thinking"
+                            | "signature"
+                            | "thought"
+                            | "thoughtSignature"
+                    ) || (has_thought_sig && k == "text");
                     self.walk_json_outbound(v, custom_rules, skip_key, changed);
                 }
             }
@@ -613,6 +633,7 @@ impl StreamingTextRestorer {
 pub struct SseResponseTransformer<'a> {
     table: &'a PseudonymSessionTable,
     raw_buf: Vec<u8>,
+    oversized_line: bool,
     slots: HashMap<String, StreamingTextRestorer>,
     pending_event_line: Option<String>,
 }
@@ -622,6 +643,7 @@ impl<'a> SseResponseTransformer<'a> {
         Self {
             table,
             raw_buf: Vec::new(),
+            oversized_line: false,
             slots: HashMap::new(),
             pending_event_line: None,
         }
@@ -630,12 +652,31 @@ impl<'a> SseResponseTransformer<'a> {
     /// Feeds raw upstream SSE body bytes (already de-chunked if HTTP Transfer-Encoding was chunked)
     /// and returns transformed UTF-8 SSE bytes ready to send downstream.
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.raw_buf.extend_from_slice(bytes);
         let mut out = Vec::new();
+        let mut slice = bytes;
+        if self.oversized_line {
+            if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                out.extend_from_slice(&slice[..=pos]);
+                self.oversized_line = false;
+                slice = &slice[pos + 1..];
+            } else {
+                out.extend_from_slice(slice);
+                return out;
+            }
+        }
+        self.raw_buf.extend_from_slice(slice);
         while let Some(pos) = self.raw_buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = self.raw_buf.drain(..=pos).collect();
             let line_lossy = String::from_utf8_lossy(&line_bytes);
             self.process_line(&line_lossy, &mut out);
+        }
+        if self.raw_buf.len() > MAX_SSE_LINE_BYTES {
+            if let Some(ev_line) = self.pending_event_line.take() {
+                out.extend_from_slice(ev_line.as_bytes());
+            }
+            out.extend_from_slice(&self.raw_buf);
+            self.raw_buf.clear();
+            self.oversized_line = true;
         }
         out
     }
@@ -648,10 +689,11 @@ impl<'a> SseResponseTransformer<'a> {
             let line_lossy = String::from_utf8_lossy(&rem);
             self.process_line(&line_lossy, &mut out);
         }
+        self.flush_all_remaining_slots("\n", &mut out);
         if let Some(ev_line) = self.pending_event_line.take() {
             out.extend_from_slice(ev_line.as_bytes());
         }
-        self.flush_all_remaining_slots(&mut out);
+        self.oversized_line = false;
         out
     }
 
@@ -689,6 +731,11 @@ impl<'a> SseResponseTransformer<'a> {
                 if !prefix_bytes.is_empty() {
                     out.extend_from_slice(&prefix_bytes);
                 }
+                let is_message_stop =
+                    val.get("type").and_then(|v| v.as_str()) == Some("message_stop");
+                if is_message_stop {
+                    self.flush_all_remaining_slots(eol, out);
+                }
                 if let Some(ev_line) = self.pending_event_line.take() {
                     out.extend_from_slice(ev_line.as_bytes());
                 }
@@ -696,9 +743,6 @@ impl<'a> SseResponseTransformer<'a> {
                     out.extend_from_slice(b"data: ");
                     out.extend_from_slice(serialized.as_bytes());
                     out.extend_from_slice(eol.as_bytes());
-                    if val.get("type").and_then(|v| v.as_str()) == Some("message_stop") {
-                        self.flush_all_remaining_slots(out);
-                    }
                     return;
                 }
             }
@@ -904,7 +948,7 @@ impl<'a> SseResponseTransformer<'a> {
         }
 
         // OpenAI Chat Completions chunks (`choices`).
-        let mut openai_slots_to_flush: Vec<(u64, String, bool)> = Vec::new();
+        let mut openai_slots_to_flush: Vec<(u64, Option<u64>, String)> = Vec::new();
         if let Some(choices) = val.get_mut("choices").and_then(|v| v.as_array_mut()) {
             for (ci, choice) in choices.iter_mut().enumerate() {
                 let choice_idx = choice
@@ -932,7 +976,7 @@ impl<'a> SseResponseTransformer<'a> {
                 } else if has_finish {
                     let tail = self.flush_slot(&format!("openai:content:{choice_idx}"));
                     if !tail.is_empty() {
-                        openai_slots_to_flush.push((choice_idx, tail, false));
+                        openai_slots_to_flush.push((choice_idx, None, tail));
                     }
                 }
 
@@ -964,29 +1008,35 @@ impl<'a> SseResponseTransformer<'a> {
                             }
                         }
                     }
-                } else if has_finish {
+                }
+                if has_finish {
                     let prefix = format!("openai:args:{choice_idx}:");
-                    let matching_keys: Vec<String> = self
+                    let mut matching_keys: Vec<String> = self
                         .slots
                         .keys()
                         .filter(|k| k.starts_with(&prefix))
                         .cloned()
                         .collect();
+                    matching_keys.sort();
                     for key in matching_keys {
                         let tail = self.flush_slot(&key);
                         if !tail.is_empty() {
-                            openai_slots_to_flush.push((choice_idx, tail, true));
+                            let tc_idx = key
+                                .strip_prefix(&prefix)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            openai_slots_to_flush.push((choice_idx, Some(tc_idx), tail));
                         }
                     }
                 }
             }
         }
-        for (choice_idx, tail, is_args) in openai_slots_to_flush {
-            let chunk = if is_args {
+        for (choice_idx, maybe_tc_idx, tail) in openai_slots_to_flush {
+            let chunk = if let Some(tc_idx) = maybe_tc_idx {
                 json!({
                     "choices": [{
                         "index": choice_idx,
-                        "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": tail } }] }
+                        "delta": { "tool_calls": [{ "index": tc_idx, "function": { "arguments": tail } }] }
                     }]
                 })
             } else {
@@ -1039,21 +1089,23 @@ impl<'a> SseResponseTransformer<'a> {
     }
 
     fn flush_openai_before_done(&mut self, eol: &str, out: &mut Vec<u8>) {
-        let keys: Vec<String> = self
+        let mut keys: Vec<String> = self
             .slots
             .keys()
             .filter(|k| k.starts_with("openai:"))
             .cloned()
             .collect();
+        keys.sort();
         for key in keys {
             let tail = self.flush_slot(&key);
             if tail.is_empty() {
                 continue;
             }
             let payload = if let Some(rest) = key.strip_prefix("openai:args:") {
-                let mut parts = rest.split(':');
-                let ci: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                let ti: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let (ci, ti) = rest
+                    .rsplit_once(':')
+                    .map(|(c, t)| (c.parse().unwrap_or(0), t.parse().unwrap_or(0)))
+                    .unwrap_or((0, 0));
                 json!({
                     "choices": [{
                         "index": ci,
@@ -1081,52 +1133,120 @@ impl<'a> SseResponseTransformer<'a> {
         }
     }
 
-    fn flush_all_remaining_slots(&mut self, out: &mut Vec<u8>) {
-        let keys: Vec<String> = self.slots.keys().cloned().collect();
+    fn flush_all_remaining_slots(&mut self, eol: &str, out: &mut Vec<u8>) {
+        let has_pending_ev = self.pending_event_line.is_some();
+        let mut keys: Vec<String> = self.slots.keys().cloned().collect();
+        keys.sort();
         for key in keys {
             let tail = self.flush_slot(&key);
             if tail.is_empty() {
                 continue;
             }
-            let payload = if let Some(idx_str) = key.strip_prefix("anthropic:text:") {
+            let (is_anthropic_delta, payload) = if let Some(idx_str) = key.strip_prefix("anthropic:text:") {
                 let idx: u64 = idx_str.parse().unwrap_or(0);
-                Some(json!({
-                    "type": "content_block_delta",
-                    "index": idx,
-                    "delta": { "type": "text_delta", "text": tail }
-                }))
+                (
+                    true,
+                    Some(json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": { "type": "text_delta", "text": tail }
+                    })),
+                )
             } else if let Some(idx_str) = key.strip_prefix("anthropic:json:") {
                 let idx: u64 = idx_str.parse().unwrap_or(0);
-                Some(json!({
-                    "type": "content_block_delta",
-                    "index": idx,
-                    "delta": { "type": "input_json_delta", "partial_json": tail }
-                }))
-            } else if key.starts_with("openai:content:") {
-                let ci: u64 = key
-                    .strip_prefix("openai:content:")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                Some(json!({
-                    "choices": [{
-                        "index": ci,
-                        "delta": { "content": tail }
-                    }]
-                }))
+                (
+                    true,
+                    Some(json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": { "type": "input_json_delta", "partial_json": tail }
+                    })),
+                )
+            } else if let Some(idx_str) = key.strip_prefix("anthropic:thinking:") {
+                let idx: u64 = idx_str.parse().unwrap_or(0);
+                (
+                    true,
+                    Some(json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": { "type": "thinking_delta", "thinking": tail }
+                    })),
+                )
+            } else if let Some(ci_str) = key.strip_prefix("openai:content:") {
+                let ci: u64 = ci_str.parse().unwrap_or(0);
+                (
+                    false,
+                    Some(json!({
+                        "choices": [{
+                            "index": ci,
+                            "delta": { "content": tail }
+                        }]
+                    })),
+                )
+            } else if let Some(rest) = key.strip_prefix("openai:args:") {
+                let (ci, ti) = rest
+                    .rsplit_once(':')
+                    .map(|(c, t)| (c.parse().unwrap_or(0), t.parse().unwrap_or(0)))
+                    .unwrap_or((0, 0));
+                (
+                    false,
+                    Some(json!({
+                        "choices": [{
+                            "index": ci,
+                            "delta": { "tool_calls": [{ "index": ti, "function": { "arguments": tail } }] }
+                        }]
+                    })),
+                )
+            } else if let Some(rest) = key.strip_prefix("responses:text:") {
+                let (item_id, out_idx) = rest
+                    .rsplit_once(':')
+                    .map(|(id, oi)| (id, oi.parse::<u64>().unwrap_or(0)))
+                    .unwrap_or(("0", 0));
+                (
+                    false,
+                    Some(json!({
+                        "type": "response.output_text.delta",
+                        "item_id": item_id,
+                        "output_index": out_idx,
+                        "delta": tail
+                    })),
+                )
+            } else if let Some(rest) = key.strip_prefix("responses:args:") {
+                let (item_id, out_idx) = rest
+                    .rsplit_once(':')
+                    .map(|(id, oi)| (id, oi.parse::<u64>().unwrap_or(0)))
+                    .unwrap_or(("0", 0));
+                (
+                    false,
+                    Some(json!({
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": item_id,
+                        "output_index": out_idx,
+                        "delta": tail
+                    })),
+                )
             } else if key.starts_with("gemini:text:") {
-                Some(json!({
-                    "candidates": [{
-                        "content": { "parts": [{ "text": tail }] }
-                    }]
-                }))
+                (
+                    false,
+                    Some(json!({
+                        "candidates": [{
+                            "content": { "parts": [{ "text": tail }] }
+                        }]
+                    })),
+                )
             } else {
-                None
+                (false, None)
             };
             if let Some(body) = payload {
                 if let Ok(s) = serde_json::to_string(&body) {
+                    if is_anthropic_delta && has_pending_ev {
+                        out.extend_from_slice(b"event: content_block_delta");
+                        out.extend_from_slice(eol.as_bytes());
+                    }
                     out.extend_from_slice(b"data: ");
                     out.extend_from_slice(s.as_bytes());
-                    out.extend_from_slice(b"\n\n");
+                    out.extend_from_slice(eol.as_bytes());
+                    out.extend_from_slice(eol.as_bytes());
                 }
             }
         }
@@ -1400,6 +1520,40 @@ fn find_internal_host_spans(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+fn has_phone_context(text: &str, start: usize, end: usize) -> bool {
+    let mut win_start = start.saturating_sub(64);
+    while win_start > 0 && !text.is_char_boundary(win_start) {
+        win_start -= 1;
+    }
+    let mut win_end = (end + 24).min(text.len());
+    while win_end < text.len() && !text.is_char_boundary(win_end) {
+        win_end += 1;
+    }
+    let before = text[win_start..start].to_ascii_lowercase();
+    let after = text[end..win_end].to_ascii_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "phone",
+        "tel",
+        "mobile",
+        "cell",
+        "contact",
+        "call",
+        "sms",
+        "fax",
+        "whatsapp",
+        "wechat",
+        "电话",
+        "手机",
+        "联系",
+        "热线",
+        "号码",
+        "拨打",
+    ];
+    KEYWORDS
+        .iter()
+        .any(|kw| before.contains(kw) || after.contains(kw))
+}
+
 fn find_phone_spans(text: &str) -> Vec<(usize, usize, String)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -1453,6 +1607,7 @@ fn find_phone_spans(text: &str) -> Vec<(usize, usize, String)> {
                 && next_ok
                 && (b'3'..=b'9').contains(&bytes[i + 1])
                 && bytes[i + 2..i + 11].iter().all(|b| b.is_ascii_digit())
+                && has_phone_context(text, i, i + 11)
             {
                 out.push((i, i + 11, text[i..i + 11].to_string()));
                 i += 11;

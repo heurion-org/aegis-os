@@ -500,6 +500,9 @@ pub(crate) fn is_forbidden_export_dest(raw: &str, canonical: &str) -> bool {
         "/.zprofile",
         "/.gitconfig",
         "/.config/git/",
+        "/.local/bin/",
+        "/.config/autostart/",
+        "/.config/systemd/",
         "/Library/LaunchAgents/",
     ];
     const SYSTEM_PREFIXES: &[&str] = &[
@@ -585,6 +588,32 @@ pub(crate) async fn export_file_atomic_from_cas_or_bytes(
     export_file_atomic_from_cas_or_bytes_with_overwrite(cas_blob, bytes, dst, true).await
 }
 
+pub(crate) fn verify_no_symlink_ancestors(dir: &Path) -> anyhow::Result<()> {
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(std::path::MAIN_SEPARATOR_STR),
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(m) = std::fs::symlink_metadata(&cur) {
+                    if m.file_type().is_symlink() {
+                        bail!("Refusing export through symlink ancestor '{}'", cur.display());
+                    }
+                    if !m.is_dir() {
+                        bail!("Export ancestor '{}' is not a directory", cur.display());
+                    }
+                }
+            }
+            std::path::Component::ParentDir => {
+                bail!("Path traversal ('..') is forbidden in export path '{}'", dir.display());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn export_file_atomic_from_cas_or_bytes_with_overwrite(
     cas_blob: Option<PathBuf>,
     bytes: Vec<u8>,
@@ -596,6 +625,7 @@ pub(crate) async fn export_file_atomic_from_cas_or_bytes_with_overwrite(
         let parent = dst
             .parent()
             .with_context(|| format!("Destination '{}' has no parent", dst.display()))?;
+        verify_no_symlink_ancestors(parent)?;
         std::fs::create_dir_all(parent)?;
         if let Ok(meta) = std::fs::symlink_metadata(&dst) {
             if meta.file_type().is_symlink() || meta.file_type().is_dir() {
@@ -610,7 +640,7 @@ pub(crate) async fn export_file_atomic_from_cas_or_bytes_with_overwrite(
             use std::os::unix::fs::PermissionsExt;
             std::fs::metadata(&dst)
                 .ok()
-                .map(|m| m.permissions().mode() & 0o7777)
+                .map(|m| m.permissions().mode() & 0o0666)
                 .unwrap_or(0o644)
         };
 
@@ -661,21 +691,9 @@ pub(crate) async fn export_file_atomic_from_cas_or_bytes_with_overwrite(
             return Err(err);
         }
         // Re-verify immediately before atomic rename that no ancestor or destination was swapped for a symlink.
-        let mut cur = PathBuf::from("/");
-        for comp in parent.components() {
-            match comp {
-                std::path::Component::RootDir => continue,
-                std::path::Component::Normal(part) => {
-                    cur.push(part);
-                    if let Ok(m) = std::fs::symlink_metadata(&cur) {
-                        if m.file_type().is_symlink() {
-                            let _ = std::fs::remove_file(&tmp);
-                            bail!("Refusing export through symlink ancestor '{}'", cur.display());
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if let Err(err) = verify_no_symlink_ancestors(parent) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
         }
         if let Ok(m) = std::fs::symlink_metadata(&dst) {
             if m.file_type().is_symlink() || m.file_type().is_dir() {

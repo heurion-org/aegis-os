@@ -27,31 +27,7 @@ impl AegisRuntimeKernel {
             bail!("'bootstrap_remote_url' and 'bootstrap_branch' require 'bootstrap_repo: true'");
         }
 
-        let repo_arg = args.get("repo").and_then(|v| v.as_str());
-        let (host_root, repo_rel) = resolve_git_repo_target_with_options(
-            env.workspace.host_source_root(),
-            repo_arg,
-            bootstrap_repo,
-        )?;
-        let git_bin = resolve_system_git_binary()?;
-
-        let (bootstrap_remote_url, bootstrap_remote_slug) = match raw_bootstrap_url {
-            Some(ref raw) => {
-                let (u, s) = validate_bootstrap_remote_url(raw)?;
-                (Some(u), Some(s))
-            }
-            None => (None, None),
-        };
-        let bootstrap_branch = if bootstrap_repo {
-            let b = raw_bootstrap_branch.unwrap_or_else(|| "main".to_string());
-            if !is_safe_git_ref_name(&git_bin, &host_root, &b) {
-                bail!("Invalid Git bootstrap branch name '{}'", b);
-            }
-            Some(b)
-        } else {
-            None
-        };
-
+        let repo_arg = args.get("repo").and_then(|v| v.as_str()).map(str::to_string);
         let raw_paths: Vec<String> = args
             .get("paths")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -70,9 +46,6 @@ impl AegisRuntimeKernel {
             .get("skip_verify")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let (configured_verify_cmd, verify_cmd, verify_timeout_ms) =
-            resolve_workspace_verify_config(&host_root, args, skip_verify)?;
-
         let checkout_branch = args
             .get("checkout_branch")
             .and_then(|v| v.as_str())
@@ -83,32 +56,6 @@ impl AegisRuntimeKernel {
             .get("create_branch")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if let Some(ref cb) = checkout_branch {
-            if !is_safe_git_ref_name(&git_bin, &host_root, cb) {
-                bail!("Invalid Git checkout branch name '{}'", cb);
-            }
-            if create_branch {
-                let exists = run_sanitized_host_git(
-                    &git_bin,
-                    &host_root,
-                    &[],
-                    &[
-                        "rev-parse".to_string(),
-                        "-q".to_string(),
-                        "--verify".to_string(),
-                        format!("refs/heads/{cb}"),
-                    ],
-                )
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-                if exists {
-                    bail!(
-                        "Branch '{}' already exists on host; omit create_branch or set create_branch: false to switch to it",
-                        cb
-                    );
-                }
-            }
-        }
 
         let sync_mode = match args
             .get("sync")
@@ -175,7 +122,7 @@ impl AegisRuntimeKernel {
             .filter(|s| !s.is_empty())
             .unwrap_or("origin")
             .to_string();
-        let branch_arg = args.get("branch").and_then(|v| v.as_str());
+        let branch_arg = args.get("branch").and_then(|v| v.as_str()).map(str::to_string);
 
         if bootstrap_repo {
             if remote != "origin" {
@@ -184,7 +131,78 @@ impl AegisRuntimeKernel {
             if sync_mode.is_some() {
                 bail!("Cannot pass 'sync' together with 'bootstrap_repo: true'");
             }
-            if host_root.join(".git").exists() {
+        }
+
+        let ws_host_root = env.workspace.host_source_root().to_path_buf();
+        let args_for_verify = args.clone();
+        let raw_bootstrap_url_c = raw_bootstrap_url.clone();
+        let raw_bootstrap_branch_c = raw_bootstrap_branch.clone();
+        let checkout_branch_c = checkout_branch.clone();
+        let sync_mode_c = sync_mode.clone();
+        let (
+            host_root,
+            repo_rel,
+            git_bin,
+            bootstrap_remote_url,
+            bootstrap_remote_slug,
+            bootstrap_branch,
+            configured_verify_cmd,
+            verify_cmd,
+            verify_timeout_ms,
+        ) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let (host_root, repo_rel) = resolve_git_repo_target_with_options(
+                &ws_host_root,
+                repo_arg.as_deref(),
+                bootstrap_repo,
+            )?;
+            let git_bin = resolve_system_git_binary()?;
+            let (bootstrap_remote_url, bootstrap_remote_slug) = match raw_bootstrap_url_c {
+                Some(ref raw) => {
+                    let (u, s) = validate_bootstrap_remote_url(raw)?;
+                    (Some(u), Some(s))
+                }
+                None => (None, None),
+            };
+            let bootstrap_branch = if bootstrap_repo {
+                let b = raw_bootstrap_branch_c.unwrap_or_else(|| "main".to_string());
+                if !is_safe_git_ref_name(&git_bin, &host_root, &b) {
+                    bail!("Invalid Git bootstrap branch name '{}'", b);
+                }
+                Some(b)
+            } else {
+                None
+            };
+            let (configured_verify_cmd, verify_cmd, verify_timeout_ms) =
+                resolve_workspace_verify_config(&host_root, &args_for_verify, skip_verify)?;
+
+            if let Some(ref cb) = checkout_branch_c {
+                if !is_safe_git_ref_name(&git_bin, &host_root, cb) {
+                    bail!("Invalid Git checkout branch name '{}'", cb);
+                }
+                if create_branch {
+                    let exists = run_sanitized_host_git(
+                        &git_bin,
+                        &host_root,
+                        &[],
+                        &[
+                            "rev-parse".to_string(),
+                            "-q".to_string(),
+                            "--verify".to_string(),
+                            format!("refs/heads/{cb}"),
+                        ],
+                    )
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                    if exists {
+                        bail!(
+                            "Branch '{}' already exists on host; omit create_branch or set create_branch: false to switch to it",
+                            cb
+                        );
+                    }
+                }
+            }
+
+            if bootstrap_repo && sync_mode_c.is_none() && host_root.join(".git").exists() {
                 let existing = run_sanitized_host_git(
                     &git_bin,
                     &host_root,
@@ -218,7 +236,21 @@ impl AegisRuntimeKernel {
                     );
                 }
             }
-        }
+
+            Ok((
+                host_root,
+                repo_rel,
+                git_bin,
+                bootstrap_remote_url,
+                bootstrap_remote_slug,
+                bootstrap_branch,
+                configured_verify_cmd,
+                verify_cmd,
+                verify_timeout_ms,
+            ))
+        })
+        .await
+        .context("workspace_git git inspection task panicked")??;
 
         if auto_commit_shadow {
             let _ = env.workspace.refresh_from_host().await;
@@ -268,7 +300,11 @@ impl AegisRuntimeKernel {
         if commit_message.is_some() && paths.is_empty() {
             if bootstrap_repo {
                 bootstrap_stage_all = true;
-                let (cnt, snap) = compute_bootstrap_tree_snapshot(&host_root)?;
+                let hr = host_root.clone();
+                let (cnt, snap) =
+                    tokio::task::spawn_blocking(move || compute_bootstrap_tree_snapshot(&hr))
+                        .await
+                        .context("bootstrap tree snapshot task panicked")??;
                 if cnt == 0 {
                     bail!(
                         "Cannot commit during bootstrap_repo: directory '{}' has no non-ignored files",
@@ -356,168 +392,184 @@ impl AegisRuntimeKernel {
             })
             .cloned()
             .collect();
-        if commit_message.is_some() && !host_only_paths.is_empty() && host_root.join(".git").exists() {
-            let mut status_args = vec![
-                "status".to_string(),
-                "--porcelain".to_string(),
-                "--untracked-files=all".to_string(),
-                "--".to_string(),
-            ];
-            status_args.extend(host_only_paths.iter().cloned());
-            let status_out = run_sanitized_host_git(&git_bin, &host_root, &[], &status_args)?;
-            if !status_out.status.success() {
-                bail!(
-                    "git status failed on host repo '{}': {}",
-                    host_root.display(),
-                    String::from_utf8_lossy(&status_out.stderr).trim()
-                );
-            }
-            if String::from_utf8_lossy(&status_out.stdout).trim().is_empty() {
-                bail!(
-                    "No uncommitted host changes found in {:?}; nothing to commit (did you call workspace_commit or pass auto_commit_shadow: true?)",
-                    host_only_paths
-                );
-            }
-        }
-
-        let head_sha = if host_root.join(".git").exists() {
-            let head_out = run_sanitized_host_git(
-                &git_bin,
-                &host_root,
-                &[],
-                &["rev-parse".to_string(), "--verify".to_string(), "HEAD".to_string()],
-            )?;
-            if head_out.status.success() {
-                String::from_utf8_lossy(&head_out.stdout).trim().to_string()
-            } else {
-                "UNBORN".to_string()
-            }
-        } else {
-            "UNBORN".to_string()
-        };
-
-        if let Some(ref t) = tag {
-            if !is_safe_git_ref_name(&git_bin, &host_root, t) {
-                bail!("Invalid Git tag name '{}'", t);
-            }
-            if !force_tag {
-                let exists = run_sanitized_host_git(
-                    &git_bin,
-                    &host_root,
-                    &[],
-                    &[
-                        "rev-parse".to_string(),
-                        "-q".to_string(),
-                        "--verify".to_string(),
-                        format!("refs/tags/{t}"),
-                    ],
-                )
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-                if exists {
+        let has_commit_message = commit_message.is_some();
+        let git_bin_c = git_bin.clone();
+        let host_root_c = host_root.clone();
+        let host_only_c = host_only_paths.clone();
+        let tag_c = tag.clone();
+        let remote_c = remote.clone();
+        let branch_arg_c = branch_arg.clone();
+        let checkout_branch_c = checkout_branch.clone();
+        let bootstrap_branch_c = bootstrap_branch.clone();
+        let bootstrap_remote_url_c = bootstrap_remote_url.clone();
+        let has_sync = sync_mode.is_some();
+        let (head_sha, remote_url, push_branch) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            if has_commit_message && !host_only_c.is_empty() && host_root_c.join(".git").exists() {
+                let mut status_args = vec![
+                    "status".to_string(),
+                    "--porcelain".to_string(),
+                    "--untracked-files=all".to_string(),
+                    "--".to_string(),
+                ];
+                status_args.extend(host_only_c.iter().cloned());
+                let status_out = run_sanitized_host_git(&git_bin_c, &host_root_c, &[], &status_args)?;
+                if !status_out.status.success() {
                     bail!(
-                        "Git tag '{}' already exists on host; pass force_tag: true to move it",
-                        t
+                        "git status failed on host repo '{}': {}",
+                        host_root_c.display(),
+                        String::from_utf8_lossy(&status_out.stderr).trim()
+                    );
+                }
+                if String::from_utf8_lossy(&status_out.stdout).trim().is_empty() {
+                    bail!(
+                        "No uncommitted host changes found in {:?}; nothing to commit (did you call workspace_commit or pass auto_commit_shadow: true?)",
+                        host_only_c
                     );
                 }
             }
-        }
 
-        let mut remote_url = bootstrap_remote_url.clone();
-        let mut push_branch = None;
-        if push || sync_mode.is_some() {
-            if !is_safe_remote_name(&remote) {
-                bail!(
-                    "Invalid Git remote name '{}' (raw URLs and flags are forbidden; use a configured remote name like 'origin')",
-                    remote
-                );
+            let head_sha = if host_root_c.join(".git").exists() {
+                let head_out = run_sanitized_host_git(
+                    &git_bin_c,
+                    &host_root_c,
+                    &[],
+                    &["rev-parse".to_string(), "--verify".to_string(), "HEAD".to_string()],
+                )?;
+                if head_out.status.success() {
+                    String::from_utf8_lossy(&head_out.stdout).trim().to_string()
+                } else {
+                    "UNBORN".to_string()
+                }
+            } else {
+                "UNBORN".to_string()
+            };
+
+            if let Some(ref t) = tag_c {
+                if !is_safe_git_ref_name(&git_bin_c, &host_root_c, t) {
+                    bail!("Invalid Git tag name '{}'", t);
+                }
+                if !force_tag {
+                    let exists = run_sanitized_host_git(
+                        &git_bin_c,
+                        &host_root_c,
+                        &[],
+                        &[
+                            "rev-parse".to_string(),
+                            "-q".to_string(),
+                            "--verify".to_string(),
+                            format!("refs/tags/{t}"),
+                        ],
+                    )
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                    if exists {
+                        bail!(
+                            "Git tag '{}' already exists on host; pass force_tag: true to move it",
+                            t
+                        );
+                    }
+                }
             }
-            if bootstrap_repo {
-                if remote_url.is_none() && host_root.join(".git").exists() {
+
+            let mut remote_url = bootstrap_remote_url_c;
+            let mut push_branch = None;
+            if push || has_sync {
+                if !is_safe_remote_name(&remote_c) {
+                    bail!(
+                        "Invalid Git remote name '{}' (raw URLs and flags are forbidden; use a configured remote name like 'origin')",
+                        remote_c
+                    );
+                }
+                if bootstrap_repo {
+                    if remote_url.is_none() && host_root_c.join(".git").exists() {
+                        let url_out = run_sanitized_host_git(
+                            &git_bin_c,
+                            &host_root_c,
+                            &[],
+                            &[
+                                "remote".to_string(),
+                                "get-url".to_string(),
+                                "--".to_string(),
+                                remote_c.clone(),
+                            ],
+                        )?;
+                        if url_out.status.success() {
+                            remote_url = Some(String::from_utf8_lossy(&url_out.stdout).trim().to_string());
+                        }
+                    }
+                    if remote_url.is_none() {
+                        bail!("bootstrap_repo with push: true requires 'bootstrap_remote_url'");
+                    }
+                } else {
                     let url_out = run_sanitized_host_git(
-                        &git_bin,
-                        &host_root,
+                        &git_bin_c,
+                        &host_root_c,
                         &[],
                         &[
                             "remote".to_string(),
                             "get-url".to_string(),
                             "--".to_string(),
-                            remote.clone(),
+                            remote_c.clone(),
                         ],
                     )?;
-                    if url_out.status.success() {
-                        remote_url = Some(String::from_utf8_lossy(&url_out.stdout).trim().to_string());
+                    if !url_out.status.success() {
+                        bail!(
+                            "Git remote '{}' is not configured in host repository '{}'",
+                            remote_c,
+                            host_root_c.display()
+                        );
                     }
+                    remote_url = Some(String::from_utf8_lossy(&url_out.stdout).trim().to_string());
                 }
-                if remote_url.is_none() {
-                    bail!("bootstrap_repo with push: true requires 'bootstrap_remote_url'");
-                }
-            } else {
-                let url_out = run_sanitized_host_git(
-                    &git_bin,
-                    &host_root,
-                    &[],
-                    &[
-                        "remote".to_string(),
-                        "get-url".to_string(),
-                        "--".to_string(),
-                        remote.clone(),
-                    ],
-                )?;
-                if !url_out.status.success() {
-                    bail!(
-                        "Git remote '{}' is not configured in host repository '{}'",
-                        remote,
-                        host_root.display()
-                    );
-                }
-                remote_url = Some(String::from_utf8_lossy(&url_out.stdout).trim().to_string());
-            }
 
-            push_branch = match branch_arg {
-                Some(s) if s.trim().is_empty() => {
-                    if !push || tag.is_some() {
-                        None
-                    } else {
-                        bail!("Empty 'branch' in workspace_git push requires 'tag' to be set");
-                    }
-                }
-                Some(s) => {
-                    let b = s.trim().to_string();
-                    if !is_safe_git_ref_name(&git_bin, &host_root, &b) {
-                        bail!("Invalid Git branch name '{}'", b);
-                    }
-                    Some(b)
-                }
-                None => {
-                    if let Some(ref cb) = checkout_branch {
-                        Some(cb.clone())
-                    } else if let Some(ref bb) = bootstrap_branch {
-                        Some(bb.clone())
-                    } else {
-                        let sym = run_sanitized_host_git(
-                            &git_bin,
-                            &host_root,
-                            &[],
-                            &[
-                                "symbolic-ref".to_string(),
-                                "--quiet".to_string(),
-                                "--short".to_string(),
-                                "HEAD".to_string(),
-                            ],
-                        )?;
-                        if sym.status.success() {
-                            let b = String::from_utf8_lossy(&sym.stdout).trim().to_string();
-                            (!b.is_empty()).then_some(b)
-                        } else if !push || tag.is_some() {
+                push_branch = match branch_arg_c.as_deref() {
+                    Some(s) if s.trim().is_empty() => {
+                        if !push || tag_c.is_some() {
                             None
                         } else {
-                            bail!("Host repository HEAD is detached; specify an explicit 'branch' or 'tag' to push");
+                            bail!("Empty 'branch' in workspace_git push requires 'tag' to be set");
                         }
                     }
-                }
-            };
-        }
+                    Some(s) => {
+                        let b = s.trim().to_string();
+                        if !is_safe_git_ref_name(&git_bin_c, &host_root_c, &b) {
+                            bail!("Invalid Git branch name '{}'", b);
+                        }
+                        Some(b)
+                    }
+                    None => {
+                        if let Some(ref cb) = checkout_branch_c {
+                            Some(cb.clone())
+                        } else if let Some(ref bb) = bootstrap_branch_c {
+                            Some(bb.clone())
+                        } else {
+                            let sym = run_sanitized_host_git(
+                                &git_bin_c,
+                                &host_root_c,
+                                &[],
+                                &[
+                                    "symbolic-ref".to_string(),
+                                    "--quiet".to_string(),
+                                    "--short".to_string(),
+                                    "HEAD".to_string(),
+                                ],
+                            )?;
+                            if sym.status.success() {
+                                let b = String::from_utf8_lossy(&sym.stdout).trim().to_string();
+                                (!b.is_empty()).then_some(b)
+                            } else if !push || tag_c.is_some() {
+                                None
+                            } else {
+                                bail!("Host repository HEAD is detached; specify an explicit 'branch' or 'tag' to push");
+                            }
+                        }
+                    }
+                };
+            }
+            Ok((head_sha, remote_url, push_branch))
+        })
+        .await
+        .context("workspace_git git inspection task panicked")??;
 
         let mut file_hashes: Vec<(String, String)> = Vec::with_capacity(paths.len());
         let mut diffs: Vec<aos_core::FileDiffEntry> =
@@ -596,74 +648,98 @@ impl AegisRuntimeKernel {
 
         for p in &host_only_paths {
             let full = host_root.join(p);
-            let meta_opt = std::fs::symlink_metadata(&full).ok();
-            let (hash_str, change_type, new_size) = match meta_opt {
-                Some(ref m) if m.file_type().is_symlink() => {
-                    let link = std::fs::read_link(&full)?;
-                    let link_bytes = link.to_string_lossy().as_bytes().to_vec();
-                    let h = hex::encode(Sha256::digest(&link_bytes));
-                    (format!("symlink:{h}"), DiffChangeType::Modified, Some(link_bytes.len() as u64))
-                }
-                Some(ref m) if m.is_file() => {
-                    let bytes = tokio::fs::read(&full).await?;
-                    let h = hex::encode(Sha256::digest(&bytes));
-                    let ct = if head_sha == "UNBORN" {
-                        DiffChangeType::Added
-                    } else {
-                        DiffChangeType::Modified
+            let full_c = full.clone();
+            let git_bin_c = git_bin.clone();
+            let host_root_c = host_root.clone();
+            let head_sha_c = head_sha.clone();
+            let p_c = p.clone();
+            let (hash_str, change_type, new_size, preview) =
+                tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                    let meta_opt = std::fs::symlink_metadata(&full_c).ok();
+                    let (hash_str, change_type, new_size, cached_bytes) = match meta_opt {
+                        Some(ref m) if m.file_type().is_symlink() => {
+                            let link = std::fs::read_link(&full_c)?;
+                            let link_bytes = link.to_string_lossy().as_bytes().to_vec();
+                            let h = hex::encode(Sha256::digest(&link_bytes));
+                            (
+                                format!("symlink:{h}"),
+                                DiffChangeType::Modified,
+                                Some(link_bytes.len() as u64),
+                                None,
+                            )
+                        }
+                        Some(ref m) if m.is_file() => {
+                            let bytes = std::fs::read(&full_c)?;
+                            let h = hex::encode(Sha256::digest(&bytes));
+                            let ct = if head_sha_c == "UNBORN" {
+                                DiffChangeType::Added
+                            } else {
+                                DiffChangeType::Modified
+                            };
+                            (
+                                format!("sha256:{h}"),
+                                ct,
+                                Some(bytes.len() as u64),
+                                Some(bytes),
+                            )
+                        }
+                        Some(_) => {
+                            bail!(
+                                "Path '{}' is a directory; pass explicit file paths to workspace_git",
+                                p_c
+                            );
+                        }
+                        None => ("DELETED".to_string(), DiffChangeType::Deleted, Some(0), None),
                     };
-                    (format!("sha256:{h}"), ct, Some(bytes.len() as u64))
-                }
-                Some(_) => {
-                    bail!(
-                        "Path '{}' is a directory; pass explicit file paths to workspace_git",
-                        p
-                    );
-                }
-                None => ("DELETED".to_string(), DiffChangeType::Deleted, Some(0)),
-            };
-            file_hashes.push((p.clone(), hash_str.clone()));
 
-            let mut preview: Option<String> = None;
-            if head_sha != "UNBORN" {
-                if let Ok(d_out) = run_sanitized_host_git(
-                    &git_bin,
-                    &host_root,
-                    &[],
-                    &[
-                        "diff".to_string(),
-                        "--no-ext-diff".to_string(),
-                        "--no-textconv".to_string(),
-                        "HEAD".to_string(),
-                        "--".to_string(),
-                        p.clone(),
-                    ],
-                ) {
-                    if d_out.status.success() {
-                        let s = String::from_utf8_lossy(&d_out.stdout).to_string();
-                        if !s.trim().is_empty() {
-                            preview = Some(s.chars().take(16 * 1024).collect());
+                    let mut preview: Option<String> = None;
+                    if head_sha_c != "UNBORN" {
+                        if let Ok(d_out) = run_sanitized_host_git(
+                            &git_bin_c,
+                            &host_root_c,
+                            &[],
+                            &[
+                                "diff".to_string(),
+                                "--no-ext-diff".to_string(),
+                                "--no-textconv".to_string(),
+                                "HEAD".to_string(),
+                                "--".to_string(),
+                                p_c.clone(),
+                            ],
+                        ) {
+                            if d_out.status.success() {
+                                let s = String::from_utf8_lossy(&d_out.stdout).to_string();
+                                if !s.trim().is_empty() {
+                                    preview = Some(s.chars().take(16 * 1024).collect());
+                                }
+                            }
                         }
                     }
-                }
-            }
-            if preview.is_none() && full.is_file() {
-                if let Ok(bytes) = tokio::fs::read(&full).await {
-                    preview = Some(match String::from_utf8(bytes) {
-                        Ok(txt) => {
-                            let lines: Vec<String> = txt
-                                .lines()
-                                .take(80)
-                                .map(|l| format!("+{l}"))
-                                .collect();
-                            format!("--- /dev/null\n+++ b/{p}\n{}", lines.join("\n"))
+                    if preview.is_none() {
+                        if let Some(bytes) = cached_bytes {
+                            preview = Some(match String::from_utf8(bytes) {
+                                Ok(txt) => {
+                                    let lines: Vec<String> = txt
+                                        .lines()
+                                        .take(80)
+                                        .map(|l| format!("+{l}"))
+                                        .collect();
+                                    format!("--- /dev/null\n+++ b/{p_c}\n{}", lines.join("\n"))
+                                }
+                                Err(e) => {
+                                    format!(
+                                        "--- /dev/null\n+++ b/{p_c}\n+[binary {} bytes]",
+                                        e.into_bytes().len()
+                                    )
+                                }
+                            });
                         }
-                        Err(e) => {
-                            format!("--- /dev/null\n+++ b/{p}\n+[binary {} bytes]", e.into_bytes().len())
-                        }
-                    });
-                }
-            }
+                    }
+                    Ok((hash_str, change_type, new_size, preview))
+                })
+                .await
+                .context("workspace_git diff preview task panicked")??;
+            file_hashes.push((p.clone(), hash_str.clone()));
             diffs.push(aos_core::FileDiffEntry {
                 relative_path: p.clone(),
                 change_type,
@@ -1771,14 +1847,19 @@ impl AegisRuntimeKernel {
             .and_then(|v| v.as_str())
             .context("Missing 'program' for host_exec")?;
         let shadow_root = env.workspace.shadow_root().to_path_buf();
-        let host_root = env.workspace.host_source_root().to_path_buf();
-        let sbx_cfg = env.sandbox.config();
-        let resolved_program = resolve_host_program(
-            raw_program,
-            &cfg.clean_host_path,
-            &shadow_root,
-            &sbx_cfg.agent_home_dir,
-        )?;
+        let sbx_cfg = env.sandbox.config().clone();
+        let raw_program_c = raw_program.to_string();
+        let clean_host_path_c = cfg.clean_host_path.clone();
+        let resolved_program = tokio::task::spawn_blocking(move || {
+            resolve_host_program(
+                &raw_program_c,
+                &clean_host_path_c,
+                &shadow_root,
+                &sbx_cfg.agent_home_dir,
+            )
+        })
+        .await
+        .context("host_exec resolve_host_program task panicked")??;
         let resolved_program_str = resolved_program.display().to_string();
 
         let raw_args: Vec<String> = match args.get("args") {
@@ -1838,38 +1919,45 @@ impl AegisRuntimeKernel {
             }
         }
 
-        let mut staged_inputs = std::collections::BTreeMap::new();
-        let mut staged_bytes: std::collections::BTreeMap<String, Vec<u8>> =
-            std::collections::BTreeMap::new();
-        let mut digest_map: std::collections::BTreeMap<String, String> =
-            std::collections::BTreeMap::new();
-        let mut total_input_bytes = 0usize;
-        for rel_str in ordered_input_paths {
-            let rel_path = PathBuf::from(&rel_str);
-            let (bytes, executable) =
-                read_workspace_file_for_host_exec(&shadow_root, &host_root, &rel_path)?;
-            total_input_bytes = total_input_bytes.saturating_add(bytes.len());
-            if total_input_bytes > MAX_HOST_EXEC_TOTAL_INPUT_BYTES {
-                bail!("Cumulative host_exec input bundle exceeds 16 MiB limit");
-            }
-            let digest = hex::encode(Sha256::digest(&bytes));
-            digest_map.insert(
-                rel_str.clone(),
-                format!(
-                    "{}:{}",
-                    if executable { "0555" } else { "0444" },
-                    digest
-                ),
-            );
-            staged_inputs.insert(
-                rel_str.clone(),
-                HostExecStagedInput {
-                    sha256: digest,
-                    executable,
-                },
-            );
-            staged_bytes.insert(rel_str, bytes);
-        }
+        let shadow_root_inputs = env.workspace.shadow_root().to_path_buf();
+        let host_root_inputs = env.workspace.host_source_root().to_path_buf();
+        let (staged_inputs, staged_bytes, digest_map) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let mut staged_inputs = std::collections::BTreeMap::new();
+                let mut staged_bytes: std::collections::BTreeMap<String, Vec<u8>> =
+                    std::collections::BTreeMap::new();
+                let mut digest_map: std::collections::BTreeMap<String, String> =
+                    std::collections::BTreeMap::new();
+                let mut total_input_bytes = 0usize;
+                for rel_str in ordered_input_paths {
+                    let rel_path = PathBuf::from(&rel_str);
+                    let (bytes, executable) = read_workspace_file_for_host_exec(
+                        &shadow_root_inputs,
+                        &host_root_inputs,
+                        &rel_path,
+                    )?;
+                    total_input_bytes = total_input_bytes.saturating_add(bytes.len());
+                    if total_input_bytes > MAX_HOST_EXEC_TOTAL_INPUT_BYTES {
+                        bail!("Cumulative host_exec input bundle exceeds 16 MiB limit");
+                    }
+                    let digest = hex::encode(Sha256::digest(&bytes));
+                    digest_map.insert(
+                        rel_str.clone(),
+                        format!("{}:{}", if executable { "0555" } else { "0444" }, digest),
+                    );
+                    staged_inputs.insert(
+                        rel_str.clone(),
+                        HostExecStagedInput {
+                            sha256: digest,
+                            executable,
+                        },
+                    );
+                    staged_bytes.insert(rel_str, bytes);
+                }
+                Ok((staged_inputs, staged_bytes, digest_map))
+            })
+            .await
+            .context("host_exec input staging task panicked")??;
 
         let raw_outputs: Vec<String> = match args.get("output_files") {
             Some(v) if !v.is_null() => serde_json::from_value(v.clone())
@@ -1952,13 +2040,22 @@ impl AegisRuntimeKernel {
         let evidence_hash = hex::encode(Sha256::digest(&canonical));
 
         let frozen_base = cfg.session_dir.join("host_exec_frozen");
-        ensure_host_exec_dir_0700(&frozen_base)?;
         let frozen_dir = frozen_base.join(&evidence_hash);
-        ensure_host_exec_dir_0700(&frozen_dir)?;
-        for (rel_str, bytes) in &staged_bytes {
-            let staged = &staged_inputs[rel_str];
-            write_frozen_file_0444(&frozen_dir, rel_str, bytes, &staged.sha256)?;
-        }
+        let frozen_base_c = frozen_base.clone();
+        let frozen_dir_c = frozen_dir.clone();
+        let staged_inputs_c = staged_inputs.clone();
+        let staged_bytes_c = staged_bytes.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            ensure_host_exec_dir_0700(&frozen_base_c)?;
+            ensure_host_exec_dir_0700(&frozen_dir_c)?;
+            for (rel_str, bytes) in &staged_bytes_c {
+                let staged = &staged_inputs_c[rel_str];
+                write_frozen_file_0444(&frozen_dir_c, rel_str, bytes, &staged.sha256)?;
+            }
+            Ok(())
+        })
+        .await
+        .context("host_exec frozen bundle staging task panicked")??;
 
         let resource = format!(
             "host_exec:{}{}",
@@ -2070,52 +2167,65 @@ impl AegisRuntimeKernel {
         };
 
         let runs_base = plan.config.session_dir.join("host_exec_runs");
-        ensure_host_exec_dir_0700(&runs_base)?;
         let run_root = runs_base.join(Uuid::new_v4().simple().to_string());
         let work_dir = run_root.join("work");
         let tmp_dir = run_root.join("tmp");
-        ensure_host_exec_dir_0700(&run_root)?;
-        ensure_host_exec_dir_0700(&work_dir)?;
-        ensure_host_exec_dir_0700(&tmp_dir)?;
         let cleanup_guard = RunDirCleanupGuard(run_root.clone());
 
-        // Copy every frozen input into `work_dir` after re-verifying its SHA-256 digest.
-        for (rel_str, staged) in &plan.inputs {
-            let rel_path = shadow_relative(rel_str)?;
-            let src = plan.frozen_dir.join(&rel_path);
-            let meta = std::fs::symlink_metadata(&src)
-                .with_context(|| format!("Missing frozen input '{}'", rel_str))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                bail!("Refusing non-regular or symlink frozen input '{}'", rel_str);
+        let runs_base_c = runs_base.clone();
+        let run_root_c = run_root.clone();
+        let work_dir_c = work_dir.clone();
+        let tmp_dir_c = tmp_dir.clone();
+        let frozen_dir_c = plan.frozen_dir.clone();
+        let inputs_c = plan.inputs.clone();
+        let outputs_c = plan.output_files.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            ensure_host_exec_dir_0700(&runs_base_c)?;
+            ensure_host_exec_dir_0700(&run_root_c)?;
+            ensure_host_exec_dir_0700(&work_dir_c)?;
+            ensure_host_exec_dir_0700(&tmp_dir_c)?;
+
+            // Copy every frozen input into `work_dir` after re-verifying its SHA-256 digest.
+            for (rel_str, staged) in &inputs_c {
+                let rel_path = shadow_relative(rel_str)?;
+                let src = frozen_dir_c.join(&rel_path);
+                let meta = std::fs::symlink_metadata(&src)
+                    .with_context(|| format!("Missing frozen input '{}'", rel_str))?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    bail!("Refusing non-regular or symlink frozen input '{}'", rel_str);
+                }
+                let bytes = std::fs::read(&src)?;
+                let actual = hex::encode(Sha256::digest(&bytes));
+                if actual != staged.sha256 {
+                    bail!(
+                        "TOCTOU integrity error: frozen input '{}' hash mismatch (expected {}, got {})",
+                        rel_str,
+                        staged.sha256,
+                        actual
+                    );
+                }
+                let dst = work_dir_c.join(&rel_path);
+                if let Some(parent) = dst.parent() {
+                    ensure_host_exec_dir_0700(parent)?;
+                }
+                std::fs::write(&dst, &bytes)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = if staged.executable { 0o555 } else { 0o444 };
+                    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode));
+                }
             }
-            let bytes = std::fs::read(&src)?;
-            let actual = hex::encode(Sha256::digest(&bytes));
-            if actual != staged.sha256 {
-                bail!(
-                    "TOCTOU integrity error: frozen input '{}' hash mismatch (expected {}, got {})",
-                    rel_str,
-                    staged.sha256,
-                    actual
-                );
+            for out_rel in &outputs_c {
+                let rel_path = shadow_relative(out_rel)?;
+                if let Some(parent) = work_dir_c.join(&rel_path).parent() {
+                    ensure_host_exec_dir_0700(parent)?;
+                }
             }
-            let dst = work_dir.join(&rel_path);
-            if let Some(parent) = dst.parent() {
-                ensure_host_exec_dir_0700(parent)?;
-            }
-            std::fs::write(&dst, &bytes)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = if staged.executable { 0o555 } else { 0o444 };
-                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode));
-            }
-        }
-        for out_rel in &plan.output_files {
-            let rel_path = shadow_relative(out_rel)?;
-            if let Some(parent) = work_dir.join(&rel_path).parent() {
-                ensure_host_exec_dir_0700(parent)?;
-            }
-        }
+            Ok(())
+        })
+        .await
+        .context("host_exec work_dir staging task panicked")??;
 
         let mut std_cmd = std::process::Command::new(&plan.resolved_program);
         if let Some(ref script_rel) = plan.script_rel {
@@ -2230,19 +2340,30 @@ impl AegisRuntimeKernel {
         .and_then(|r| r.ok())
         .unwrap_or((Vec::new(), false));
 
-        let harvested_outputs = harvest_host_exec_outputs(
-            &work_dir,
-            env.workspace.shadow_root(),
-            &plan.output_files,
-        )?;
+        let work_dir_h = work_dir.clone();
+        let shadow_root_h = env.workspace.shadow_root().to_path_buf();
+        let output_files_h = plan.output_files.clone();
+        let session_dir_h = plan.config.session_dir.clone();
+        let admin_secret = self.paas.admin_secret();
+        let (harvested_outputs, extra_secrets) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let harvested = harvest_host_exec_outputs(
+                    &work_dir_h,
+                    &shadow_root_h,
+                    &output_files_h,
+                )?;
+                let mut extra_secrets = vec![admin_secret];
+                if let Ok(tok) = std::fs::read_to_string(session_dir_h.join("agent.token")) {
+                    extra_secrets.push(tok);
+                }
+                if let Ok(tok) = std::fs::read_to_string(session_dir_h.join("human.token")) {
+                    extra_secrets.push(tok);
+                }
+                Ok((harvested, extra_secrets))
+            })
+            .await
+            .context("host_exec output harvesting task panicked")??;
 
-        let mut extra_secrets = vec![self.paas.admin_secret()];
-        if let Ok(tok) = std::fs::read_to_string(plan.config.session_dir.join("agent.token")) {
-            extra_secrets.push(tok);
-        }
-        if let Ok(tok) = std::fs::read_to_string(plan.config.session_dir.join("human.token")) {
-            extra_secrets.push(tok);
-        }
         let (clean_stdout, mut dlp_hits) = scrub_host_exec_output(&raw_out, out_trunc, &extra_secrets);
         let (clean_stderr, err_hits) = scrub_host_exec_output(&raw_err, err_trunc, &extra_secrets);
         for h in err_hits {
@@ -2251,7 +2372,7 @@ impl AegisRuntimeKernel {
             }
         }
 
-        drop(cleanup_guard);
+        let _ = tokio::task::spawn_blocking(move || drop(cleanup_guard)).await;
         drop(run_guard);
 
         Ok(json!({

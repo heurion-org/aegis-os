@@ -386,7 +386,13 @@ pub const ENROLL_PAGE_HTML: &str = r##"<!doctype html>
       const lbl = document.createElement('p'); lbl.className = 'label-caps'; lbl.textContent = 'ENROLLED · RFC 6238 TOTP'; card.appendChild(lbl);
       const h = document.createElement('h1'); h.textContent = 'Approver enrolled for ' + data.org_id; card.appendChild(h);
       const p1 = document.createElement('p'); p1.textContent = 'Scan this QR code with your authenticator app:'; card.appendChild(p1);
-      const qr = document.createElement('div'); qr.className = 'qr'; qr.innerHTML = data.qr_svg; card.appendChild(qr);
+      const qr = document.createElement('div'); qr.className = 'qr';
+      const svgDoc = new DOMParser().parseFromString(String(data.qr_svg || ''), 'image/svg+xml');
+      const svgEl = svgDoc && svgDoc.documentElement && svgDoc.documentElement.tagName && svgDoc.documentElement.tagName.toLowerCase() === 'svg'
+        ? document.importNode(svgDoc.documentElement, true)
+        : null;
+      if (svgEl) { qr.appendChild(svgEl); }
+      card.appendChild(qr);
       const p2 = document.createElement('p'); p2.append('Or enter this key manually: '); const c = document.createElement('code'); c.textContent = data.secret; p2.appendChild(c); card.appendChild(p2);
       const p3 = document.createElement('p'); const a = document.createElement('a'); a.href = data.otpauth_uri; a.textContent = 'Open in authenticator app (on this phone)'; p3.appendChild(a); card.appendChild(p3);
       const p4 = document.createElement('p'); p4.textContent = 'This key is shown once. Approve escalations in your browser (/approve or /dashboard) or enter the 6-digit code in chat.'; card.appendChild(p4);

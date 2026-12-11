@@ -314,9 +314,9 @@ impl SharedBudgetPool {
         actual_tokens: u64,
     ) {
         if actual_cost_micro_usd >= reservation.reserved_cost_micro_usd {
-            self.spent_cost_micro_usd.fetch_add(
+            Self::saturating_add_atomic(
+                &self.spent_cost_micro_usd,
                 actual_cost_micro_usd - reservation.reserved_cost_micro_usd,
-                Ordering::AcqRel,
             );
         } else {
             Self::saturating_sub_atomic(
@@ -326,9 +326,9 @@ impl SharedBudgetPool {
         }
 
         if actual_tokens >= reservation.reserved_tokens {
-            self.used_tokens.fetch_add(
+            Self::saturating_add_atomic(
+                &self.used_tokens,
                 actual_tokens - reservation.reserved_tokens,
-                Ordering::AcqRel,
             );
         } else {
             Self::saturating_sub_atomic(
@@ -341,6 +341,20 @@ impl SharedBudgetPool {
     pub fn release(&self, reservation: PoolReservation) {
         Self::saturating_sub_atomic(&self.spent_cost_micro_usd, reservation.reserved_cost_micro_usd);
         Self::saturating_sub_atomic(&self.used_tokens, reservation.reserved_tokens);
+    }
+
+    fn saturating_add_atomic(target: &AtomicU64, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let mut cur = target.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(delta);
+            match target.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn saturating_sub_atomic(target: &AtomicU64, delta: u64) {
@@ -359,12 +373,49 @@ impl SharedBudgetPool {
 }
 
 /// Active pre-flight reservation for a single HTTP request in `SessionBreakerState`.
-#[derive(Debug, Clone)]
+/// Acts as an RAII guard: if dropped without being settled or explicitly cancelled, the
+/// reservation is automatically released from both the session breaker and any linked pool.
 pub struct PreFlightReservation {
     pub model: String,
     pub reserved_cost_micro_usd: u64,
     pub reserved_tokens: u64,
     pub pool_reservation: Option<PoolReservation>,
+    breaker: Option<Arc<SessionBreakerState>>,
+    shared_pool: Option<Arc<SharedBudgetPool>>,
+    settled: bool,
+}
+
+impl std::fmt::Debug for PreFlightReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreFlightReservation")
+            .field("model", &self.model)
+            .field("reserved_cost_micro_usd", &self.reserved_cost_micro_usd)
+            .field("reserved_tokens", &self.reserved_tokens)
+            .field("pool_reservation", &self.pool_reservation)
+            .field("settled", &self.settled)
+            .finish()
+    }
+}
+
+impl Drop for PreFlightReservation {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let pool_res = self.pool_reservation.take();
+        let pool = self.shared_pool.take();
+        if let Some(breaker) = self.breaker.take() {
+            breaker.release_unsettled_fields(
+                self.reserved_cost_micro_usd,
+                self.reserved_tokens,
+                pool_res,
+                pool,
+            );
+        } else if let (Some(pool), Some(pr)) = (pool, pool_res) {
+            pool.release(pr);
+        }
+    }
 }
 
 struct SessionBreakerInner {
@@ -515,7 +566,7 @@ impl SessionBreakerState {
     /// Pre-flight checks loop streaks, request counts, session caps, and shared pool caps.
     /// Emits `Some(EgressGuardEvent::CircuitTripped)` ONLY on the initial trip transition.
     pub fn pre_flight_check_and_reserve(
-        &self,
+        self: &Arc<Self>,
         req_body: &[u8],
         pricing: &ModelPricingTable,
     ) -> Result<PreFlightReservation, Box<(CircuitTripReason, Option<EgressGuardEvent>)>> {
@@ -639,12 +690,16 @@ impl SessionBreakerState {
         g.requests = g.requests.saturating_add(1);
         g.inflight_tokens = g.inflight_tokens.saturating_add(est_tokens);
         g.inflight_cost_micro_usd = g.inflight_cost_micro_usd.saturating_add(est_cost);
+        let shared_pool = g.shared_pool.clone();
 
         Ok(PreFlightReservation {
             model,
             reserved_cost_micro_usd: est_cost,
             reserved_tokens: est_tokens,
             pool_reservation,
+            breaker: Some(Arc::clone(self)),
+            shared_pool,
+            settled: false,
         })
     }
 
@@ -654,32 +709,66 @@ impl SessionBreakerState {
         usage: &UsageReport,
         pricing: &ModelPricingTable,
     ) -> Option<EgressGuardEvent> {
+        self.settle_reservation_with_floor(res, usage, pricing, false)
+    }
+
+    /// Settles a pre-flight reservation, optionally charging at least the conservative
+    /// pre-flight estimate when upstream returned `200 OK` streaming and the client
+    /// disconnected early before any usage tokens were reported.
+    pub fn settle_reservation_with_floor(
+        &self,
+        mut res: PreFlightReservation,
+        usage: &UsageReport,
+        pricing: &ModelPricingTable,
+        charge_preflight_on_zero: bool,
+    ) -> Option<EgressGuardEvent> {
+        res.settled = true;
+        res.breaker = None;
+        let res_pool = res.shared_pool.take();
+        let pool_res = res.pool_reservation.take();
+
         let model_name = if usage.model.is_empty() {
             res.model.as_str()
         } else {
             usage.model.as_str()
         };
-        let actual_tokens = usage.total_tokens();
-        let actual_cost = if actual_tokens > 0 {
-            pricing.compute_cost_micro_usd(
+        let reported_tokens = usage.total_tokens();
+        let use_preflight_floor = charge_preflight_on_zero && reported_tokens == 0;
+        let (actual_tokens, actual_cost, add_input, add_output, add_cached) = if use_preflight_floor {
+            (
+                res.reserved_tokens,
+                res.reserved_cost_micro_usd,
+                res.reserved_tokens,
+                0,
+                0,
+            )
+        } else if reported_tokens > 0 {
+            let cost = pricing.compute_cost_micro_usd(
                 model_name,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cached_input_tokens,
+            );
+            (
+                reported_tokens,
+                cost,
                 usage.input_tokens,
                 usage.output_tokens,
                 usage.cached_input_tokens,
             )
         } else {
-            0
+            (0, 0, 0, 0, 0)
         };
 
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let pool = g.shared_pool.clone();
+        let pool = res_pool.or_else(|| g.shared_pool.clone());
         g.inflight_tokens = g.inflight_tokens.saturating_sub(res.reserved_tokens);
         g.inflight_cost_micro_usd = g
             .inflight_cost_micro_usd
             .saturating_sub(res.reserved_cost_micro_usd);
-        g.input_tokens = g.input_tokens.saturating_add(usage.input_tokens);
-        g.output_tokens = g.output_tokens.saturating_add(usage.output_tokens);
-        g.cached_input_tokens = g.cached_input_tokens.saturating_add(usage.cached_input_tokens);
+        g.input_tokens = g.input_tokens.saturating_add(add_input);
+        g.output_tokens = g.output_tokens.saturating_add(add_output);
+        g.cached_input_tokens = g.cached_input_tokens.saturating_add(add_cached);
         g.spent_cost_micro_usd = g.spent_cost_micro_usd.saturating_add(actual_cost);
         let trip_event = if g.tripped.is_none() {
             let total_tokens = g
@@ -730,23 +819,42 @@ impl SessionBreakerState {
         };
         drop(g);
 
-        if let (Some(ref pool), Some(pool_res)) = (pool, res.pool_reservation) {
-            pool.settle(pool_res, actual_cost, actual_tokens);
+        if let (Some(ref pool), Some(pr)) = (pool, pool_res) {
+            pool.settle(pr, actual_cost, actual_tokens);
         }
         trip_event
     }
 
-    pub fn cancel_reservation(&self, res: PreFlightReservation) {
+    pub fn cancel_reservation(&self, mut res: PreFlightReservation) {
+        res.settled = true;
+        res.breaker = None;
+        let pool_res = res.pool_reservation.take();
+        let pool = res.shared_pool.take();
+        self.release_unsettled_fields(
+            res.reserved_cost_micro_usd,
+            res.reserved_tokens,
+            pool_res,
+            pool,
+        );
+    }
+
+    fn release_unsettled_fields(
+        &self,
+        reserved_cost_micro_usd: u64,
+        reserved_tokens: u64,
+        pool_reservation: Option<PoolReservation>,
+        shared_pool: Option<Arc<SharedBudgetPool>>,
+    ) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let pool = g.shared_pool.clone();
+        let pool = shared_pool.or_else(|| g.shared_pool.clone());
         g.requests = g.requests.saturating_sub(1);
-        g.inflight_tokens = g.inflight_tokens.saturating_sub(res.reserved_tokens);
+        g.inflight_tokens = g.inflight_tokens.saturating_sub(reserved_tokens);
         g.inflight_cost_micro_usd = g
             .inflight_cost_micro_usd
-            .saturating_sub(res.reserved_cost_micro_usd);
+            .saturating_sub(reserved_cost_micro_usd);
         drop(g);
 
-        if let (Some(ref pool), Some(pool_res)) = (pool, res.pool_reservation) {
+        if let (Some(ref pool), Some(pool_res)) = (pool, pool_reservation) {
             pool.release(pool_res);
         }
     }
@@ -1365,11 +1473,14 @@ impl HttpChunkedDecoder {
     }
 }
 
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Zero-latency passthrough usage extractor used when budget tracking is active without body rewriting.
 pub struct StreamingUsageTap {
     chunked: Option<HttpChunkedDecoder>,
     is_sse: bool,
     line_buf: Vec<u8>,
+    discard_until_newline: bool,
     json_buf: Vec<u8>,
     accumulator: UsageAccumulator,
 }
@@ -1384,6 +1495,7 @@ impl StreamingUsageTap {
             },
             is_sse,
             line_buf: Vec::new(),
+            discard_until_newline: false,
             json_buf: Vec::new(),
             accumulator: UsageAccumulator::new(),
         }
@@ -1402,7 +1514,16 @@ impl StreamingUsageTap {
             return;
         }
         if self.is_sse {
-            self.line_buf.extend_from_slice(&decoded);
+            let mut slice = decoded.as_slice();
+            if self.discard_until_newline {
+                if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                    self.discard_until_newline = false;
+                    slice = &slice[pos + 1..];
+                } else {
+                    return;
+                }
+            }
+            self.line_buf.extend_from_slice(slice);
             while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = self.line_buf.drain(..=pos).collect();
                 let s = String::from_utf8_lossy(&line);
@@ -1414,6 +1535,10 @@ impl StreamingUsageTap {
                         }
                     }
                 }
+            }
+            if self.line_buf.len() > MAX_SSE_LINE_BYTES {
+                self.line_buf.clear();
+                self.discard_until_newline = true;
             }
         } else if self.json_buf.len() < 2usize * 1024 * 1024 {
             let avail = (2usize * 1024 * 1024).saturating_sub(self.json_buf.len());
@@ -1479,7 +1604,7 @@ mod tests {
     #[test]
     fn loop_detector_trips_on_4_identical_failing_tool_turns_and_extend_unblocks() {
         let pricing = ModelPricingTable::new();
-        let breaker = SessionBreakerState::new(
+        let breaker = Arc::new(SessionBreakerState::new(
             "acme",
             "coder-1",
             BudgetPolicy {
@@ -1490,7 +1615,7 @@ mod tests {
             },
             None,
             None,
-        );
+        ));
         let req_body = serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-5",
             "messages": [
@@ -1597,7 +1722,7 @@ mod tests {
         let pricing = ModelPricingTable::new();
         // Budget = $0.05 (50_000 micro-USD); claude-sonnet-4-5 output = $15/MTok.
         // Requesting max_tokens=4000 reserves >= 4000 * 15 = 60_000 micro-USD -> blocked preflight.
-        let breaker = SessionBreakerState::new(
+        let breaker = Arc::new(SessionBreakerState::new(
             "acme",
             "coder-1",
             BudgetPolicy {
@@ -1608,7 +1733,7 @@ mod tests {
             },
             None,
             None,
-        );
+        ));
         let req_body = serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-5",
             "max_tokens": 4000,

@@ -4,7 +4,7 @@
 //! avoid floating-point drift across concurrent `AtomicU64` budget reservations and settlements.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// Pricing rates expressed in micro-USD per 1,000,000 tokens (`$1.00 = 1_000_000 micro_usd`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +29,7 @@ impl Default for ModelRate {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelPricingTable {
     #[serde(default)]
-    pub overrides: HashMap<String, ModelRate>,
+    pub overrides: BTreeMap<String, ModelRate>,
 }
 
 impl ModelPricingTable {
@@ -37,8 +37,10 @@ impl ModelPricingTable {
         Self::default()
     }
 
-    pub fn with_overrides(overrides: HashMap<String, ModelRate>) -> Self {
-        Self { overrides }
+    pub fn with_overrides(overrides: impl IntoIterator<Item = (String, ModelRate)>) -> Self {
+        Self {
+            overrides: overrides.into_iter().collect(),
+        }
     }
 
     /// Resolves the active `ModelRate` for `model` (checks exact case-insensitive override first,
@@ -53,24 +55,41 @@ impl ModelPricingTable {
         {
             return *rate;
         }
-        // Check longer override substring matches deterministically as fallback.
-        let mut best_override: Option<(usize, ModelRate)> = None;
+        // Check longer override substring matches deterministically (lexicographic tie-break).
+        let mut best_override: Option<(usize, String, ModelRate)> = None;
         for (pattern, rate) in &self.overrides {
             let p_lower = pattern.trim().to_ascii_lowercase();
-            if !p_lower.is_empty()
-                && lower.contains(&p_lower)
-                && best_override
-                    .as_ref()
-                    .is_none_or(|(best_len, _)| p_lower.len() > *best_len)
-            {
-                best_override = Some((p_lower.len(), *rate));
+            if !p_lower.is_empty() && lower.contains(&p_lower) {
+                let better = best_override.as_ref().is_none_or(|(best_len, best_pat, _)| {
+                    p_lower.len() > *best_len
+                        || (p_lower.len() == *best_len && p_lower < *best_pat)
+                });
+                if better {
+                    best_override = Some((p_lower.len(), p_lower, *rate));
+                }
             }
         }
-        if let Some((_, rate)) = best_override {
+        if let Some((_, _, rate)) = best_override {
             return rate;
         }
 
         Self::builtin_rate_for(&lower)
+    }
+
+    fn contains_model_token(lower: &str, token: &str) -> bool {
+        let bytes = lower.as_bytes();
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(token) {
+            let start = from + rel;
+            let end = start + token.len();
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            from = start + 1;
+        }
+        false
     }
 
     fn builtin_rate_for(lower: &str) -> ModelRate {
@@ -127,7 +146,7 @@ impl ModelPricingTable {
                 output_micro_usd_per_mtok: 4_400_000,
                 cached_input_micro_usd_per_mtok: 550_000,
             }
-        } else if lower.contains("o3") {
+        } else if Self::contains_model_token(lower, "o3") {
             ModelRate {
                 input_micro_usd_per_mtok: 2_000_000,
                 output_micro_usd_per_mtok: 8_000_000,
@@ -151,7 +170,10 @@ impl ModelPricingTable {
                 output_micro_usd_per_mtok: 10_000_000,
                 cached_input_micro_usd_per_mtok: 1_250_000,
             }
-        } else if lower.contains("gemini-2.5-flash") || lower.contains("gemini-flash") {
+        } else if lower.contains("gemini-3-flash")
+            || lower.contains("gemini-2.5-flash")
+            || lower.contains("gemini-flash")
+        {
             ModelRate {
                 input_micro_usd_per_mtok: 300_000,
                 output_micro_usd_per_mtok: 2_500_000,
@@ -223,7 +245,7 @@ mod tests {
 
     #[test]
     fn pricing_table_resolves_builtin_overrides_and_avoids_overflow() {
-        let mut overrides = HashMap::new();
+        let mut overrides = std::collections::HashMap::new();
         overrides.insert(
             "custom-test-model".to_string(),
             ModelRate {
@@ -261,6 +283,13 @@ mod tests {
             table.rate_for("gpt-4o-mini").input_micro_usd_per_mtok,
             400_000
         );
+        // o3 word boundary: unrelated models containing "o3" substring must not match o3 rate
+        assert_eq!(table.rate_for("o3").input_micro_usd_per_mtok, 2_000_000);
+        assert_eq!(table.rate_for("openai/o3-2025-04-16").input_micro_usd_per_mtok, 2_000_000);
+        assert_eq!(table.rate_for("custom-foo3-model").input_micro_usd_per_mtok, ModelRate::default().input_micro_usd_per_mtok);
+        // gemini-3-flash must match flash before gemini-3
+        assert_eq!(table.rate_for("gemini-3-flash").input_micro_usd_per_mtok, 300_000);
+        assert_eq!(table.rate_for("gemini-3-pro").input_micro_usd_per_mtok, 1_250_000);
         assert_eq!(
             table.compute_cost_micro_usd("custom-test-model", 1_000_000, 500_000, 500_000),
             2_000_000 + 4_000_000 + 100_000

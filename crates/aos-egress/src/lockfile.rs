@@ -49,11 +49,17 @@ impl LockfileAllowlist {
             if should_skip_scan_dir(name) {
                 continue;
             }
-            if path.is_dir() {
+            let Ok(sym_meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if sym_meta.file_type().is_symlink() {
+                continue;
+            }
+            if sym_meta.is_dir() {
                 if depth < max_depth {
                     subdirs.push(path);
                 }
-            } else if path.is_file() && is_known_lockfile_name(name) {
+            } else if sym_meta.is_file() && is_known_lockfile_name(name) {
                 files.push(path);
             }
         }

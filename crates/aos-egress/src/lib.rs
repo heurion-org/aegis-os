@@ -634,10 +634,24 @@ impl AegisEgressGateway {
         }
     }
 
+    pub(crate) fn path_matches_prefix(normalized_path: &str, prefix: &str) -> bool {
+        if prefix.is_empty() || prefix == "/" {
+            return normalized_path.starts_with('/');
+        }
+        if prefix.ends_with('/') {
+            return normalized_path.starts_with(prefix);
+        }
+        normalized_path == prefix
+            || normalized_path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
     /// Scans outbound URL query strings and HTTP request bodies for credential exfiltration:
     /// 1. Raw `$AOS_SECRET_*` placeholders or registered vault secret values leaked into query/body.
-    /// 2. High-confidence secret/key signatures (PEM private keys, AWS `AKIA*` keys, GitHub `ghp_*` /
-    ///    `github_pat_*` tokens, API `sk-*` keys, Slack `xoxb-*` tokens).
+    /// 2. High-confidence secret/key signatures (PEM private keys, AWS `AKIA*`/`ASIA*` keys,
+    ///    GitHub `ghp_*`/`github_pat_*` tokens, API `sk-*`/`sk_live_*`/`AIzaSy*` keys, Slack
+    ///    `xoxb-*`/`xoxp-*` tokens, `hf_*`, `pypi-*`).
     pub fn inspect_payload_dlp(
         text: &str,
         entries: &[(&String, &SecretVaultEntry)],
@@ -646,16 +660,29 @@ impl AegisEgressGateway {
         if text.is_empty() {
             return None;
         }
-        if has_bound_secret_placeholder(text).is_some() {
-            return Some("$AOS_SECRET_* (outbound DLP)".to_string());
+        let check_raw_or_decoded = |candidate: &str| -> Option<String> {
+            if has_bound_secret_placeholder(candidate).is_some() {
+                return Some("$AOS_SECRET_* (outbound DLP)".to_string());
+            }
+            let org_prefix = format!("{}::", org_id);
+            for &(vault_key, secret_entry) in entries {
+                if vault_key.starts_with(&org_prefix)
+                    && !secret_entry.real_secret_value.is_empty()
+                    && candidate.contains(&secret_entry.real_secret_value)
+                {
+                    return Some(format!("{} (outbound DLP)", secret_entry.placeholder));
+                }
+            }
+            None
+        };
+        if let Some(hit) = check_raw_or_decoded(text) {
+            return Some(hit);
         }
-        let org_prefix = format!("{}::", org_id);
-        for &(vault_key, secret_entry) in entries {
-            if vault_key.starts_with(&org_prefix)
-                && !secret_entry.real_secret_value.is_empty()
-                && text.contains(&secret_entry.real_secret_value)
-            {
-                return Some(format!("{} (outbound DLP)", secret_entry.placeholder));
+        if text.contains('%') {
+            if let Cow::Owned(decoded) = percent_decode_lossy(text) {
+                if let Some(hit) = check_raw_or_decoded(&decoded) {
+                    return Some(hit);
+                }
             }
         }
         detect_dlp_patterns(text)
@@ -745,9 +772,15 @@ impl AegisEgressGateway {
             "github_pat_",
             "github_oauth_",
             "xoxb-",
+            "xoxp-",
             "glpat-",
             "npm_",
+            "hf_",
+            "pypi-",
+            "sk_live_",
+            "AIzaSy",
             "AKIA",
+            "ASIA",
             "-----BEGIN ",
         ];
         if contains_foreign(universal_foreign) {
@@ -790,6 +823,28 @@ impl AegisEgressGateway {
                 && !contains_foreign(&["sk-ant-", "sk-proj-", "sk-live-"]);
         }
         false
+    }
+
+    fn decode_dlp_body_text<'a>(
+        headers: &HashMap<String, String>,
+        raw_body: &'a [u8],
+    ) -> Result<Cow<'a, str>, &'static str> {
+        if raw_body.is_empty() {
+            return Ok(Cow::Borrowed(""));
+        }
+        let has_gzip_hdr = header_ci(headers, "Content-Encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+        let has_gzip_magic = raw_body.starts_with(&[0x1f, 0x8b, 0x08]);
+        if has_gzip_hdr {
+            let plain = gunzip_bounded(raw_body, MAX_PROXY_BODY_BYTES)?;
+            return Ok(Cow::Owned(String::from_utf8_lossy(&plain).into_owned()));
+        }
+        if has_gzip_magic {
+            if let Ok(plain) = gunzip_bounded(raw_body, MAX_PROXY_BODY_BYTES) {
+                return Ok(Cow::Owned(String::from_utf8_lossy(&plain).into_owned()));
+            }
+        }
+        Ok(String::from_utf8_lossy(raw_body))
     }
 
     pub async fn inspect_and_inject(
@@ -877,7 +932,7 @@ impl AegisEgressGateway {
                         && !scope
                             .allowed_path_prefixes
                             .iter()
-                            .any(|p| normalized_path.starts_with(p))
+                            .any(|p| Self::path_matches_prefix(&normalized_path, p))
                     {
                         return Ok(EgressVerdict::BlockedSecretExfiltration {
                             placeholder: secret_entry.placeholder.clone(),
@@ -964,7 +1019,7 @@ impl AegisEgressGateway {
                                 && !scope
                                     .allowed_path_prefixes
                                     .iter()
-                                    .any(|p| normalized_path.starts_with(p))
+                                    .any(|p| Self::path_matches_prefix(&normalized_path, p))
                             {
                                 return Ok(EgressVerdict::BlockedSecretExfiltration {
                                     placeholder: secret_entry.placeholder.clone(),
@@ -1012,7 +1067,7 @@ impl AegisEgressGateway {
                                     || scope
                                         .allowed_path_prefixes
                                         .iter()
-                                        .any(|p| normalized_path.starts_with(p));
+                                        .any(|p| Self::path_matches_prefix(&normalized_path, p));
                                 method_ok && path_ok
                             });
                             if domain_ok && scope_ok {
@@ -1061,6 +1116,10 @@ impl AegisEgressGateway {
                 }
             }
         }
+
+        // Release vault and scopes read locks before awaiting `org_allowed_domains`.
+        drop(scopes);
+        drop(vault);
 
         // 2. Next enforce Organization-level outbound domain allowlist
         let is_domain_allowed = {
@@ -1557,7 +1616,7 @@ impl AegisEgressGateway {
         headers: &HashMap<String, String>,
         body: &[u8],
         pseudonym_table: Option<&PseudonymSessionTable>,
-    ) -> anyhow::Result<UsageReport> {
+    ) -> anyhow::Result<(UsageReport, bool)> {
         let mut request = format!("{method} {path} HTTP/1.1\r\n");
         for (key, value) in headers {
             let lower = key.to_ascii_lowercase();
@@ -1696,6 +1755,12 @@ impl AegisEgressGateway {
             let head_bytes = &resp_buf[..body_start];
             let initial_body = &resp_buf[body_start..];
             let parsed_head = parse_http_response_head(&resp_buf[..hdrs_only_end]);
+            let status_code = parsed_head
+                .status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(200);
             let active_table = pseudonym_table.filter(|t| t.active_count() > 0);
             let need_sse = active_table.is_some() && parsed_head.is_sse && !parsed_head.is_compressed;
             let need_json_restore = active_table.is_some()
@@ -1718,7 +1783,7 @@ impl AegisEgressGateway {
                 }
                 sse_head.push_str("Connection: close\r\n\r\n");
                 if client.write_all(sse_head.as_bytes()).await.is_err() {
-                    return Ok(UsageReport::default());
+                    return Ok((UsageReport::default(), status_code == 200));
                 }
                 let _ = client.flush().await;
 
@@ -1745,7 +1810,7 @@ impl AegisEgressGateway {
                                 .await
                                 .is_err()
                             {
-                                return Ok(acc.into_report());
+                                return Ok((acc.into_report(), status_code == 200));
                             }
                         }
                     }
@@ -1776,7 +1841,7 @@ impl AegisEgressGateway {
                                     .await
                                     .is_err()
                                     {
-                                        return Ok(acc.into_report());
+                                        return Ok((acc.into_report(), status_code == 200));
                                     }
                                 }
                             }
@@ -1788,13 +1853,18 @@ impl AegisEgressGateway {
                 let tail = sse_tx.finish_bytes();
                 if !tail.is_empty() {
                     acc.observe_body_bytes(&tail);
-                    let _ = write_downstream_body_slice(client, parsed_head.is_chunked, &tail).await;
+                    if write_downstream_body_slice(client, parsed_head.is_chunked, &tail)
+                        .await
+                        .is_err()
+                    {
+                        return Ok((acc.into_report(), status_code == 200));
+                    }
                 }
                 if parsed_head.is_chunked {
                     let _ = client.write_all(b"0\r\n\r\n").await;
                     let _ = client.flush().await;
                 }
-                return Ok(acc.into_report());
+                return Ok((acc.into_report(), false));
             }
 
             if need_json_restore {
@@ -1870,28 +1940,31 @@ impl AegisEgressGateway {
                     let _ = client.write_all(&final_body).await;
                 }
                 let _ = client.flush().await;
-                return Ok(acc.into_report());
+                return Ok((acc.into_report(), false));
             }
 
             // Passthrough with zero-latency `StreamingUsageTap` (used for Block+Budget or compressed responses).
+            let is_200_sse = status_code == 200 && parsed_head.is_sse;
             let mut tap = breaker::StreamingUsageTap::new(parsed_head.is_chunked, parsed_head.is_sse);
             if client.write_all(head_bytes).await.is_err() {
-                return Ok(tap.finish());
+                return Ok((tap.finish(), is_200_sse));
             }
             if !initial_body.is_empty() {
                 tap.push_wire_bytes(initial_body);
                 if client.write_all(initial_body).await.is_err() {
-                    return Ok(tap.finish());
+                    return Ok((tap.finish(), is_200_sse));
                 }
             }
             let _ = client.flush().await;
 
+            let mut client_disconnected = false;
             loop {
                 match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
                     Ok(Ok(0)) => break,
                     Ok(Ok(n)) => {
                         tap.push_wire_bytes(&tmp[..n]);
                         if client.write_all(&tmp[..n]).await.is_err() {
+                            client_disconnected = true;
                             break;
                         }
                         let _ = client.flush().await;
@@ -1899,7 +1972,7 @@ impl AegisEgressGateway {
                     Ok(Err(_)) | Err(_) => break,
                 }
             }
-            return Ok(tap.finish());
+            return Ok((tap.finish(), is_200_sse && client_disconnected));
         }
 
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("upstream request to {domain} failed")))
@@ -1916,7 +1989,7 @@ impl AegisEgressGateway {
         openai_body: &[u8],
         fallback_model: &str,
         pseudonym_table: Option<&PseudonymSessionTable>,
-    ) -> anyhow::Result<UsageReport> {
+    ) -> anyhow::Result<(UsageReport, bool)> {
         let chat_path = claude_bridge::join_openai_chat_path(&bridge.base_path);
         if !claude_bridge::is_safe_http_path(&chat_path) {
             bail!("unsafe OpenAI upstream request path");
@@ -2129,13 +2202,13 @@ impl AegisEgressGateway {
                 let _ = client.write_all(out_head.as_bytes()).await;
                 let _ = client.write_all(&translated).await;
                 let _ = client.flush().await;
-                return Ok(UsageReport::default());
+                return Ok((UsageReport::default(), false));
             }
 
             if parsed_head.is_sse && !parsed_head.is_compressed {
                 let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                 if client.write_all(sse_head.as_bytes()).await.is_err() {
-                    return Ok(UsageReport::default());
+                    return Ok((UsageReport::default(), status_code == 200));
                 }
                 let _ = client.flush().await;
 
@@ -2160,13 +2233,14 @@ impl AegisEgressGateway {
                         let out = sse_tx.push_bytes(&plain);
                         if !out.is_empty() {
                             if client.write_all(&out).await.is_err() {
-                                return Ok(sse_tx.usage_report());
+                                return Ok((sse_tx.usage_report(), status_code == 200));
                             }
                             let _ = client.flush().await;
                         }
                     }
                 }
 
+                let mut client_disconnected = false;
                 loop {
                     if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
                         break;
@@ -2185,7 +2259,8 @@ impl AegisEgressGateway {
                                 let out = sse_tx.push_bytes(&plain);
                                 if !out.is_empty() {
                                     if client.write_all(&out).await.is_err() {
-                                        return Ok(sse_tx.usage_report());
+                                        client_disconnected = true;
+                                        break;
                                     }
                                     let _ = client.flush().await;
                                 }
@@ -2194,13 +2269,18 @@ impl AegisEgressGateway {
                         Ok(Err(_)) | Err(_) => break,
                     }
                 }
+                if client_disconnected {
+                    return Ok((sse_tx.usage_report(), status_code == 200));
+                }
 
                 let tail = sse_tx.finish();
                 if !tail.is_empty() {
-                    let _ = client.write_all(&tail).await;
+                    if client.write_all(&tail).await.is_err() {
+                        return Ok((sse_tx.usage_report(), status_code == 200));
+                    }
                     let _ = client.flush().await;
                 }
-                return Ok(sse_tx.usage_report());
+                return Ok((sse_tx.usage_report(), false));
             }
 
             if parsed_head.is_compressed {
@@ -2265,7 +2345,7 @@ impl AegisEgressGateway {
             let _ = client.write_all(out_head.as_bytes()).await;
             let _ = client.write_all(&anthropic_body).await;
             let _ = client.flush().await;
-            return Ok(report);
+            return Ok((report, false));
         }
 
         Err(last_err.unwrap_or_else(|| {
@@ -2589,15 +2669,22 @@ impl AegisEgressGateway {
             (cfg.clone(), persist_refresh)
         };
 
-        if let Some(ref r) = persist_refresh {
-            claude_bridge::persist_refreshed_oauth_tokens(
-                r,
-                &new_access,
-                new_refresh.as_deref(),
-                new_id_token.as_deref(),
-                new_expires_ms,
-                acct_id.as_deref(),
-            );
+        if let Some(r) = persist_refresh {
+            let new_access_c = new_access.clone();
+            let new_refresh_c = new_refresh.clone();
+            let new_id_token_c = new_id_token.clone();
+            let acct_id_c = acct_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                claude_bridge::persist_refreshed_oauth_tokens(
+                    &r,
+                    &new_access_c,
+                    new_refresh_c.as_deref(),
+                    new_id_token_c.as_deref(),
+                    new_expires_ms,
+                    acct_id_c.as_deref(),
+                );
+            })
+            .await;
         }
         Some(updated_cfg)
     }
@@ -2614,7 +2701,7 @@ impl AegisEgressGateway {
         fallback_model: &str,
         client_wanted_stream: bool,
         pseudonym_table: Option<&PseudonymSessionTable>,
-    ) -> anyhow::Result<UsageReport> {
+    ) -> anyhow::Result<(UsageReport, bool)> {
         let mut active_bridge = self
             .maybe_refresh_claude_bridge_oauth(false, None)
             .await
@@ -2903,7 +2990,7 @@ impl AegisEgressGateway {
                 let _ = client.write_all(out_head.as_bytes()).await;
                 let _ = client.write_all(&translated).await;
                 let _ = client.flush().await;
-                return Ok(UsageReport::default());
+                return Ok((UsageReport::default(), false));
             }
 
             if parsed_head.is_compressed {
@@ -2915,7 +3002,7 @@ impl AegisEgressGateway {
             if client_wanted_stream {
                 let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                 if client.write_all(sse_head.as_bytes()).await.is_err() {
-                    return Ok(UsageReport::default());
+                    return Ok((UsageReport::default(), status_code == 200));
                 }
                 let _ = client.flush().await;
             }
@@ -2951,13 +3038,14 @@ impl AegisEgressGateway {
                     let out = sse_tx.push_bytes(&plain);
                     if client_wanted_stream && !out.is_empty() {
                         if client.write_all(&out).await.is_err() {
-                            return Ok(sse_tx.usage_report());
+                            return Ok((sse_tx.usage_report(), status_code == 200));
                         }
                         let _ = client.flush().await;
                     }
                 }
             }
 
+            let mut client_disconnected = false;
             loop {
                 if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
                     break;
@@ -2987,7 +3075,8 @@ impl AegisEgressGateway {
                             let out = sse_tx.push_bytes(&plain);
                             if client_wanted_stream && !out.is_empty() {
                                 if client.write_all(&out).await.is_err() {
-                                    return Ok(sse_tx.usage_report());
+                                    client_disconnected = true;
+                                    break;
                                 }
                                 let _ = client.flush().await;
                             }
@@ -2996,14 +3085,19 @@ impl AegisEgressGateway {
                     Ok(Err(_)) | Err(_) => break,
                 }
             }
+            if client_disconnected {
+                return Ok((sse_tx.usage_report(), status_code == 200));
+            }
 
             if client_wanted_stream {
                 let tail = sse_tx.finish();
                 if !tail.is_empty() {
-                    let _ = client.write_all(&tail).await;
+                    if client.write_all(&tail).await.is_err() {
+                        return Ok((sse_tx.usage_report(), status_code == 200));
+                    }
                     let _ = client.flush().await;
                 }
-                return Ok(sse_tx.usage_report());
+                return Ok((sse_tx.usage_report(), false));
             }
 
             match sse_tx.into_anthropic_json_response() {
@@ -3015,7 +3109,7 @@ impl AegisEgressGateway {
                     let _ = client.write_all(out_head.as_bytes()).await;
                     let _ = client.write_all(&anthropic_body).await;
                     let _ = client.flush().await;
-                    return Ok(report);
+                    return Ok((report, false));
                 }
                 Err(err) => {
                     let err_payload = serde_json::to_vec(&json!({
@@ -3036,7 +3130,7 @@ impl AegisEgressGateway {
                     let _ = client.write_all(out_head.as_bytes()).await;
                     let _ = client.write_all(&err_payload).await;
                     let _ = client.flush().await;
-                    return Ok(UsageReport::default());
+                    return Ok((UsageReport::default(), false));
                 }
             }
         }
@@ -3743,7 +3837,23 @@ impl AegisEgressGateway {
                             remaining -= n;
                         }
                     }
-                    let req_body_text = String::from_utf8_lossy(&req_body);
+                    let req_body_text = match Self::decode_dlp_body_text(&headers, &req_body) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            let body = json!({
+                                "egress": "blocked_exfiltration",
+                                "placeholder": "DLP:UNINSPECTABLE_GZIP_BODY",
+                                "message": format!("Blocked gzip request body that failed bounded DLP inspection: {err}")
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    };
                     let buffered_tail = reader.buffer().to_vec();
                     drop(reader);
 
@@ -3801,6 +3911,7 @@ impl AegisEgressGateway {
                                 &gw_conn.tls_config,
                                 &gw_conn.upstream_overrides,
                                 &gw_conn.vault,
+                                &gw_conn.scopes,
                                 &gw_conn.event_sink,
                             )
                             .await;
@@ -3986,7 +4097,26 @@ impl AegisEgressGateway {
                             } else {
                                 (Cow::Borrowed(req_body.as_slice()), None)
                             };
-                        let inspect_body_text = String::from_utf8_lossy(effective_req_body.as_ref());
+                        let inspect_body_text = match Self::decode_dlp_body_text(
+                            &headers,
+                            effective_req_body.as_ref(),
+                        ) {
+                            Ok(t) => t,
+                            Err(err) => {
+                                let body = json!({
+                                    "egress": "blocked_exfiltration",
+                                    "placeholder": "DLP:UNINSPECTABLE_GZIP_BODY",
+                                    "message": format!("Blocked gzip request body that failed bounded DLP inspection: {err}")
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                        };
                         match gw_conn
                             .inspect_and_inject_with_body(
                                 &identity,
@@ -4129,15 +4259,18 @@ impl AegisEgressGateway {
                                                 )
                                                 .await
                                             {
-                                                Ok(report) => {
+                                                Ok((report, charge_preflight_on_zero)) => {
                                                     if let (Some(ref b), Some(res)) =
                                                         (&breaker, pre_flight)
                                                     {
-                                                        if let Some(ev) = b.settle_reservation(
-                                                            res,
-                                                            &report,
-                                                            &pricing_snapshot,
-                                                        ) {
+                                                        if let Some(ev) =
+                                                            b.settle_reservation_with_floor(
+                                                                res,
+                                                                &report,
+                                                                &pricing_snapshot,
+                                                                charge_preflight_on_zero,
+                                                            )
+                                                        {
                                                             gw_conn.emit_guard_event(ev).await;
                                                         }
                                                     }
@@ -4205,15 +4338,18 @@ impl AegisEgressGateway {
                                             )
                                             .await
                                         {
-                                            Ok(report) => {
+                                            Ok((report, charge_preflight_on_zero)) => {
                                                 if let (Some(ref b), Some(res)) =
                                                     (&breaker, pre_flight)
                                                 {
-                                                    if let Some(ev) = b.settle_reservation(
-                                                        res,
-                                                        &report,
-                                                        &pricing_snapshot,
-                                                    ) {
+                                                    if let Some(ev) =
+                                                        b.settle_reservation_with_floor(
+                                                            res,
+                                                            &report,
+                                                            &pricing_snapshot,
+                                                            charge_preflight_on_zero,
+                                                        )
+                                                    {
                                                         gw_conn.emit_guard_event(ev).await;
                                                     }
                                                 }
@@ -4281,15 +4417,18 @@ impl AegisEgressGateway {
                                             )
                                             .await
                                         {
-                                            Ok(report) => {
+                                            Ok((report, charge_preflight_on_zero)) => {
                                                 if let (Some(ref b), Some(res)) =
                                                     (&breaker, pre_flight)
                                                 {
-                                                    if let Some(ev) = b.settle_reservation(
-                                                        res,
-                                                        &report,
-                                                        &pricing_snapshot,
-                                                    ) {
+                                                    if let Some(ev) =
+                                                        b.settle_reservation_with_floor(
+                                                            res,
+                                                            &report,
+                                                            &pricing_snapshot,
+                                                            charge_preflight_on_zero,
+                                                        )
+                                                    {
                                                         gw_conn.emit_guard_event(ev).await;
                                                     }
                                                 }
@@ -4397,7 +4536,26 @@ impl AegisEgressGateway {
                             } else {
                                 (Cow::Borrowed(req_body.as_slice()), None)
                             };
-                        let inspect_body_text = String::from_utf8_lossy(effective_req_body.as_ref());
+                        let inspect_body_text = match Self::decode_dlp_body_text(
+                            &headers,
+                            effective_req_body.as_ref(),
+                        ) {
+                            Ok(t) => t,
+                            Err(err) => {
+                                let body = json!({
+                                    "egress": "blocked_exfiltration",
+                                    "placeholder": "DLP:UNINSPECTABLE_GZIP_BODY",
+                                    "message": format!("Blocked gzip request body that failed bounded DLP inspection: {err}")
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                        };
                         match gw_conn
                             .inspect_and_inject_with_body(
                                 &identity,
@@ -4530,12 +4688,15 @@ impl AegisEgressGateway {
                                         )
                                         .await
                                     {
-                                        Ok(report) => {
+                                        Ok((report, charge_preflight_on_zero)) => {
                                             if let (Some(ref b), Some(res)) = (&breaker, pre_flight)
                                             {
-                                                if let Some(ev) =
-                                                    b.settle_reservation(res, &report, &pricing_snapshot)
-                                                {
+                                                if let Some(ev) = b.settle_reservation_with_floor(
+                                                    res,
+                                                    &report,
+                                                    &pricing_snapshot,
+                                                    charge_preflight_on_zero,
+                                                ) {
                                                     gw_conn.emit_guard_event(ev).await;
                                                 }
                                             }

@@ -174,7 +174,7 @@ fn attach_security_headers(mut resp: Response) -> Response {
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("text/html"));
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
     let is_switching = resp.status() == StatusCode::SWITCHING_PROTOCOLS;
     let hdrs = resp.headers_mut();
     hdrs.insert(
@@ -306,9 +306,12 @@ pub(super) async fn guard_and_auth_middleware(
             let expected_host = if state.trust_proxy_headers {
                 headers
                     .get("x-forwarded-host")
-                    .or_else(|| headers.get("host"))
+                    .and_then(|v| v.split(',').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| headers.get("host").map(String::as_str))
             } else {
-                headers.get("host")
+                headers.get("host").map(String::as_str)
             };
             if !expected_host.is_some_and(|h| origin_matches_host(origin, h)) {
                 return attach_security_headers(json_response(

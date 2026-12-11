@@ -861,34 +861,30 @@ pub async fn install_mcpb_archive(
     }
 
     let target_dir = base_dir.join(&actual_sha256[..16]);
-    if !target_dir.join("manifest.json").is_file() {
-        let staging_dir = base_dir.join(format!(".staging-{}", Uuid::new_v4().simple()));
-        let extract_res = {
-            let bytes_clone = bytes;
-            let staging_clone = staging_dir.clone();
-            tokio::task::spawn_blocking(move || extract_mcpb_zip_safely(&bytes_clone, &staging_clone))
-                .await
-                .context(".mcpb extraction worker panicked")?
-        };
-        if let Err(err) = extract_res {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            return Err(err);
-        }
-        if !staging_dir.join("manifest.json").is_file() {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            bail!(".mcpb archive does not contain manifest.json");
-        }
-        if target_dir.exists() {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-        } else if let Err(err) = std::fs::rename(&staging_dir, &target_dir) {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            if !target_dir.join("manifest.json").is_file() {
-                return Err(err).context("moving staged .mcpb extraction into place");
+    let mut spec = tokio::task::spawn_blocking(move || -> anyhow::Result<InstalledMcpbSpec> {
+        if !target_dir.join("manifest.json").is_file() {
+            let staging_dir = base_dir.join(format!(".staging-{}", Uuid::new_v4().simple()));
+            if let Err(err) = extract_mcpb_zip_safely(&bytes, &staging_dir) {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                return Err(err);
+            }
+            if !staging_dir.join("manifest.json").is_file() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                bail!(".mcpb archive does not contain manifest.json");
+            }
+            if target_dir.exists() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+            } else if let Err(err) = std::fs::rename(&staging_dir, &target_dir) {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                if !target_dir.join("manifest.json").is_file() {
+                    return Err(err).context("moving staged .mcpb extraction into place");
+                }
             }
         }
-    }
-
-    let mut spec = parse_mcpb_manifest(&target_dir, actual_sha256)?;
+        parse_mcpb_manifest(&target_dir, actual_sha256)
+    })
+    .await
+    .context(".mcpb extraction worker panicked")??;
     spec.sha256_verified = sha256_verified;
     Ok(spec)
 }

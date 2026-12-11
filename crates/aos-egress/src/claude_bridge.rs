@@ -1171,6 +1171,8 @@ impl PendingOpenAiTool {
     }
 }
 
+const MAX_BRIDGE_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Stateful line-buffered SSE translator from OpenAI Chat Completions chunks to Anthropic
 /// Messages SSE events (`message_start`, `content_block_*`, `message_delta`, `message_stop`).
 pub struct OpenAiToAnthropicSseTranslator<'a> {
@@ -1178,6 +1180,7 @@ pub struct OpenAiToAnthropicSseTranslator<'a> {
     message_id: String,
     pseudo_table: Option<&'a PseudonymSessionTable>,
     line_buf: Vec<u8>,
+    discard_until_newline: bool,
     started: bool,
     stopped: bool,
     next_block_index: usize,
@@ -1199,6 +1202,7 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
             message_id: "msg_aegis_bridge".to_string(),
             pseudo_table,
             line_buf: Vec::new(),
+            discard_until_newline: false,
             started: false,
             stopped: false,
             next_block_index: 0,
@@ -1739,12 +1743,25 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.line_buf.extend_from_slice(bytes);
+        let mut slice = bytes;
+        if self.discard_until_newline {
+            if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                self.discard_until_newline = false;
+                slice = &slice[pos + 1..];
+            } else {
+                return Vec::new();
+            }
+        }
+        self.line_buf.extend_from_slice(slice);
         let mut out = Vec::new();
         while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = self.line_buf.drain(..=pos).collect();
             let line_str = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
             self.process_line(&line_str, &mut out);
+        }
+        if self.line_buf.len() > MAX_BRIDGE_SSE_LINE_BYTES {
+            self.line_buf.clear();
+            self.discard_until_newline = true;
         }
         out
     }
@@ -1756,6 +1773,7 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
             let line_str = String::from_utf8_lossy(&rem);
             self.process_line(&line_str, &mut out);
         }
+        self.discard_until_newline = false;
         self.emit_stop(&mut out);
         out
     }
@@ -2035,6 +2053,7 @@ pub struct CodexResponsesToAnthropicSseTranslator<'a> {
     message_id: String,
     pseudo_table: Option<&'a PseudonymSessionTable>,
     line_buf: Vec<u8>,
+    discard_until_newline: bool,
     started: bool,
     stopped: bool,
     next_block_index: usize,
@@ -2061,6 +2080,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
             message_id: "msg_aegis_codex".to_string(),
             pseudo_table,
             line_buf: Vec::new(),
+            discard_until_newline: false,
             started: false,
             stopped: false,
             next_block_index: 0,
@@ -2727,12 +2747,25 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.line_buf.extend_from_slice(bytes);
+        let mut slice = bytes;
+        if self.discard_until_newline {
+            if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                self.discard_until_newline = false;
+                slice = &slice[pos + 1..];
+            } else {
+                return Vec::new();
+            }
+        }
+        self.line_buf.extend_from_slice(slice);
         let mut out = Vec::new();
         while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = self.line_buf.drain(..=pos).collect();
             let line_str = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
             self.process_line(&line_str, &mut out);
+        }
+        if self.line_buf.len() > MAX_BRIDGE_SSE_LINE_BYTES {
+            self.line_buf.clear();
+            self.discard_until_newline = true;
         }
         out
     }
@@ -2744,6 +2777,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
             let line_str = String::from_utf8_lossy(&rem);
             self.process_line(&line_str, &mut out);
         }
+        self.discard_until_newline = false;
         self.emit_stop(&mut out);
         out
     }

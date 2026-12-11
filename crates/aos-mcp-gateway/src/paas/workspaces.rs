@@ -278,6 +278,123 @@ impl PaasControlPlane {
         false
     }
 
+    async fn start_git_ssrf_guard_proxy() -> anyhow::Result<(String, tokio::task::JoinHandle<()>)> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let proxy_url = format!("http://{addr}");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut header_lines = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if header_lines.len() < 64 {
+                            header_lines.push(line);
+                        }
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+                    let mut client = reader.into_inner();
+
+                    let connect_validated = |authority: String| async move {
+                        let addrs: Vec<std::net::SocketAddr> =
+                            tokio::net::lookup_host(authority.as_str())
+                                .await
+                                .map_err(|_| ())?
+                                .collect();
+                        if addrs.is_empty()
+                            || addrs
+                                .iter()
+                                .any(|a| aos_core::security::is_forbidden_outbound_ip(a.ip()))
+                        {
+                            return Err(());
+                        }
+                        for a in addrs {
+                            if let Ok(Ok(s)) = tokio::time::timeout(
+                                std::time::Duration::from_secs(15),
+                                tokio::net::TcpStream::connect(a),
+                            )
+                            .await
+                            {
+                                return Ok(s);
+                            }
+                        }
+                        Err(())
+                    };
+
+                    if method.eq_ignore_ascii_case("CONNECT") {
+                        let Ok(mut upstream) = connect_validated(target.to_string()).await else {
+                            let _ = client
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        };
+                        if client
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    } else if let Some(rest) = target
+                        .strip_prefix("http://")
+                        .or_else(|| target.strip_prefix("HTTP://"))
+                    {
+                        let (auth, path) = match rest.find('/') {
+                            Some(idx) => (&rest[..idx], &rest[idx..]),
+                            None => (rest, "/"),
+                        };
+                        let authority = if auth.contains(':') {
+                            auth.to_string()
+                        } else {
+                            format!("{auth}:80")
+                        };
+                        let Ok(mut upstream) = connect_validated(authority).await else {
+                            let _ = client
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        };
+                        let mut head = format!("{method} {path} HTTP/1.1\r\n");
+                        for h in &header_lines {
+                            if !h.to_ascii_lowercase().starts_with("proxy-connection:") {
+                                head.push_str(h);
+                            }
+                        }
+                        head.push_str("\r\n");
+                        if upstream.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    } else {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = client.shutdown().await;
+                });
+            }
+        });
+        Ok((proxy_url, handle))
+    }
+
     pub(super) async fn validate_remote_git_url(url: &str) -> anyhow::Result<()> {
         let trimmed = url.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -484,7 +601,11 @@ impl PaasControlPlane {
         let is_remote_git = lower_source.starts_with("http://")
             || lower_source.starts_with("https://")
             || lower_source.starts_with("git@");
-        if source_url_or_path.starts_with('-') || lower_source.starts_with("file://") {
+        if source_url_or_path.starts_with('-')
+            || lower_source.starts_with("file://")
+            || lower_source.starts_with("ext::")
+            || lower_source.starts_with("fd::")
+        {
             bail!(
                 "Unsupported or unsafe workspace source_url '{}'",
                 source_url_or_path
@@ -582,7 +703,15 @@ impl PaasControlPlane {
             let clone_url = source_url_or_path.to_string();
             let clone_branch = branch.to_string();
             let clone_dst = host_repo.to_string_lossy().into_owned();
-            let output = tokio::task::spawn_blocking(move || -> anyhow::Result<std::process::Output> {
+            let is_http_remote =
+                lower_source.starts_with("http://") || lower_source.starts_with("https://");
+            let proxy_guard = if is_http_remote {
+                Some(Self::start_git_ssrf_guard_proxy().await?)
+            } else {
+                None
+            };
+            let proxy_url = proxy_guard.as_ref().map(|(u, _)| u.clone());
+            let output_res = tokio::task::spawn_blocking(move || -> anyhow::Result<std::process::Output> {
                 let git_bin = crate::resolve_system_git_binary()?;
                 let args = vec![
                     "clone".to_string(),
@@ -594,19 +723,23 @@ impl PaasControlPlane {
                     clone_url,
                     clone_dst,
                 ];
-                crate::run_sanitized_host_git(
-                    &git_bin,
-                    &parent_dir,
-                    &[
-                        ("protocol.file.allow", "never"),
-                        ("protocol.ext.allow", "never"),
-                        ("http.followRedirects", "false"),
-                    ],
-                    &args,
-                )
+                let mut cfg: Vec<(&str, &str)> = vec![
+                    ("protocol.file.allow", "never"),
+                    ("protocol.ext.allow", "never"),
+                    ("protocol.fd.allow", "never"),
+                    ("http.followRedirects", "false"),
+                ];
+                if let Some(ref p) = proxy_url {
+                    cfg.push(("http.proxy", p.as_str()));
+                    cfg.push(("https.proxy", p.as_str()));
+                }
+                crate::run_sanitized_host_git(&git_bin, &parent_dir, &cfg, &args)
             })
-            .await
-            .context("git clone task failed")??;
+            .await;
+            if let Some((_, handle)) = proxy_guard {
+                handle.abort();
+            }
+            let output = output_res.context("git clone task failed")??;
             if !output.status.success() {
                 bail!(
                     "git clone failed for '{}' (branch '{}'): {}",
