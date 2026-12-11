@@ -137,7 +137,12 @@ impl CoWWorkspace {
         } else if !init_marker.exists() {
             let _ = tokio::fs::write(&init_marker, Utc::now().to_rfc3339()).await;
         }
-        Self::link_host_dependency_dirs(&host_source_root, &shadow_root);
+        let h_root = host_source_root.clone();
+        let s_root = shadow_root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            Self::link_host_dependency_dirs(&h_root, &s_root);
+        })
+        .await;
 
         let mut loaded_snapshots = Vec::new();
         if let Ok(bytes) = tokio::fs::read(&snapshots_index_file).await {
@@ -277,106 +282,143 @@ impl CoWWorkspace {
         Ok(cur)
     }
 
-    async fn atomic_write_str(dst: &Path, content: &str) -> anyhow::Result<()> {
-        aos_core::session::write_bytes_atomic_synced_async(dst, content.as_bytes().to_vec())
-            .await?;
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(dst) {
-            let _ = f.set_modified(std::time::SystemTime::now());
-        }
-        Ok(())
-    }
-
     /// Applies the actions staged by Phase 1 of a commit to the host tree and the baseline.
     pub async fn apply_staged_actions(
         &self,
         staged_actions: Vec<StagedCommitAction>,
     ) -> anyhow::Result<Vec<String>> {
         let mut committed = Vec::new();
-        for action in staged_actions {
-            match action {
-                StagedCommitAction::CloneFromShadow { rel, shadow_path } => {
-                    let host_dst = Self::ensure_no_symlink_components(
-                        &self.host_source_root,
-                        Path::new(&rel),
-                    )?;
-                    let base_path =
-                        Self::ensure_no_symlink_components(&self.baseline_root, Path::new(&rel))?;
-                    let sp_meta = std::fs::symlink_metadata(&shadow_path)?;
-                    if sp_meta.file_type().is_symlink() || !sp_meta.file_type().is_file() {
-                        anyhow::bail!(
-                            "Refusing non-regular or symlink staged shadow file '{}'",
-                            shadow_path.display()
-                        );
+        let apply_res: anyhow::Result<()> = async {
+            for action in staged_actions {
+                match action {
+                    StagedCommitAction::CloneFromShadow { rel, shadow_path } => {
+                        let host_dst = Self::ensure_no_symlink_components(
+                            &self.host_source_root,
+                            Path::new(&rel),
+                        )?;
+                        let base_path = Self::ensure_no_symlink_components(
+                            &self.baseline_root,
+                            Path::new(&rel),
+                        )?;
+                        if let Ok(shadow_rel) = shadow_path.strip_prefix(&self.shadow_root) {
+                            let _ = Self::ensure_no_symlink_components(
+                                &self.shadow_root,
+                                shadow_rel,
+                            )?;
+                        }
+                        let sp_meta = std::fs::symlink_metadata(&shadow_path)?;
+                        if sp_meta.file_type().is_symlink() || !sp_meta.file_type().is_file() {
+                            anyhow::bail!(
+                                "Refusing non-regular or symlink staged shadow file '{}'",
+                                shadow_path.display()
+                            );
+                        }
+                        if let Some(parent) = host_dst.parent() {
+                            tokio::fs::create_dir_all(parent).await?;
+                        }
+                        if let Some(parent) = base_path.parent() {
+                            tokio::fs::create_dir_all(parent).await?;
+                        }
+                        Self::cow_clone_file(&shadow_path, &host_dst).await?;
+                        // Ensure host file mtime is bumped to `now` even when APFS `clonefile(2)`
+                        // preserves the older shadow edit timestamp, so Cargo/build systems detect changes.
+                        Self::touch_mtime(&host_dst);
+                        Self::cow_clone_file(&shadow_path, &base_path).await?;
+                        committed.push(rel);
                     }
-                    if let Some(parent) = host_dst.parent() {
-                        tokio::fs::create_dir_all(parent).await?;
+                    StagedCommitAction::WriteMerged {
+                        rel,
+                        shadow_path,
+                        merged_content,
+                    } => {
+                        let rel_path = PathBuf::from(&rel);
+                        let _ = Self::ensure_no_symlink_components(
+                            &self.host_source_root,
+                            &rel_path,
+                        )?;
+                        let _ = Self::ensure_no_symlink_components(
+                            &self.baseline_root,
+                            &rel_path,
+                        )?;
+                        let _ = Self::ensure_no_symlink_components(
+                            &self.shadow_root,
+                            &rel_path,
+                        )?;
+                        let h_root = self.host_source_root.clone();
+                        let b_root = self.baseline_root.clone();
+                        let rel_clone = rel_path.clone();
+                        let bytes = merged_content.as_bytes().to_vec();
+                        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                            aos_core::security::write_file_no_symlink_under_root(
+                                &h_root,
+                                &rel_clone,
+                                &bytes,
+                            )?;
+                            aos_core::security::write_file_no_symlink_under_root(
+                                &b_root,
+                                &rel_clone,
+                                &bytes,
+                            )?;
+                            Ok(())
+                        })
+                        .await??;
+                        let host_dst = self.host_source_root.join(&rel_path);
+                        Self::touch_mtime(&host_dst);
+                        // Mirroring into the shadow is best-effort: the host write above already landed,
+                        // and a missing shadow parent must not turn this into a half-applied commit.
+                        let s_root = self.shadow_root.clone();
+                        let rel_owned = rel_path;
+                        let bytes = merged_content.into_bytes();
+                        if tokio::task::spawn_blocking(move || {
+                            aos_core::security::write_file_no_symlink_under_root(
+                                &s_root,
+                                &rel_owned,
+                                &bytes,
+                            )
+                        })
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                        {
+                            Self::touch_mtime(&shadow_path);
+                        }
+                        committed.push(rel);
                     }
-                    if let Some(parent) = base_path.parent() {
-                        tokio::fs::create_dir_all(parent).await?;
+                    StagedCommitAction::DeleteFile { rel } => {
+                        let rel_path = PathBuf::from(&rel);
+                        let _ = Self::ensure_no_symlink_components(
+                            &self.host_source_root,
+                            &rel_path,
+                        )?;
+                        let _ = Self::ensure_no_symlink_components(
+                            &self.baseline_root,
+                            &rel_path,
+                        )?;
+                        let h_root = self.host_source_root.clone();
+                        let b_root = self.baseline_root.clone();
+                        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                            aos_core::security::remove_file_no_symlink_under_root(
+                                &h_root,
+                                &rel_path,
+                            )?;
+                            aos_core::security::remove_file_no_symlink_under_root(
+                                &b_root,
+                                &rel_path,
+                            )?;
+                            Ok(())
+                        })
+                        .await??;
+                        committed.push(rel);
                     }
-                    Self::cow_clone_file(&shadow_path, &host_dst).await?;
-                    // Ensure host file mtime is bumped to `now` even when APFS `clonefile(2)`
-                    // preserves the older shadow edit timestamp, so Cargo/build systems detect changes.
-                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&host_dst) {
-                        let _ = f.set_modified(std::time::SystemTime::now());
-                    }
-                    Self::cow_clone_file(&shadow_path, &base_path).await?;
-                    committed.push(rel);
-                }
-                StagedCommitAction::WriteMerged {
-                    rel,
-                    shadow_path,
-                    merged_content,
-                } => {
-                    let host_dst = Self::ensure_no_symlink_components(
-                        &self.host_source_root,
-                        Path::new(&rel),
-                    )?;
-                    let base_path =
-                        Self::ensure_no_symlink_components(&self.baseline_root, Path::new(&rel))?;
-                    let _ = Self::ensure_no_symlink_components(&self.shadow_root, Path::new(&rel))?;
-                    Self::atomic_write_str(&host_dst, &merged_content).await?;
-                    Self::atomic_write_str(&base_path, &merged_content).await?;
-                    // Mirroring into the shadow is best-effort: the host write above already landed,
-                    // and a missing shadow parent must not turn this into a half-applied commit.
-                    let s_root = self.shadow_root.clone();
-                    let rel_owned = PathBuf::from(&rel);
-                    let bytes = merged_content.as_bytes().to_vec();
-                    if tokio::task::spawn_blocking(move || {
-                        aos_core::security::write_file_no_symlink_under_root(
-                            &s_root,
-                            &rel_owned,
-                            &bytes,
-                        )
-                    })
-                    .await
-                    .is_ok_and(|r| r.is_ok())
-                    {
-                        Self::touch_mtime(&shadow_path);
-                    }
-                    committed.push(rel);
-                }
-                StagedCommitAction::DeleteFile { rel } => {
-                    let host_dst = Self::ensure_no_symlink_components(
-                        &self.host_source_root,
-                        Path::new(&rel),
-                    )?;
-                    let base_path =
-                        Self::ensure_no_symlink_components(&self.baseline_root, Path::new(&rel))?;
-                    if tokio::fs::symlink_metadata(&host_dst).await.is_ok() {
-                        tokio::fs::remove_file(&host_dst).await?;
-                    }
-                    if tokio::fs::symlink_metadata(&base_path).await.is_ok() {
-                        tokio::fs::remove_file(&base_path).await?;
-                    }
-                    committed.push(rel);
                 }
             }
+            Ok(())
         }
+        .await;
+
         if !committed.is_empty() {
             let _ = self.bump_host_commit_epoch().await;
         }
-
+        apply_res?;
         Ok(committed)
     }
 
@@ -533,14 +575,39 @@ impl CoWWorkspace {
                     continue;
                 }
             }
-            let host_bytes = tokio::fs::read(host_path).await?;
-            let shadow_bytes = match shadow.get(rel) {
-                Some(p) => Some(tokio::fs::read(p).await?),
-                None => None,
+            let (host_bytes, shadow_bytes, base_bytes) = {
+                let h_root = self.host_source_root.clone();
+                let s_root = self.shadow_root.clone();
+                let b_root = self.baseline_root.clone();
+                let rel_owned = rel_path.to_path_buf();
+                let has_shadow = shadow.contains_key(rel);
+                let has_base = base.contains_key(rel);
+                tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                    let hb =
+                        aos_core::security::read_file_no_symlink_under_root(&h_root, &rel_owned)?;
+                    let sb = if has_shadow {
+                        Some(aos_core::security::read_file_no_symlink_under_root(
+                            &s_root,
+                            &rel_owned,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let bb = if has_base {
+                        Some(aos_core::security::read_file_no_symlink_under_root(
+                            &b_root,
+                            &rel_owned,
+                        )?)
+                    } else {
+                        None
+                    };
+                    Ok((hb, sb, bb))
+                })
+                .await??
             };
             match base.get(rel) {
-                Some(base_path) => {
-                    let base_bytes = tokio::fs::read(base_path).await?;
+                Some(_) => {
+                    let base_bytes = base_bytes.expect("checked has_base");
                     if base_bytes == host_bytes {
                         continue; // host unchanged since our baseline
                     }
@@ -624,7 +691,7 @@ impl CoWWorkspace {
             }
         }
 
-        for (rel, base_path) in &base {
+        for rel in base.keys() {
             if host.contains_key(rel) {
                 continue;
             }
@@ -639,8 +706,25 @@ impl CoWWorkspace {
                     .await;
                     report.removed_from_host.push(rel.clone());
                 }
-                Some(sp) => {
-                    if tokio::fs::read(sp).await? == tokio::fs::read(base_path).await? {
+                Some(_) => {
+                    let (s_bytes, b_bytes) = {
+                        let s_root = self.shadow_root.clone();
+                        let b_root = self.baseline_root.clone();
+                        let rel_owned = PathBuf::from(rel);
+                        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                            let sb = aos_core::security::read_file_no_symlink_under_root(
+                                &s_root,
+                                &rel_owned,
+                            )?;
+                            let bb = aos_core::security::read_file_no_symlink_under_root(
+                                &b_root,
+                                &rel_owned,
+                            )?;
+                            Ok((sb, bb))
+                        })
+                        .await??
+                    };
+                    if s_bytes == b_bytes {
                         let s_root = self.shadow_root.clone();
                         let b_root = self.baseline_root.clone();
                         let rel_owned = PathBuf::from(rel);
@@ -666,7 +750,12 @@ impl CoWWorkspace {
                 }
             }
         }
-        Self::link_host_dependency_dirs(&self.host_source_root, &self.shadow_root);
+        let h_root = self.host_source_root.clone();
+        let s_root = self.shadow_root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            Self::link_host_dependency_dirs(&h_root, &s_root);
+        })
+        .await;
         Ok(report)
     }
 
@@ -1418,6 +1507,32 @@ impl CoWWorkspace {
     }
 
     #[cfg(target_os = "linux")]
+    fn btrfs_destroy_subvol(parent: &Path, name: &str) -> bool {
+        use std::os::unix::io::AsRawFd;
+        // `BTRFS_IOC_SNAP_DESTROY` (`_IOW(0x94, 15, struct btrfs_ioctl_vol_args)`) takes
+        // `btrfs_ioctl_vol_args` (4096 bytes: `fd: i64` followed by `name: [u8; 4088]`).
+        const BTRFS_IOC_SNAP_DESTROY: libc::c_ulong = 0x5000940f;
+        #[repr(C)]
+        struct BtrfsIoctlVolArgs {
+            fd: i64,
+            name: [u8; 4088],
+        }
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > 4087 {
+            return false;
+        }
+        let Ok(parent_file) = std::fs::File::open(parent) else {
+            return false;
+        };
+        let mut args = BtrfsIoctlVolArgs {
+            fd: 0,
+            name: [0u8; 4088],
+        };
+        args.name[..name_bytes.len()].copy_from_slice(name_bytes);
+        unsafe { libc::ioctl(parent_file.as_raw_fd(), BTRFS_IOC_SNAP_DESTROY, &args as *const _) == 0 }
+    }
+
+    #[cfg(target_os = "linux")]
     fn btrfs_ioctl_on_parent(parent: &Path, name: &str, req: libc::c_ulong, src_fd: i64) -> bool {
         use std::os::unix::io::AsRawFd;
         #[repr(C)]
@@ -1451,7 +1566,6 @@ impl CoWWorkspace {
         use std::os::unix::fs::MetadataExt;
         use std::sync::{LazyLock, Mutex};
         const BTRFS_IOC_SUBVOL_CREATE_V2: libc::c_ulong = 0x50009418;
-        const BTRFS_IOC_SNAP_DESTROY: libc::c_ulong = 0x5000940f;
         static SUBVOL_CAP: LazyLock<Mutex<HashMap<u64, bool>>> =
             LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -1471,7 +1585,7 @@ impl CoWWorkspace {
             if std::fs::remove_dir(&probe_path).is_ok() {
                 true
             } else {
-                let _ = Self::btrfs_ioctl_on_parent(parent, &probe_name, BTRFS_IOC_SNAP_DESTROY, 0);
+                let _ = Self::btrfs_destroy_subvol(parent, &probe_name);
                 false
             }
         } else {
@@ -1927,7 +2041,12 @@ impl TransactionalWorkspace for CoWWorkspace {
     async fn rollback(&self, snapshot_id: &str) -> anyhow::Result<()> {
         let snap_dir = CoWWorkspace::resolve_validated_snapshot_dir(self, snapshot_id)?;
         Self::cow_sync_dir(&snap_dir, &self.shadow_root).await?;
-        Self::link_host_dependency_dirs(&self.host_source_root, &self.shadow_root);
+        let h_root = self.host_source_root.clone();
+        let s_root = self.shadow_root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            Self::link_host_dependency_dirs(&h_root, &s_root);
+        })
+        .await;
         Ok(())
     }
 
@@ -2905,5 +3024,51 @@ mod frozen_stage_tests {
         let committed = ws.commit_to_host(None).await.unwrap();
         assert_eq!(committed, vec![".agents/skills/demo/SKILL.md".to_string()]);
         assert!(host.join(".agents/skills/demo/SKILL.md").is_file());
+    }
+
+    #[tokio::test]
+    async fn apply_staged_actions_bumps_epoch_on_partial_commit_error_and_btrfs_abi_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let rt = tmp.path().join("rt");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("a.txt"), "v1\n").unwrap();
+
+        let ws = CoWWorkspace::init(&host, &rt).await.unwrap();
+        assert_eq!(ws.read_host_commit_epoch(), 0);
+        std::fs::write(ws.shadow_root().join("a.txt"), "v2\n").unwrap();
+
+        // First action succeeds, second action references a missing shadow file -> partial error.
+        let err = ws
+            .apply_staged_actions(vec![
+                StagedCommitAction::CloneFromShadow {
+                    rel: "a.txt".to_string(),
+                    shadow_path: ws.shadow_root().join("a.txt"),
+                },
+                StagedCommitAction::CloneFromShadow {
+                    rel: "missing.txt".to_string(),
+                    shadow_path: ws.shadow_root().join("missing.txt"),
+                },
+            ])
+            .await
+            .unwrap_err();
+        let _ = err;
+        assert_eq!(std::fs::read_to_string(host.join("a.txt")).unwrap(), "v2\n");
+        assert_eq!(
+            ws.read_host_commit_epoch(),
+            1,
+            "host_commit_epoch must bump even on partial commit error"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            #[repr(C)]
+            struct BtrfsIoctlVolArgs {
+                fd: i64,
+                name: [u8; 4088],
+            }
+            assert_eq!(std::mem::size_of::<BtrfsIoctlVolArgs>(), 4096);
+            assert_eq!(std::mem::offset_of!(BtrfsIoctlVolArgs, name), 8);
+        }
     }
 }

@@ -4,9 +4,40 @@
 //! so case-insensitive filesystems (macOS APFS, Windows NTFS) cannot bypass Ring-0 guards via
 //! mixed-case paths such as `~/.SSH/id_rsa` or `/.GEMINI/config/hooks.json`.
 
-/// Normalize separators and ASCII case for Ring-0 marker comparisons.
+/// Normalize separators, lexical path segments (`//`, `/./`, `..`), and ASCII case for Ring-0
+/// marker comparisons.
 pub fn normalize_for_match(input: &str) -> String {
-    input.replace('\\', "/").to_ascii_lowercase()
+    let replaced = input.replace('\\', "/").to_ascii_lowercase();
+    let is_abs = replaced.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = stack.last() {
+                    if last != ".." && !(stack.len() == 1 && last == "~") {
+                        stack.pop();
+                    } else if !is_abs && last == ".." {
+                        stack.push("..");
+                    }
+                } else if !is_abs {
+                    stack.push("..");
+                }
+            }
+            s => stack.push(s),
+        }
+    }
+    if is_abs {
+        format!("/{}", stack.join("/"))
+    } else if stack.is_empty() {
+        if replaced.is_empty() {
+            String::new()
+        } else {
+            ".".to_string()
+        }
+    } else {
+        stack.join("/")
+    }
 }
 
 pub const CREDENTIAL_MARKERS: &[&str] = &[
@@ -123,23 +154,29 @@ pub const RUNTIME_STATE_MARKERS: &[&str] = &[
     "/session_taints.json",
 ];
 
-fn contains_any_marker(input: &str, markers: &[&str]) -> bool {
-    let norm = normalize_for_match(input);
+fn contains_any_normalized_marker(norm: &str, markers: &[&str]) -> bool {
     let with_leading_slash =
         (!norm.starts_with('/') && !norm.starts_with("~/")).then(|| format!("/{norm}"));
     let matches_marker = |cand: &str, m: &str| {
         cand.contains(m) || (m.ends_with('/') && cand.ends_with(m.trim_end_matches('/')))
     };
     markers.iter().any(|m| {
-        matches_marker(&norm, m)
+        matches_marker(norm, m)
             || with_leading_slash
                 .as_deref()
                 .is_some_and(|s| matches_marker(s, m))
     })
 }
 
+fn contains_any_marker(input: &str, markers: &[&str]) -> bool {
+    let norm = normalize_for_match(input);
+    contains_any_normalized_marker(&norm, markers)
+}
+
 pub fn contains_credential_marker(input: &str) -> bool {
-    contains_any_marker(input, CREDENTIAL_MARKERS)
+    let norm = normalize_for_match(input);
+    contains_any_normalized_marker(&norm, CREDENTIAL_MARKERS)
+        || aos_core::security::is_dotenv_secret_path(&norm)
 }
 
 pub fn contains_protected_client_config_marker(input: &str) -> bool {
@@ -207,6 +244,58 @@ mod tests {
             assert!(
                 !contains_protected_client_config_marker(allowed),
                 "{allowed} must stay editable inside CoW shadow"
+            );
+        }
+    }
+
+    #[test]
+    fn ring0_lexical_normalization_handles_traversal_slashes_and_dotenv_templates() {
+        // Traversal (`..`), redundant slashes (`//`), and dot segments (`/./`)
+        assert_eq!(
+            normalize_for_match("/Users/alice///.SSH/./id_rsa"),
+            "/users/alice/.ssh/id_rsa"
+        );
+        assert_eq!(
+            normalize_for_match("/Users/alice/repo/../../.ssh/id_rsa"),
+            "/users/.ssh/id_rsa"
+        );
+        assert!(contains_credential_marker(
+            "/Users/alice/repo/../../.ssh/id_rsa"
+        ));
+        assert!(contains_credential_marker("~/.aws/../.ssh/id_ed25519"));
+        assert!(contains_credential_marker("//etc/./shadow"));
+        assert!(contains_protected_client_config_marker(
+            "/workspace/sub/../.git/hooks/pre-commit"
+        ));
+        assert!(contains_runtime_state_marker(
+            "/tmp/foo/../aegis-os-runtime//policy.json"
+        ));
+
+        // Dotenv secret files (including via traversal / slashes) must be blocked
+        for blocked in [
+            ".env",
+            "/workspace/.ENV",
+            "/workspace/sub/../.env",
+            "/workspace//apps/api/./.env.local",
+            "/workspace/.env.production",
+        ] {
+            assert!(
+                contains_credential_marker(blocked),
+                "{blocked} must be flagged as credential marker"
+            );
+        }
+
+        // Dotenv non-secret templates must remain allowed
+        for allowed in [
+            ".env.example",
+            "/workspace/.env.sample",
+            "/workspace/sub/../.env.template",
+            "/workspace//apps/api/./.env.dist",
+            "/workspace/.ENV.SCHEMA",
+        ] {
+            assert!(
+                !contains_credential_marker(allowed),
+                "{allowed} template must remain allowed"
             );
         }
     }

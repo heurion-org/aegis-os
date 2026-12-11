@@ -787,7 +787,7 @@ impl NativeOsSandboxInstance {
             .flatten()
             {
                 env_allows.push_str(&format!(
-                    "\n(allow file-read* (require-all (subpath \"{}\") (regex #\".*/\\.env\\.(example|sample|template|dist|schema)$\")))",
+                    "\n(allow file-read* (require-all (subpath \"{}\") (regex #\".*/\\.[eE][nN][vV]\\.([eE][xX][aA][mM][pP][lL][eE]|[sS][aA][mM][pP][lL][eE]|[tT][eE][mM][pP][lL][aA][tT][eE]|[dD][iI][sS][tT]|[sS][cC][hH][eE][mM][aA])$\")))",
                     Self::sbpl_path(root)
                 ));
             }
@@ -798,7 +798,7 @@ impl NativeOsSandboxInstance {
                 &self.config.org_agent_pub_dir,
             ] {
                 env_write_allows.push_str(&format!(
-                    "\n(allow file-write* (require-all (subpath \"{}\") (regex #\".*/\\.env\\.(example|sample|template|dist|schema)$\")))",
+                    "\n(allow file-write* (require-all (subpath \"{}\") (regex #\".*/\\.[eE][nN][vV]\\.([eE][xX][aA][mM][pP][lL][eE]|[sS][aA][mM][pP][lL][eE]|[tT][eE][mM][pP][lL][aA][tT][eE]|[dD][iI][sS][tT]|[sS][cC][hH][eE][mM][aA])$\")))",
                     Self::sbpl_path(root)
                 ));
             }
@@ -810,7 +810,7 @@ impl NativeOsSandboxInstance {
     (global-name "com.apple.security.agent.login")
 )
 (deny file-read*
-    (regex #".*/\.ssh(/.*)?$")
+    (regex #".*/\.[sS][sS][hH](/.*)?$")
     (regex #".*/\.aws(/.*)?$")
     (regex #".*/\.gnupg(/.*)?$")
     (regex #".*/\.kube(/.*)?$")
@@ -826,7 +826,7 @@ impl NativeOsSandboxInstance {
     (regex #".*/\.vault-token$")
     (regex #".*/\.cargo/credentials(\.toml)?$")
     (regex #".*/(custom_vault|\.secrets)(/.*)?$")
-    (regex #".*/\.env(\.[^/]+)?$")
+    (regex #".*/\.[eE][nN][vV](\.[^/]+)?$")
     (regex #".*/Library/Keychains(/.*)?$")
     (regex #".*/com\.apple\.launchd\.[^/]+/Listeners$")
     (regex #".*/var/run/docker\.sock$")
@@ -834,7 +834,7 @@ impl NativeOsSandboxInstance {
     (literal "/etc/shadow")
 )
 (deny file-write*
-    (regex #".*/\.env(\.[^/]+)?$")
+    (regex #".*/\.[eE][nN][vV](\.[^/]+)?$")
 ){env_allows}{env_write_allows}"##
             )
         } else {
@@ -949,34 +949,71 @@ impl NativeOsSandboxInstance {
         ".gnupg",
         ".kube",
         ".docker",
+        ".azure",
         ".config/gh",
+        ".config/gcloud",
         ".config/aegis-os",
+        ".secrets",
+        ".orbstack",
+        ".colima",
+        ".lima",
     ];
     /// Credential files hidden from Linux sandboxes (relative to each home directory).
+    /// Dotenv files (`.env`, `.env.local`, `.env.production`, etc.) are matched dynamically via
+    /// [`aos_core::security::is_dotenv_secret_filename`].
     const CRED_FILES: &'static [&'static str] = &[
         ".npmrc",
         ".pypirc",
         ".netrc",
         ".git-credentials",
-        ".env",
-        ".env.local",
-        ".env.production",
-        ".env.development",
-        ".env.staging",
-        ".env.test",
+        ".vault-token",
+        ".cargo/credentials",
+        ".cargo/credentials.toml",
+        ".credentials.json",
+        ".codex/auth.json",
+        ".hermes/auth.json",
     ];
 
     fn is_masked_dotenv_filename(name: &str) -> bool {
-        if name == ".env" {
-            return true;
+        aos_core::security::is_dotenv_secret_filename(name)
+    }
+
+    fn collect_nested_dotenv_secrets(root: &Path, out: &mut Vec<String>) {
+        const MAX_DEPTH: usize = 8;
+        const MAX_VISITED_DIRS: usize = 4096;
+        let mut stack = vec![(root.to_path_buf(), 0usize)];
+        let mut visited_dirs = 0usize;
+        while let Some((dir, depth)) = stack.pop() {
+            if visited_dirs >= MAX_VISITED_DIRS {
+                break;
+            }
+            visited_dirs += 1;
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if ft.is_dir() {
+                    if depth < MAX_DEPTH
+                        && !matches!(
+                            name_str.as_ref(),
+                            ".git" | "node_modules" | "target" | ".venv" | "venv"
+                        )
+                    {
+                        stack.push((entry.path(), depth + 1));
+                    }
+                } else if ft.is_file() && Self::is_masked_dotenv_filename(&name_str) {
+                    out.push(entry.path().to_string_lossy().into_owned());
+                }
+            }
         }
-        if let Some(suffix) = name.strip_prefix(".env.") {
-            return !matches!(
-                suffix,
-                "example" | "sample" | "template" | "dist" | "schema"
-            );
-        }
-        false
     }
 
     /// Credential locations to hide from a Linux sandbox, as `(path, is_file)` for every candidate
@@ -1419,7 +1456,8 @@ impl NativeOsSandboxInstance {
                     args.extend(["--tmpfs".to_string(), path]);
                 }
             }
-            // Mask existing `.env` / `.env.*` secret files inside bound workspace/home/pub/ro roots.
+            // Mask existing `.env` / `.env.*` secret files (including nested subdirectories)
+            // inside bound workspace/home/pub/ro roots and readable host_source_dir.
             let mut root_envs = Vec::new();
             for root in [
                 &self.config.workspace_dir,
@@ -1427,17 +1465,11 @@ impl NativeOsSandboxInstance {
                 &self.config.org_shared_ro_dir,
                 &self.config.org_agent_pub_dir,
             ] {
-                if let Ok(entries) = std::fs::read_dir(root) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name();
-                        let name_str = name.to_string_lossy();
-                        if Self::is_masked_dotenv_filename(&name_str) {
-                            let p = entry.path();
-                            if p.is_file() {
-                                root_envs.push(p.to_string_lossy().into_owned());
-                            }
-                        }
-                    }
+                Self::collect_nested_dotenv_secrets(root, &mut root_envs);
+            }
+            if let Some(ref host_src) = self.config.host_source_dir {
+                if !homes.iter().any(|h| host_src.starts_with(h)) {
+                    Self::collect_nested_dotenv_secrets(host_src, &mut root_envs);
                 }
             }
             root_envs.sort();
@@ -3011,11 +3043,15 @@ mod tests {
             );
         }
         assert!(
-            profile.contains(r#"(regex #".*/\.env(\.[^/]+)?$")"#),
-            "expected dotenv deny regex: {profile}"
+            profile.contains(r#"(regex #".*/\.[sS][sS][hH](/.*)?$")"#),
+            "expected case-insensitive .ssh deny regex: {profile}"
         );
         assert!(
-            profile.contains(r#"(regex #".*/\.env\.(example|sample|template|dist|schema)$")"#),
+            profile.contains(r#"(regex #".*/\.[eE][nN][vV](\.[^/]+)?$")"#),
+            "expected case-insensitive dotenv deny regex: {profile}"
+        );
+        assert!(
+            profile.contains(r#"(regex #".*/\.[eE][nN][vV]\.([eE][xX][aA][mM][pP][lL][eE]|[sS][aA][mM][pP][lL][eE]|[tT][eE][mM][pP][lL][aA][tT][eE]|[dD][iI][sS][tT]|[sS][cC][hH][eE][mM][aA])$")"#),
             "expected .env.example allow rule: {profile}"
         );
 
@@ -3733,7 +3769,7 @@ t.join(timeout=2)
             "{profile}"
         );
         assert!(
-            profile.contains("(deny file-write*\n    (regex #\".*/\\.env(\\.[^/]+)?$\")\n)"),
+            profile.contains("(deny file-write*\n    (regex #\".*/\\.[eE][nN][vV](\\.[^/]+)?$\")\n)"),
             "expected file-write* deny on .env*: {profile}"
         );
         let host_src_sbpl = NativeOsSandboxInstance::sbpl_path(&host_src);
@@ -3762,6 +3798,11 @@ t.join(timeout=2)
         std::fs::write(ws.join(".env"), "WS_SECRET=1").unwrap();
         std::fs::write(ws.join(".env.production"), "WS_SECRET=2").unwrap();
         std::fs::write(ws.join(".env.sample"), "SAMPLE=1").unwrap();
+        let nested_dir = ws.join("apps/api");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(nested_dir.join(".env.local"), "NESTED=1").unwrap();
+        std::fs::write(nested_dir.join(".ENV.staging"), "NESTED=2").unwrap();
+        std::fs::write(nested_dir.join(".env.example"), "NESTED_EX=1").unwrap();
 
         let targets = NativeOsSandboxInstance::credential_mask_targets_for(std::slice::from_ref(&home));
         assert!(targets.contains(&(home.join(".env").to_string_lossy().into_owned(), true)));
@@ -3786,9 +3827,15 @@ t.join(timeout=2)
         let ws_env = ws.join(".env").to_string_lossy().into_owned();
         let ws_prod = ws.join(".env.production").to_string_lossy().into_owned();
         let ws_sample = ws.join(".env.sample").to_string_lossy().into_owned();
+        let nested_local = nested_dir.join(".env.local").to_string_lossy().into_owned();
+        let nested_staging = nested_dir.join(".ENV.staging").to_string_lossy().into_owned();
+        let nested_example = nested_dir.join(".env.example").to_string_lossy().into_owned();
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/dev/null", ws_env.as_str()]));
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/dev/null", ws_prod.as_str()]));
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/dev/null", nested_local.as_str()]));
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/dev/null", nested_staging.as_str()]));
         assert!(!args.iter().any(|a| a == &ws_sample));
+        assert!(!args.iter().any(|a| a == &nested_example));
     }
 
     #[test]

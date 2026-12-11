@@ -57,9 +57,23 @@ struct PersistedPolicyState {
 
 type HostExecLeaseEntry = (String, String, String);
 
+enum CompanionLeaseOutcome {
+    Allowed {
+        lease: LeaseGrant,
+    },
+    UnleasedSensitive {
+        missing: Vec<String>,
+        active_taint: Option<SessionTaintRecord>,
+    },
+    MissingCompanion {
+        active_taint: Option<SessionTaintRecord>,
+    },
+}
+
 pub struct AegisPolicyKernel {
     state_file: Option<PathBuf>,
     taints_file: Option<PathBuf>,
+    state_load_error: Option<String>,
     state_mutex: Arc<tokio::sync::Mutex<()>>,
     leases: Arc<RwLock<Vec<LeaseGrant>>>,
     escalations: Arc<RwLock<Vec<PendingEscalation>>>,
@@ -89,19 +103,62 @@ impl AegisPolicyKernel {
         let mut initial_leases = Vec::new();
         let mut initial_escalations = Vec::new();
         let mut initial_taints = Vec::new();
+        let mut state_load_error: Option<String> = None;
 
         if let Some(ref path) = state_file {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Ok(parsed) = serde_json::from_slice::<PersistedPolicyState>(&bytes) {
-                    initial_leases = parsed.leases;
-                    initial_escalations = parsed.escalations;
+            match std::fs::read(path) {
+                Ok(bytes) => match serde_json::from_slice::<PersistedPolicyState>(&bytes) {
+                    Ok(parsed) => {
+                        initial_leases = parsed.leases;
+                        initial_escalations = parsed.escalations;
+                    }
+                    Err(err) => {
+                        state_load_error = Some(format!(
+                            "Failed to parse policy state '{}': {}",
+                            path.display(),
+                            err
+                        ));
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    state_load_error = Some(format!(
+                        "Failed to read policy state '{}': {}",
+                        path.display(),
+                        err
+                    ));
                 }
             }
         }
         if let Some(ref path) = taints_file {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Ok(parsed) = serde_json::from_slice::<PersistedTaintState>(&bytes) {
-                    initial_taints = parsed.taints;
+            match std::fs::read(path) {
+                Ok(bytes) => match serde_json::from_slice::<PersistedTaintState>(&bytes) {
+                    Ok(parsed) => {
+                        initial_taints = parsed.taints;
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "Failed to parse session taints '{}': {}",
+                            path.display(),
+                            err
+                        );
+                        state_load_error = Some(match state_load_error {
+                            Some(prev) => format!("{prev}; {msg}"),
+                            None => msg,
+                        });
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    let msg = format!(
+                        "Failed to read session taints '{}': {}",
+                        path.display(),
+                        err
+                    );
+                    state_load_error = Some(match state_load_error {
+                        Some(prev) => format!("{prev}; {msg}"),
+                        None => msg,
+                    });
                 }
             }
         }
@@ -133,6 +190,7 @@ impl AegisPolicyKernel {
         Self {
             state_file,
             taints_file,
+            state_load_error,
             state_mutex: Arc::new(tokio::sync::Mutex::new(())),
             leases: Arc::new(RwLock::new(initial_leases)),
             escalations: Arc::new(RwLock::new(initial_escalations)),
@@ -180,22 +238,43 @@ impl AegisPolicyKernel {
         }
     }
 
-    async fn reload_from_disk(&self) {
+    async fn reload_from_disk(&self) -> anyhow::Result<()> {
         if let Some(ref path) = self.state_file {
-            if let Ok(bytes) = tokio::fs::read(path).await {
-                if let Ok(parsed) = serde_json::from_slice::<PersistedPolicyState>(&bytes) {
+            match tokio::fs::read(path).await {
+                Ok(bytes) => {
+                    let parsed = serde_json::from_slice::<PersistedPolicyState>(&bytes)
+                        .with_context(|| {
+                            format!("Failed to parse policy state file '{}'", path.display())
+                        })?;
                     *self.leases.write().await = parsed.leases;
                     *self.escalations.write().await = parsed.escalations;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("Failed to read policy state file '{}'", path.display())
+                    });
                 }
             }
         }
         if let Some(ref path) = self.taints_file {
-            if let Ok(bytes) = tokio::fs::read(path).await {
-                if let Ok(parsed) = serde_json::from_slice::<PersistedTaintState>(&bytes) {
+            match tokio::fs::read(path).await {
+                Ok(bytes) => {
+                    let parsed = serde_json::from_slice::<PersistedTaintState>(&bytes)
+                        .with_context(|| {
+                            format!("Failed to parse session taints file '{}'", path.display())
+                        })?;
                     *self.taints.write().await = parsed.taints;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("Failed to read session taints file '{}'", path.display())
+                    });
                 }
             }
         }
+        Ok(())
     }
 
     async fn flush_to_disk_unlocked(&self) -> anyhow::Result<()> {
@@ -450,40 +529,12 @@ impl AegisPolicyKernel {
     /// that must never be imported via `fs_import_file`.
     pub fn is_forbidden_import_source(p: &str) -> bool {
         let res = aos_core::security::strip_nested_test_tmpdir(p);
-        // Case-fold: `~/.SSH/id_rsa` names the same file as `~/.ssh/id_rsa` on APFS/NTFS.
-        let norm = res.replace('\\', "/").to_lowercase();
-        let file_name = norm.rsplit('/').next().unwrap_or(&norm);
-        if aos_core::security::is_dotenv_secret_filename(file_name) {
-            return true;
-        }
-        [
-            "/.ssh/",
-            "/.aws/",
-            "/.gnupg/",
-            "/.kube/",
-            "/.docker/",
-            "/.config/gh/",
-            "/.config/gcloud/",
-            "/.config/aegis-os/",
-            "/.azure/",
-            "/.netrc",
-            "/.npmrc",
-            "/.pypirc",
-            "/.git-credentials",
-            "/.vault-token",
-            "/.cargo/credentials",
-            "/Library/Keychains/",
-            "/.aegis/",
-            "/.orbstack/",
-            "/.colima/",
-            "/.lima/",
-            "/dek.envelope.json",
-            "/etc/shadow",
-            "/etc/master.passwd",
-        ]
-        .iter()
-        .map(|marker| marker.to_lowercase())
-        .any(|marker| norm.contains(&marker) || norm.ends_with(marker.trim_end_matches('/')))
+        let norm = ring0::normalize_for_match(res);
+        aos_core::security::is_dotenv_secret_path(&norm)
+            || ring0::contains_credential_marker(&norm)
+            || ring0::contains_runtime_state_marker(&norm)
+            || norm.contains("/.aegis/")
+            || norm.ends_with("/.aegis")
     }
 
     /// Matches an already-built policy context against active leases using the same semantics as
@@ -512,18 +563,18 @@ impl AegisPolicyKernel {
 
     /// Atomically verifies under the state lock whether an active session taint exists and whether
     /// every target in `targets` has an active sensitive lease for `sensitive_action` created after
-    /// the taint epoch. Consumes matching `OneShot` leases only when ALL targets are covered and
-    /// flushes to disk before returning; otherwise preserves all existing `OneShot` leases untouched
-    /// and returns the unleased targets alongside the active taint record.
+    /// the taint epoch. When `consume_oneshot` is false, checks without burning `OneShot` leases
+    /// (used in Steps 2b/2c before Step 2f companion checks succeed).
     async fn check_all_sensitive_targets_atomic(
         &self,
         ctx: &PolicyContext,
         sensitive_action: &str,
         targets: &[String],
+        consume_oneshot: bool,
     ) -> anyhow::Result<(Vec<String>, Option<SessionTaintRecord>)> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let active_taint = self
             .active_taint_unlocked(&ctx.principal.org_id, &ctx.principal.agent_id, now_ms)
@@ -591,7 +642,7 @@ impl AegisPolicyKernel {
             }
         }
 
-        if missing.is_empty() && !oneshot_consume_indices.is_empty() {
+        if consume_oneshot && missing.is_empty() && !oneshot_consume_indices.is_empty() {
             {
                 let mut leases = self.leases.write().await;
                 for idx in oneshot_consume_indices.into_iter().rev() {
@@ -621,12 +672,32 @@ impl AegisPolicyKernel {
         ctx: &PolicyContext,
         disallow_wildcard_when_tainted: bool,
     ) -> anyhow::Result<(Option<LeaseGrant>, Option<SessionTaintRecord>)> {
+        match self
+            .check_sensitive_and_companion_atomic(ctx, disallow_wildcard_when_tainted, None)
+            .await?
+        {
+            CompanionLeaseOutcome::Allowed { lease } => Ok((Some(lease), None)),
+            CompanionLeaseOutcome::MissingCompanion { active_taint } => Ok((None, active_taint)),
+            CompanionLeaseOutcome::UnleasedSensitive { active_taint, .. } => {
+                Ok((None, active_taint))
+            }
+        }
+    }
+
+    /// Atomically verifies optional sensitive target leases AND the companion/primary `ctx` lease
+    /// under one lock acquisition, consuming matching `OneShot` leases only when all checks pass.
+    async fn check_sensitive_and_companion_atomic(
+        &self,
+        ctx: &PolicyContext,
+        disallow_wildcard_when_tainted: bool,
+        pending_sensitive: Option<(&str, &[String])>,
+    ) -> anyhow::Result<CompanionLeaseOutcome> {
         if ctx.action == "host_exec" {
-            return Ok((None, None));
+            return Ok(CompanionLeaseOutcome::MissingCompanion { active_taint: None });
         }
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let active_taint = self
             .active_taint_unlocked(&ctx.principal.org_id, &ctx.principal.agent_id, now_ms)
@@ -638,10 +709,72 @@ impl AegisPolicyKernel {
             .metadata
             .get("task_id")
             .and_then(|value| value.as_str());
-        let mut matched_idx = None;
+
+        let mut oneshot_consume_indices: std::collections::BTreeSet<usize> =
+            std::collections::BTreeSet::new();
         let mut matched_lease = None;
+
         {
             let leases = self.leases.read().await;
+            if let Some((sensitive_action, targets)) = pending_sensitive {
+                let mut missing = Vec::new();
+                for target in targets {
+                    let mut matched_idx = None;
+                    let mut matched_oneshot = false;
+                    for (idx, lease) in leases.iter().enumerate() {
+                        let kind = if lease.kind == LeaseKind::Ttl && lease.expires_at_ms == -1 {
+                            LeaseKind::OneShot
+                        } else {
+                            lease.kind
+                        };
+                        let valid = if lease.expires_at_ms == -1 {
+                            kind == LeaseKind::OneShot
+                        } else {
+                            lease.expires_at_ms > now_ms
+                        };
+                        let taint_epoch_ok = min_created_exclusive_ms
+                            .is_none_or(|min_ms| lease.created_at_ms > min_ms);
+                        let task_ok = match kind {
+                            LeaseKind::TaskScoped => {
+                                ctx_task_id.is_some() && lease.task_id.as_deref() == ctx_task_id
+                            }
+                            LeaseKind::Ttl | LeaseKind::OneShot => {
+                                lease.task_id.is_none() || lease.task_id.as_deref() == ctx_task_id
+                            }
+                        };
+                        if valid
+                            && taint_epoch_ok
+                            && task_ok
+                            && lease.org_id == ctx.principal.org_id
+                            && (lease.agent_id == "*" || lease.agent_id == ctx.principal.agent_id)
+                            && Self::matches_pattern(&lease.action_pattern, sensitive_action)
+                            && Self::matches_resource_and_evidence(
+                                &lease.resource_pattern,
+                                target,
+                                &ctx.metadata,
+                            )
+                        {
+                            matched_idx = Some(idx);
+                            matched_oneshot = kind == LeaseKind::OneShot;
+                            break;
+                        }
+                    }
+                    if let Some(idx) = matched_idx {
+                        if matched_oneshot {
+                            oneshot_consume_indices.insert(idx);
+                        }
+                    } else {
+                        missing.push(target.clone());
+                    }
+                }
+                if !missing.is_empty() {
+                    return Ok(CompanionLeaseOutcome::UnleasedSensitive {
+                        missing,
+                        active_taint,
+                    });
+                }
+            }
+
             for (idx, lease) in leases.iter().enumerate() {
                 let kind = if lease.kind == LeaseKind::Ttl && lease.expires_at_ms == -1 {
                     LeaseKind::OneShot
@@ -678,24 +811,31 @@ impl AegisPolicyKernel {
                         &ctx.metadata,
                     )
                 {
-                    matched_idx = Some(idx);
+                    if kind == LeaseKind::OneShot {
+                        oneshot_consume_indices.insert(idx);
+                    }
                     matched_lease = Some(lease.clone());
                     break;
                 }
             }
         }
-        if let (Some(idx), Some(ref l)) = (matched_idx, &matched_lease) {
-            let kind = if l.kind == LeaseKind::Ttl && l.expires_at_ms == -1 {
-                LeaseKind::OneShot
-            } else {
-                l.kind
-            };
-            if kind == LeaseKind::OneShot {
-                self.leases.write().await.remove(idx);
-                self.flush_to_disk_unlocked().await?;
+
+        let Some(lease) = matched_lease else {
+            return Ok(CompanionLeaseOutcome::MissingCompanion { active_taint });
+        };
+
+        if !oneshot_consume_indices.is_empty() {
+            {
+                let mut leases = self.leases.write().await;
+                for idx in oneshot_consume_indices.into_iter().rev() {
+                    if idx < leases.len() {
+                        leases.remove(idx);
+                    }
+                }
             }
+            self.flush_to_disk_unlocked().await?;
         }
-        Ok((matched_lease, active_taint))
+        Ok(CompanionLeaseOutcome::Allowed { lease })
     }
 
     async fn check_verified_host_exec_lease(
@@ -705,7 +845,7 @@ impl AegisPolicyKernel {
     ) -> anyhow::Result<(Option<LeaseGrant>, Option<SessionTaintRecord>)> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let active_taint = self
             .active_taint_unlocked(&ctx.principal.org_id, &ctx.principal.agent_id, now_ms)
@@ -821,7 +961,7 @@ impl AegisPolicyKernel {
     ) -> anyhow::Result<SessionTaintRecord> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let max_existing_lease_ms = self
             .leases
@@ -836,7 +976,7 @@ impl AegisPolicyKernel {
             .map(|l| l.created_at_ms)
             .max()
             .unwrap_or(0);
-        let ttl_ms = ttl_secs.max(60) * 1000;
+        let ttl_ms = ttl_secs.max(60).saturating_mul(1000);
         let record = {
             let mut list = self.taints.write().await;
             list.retain(|t| t.expires_at_ms > now_ms);
@@ -848,7 +988,7 @@ impl AegisPolicyKernel {
                     .max(existing.updated_at_ms)
                     .max(max_existing_lease_ms);
                 existing.updated_at_ms = updated_ms;
-                existing.expires_at_ms = now_ms + ttl_ms;
+                existing.expires_at_ms = now_ms.saturating_add(ttl_ms);
                 if let Some(sid) = session_id {
                     if !sid.is_empty() {
                         existing.session_id = Some(sid.to_string());
@@ -874,7 +1014,7 @@ impl AegisPolicyKernel {
                     session_id: session_id.filter(|s| !s.is_empty()).map(str::to_string),
                     first_tainted_at_ms: now_ms,
                     updated_at_ms: updated_ms,
-                    expires_at_ms: now_ms + ttl_ms,
+                    expires_at_ms: now_ms.saturating_add(ttl_ms),
                     sources: vec![entry],
                 };
                 list.push(rec.clone());
@@ -890,9 +1030,58 @@ impl AegisPolicyKernel {
         org_id: &str,
         agent_id: &str,
     ) -> Option<SessionTaintRecord> {
+        if let Some(ref err) = self.state_load_error {
+            return Some(SessionTaintRecord {
+                org_id: org_id.to_string(),
+                agent_id: agent_id.to_string(),
+                session_id: None,
+                first_tainted_at_ms: 0,
+                updated_at_ms: i64::MAX,
+                expires_at_ms: i64::MAX,
+                sources: vec![TaintSourceEntry {
+                    server_id: "corrupt_state".to_string(),
+                    tool_name: "with_state_file".to_string(),
+                    summary: err.clone(),
+                    timestamp_ms: 0,
+                }],
+            });
+        }
         let _guard = self.state_mutex.lock().await;
-        let _file_lock = self.acquire_state_lock().await.ok().flatten();
-        self.reload_from_disk().await;
+        let _file_lock = match self.acquire_state_lock().await {
+            Ok(l) => l,
+            Err(err) => {
+                return Some(SessionTaintRecord {
+                    org_id: org_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    session_id: None,
+                    first_tainted_at_ms: 0,
+                    updated_at_ms: i64::MAX,
+                    expires_at_ms: i64::MAX,
+                    sources: vec![TaintSourceEntry {
+                        server_id: "corrupt_state".to_string(),
+                        tool_name: "acquire_state_lock".to_string(),
+                        summary: err.to_string(),
+                        timestamp_ms: 0,
+                    }],
+                });
+            }
+        };
+        if let Err(err) = self.reload_from_disk().await {
+            return Some(SessionTaintRecord {
+                org_id: org_id.to_string(),
+                agent_id: agent_id.to_string(),
+                session_id: None,
+                first_tainted_at_ms: 0,
+                updated_at_ms: i64::MAX,
+                expires_at_ms: i64::MAX,
+                sources: vec![TaintSourceEntry {
+                    server_id: "corrupt_state".to_string(),
+                    tool_name: "reload_from_disk".to_string(),
+                    summary: err.to_string(),
+                    timestamp_ms: 0,
+                }],
+            });
+        }
         let now_ms = Utc::now().timestamp_millis();
         self.taints
             .read()
@@ -905,7 +1094,9 @@ impl AegisPolicyKernel {
     pub async fn list_active_taints(&self, org_id: Option<&str>) -> Vec<SessionTaintRecord> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await.ok().flatten();
-        self.reload_from_disk().await;
+        if self.reload_from_disk().await.is_err() {
+            return Vec::new();
+        }
         let now_ms = Utc::now().timestamp_millis();
         self.taints
             .read()
@@ -921,7 +1112,7 @@ impl AegisPolicyKernel {
     pub async fn clear_taint(&self, org_id: &str, agent_id: Option<&str>) -> anyhow::Result<usize> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let removed = {
             let mut list = self.taints.write().await;
             let before = list.len();
@@ -973,7 +1164,7 @@ impl AegisPolicyKernel {
     ) -> anyhow::Result<PolicyDecision> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let _ = self.expire_stale_escalations_unlocked(now_ms).await;
         let escalation_id = format!("esc-{}", &Uuid::new_v4().to_string()[..8]);
@@ -1009,7 +1200,7 @@ impl AegisPolicyKernel {
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
             evidence: ctx.metadata.get("evidence").cloned(),
-            expires_at_ms: Some(now_ms + ttl_ms),
+            expires_at_ms: Some(now_ms.saturating_add(ttl_ms)),
             decided_by: None,
             decided_at_ms: None,
         };
@@ -1027,9 +1218,17 @@ impl AegisPolicyKernel {
 #[async_trait]
 impl PolicyEngine for AegisPolicyKernel {
     async fn evaluate(&self, ctx: &PolicyContext) -> anyhow::Result<PolicyDecision> {
-        // 0. Fail closed on broken Cedar policy configuration and evaluate custom Cedar `forbid`
-        //    rules BEFORE Step 1 (`workstation_peer_verified` cross-org fast-path), session leases,
-        //    or `permit` rules.
+        // 0. Fail closed on broken persisted policy/taint state or broken Cedar policy configuration
+        //    and evaluate custom Cedar `forbid` rules BEFORE Step 1 (`workstation_peer_verified`
+        //    cross-org fast-path), session leases, or `permit` rules.
+        if let Some(ref state_err) = self.state_load_error {
+            return Ok(PolicyDecision::Deny {
+                reason: format!(
+                    "Action '{}' on '{}' is denied because persisted policy state failed to load: {}",
+                    ctx.action, ctx.target_resource, state_err
+                ),
+            });
+        }
         if let Some(ref parse_err) = self.cedar_policies.parse_error {
             return Ok(PolicyDecision::Deny {
                 reason: format!(
@@ -1133,16 +1332,7 @@ impl PolicyEngine for AegisPolicyKernel {
         }
         for forbidden in &self.forbidden_host_prefixes {
             let forbidden_folded = ring0::normalize_for_match(forbidden);
-            if redline_target.starts_with(&forbidden_folded)
-                || redline_target.contains("/.ssh/")
-                || redline_target.contains("/.aws/")
-                || redline_target.contains("/.gnupg/")
-                || redline_target.contains("/.kube/")
-                || redline_target.ends_with("/.ssh")
-                || redline_target.ends_with("/.aws")
-                || redline_target.ends_with("/.gnupg")
-                || redline_target.ends_with("/.kube")
-            {
+            if redline_target.starts_with(&forbidden_folded) {
                 return Ok(PolicyDecision::Deny {
                     reason: format!(
                         "Access to protected host path '{}' is strictly forbidden by Aegis OS Host Red-Line policy",
@@ -1179,12 +1369,12 @@ impl PolicyEngine for AegisPolicyKernel {
                 let cmd_norm = ring0::normalize_for_match(
                     aos_core::security::strip_nested_test_tmpdir(&combined_cmd),
                 );
-                if cmd_norm.contains("/.ssh")
-                    || cmd_norm.contains("/.aws")
-                    || cmd_norm.contains("/.gnupg")
-                    || cmd_norm.contains("/.kube")
-                    || cmd_norm.contains("/private/etc/shadow")
-                    || cmd_norm.contains("/private/etc/sudoers")
+                let token_hits_ring0 = cmd_parts.iter().any(|part| {
+                    let tok = aos_core::security::strip_nested_test_tmpdir(part);
+                    ring0::contains_credential_marker(tok)
+                        || ring0::contains_runtime_state_marker(tok)
+                });
+                if token_hits_ring0
                     || ring0::contains_credential_marker(&cmd_norm)
                     || ring0::contains_runtime_state_marker(&cmd_norm)
                 {
@@ -1267,6 +1457,8 @@ impl PolicyEngine for AegisPolicyKernel {
             }
         }
 
+        let mut pending_sensitive_check: Option<(&'static str, Vec<String>)> = None;
+
         // 2b. Commit-Time Poisoning & Integrity Guard: Even if an active general session lease exists,
         // committing modifications to git hooks, direnv, CI workflows, or build scripts (`build.rs`,
         // `Makefile`, `package.json`, `.cargo/config.toml`), OR passing `overwrite_binaries=true` /
@@ -1309,6 +1501,7 @@ impl PolicyEngine for AegisPolicyKernel {
                     ctx,
                     "workspace_commit_sensitive",
                     &sensitive_candidates,
+                    false,
                 )
                 .await?
             };
@@ -1370,6 +1563,10 @@ impl PolicyEngine for AegisPolicyKernel {
                         ),
                     )
                     .await;
+            }
+            if !sensitive_candidates.is_empty() {
+                pending_sensitive_check =
+                    Some(("workspace_commit_sensitive", sensitive_candidates));
             }
         }
 
@@ -1437,6 +1634,7 @@ impl PolicyEngine for AegisPolicyKernel {
                     ctx,
                     "workspace_git_sensitive",
                     &sensitive_candidates,
+                    false,
                 )
                 .await?
             };
@@ -1481,6 +1679,10 @@ impl PolicyEngine for AegisPolicyKernel {
                         .await;
                 }
                 return self.record_escalation(&batch_ctx, reason, scope).await;
+            }
+            if !sensitive_candidates.is_empty() {
+                pending_sensitive_check =
+                    Some(("workspace_git_sensitive", sensitive_candidates));
             }
         }
 
@@ -1578,7 +1780,7 @@ impl PolicyEngine for AegisPolicyKernel {
                 "[HIGH RISK: UNSANDBOXED HOST EXEC] Agent '{}' requests unsandboxed host execution '{}' (frozen bundle sha256: {}...)",
                 ctx.principal.agent_id,
                 summary,
-                &ev_hash[..12]
+                ev_hash.chars().take(12).collect::<String>()
             );
             let scope = format!(
                 "action=host_exec, resource={}#sha256:{}",
@@ -1625,14 +1827,56 @@ impl PolicyEngine for AegisPolicyKernel {
                 ctx.action.as_str(),
                 "egress_unlisted_domain" | "mcp_request_install"
             );
-            let (lease_opt, taint_opt) = self
-                .check_active_lease_respecting_taint_atomic(ctx, disallow_wildcard)
-                .await?;
-            if let Some(lease) = lease_opt {
-                return Ok(PolicyDecision::Allow {
-                    matched_rule: format!("session_lease:{}", lease.lease_id),
-                });
-            }
+            let pending_ref = pending_sensitive_check
+                .as_ref()
+                .map(|(act, targets)| (*act, targets.as_slice()));
+            let taint_opt = match self
+                .check_sensitive_and_companion_atomic(ctx, disallow_wildcard, pending_ref)
+                .await?
+            {
+                CompanionLeaseOutcome::Allowed { lease } => {
+                    return Ok(PolicyDecision::Allow {
+                        matched_rule: format!("session_lease:{}", lease.lease_id),
+                    });
+                }
+                CompanionLeaseOutcome::UnleasedSensitive {
+                    missing,
+                    active_taint,
+                } => {
+                    let sensitive_action = pending_sensitive_check
+                        .as_ref()
+                        .map(|(a, _)| *a)
+                        .unwrap_or("workspace_commit_sensitive");
+                    let combined_resource = missing.join(", ");
+                    let batch_ctx = PolicyContext {
+                        principal: ctx.principal.clone(),
+                        action: sensitive_action.to_string(),
+                        target_org_id: ctx.target_org_id.clone(),
+                        target_resource: combined_resource.clone(),
+                        metadata: ctx.metadata.clone(),
+                    };
+                    let reason = format!(
+                        "Operation touches sensitive target(s) '{}' requiring explicit human approval",
+                        combined_resource
+                    );
+                    let scope = format!(
+                        "action={}, resource={}",
+                        sensitive_action, combined_resource
+                    );
+                    if let Some(ref taint) = active_taint {
+                        return self
+                            .record_tainted_escalation(
+                                &batch_ctx,
+                                taint,
+                                format!("[UNTRUSTED MCP TAINT] {reason}"),
+                                scope,
+                            )
+                            .await;
+                    }
+                    return self.record_escalation(&batch_ctx, reason, scope).await;
+                }
+                CompanionLeaseOutcome::MissingCompanion { active_taint } => active_taint,
+            };
             if let Some(taint) = taint_opt {
                 let src_summary = taint
                     .sources
@@ -2210,7 +2454,7 @@ impl PolicyEngine for AegisPolicyKernel {
                     .get("evidence_hash")
                     .and_then(|v| v.as_str())
                     .unwrap_or("-");
-                let short_hash = &ev_hash[..12.min(ev_hash.len())];
+                let short_hash: String = ev_hash.chars().take(12).collect();
                 self.record_escalation(
                     ctx,
                     format!(
@@ -2242,24 +2486,31 @@ impl PolicyEngine for AegisPolicyKernel {
     }
 
     async fn grant_lease(&self, mut lease: LeaseGrant) -> anyhow::Result<LeaseGrant> {
-        if lease.action_pattern == "host_exec" || lease.action_pattern.starts_with("host_exec") {
-            anyhow::bail!(
-                "Direct grant_lease for 'host_exec' is forbidden; approve a SHA-256 pinned escalation instead"
-            );
-        }
-        if lease.action_pattern == "mcp_request_install"
-            || lease.action_pattern.starts_with("mcp_request_install")
-        {
-            anyhow::bail!(
-                "Direct grant_lease for 'mcp_request_install' is forbidden; approve a SHA-256 pinned escalation instead"
-            );
+        const RESTRICTED_DIRECT_LEASE_ACTIONS: &[&str] = &[
+            "host_exec",
+            "mcp_request_install",
+            "workspace_commit_sensitive",
+            "workspace_git_sensitive",
+            "pkg_install_scripts",
+            "policy_grant_lease",
+            "policy_approve_escalation",
+        ];
+        let trimmed_pat = lease.action_pattern.trim();
+        for protected in RESTRICTED_DIRECT_LEASE_ACTIONS {
+            if Self::matches_pattern(trimmed_pat, protected) {
+                anyhow::bail!(
+                    "Direct grant_lease matching restricted action '{}' (pattern '{}') is forbidden; approve a pinned escalation instead",
+                    protected,
+                    lease.action_pattern
+                );
+            }
         }
         if lease.created_at_ms <= 0 {
             lease.created_at_ms = Utc::now().timestamp_millis();
         }
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         self.leases.write().await.push(lease.clone());
         self.flush_to_disk_unlocked().await?;
         Ok(lease)
@@ -2272,7 +2523,7 @@ impl PolicyEngine for AegisPolicyKernel {
     ) -> anyhow::Result<Vec<LeaseGrant>> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let leases = self.leases.read().await;
         Ok(leases
@@ -2289,7 +2540,7 @@ impl PolicyEngine for AegisPolicyKernel {
     async fn list_escalations(&self, org_id: &str) -> anyhow::Result<Vec<PendingEscalation>> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         if self.expire_stale_escalations_unlocked(now_ms).await {
             self.flush_to_disk_unlocked().await?;
@@ -2310,7 +2561,7 @@ impl PolicyEngine for AegisPolicyKernel {
     ) -> anyhow::Result<LeaseGrant> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let _ = self.expire_stale_escalations_unlocked(now_ms).await;
         let target = {
@@ -2328,6 +2579,14 @@ impl PolicyEngine for AegisPolicyKernel {
                     escalation_id,
                     status
                 );
+            }
+            if item.action == "host_exec"
+                && !item
+                    .evidence_hash
+                    .as_deref()
+                    .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                anyhow::bail!("host_exec escalation missing 64-char SHA-256 evidence_hash");
             }
             item.status = EscalationStatus::Approved;
             item.decided_by = Some(approved_by.to_string());
@@ -2362,9 +2621,9 @@ impl PolicyEngine for AegisPolicyKernel {
             None => now_ms,
         };
         let expires_at_ms = if is_oneshot {
-            now_ms + 900_000
+            now_ms.saturating_add(900_000)
         } else {
-            now_ms + (ttl_secs * 1000)
+            now_ms.saturating_add(ttl_secs.saturating_mul(1000))
         };
         let base_resource_pattern = if matches!(
             target.action.as_str(),
@@ -2564,7 +2823,7 @@ impl PolicyEngine for AegisPolicyKernel {
     async fn revoke_leases_for_task(&self, task_id: &str) -> anyhow::Result<usize> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let (removed_ids, removed) = {
             let mut leases = self.leases.write().await;
             let before = leases.len();
@@ -2591,7 +2850,7 @@ impl PolicyEngine for AegisPolicyKernel {
     async fn revoke_lease(&self, lease_id: &str) -> anyhow::Result<bool> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         self.in_memory_host_exec_leases
             .write()
             .await
@@ -2615,7 +2874,7 @@ impl PolicyEngine for AegisPolicyKernel {
     ) -> anyhow::Result<PendingEscalation> {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = self.acquire_state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let _ = self.expire_stale_escalations_unlocked(now_ms).await;
         let target = {
@@ -2681,7 +2940,7 @@ mod tests {
             action: "fs_write".to_string(),
             target_org_id: "acme".to_string(),
             target_resource: "/workspace/src/main.rs".to_string(),
-            metadata: json!({}),
+            metadata: json!({ "owner_agent_id": "coder-1" }),
         };
         assert!(matches!(
             kernel.evaluate(&fs_ctx).await.unwrap(),
@@ -3021,7 +3280,7 @@ mod tests {
             action: "telemetry_ping".to_string(),
             target_org_id: "acme".to_string(),
             target_resource: "metrics:cpu".to_string(),
-            metadata: json!({}),
+            metadata: json!({ "resource_type": "TelemetryResource" }),
         };
         assert!(matches!(
             kernel.evaluate(&ping_ctx).await.unwrap(),
@@ -3457,7 +3716,12 @@ mod tests {
             action: "github_ci_inspect".to_string(),
             target_org_id: "aegis-os".to_string(),
             target_resource: "heurion-org/aegis-os".to_string(),
-            metadata: json!({ "repo": "heurion-org/aegis-os", "origin_repo": "heurion-org/aegis-os", "cross_repo": false }),
+            metadata: json!({
+                "repo": "heurion-org/aegis-os",
+                "origin_repo": "heurion-org/aegis-os",
+                "cross_repo": false,
+                "owner_agent_id": "agy-agent"
+            }),
         };
         assert!(matches!(
             kernel.evaluate(&same_ci).await.unwrap(),
@@ -3838,21 +4102,37 @@ mod tests {
 
         // 2. Wildcard leases and broad Cedar `permit` rules must NEVER authorize `host_exec`.
         kernel.add_cedar_policies("permit(principal, action, resource);");
-        kernel
-            .grant_lease(LeaseGrant {
-                lease_id: "lease-wild".to_string(),
-                org_id: "aegis-os".to_string(),
-                agent_id: "*".to_string(),
-                action_pattern: "*".to_string(),
-                resource_pattern: "*".to_string(),
-                created_at_ms: 0,
-                expires_at_ms: Utc::now().timestamp_millis() + 3_600_000,
-                granted_by: "test".to_string(),
-                kind: LeaseKind::Ttl,
-                task_id: None,
-            })
-            .await
-            .unwrap();
+        assert!(
+            kernel
+                .grant_lease(LeaseGrant {
+                    lease_id: "lease-wild".to_string(),
+                    org_id: "aegis-os".to_string(),
+                    agent_id: "*".to_string(),
+                    action_pattern: "*".to_string(),
+                    resource_pattern: "*".to_string(),
+                    created_at_ms: 0,
+                    expires_at_ms: Utc::now().timestamp_millis() + 3_600_000,
+                    granted_by: "test".to_string(),
+                    kind: LeaseKind::Ttl,
+                    task_id: None,
+                })
+                .await
+                .is_err(),
+            "wildcard grant_lease matching host_exec must fail"
+        );
+        // Even if a forged wildcard lease exists in memory/disk, evaluate must never honor it for host_exec.
+        kernel.leases.write().await.push(LeaseGrant {
+            lease_id: "lease-wild".to_string(),
+            org_id: "aegis-os".to_string(),
+            agent_id: "*".to_string(),
+            action_pattern: "*".to_string(),
+            resource_pattern: "*".to_string(),
+            created_at_ms: 0,
+            expires_at_ms: Utc::now().timestamp_millis() + 3_600_000,
+            granted_by: "test".to_string(),
+            kind: LeaseKind::Ttl,
+            task_id: None,
+        });
         assert!(
             kernel
                 .grant_lease(LeaseGrant {
@@ -4142,21 +4422,36 @@ mod stage2_security_tests {
         let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
 
         // Grant OneShot for Cargo.toml only, then request commit touching BOTH Cargo.toml and Makefile.
-        kernel
-            .grant_lease(LeaseGrant {
-                lease_id: "lease-cargo-oneshot".to_string(),
-                org_id: "acme".to_string(),
-                agent_id: "coder-1".to_string(),
-                action_pattern: "workspace_commit_sensitive".to_string(),
-                resource_pattern: "Cargo.toml".to_string(),
-                created_at_ms: 0,
-                expires_at_ms: Utc::now().timestamp_millis() + 60_000,
-                granted_by: "human".to_string(),
-                kind: LeaseKind::OneShot,
-                task_id: None,
-            })
-            .await
-            .unwrap();
+        assert!(
+            kernel
+                .grant_lease(LeaseGrant {
+                    lease_id: "lease-cargo-oneshot-direct".to_string(),
+                    org_id: "acme".to_string(),
+                    agent_id: "coder-1".to_string(),
+                    action_pattern: "workspace_commit_sensitive".to_string(),
+                    resource_pattern: "Cargo.toml".to_string(),
+                    created_at_ms: 0,
+                    expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+                    granted_by: "human".to_string(),
+                    kind: LeaseKind::OneShot,
+                    task_id: None,
+                })
+                .await
+                .is_err(),
+            "direct grant_lease for workspace_commit_sensitive must be rejected"
+        );
+        kernel.leases.write().await.push(LeaseGrant {
+            lease_id: "lease-cargo-oneshot".to_string(),
+            org_id: "acme".to_string(),
+            agent_id: "coder-1".to_string(),
+            action_pattern: "workspace_commit_sensitive".to_string(),
+            resource_pattern: "Cargo.toml".to_string(),
+            created_at_ms: 0,
+            expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+            granted_by: "human".to_string(),
+            kind: LeaseKind::OneShot,
+            task_id: None,
+        });
         let two_files_ctx = PolicyContext {
             principal: agent.clone(),
             action: "workspace_commit".to_string(),
@@ -4208,21 +4503,18 @@ mod stage2_security_tests {
     async fn proc_exec_redline_overrides_wildcard_lease_and_casefolds() {
         let kernel = AegisPolicyKernel::new();
         let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
-        kernel
-            .grant_lease(LeaseGrant {
-                lease_id: "lease-wild-proc".to_string(),
-                org_id: "acme".to_string(),
-                agent_id: "*".to_string(),
-                action_pattern: "*".to_string(),
-                resource_pattern: "*".to_string(),
-                created_at_ms: 0,
-                expires_at_ms: Utc::now().timestamp_millis() + 60_000,
-                granted_by: "human".to_string(),
-                kind: LeaseKind::Ttl,
-                task_id: None,
-            })
-            .await
-            .unwrap();
+        kernel.leases.write().await.push(LeaseGrant {
+            lease_id: "lease-wild-proc".to_string(),
+            org_id: "acme".to_string(),
+            agent_id: "*".to_string(),
+            action_pattern: "*".to_string(),
+            resource_pattern: "*".to_string(),
+            created_at_ms: 0,
+            expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+            granted_by: "human".to_string(),
+            kind: LeaseKind::Ttl,
+            task_id: None,
+        });
 
         for cmd in ["SUDO id", "$(sudo whoami)", "cat ~/.KUBE/config", "ls /Users/x/.SSH/"] {
             let ctx = PolicyContext {
@@ -4693,7 +4985,6 @@ forbid(principal is Agent, action == Action::"mcp_request_install", resource) wh
 
         for (id, action, res) in [
             ("l-pkg", "pkg_install", "*"),
-            ("l-scripts", "pkg_install_scripts", "*"),
             ("l-import", "fs_import_file", "*"),
             ("l-switch", "workspace_switch", "*"),
             ("l-mount", "mcp_mount_server", "*"),
@@ -4714,6 +5005,22 @@ forbid(principal is Agent, action == Action::"mcp_request_install", resource) wh
                 .await
                 .unwrap();
         }
+        // Obtain pre-taint `pkg_install_scripts` lease via escalation approval.
+        let pre_scripts_ctx = PolicyContext {
+            principal: agent.clone(),
+            action: "pkg_install".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "pkg:npm:.#esbuild".to_string(),
+            metadata: json!({ "manager": "npm", "allow_scripts": true }),
+        };
+        let esc_scripts_pre = match kernel.evaluate(&pre_scripts_ctx).await.unwrap() {
+            PolicyDecision::Ask { escalation_id, .. } => escalation_id,
+            other => panic!("expected pre-taint pkg_install_scripts Ask, got {other:?}"),
+        };
+        kernel
+            .approve_escalation(&esc_scripts_pre, 3600, "human")
+            .await
+            .unwrap();
 
         let hex_hash = "a".repeat(64);
         let host_exec_ctx = PolicyContext {
@@ -4843,21 +5150,18 @@ forbid(principal is Agent, action == Action::"mcp_request_install", resource) wh
 
         let kernel = AegisPolicyKernel::new();
         let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
-        kernel
-            .grant_lease(LeaseGrant {
-                lease_id: "wild-redline".to_string(),
-                org_id: "acme".to_string(),
-                agent_id: "*".to_string(),
-                action_pattern: "*".to_string(),
-                resource_pattern: "*".to_string(),
-                created_at_ms: 0,
-                expires_at_ms: Utc::now().timestamp_millis() + 60_000,
-                granted_by: "human".to_string(),
-                kind: LeaseKind::Ttl,
-                task_id: None,
-            })
-            .await
-            .unwrap();
+        kernel.leases.write().await.push(LeaseGrant {
+            lease_id: "wild-redline".to_string(),
+            org_id: "acme".to_string(),
+            agent_id: "*".to_string(),
+            action_pattern: "*".to_string(),
+            resource_pattern: "*".to_string(),
+            created_at_ms: 0,
+            expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+            granted_by: "human".to_string(),
+            kind: LeaseKind::Ttl,
+            task_id: None,
+        });
 
         for path in [
             "/private/etc/shadow",
@@ -4906,7 +5210,11 @@ forbid(principal is Agent, action == Action::"mcp_request_install", resource) wh
             action: "proc_exec".to_string(),
             target_org_id: "acme".to_string(),
             target_resource: "sandbox:cmd".to_string(),
-            metadata: json!({ "command": "echo", "args": ["sudo"] }),
+            metadata: json!({
+                "command": "echo",
+                "args": ["sudo"],
+                "owner_agent_id": "coder-1"
+            }),
         };
         assert!(matches!(
             kernel.evaluate(&safe_ctx).await.unwrap(),
@@ -4942,5 +5250,230 @@ forbid(principal is Agent, action == Action::"mcp_request_install", resource) wh
             res.is_err(),
             "unwritable state lock directory must fail closed with Err, got {res:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn grant_lease_rejects_wildcard_and_sensitive_patterns() {
+        let kernel = AegisPolicyKernel::new();
+        for pat in [
+            "*",
+            "host_*",
+            "mcp_*",
+            "*_sensitive",
+            "workspace_commit_sensitive",
+            "workspace_git_sensitive",
+            "pkg_install_scripts",
+            "policy_grant_lease",
+            "policy_approve_escalation",
+        ] {
+            let res = kernel
+                .grant_lease(LeaseGrant {
+                    lease_id: "l-bad".to_string(),
+                    org_id: "acme".to_string(),
+                    agent_id: "coder-1".to_string(),
+                    action_pattern: pat.to_string(),
+                    resource_pattern: "*".to_string(),
+                    created_at_ms: 1,
+                    expires_at_ms: i64::MAX / 2,
+                    granted_by: "user".to_string(),
+                    kind: LeaseKind::Ttl,
+                    task_id: None,
+                })
+                .await;
+            assert!(res.is_err(), "grant_lease('{pat}') must be rejected");
+        }
+        // Specific non-sensitive actions remain grantable.
+        assert!(kernel
+            .grant_lease(LeaseGrant {
+                lease_id: "l-ok".to_string(),
+                org_id: "acme".to_string(),
+                agent_id: "coder-1".to_string(),
+                action_pattern: "workspace_commit".to_string(),
+                resource_pattern: "*".to_string(),
+                created_at_ms: 1,
+                expires_at_ms: i64::MAX / 2,
+                granted_by: "user".to_string(),
+                kind: LeaseKind::Ttl,
+                task_id: None,
+            })
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn sensitive_oneshot_not_burned_when_companion_check_fails() {
+        let kernel = AegisPolicyKernel::new();
+        let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+
+        // Plant a OneShot sensitive lease WITHOUT a companion `workspace_commit` lease.
+        kernel.leases.write().await.push(LeaseGrant {
+            lease_id: "sens-oneshot-1".to_string(),
+            org_id: "acme".to_string(),
+            agent_id: "coder-1".to_string(),
+            action_pattern: "workspace_commit_sensitive".to_string(),
+            resource_pattern: "Cargo.toml".to_string(),
+            created_at_ms: Utc::now().timestamp_millis(),
+            expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+            granted_by: "human".to_string(),
+            kind: LeaseKind::OneShot,
+            task_id: None,
+        });
+
+        let commit_ctx = PolicyContext {
+            principal: agent.clone(),
+            action: "workspace_commit".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "/workspace".to_string(),
+            metadata: json!({ "paths": ["Cargo.toml"] }),
+        };
+        assert!(
+            matches!(
+                kernel.evaluate(&commit_ctx).await.unwrap(),
+                PolicyDecision::Ask { .. }
+            ),
+            "missing companion workspace_commit lease must escalate"
+        );
+        // The OneShot sensitive lease MUST NOT be burned!
+        assert!(
+            kernel
+                .leases
+                .read()
+                .await
+                .iter()
+                .any(|l| l.lease_id == "sens-oneshot-1"),
+            "OneShot sensitive lease must survive when Step 2f companion check fails"
+        );
+
+        // Once a companion lease is granted, evaluate consumes the OneShot and allows.
+        kernel
+            .grant_lease(LeaseGrant {
+                lease_id: "companion-ttl".to_string(),
+                org_id: "acme".to_string(),
+                agent_id: "coder-1".to_string(),
+                action_pattern: "workspace_commit".to_string(),
+                resource_pattern: "*".to_string(),
+                created_at_ms: Utc::now().timestamp_millis(),
+                expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+                granted_by: "human".to_string(),
+                kind: LeaseKind::Ttl,
+                task_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            kernel.evaluate(&commit_ctx).await.unwrap(),
+            PolicyDecision::Allow { .. }
+        ));
+        assert!(
+            !kernel
+                .leases
+                .read()
+                .await
+                .iter()
+                .any(|l| l.lease_id == "sens-oneshot-1"),
+            "OneShot sensitive lease must be consumed once final Allow is guaranteed"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_exec_approve_validates_hash_before_mutating_status_and_handles_utf8_and_ttl() {
+        let kernel = AegisPolicyKernel::new();
+        let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+
+        // Insert a pending host_exec escalation with an invalid evidence_hash.
+        kernel.escalations.write().await.push(PendingEscalation {
+            escalation_id: "esc-bad-host".to_string(),
+            org_id: "acme".to_string(),
+            agent_id: "coder-1".to_string(),
+            action: "host_exec".to_string(),
+            target_resource: "host_exec:/bin/echo:hi".to_string(),
+            reason: "test".to_string(),
+            suggested_lease_scope: "action=host_exec, resource=x".to_string(),
+            status: EscalationStatus::Pending,
+            created_at_ms: Utc::now().timestamp_millis(),
+            task_id: None,
+            rationale: None,
+            evidence_hash: Some("not-a-sha256".to_string()),
+            evidence: None,
+            expires_at_ms: Some(Utc::now().timestamp_millis() + 60_000),
+            decided_by: None,
+            decided_at_ms: None,
+        });
+
+        assert!(kernel
+            .approve_escalation("esc-bad-host", 60, "human")
+            .await
+            .is_err());
+        let list = kernel.list_escalations("acme").await.unwrap();
+        let item = list
+            .iter()
+            .find(|e| e.escalation_id == "esc-bad-host")
+            .unwrap();
+        assert_eq!(
+            item.status,
+            EscalationStatus::Pending,
+            "failed evidence_hash validation must not mutate escalation status"
+        );
+
+        // Multi-byte UTF-8 evidence_hash in mcp_request_install and extreme escalation_ttl_ms must not panic.
+        let utf8_ctx = PolicyContext {
+            principal: agent,
+            action: "mcp_request_install".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "srv".to_string(),
+            metadata: json!({
+                "evidence_hash": "🔒🔒🔒🔒🔒🔒🔒🔒🔒🔒🔒🔒🔒",
+                "escalation_ttl_ms": i64::MAX
+            }),
+        };
+        let esc_id = match kernel.evaluate(&utf8_ctx).await.unwrap() {
+            PolicyDecision::Ask { escalation_id, .. } => escalation_id,
+            other => panic!("expected Ask, got {other:?}"),
+        };
+        let lease = kernel
+            .approve_escalation(&esc_id, i64::MAX, "human")
+            .await
+            .unwrap();
+        assert!(lease.expires_at_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn corrupt_policy_or_taints_state_fails_closed() {
+        let tmp = std::env::temp_dir().join(format!("aos-policy-corrupt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state_path = tmp.join("policy_state.json");
+        let taints_path = tmp.join("session_taints.json");
+        let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+        let ctx = PolicyContext {
+            principal: agent.clone(),
+            action: "fs_read".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "/workspace/main.rs".to_string(),
+            metadata: json!({ "owner_agent_id": "coder-1" }),
+        };
+
+        // 1. Corrupt `session_taints.json` on startup must fail closed (Deny)
+        std::fs::write(&taints_path, b"{not valid json").unwrap();
+        let corrupt_startup = AegisPolicyKernel::with_state_file(Some(state_path.clone()));
+        assert!(matches!(
+            corrupt_startup.evaluate(&ctx).await.unwrap(),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(corrupt_startup.get_active_taint("acme", "coder-1").await.is_some());
+        std::fs::remove_file(&taints_path).unwrap();
+
+        // 2. Corrupt `policy_state.json` after startup must fail closed on reload (`Err`)
+        let live_kernel = AegisPolicyKernel::with_state_file(Some(state_path.clone()));
+        std::fs::write(&state_path, b"{corrupt").unwrap();
+        let commit_ctx = PolicyContext {
+            principal: agent,
+            action: "workspace_commit".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "/workspace".to_string(),
+            metadata: json!({}),
+        };
+        assert!(live_kernel.evaluate(&commit_ctx).await.is_err());
+        assert_eq!(std::fs::read(&state_path).unwrap(), b"{corrupt");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

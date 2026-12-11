@@ -3,6 +3,9 @@ use super::*;
 /// Embedded baseline Cedar policy (`policy/default.cedar`).
 pub const DEFAULT_CEDAR_POLICY: &str = include_str!("../../../policy/default.cedar");
 
+/// Maximum allowed expression nesting depth during Cedar policy parsing.
+const MAX_CEDAR_EXPR_DEPTH: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CedarEffect {
     Permit,
@@ -404,38 +407,50 @@ impl<'a> CedarParser<'a> {
         }
     }
 
-    fn parse_expr(&mut self) -> anyhow::Result<CedarExpr> {
-        self.parse_or()
+    fn parse_expr(&mut self, depth: usize) -> anyhow::Result<CedarExpr> {
+        if depth > MAX_CEDAR_EXPR_DEPTH {
+            anyhow::bail!(
+                "Cedar expression exceeds maximum recursion depth of {}",
+                MAX_CEDAR_EXPR_DEPTH
+            );
+        }
+        self.parse_or(depth)
     }
 
-    fn parse_or(&mut self) -> anyhow::Result<CedarExpr> {
-        let mut lhs = self.parse_and()?;
+    fn parse_or(&mut self, depth: usize) -> anyhow::Result<CedarExpr> {
+        let mut lhs = self.parse_and(depth)?;
         while matches!(self.peek(), Some(CedarToken::OrOr)) {
             self.pos += 1;
-            let rhs = self.parse_and()?;
+            let rhs = self.parse_and(depth)?;
             lhs = CedarExpr::Or(Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
 
-    fn parse_and(&mut self) -> anyhow::Result<CedarExpr> {
-        let mut lhs = self.parse_unary()?;
+    fn parse_and(&mut self, depth: usize) -> anyhow::Result<CedarExpr> {
+        let mut lhs = self.parse_unary(depth)?;
         while matches!(self.peek(), Some(CedarToken::AndAnd)) {
             self.pos += 1;
-            let rhs = self.parse_unary()?;
+            let rhs = self.parse_unary(depth)?;
             lhs = CedarExpr::And(Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
 
-    fn parse_unary(&mut self) -> anyhow::Result<CedarExpr> {
+    fn parse_unary(&mut self, depth: usize) -> anyhow::Result<CedarExpr> {
+        if depth > MAX_CEDAR_EXPR_DEPTH {
+            anyhow::bail!(
+                "Cedar expression exceeds maximum recursion depth of {}",
+                MAX_CEDAR_EXPR_DEPTH
+            );
+        }
         if matches!(self.peek(), Some(CedarToken::Bang)) {
             self.pos += 1;
-            return Ok(CedarExpr::Not(Box::new(self.parse_unary()?)));
+            return Ok(CedarExpr::Not(Box::new(self.parse_unary(depth + 1)?)));
         }
         if matches!(self.peek(), Some(CedarToken::LParen)) {
             self.pos += 1;
-            let inner = self.parse_expr()?;
+            let inner = self.parse_expr(depth + 1)?;
             self.expect(&CedarToken::RParen)?;
             return Ok(inner);
         }
@@ -486,7 +501,7 @@ impl<'a> CedarParser<'a> {
                 let is_when = kw == "when";
                 self.pos += 1;
                 self.expect(&CedarToken::LBrace)?;
-                let expr = self.parse_expr()?;
+                let expr = self.parse_expr(1)?;
                 self.expect(&CedarToken::RBrace)?;
                 if is_when {
                     conditions.push(CedarCondition::When(expr));
@@ -577,12 +592,11 @@ fn resolve_cedar_operand<'a>(
         CedarOperand::PrincipalAgentId => Some(Cow::Borrowed(ctx.principal.agent_id.as_str())),
         CedarOperand::PrincipalRole => Some(Cow::Borrowed(ctx.principal.role.as_str())),
         CedarOperand::ResourceOrgId => Some(Cow::Borrowed(ctx.target_org_id.as_str())),
-        CedarOperand::ResourceOwnerAgentId => Some(Cow::Borrowed(
-            ctx.metadata
-                .get("owner_agent_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or(ctx.principal.agent_id.as_str()),
-        )),
+        CedarOperand::ResourceOwnerAgentId => ctx
+            .metadata
+            .get("owner_agent_id")
+            .and_then(|v| v.as_str())
+            .map(Cow::Borrowed),
         CedarOperand::ResourceId | CedarOperand::ResourcePath => {
             Some(Cow::Borrowed(ctx.target_resource.as_str()))
         }
@@ -757,19 +771,8 @@ impl CedarPolicySet {
             let explicit_rt = ctx.metadata.get("resource_type").and_then(|v| v.as_str());
             let effective_rt = explicit_rt.or_else(|| infer_builtin_resource_type(&ctx.action));
             match effective_rt {
-                Some(rt) if rt != req_rt.as_str() => return false,
-                None if rule.actions.is_empty()
-                    || matches!(
-                        req_rt.as_str(),
-                        "WorkspaceResource"
-                            | "SandboxResource"
-                            | "OrgResource"
-                            | "IpcResource"
-                    ) =>
-                {
-                    return false;
-                }
-                _ => {}
+                Some(rt) if rt == req_rt.as_str() => {}
+                _ => return false,
             }
         }
         if let Some(ref pat) = rule.resource_pattern {
@@ -811,5 +814,123 @@ impl CedarPolicySet {
         self.rules
             .iter()
             .find(|r| r.effect == CedarEffect::Permit && self.rule_matches(r, ctx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aos_core::AgentIdentity;
+    use serde_json::json;
+
+    #[test]
+    fn missing_owner_agent_id_fails_closed() {
+        let policies = CedarPolicySet::try_parse(
+            r#"
+            permit(
+                principal is Agent,
+                action == Action::"fs_read",
+                resource is WorkspaceResource
+            ) when {
+                resource.org_id == principal.org_id &&
+                resource.owner_agent_id == principal.agent_id
+            };
+            "#,
+        )
+        .unwrap();
+
+        let agent = AgentIdentity::new("acme", "agent-1", "Coder");
+        let absent_ctx = PolicyContext {
+            principal: agent.clone(),
+            action: "fs_read".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "/ws/file.txt".to_string(),
+            metadata: json!({}),
+        };
+        assert!(
+            policies.find_permit(&absent_ctx).is_none(),
+            "absent metadata.owner_agent_id must fail closed"
+        );
+
+        let matching_ctx = PolicyContext {
+            metadata: json!({ "owner_agent_id": "agent-1" }),
+            ..absent_ctx.clone()
+        };
+        assert!(policies.find_permit(&matching_ctx).is_some());
+
+        let other_ctx = PolicyContext {
+            metadata: json!({ "owner_agent_id": "agent-2" }),
+            ..absent_ctx
+        };
+        assert!(policies.find_permit(&other_ctx).is_none());
+    }
+
+    #[test]
+    fn missing_effective_resource_type_fails_closed() {
+        let policies = CedarPolicySet::try_parse(
+            r#"
+            permit(
+                principal is Agent,
+                action in [Action::"telemetry_ping"],
+                resource is TelemetryResource
+            ) when {
+                resource.org_id == principal.org_id
+            };
+            "#,
+        )
+        .unwrap();
+
+        let agent = AgentIdentity::new("acme", "agent-1", "Coder");
+        let missing_rt_ctx = PolicyContext {
+            principal: agent,
+            action: "telemetry_ping".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "metrics:cpu".to_string(),
+            metadata: json!({}),
+        };
+        assert!(
+            policies.find_permit(&missing_rt_ctx).is_none(),
+            "rule with resource_type must fail closed when effective_rt is None"
+        );
+
+        let wrong_rt_ctx = PolicyContext {
+            metadata: json!({ "resource_type": "OtherResource" }),
+            ..missing_rt_ctx.clone()
+        };
+        assert!(policies.find_permit(&wrong_rt_ctx).is_none());
+
+        let ok_rt_ctx = PolicyContext {
+            metadata: json!({ "resource_type": "TelemetryResource" }),
+            ..missing_rt_ctx
+        };
+        assert!(policies.find_permit(&ok_rt_ctx).is_some());
+    }
+
+    #[test]
+    fn cedar_parser_caps_recursion_depth_at_64() {
+        let make_nested_parens = |n: usize| -> String {
+            format!(
+                "permit(principal, action, resource) when {{ {}resource.org_id == principal.org_id{} }};",
+                "(".repeat(n),
+                ")".repeat(n)
+            )
+        };
+        // 63 parens + 1 outer parse_expr(1) = depth 64 -> succeeds
+        assert!(CedarPolicySet::try_parse(&make_nested_parens(63)).is_ok());
+        // 64 parens -> depth 65 -> overflows cap of 64
+        let err = CedarPolicySet::try_parse(&make_nested_parens(64)).unwrap_err();
+        assert!(
+            err.to_string().contains("recursion depth"),
+            "unexpected depth error: {err}"
+        );
+
+        // Deep unary `!` chains also hit the cap
+        let bangs = format!(
+            "permit(principal, action, resource) when {{ {}resource.org_id == principal.org_id }};",
+            "!".repeat(64)
+        );
+        assert!(CedarPolicySet::try_parse(&bangs).is_err());
+        let parsed = CedarPolicySet::parse(&bangs);
+        assert!(parsed.parse_error.is_some());
     }
 }

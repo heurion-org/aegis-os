@@ -6,16 +6,19 @@
 use aos_core::{AuditEvent, FlightRecorder};
 use async_trait::async_trait;
 use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 
 const MAX_IN_MEMORY_EVENTS: usize = 4096;
+const DEFAULT_MAX_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct AegisFlightRecorder {
     events: Arc<RwLock<VecDeque<AuditEvent>>>,
     jsonl_log_path: Option<PathBuf>,
+    max_segment_bytes: u64,
     state_mutex: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -31,46 +34,225 @@ impl AegisFlightRecorder {
             .as_deref()
             .map(Self::load_events_from_disk)
             .unwrap_or_default();
+        let max_segment_bytes = std::env::var("AOS_RECORDER_MAX_SEGMENT_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_SEGMENT_BYTES);
         Self {
             events: Arc::new(RwLock::new(initial)),
             jsonl_log_path,
+            max_segment_bytes,
             state_mutex: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
-    fn load_events_from_disk(path: &Path) -> VecDeque<AuditEvent> {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return VecDeque::new();
+    pub fn with_max_segment_bytes(mut self, max_segment_bytes: u64) -> Self {
+        self.max_segment_bytes = max_segment_bytes.max(1);
+        self
+    }
+
+    fn segment_prefix_suffix(active_path: &Path) -> Option<(PathBuf, String, String)> {
+        let parent = active_path.parent()?.to_path_buf();
+        let file_name = active_path.file_name()?.to_str()?;
+        let (prefix, suffix) = match active_path.extension().and_then(|e| e.to_str()) {
+            Some(ext) if !ext.is_empty() => {
+                let stem = active_path.file_stem()?.to_str()?;
+                (format!("{stem}.seg-"), format!(".{ext}"))
+            }
+            _ => (format!("{file_name}.seg-"), String::new()),
         };
-        let mut ring = VecDeque::new();
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+        Some((parent, prefix, suffix))
+    }
+
+    fn list_rotated_segments(active_path: &Path) -> Vec<(u64, PathBuf)> {
+        let Some((parent, prefix, suffix)) = Self::segment_prefix_suffix(active_path) else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(&parent) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
                 continue;
             }
-            if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
-                if ring.len() >= MAX_IN_MEMORY_EVENTS {
-                    ring.pop_front();
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(rest) = name_str.strip_prefix(&prefix) {
+                if let Some(seq_str) = rest.strip_suffix(&suffix) {
+                    if !seq_str.is_empty() && seq_str.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(seq) = seq_str.parse::<u64>() {
+                            out.push((seq, entry.path()));
+                        }
+                    }
                 }
-                ring.push_back(ev);
+            }
+        }
+        out.sort_by_key(|(seq, _)| *seq);
+        out
+    }
+
+    fn all_segments_chronological(active_path: &Path) -> Vec<PathBuf> {
+        let mut segs: Vec<PathBuf> = Self::list_rotated_segments(active_path)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        if active_path.exists() {
+            segs.push(active_path.to_path_buf());
+        }
+        segs
+    }
+
+    fn next_rotated_segment_path(active_path: &Path) -> anyhow::Result<PathBuf> {
+        let (parent, prefix, suffix) = Self::segment_prefix_suffix(active_path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot derive rotated segment path for '{}'",
+                active_path.display()
+            )
+        })?;
+        let next_seq = Self::list_rotated_segments(active_path)
+            .last()
+            .map(|(seq, _)| seq.saturating_add(1))
+            .unwrap_or(1);
+        Ok(parent.join(format!("{prefix}{next_seq:06}{suffix}")))
+    }
+
+    fn load_events_from_disk(path: &Path) -> VecDeque<AuditEvent> {
+        let mut ring = VecDeque::new();
+        for seg in Self::all_segments_chronological(path) {
+            let Ok(file) = std::fs::File::open(&seg) else {
+                continue;
+            };
+            let mut reader = BufReader::new(file);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let Ok(s) = std::str::from_utf8(&buf) else {
+                            continue;
+                        };
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
+                            if ring.len() >= MAX_IN_MEMORY_EVENTS {
+                                ring.pop_front();
+                            }
+                            ring.push_back(ev);
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
         }
         ring
     }
 
-    fn load_all_events_from_disk(path: &Path) -> Vec<AuditEvent> {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Vec::new();
-        };
-        raw.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .filter_map(|l| serde_json::from_str::<AuditEvent>(l).ok())
-            .collect()
+    fn query_events_from_disk(
+        path: &Path,
+        org_id: &str,
+        agent_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<AuditEvent>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let segments = Self::all_segments_chronological(path);
+        let mut collected = Vec::with_capacity(limit.min(256));
+        for seg in segments.into_iter().rev() {
+            let remaining = limit.saturating_sub(collected.len());
+            if remaining == 0 {
+                break;
+            }
+            let file = match std::fs::File::open(&seg) {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            let mut reader = BufReader::new(file);
+            let mut buf = Vec::new();
+            let mut seg_ring = VecDeque::with_capacity(remaining.min(256));
+            loop {
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let Ok(s) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
+                    if ev.org_id == org_id && agent_id.is_none_or(|a| ev.agent_id == a) {
+                        if seg_ring.len() >= remaining {
+                            seg_ring.pop_front();
+                        }
+                        seg_ring.push_back(ev);
+                    }
+                }
+            }
+            collected.extend(seg_ring.into_iter().rev());
+        }
+        Ok(collected)
+    }
+
+    fn trace_task_from_disk(
+        path: &Path,
+        org_id: &str,
+        task_id: &str,
+    ) -> anyhow::Result<Vec<AuditEvent>> {
+        let mut out = Vec::new();
+        let task_res = format!("task:{task_id}");
+        for seg in Self::all_segments_chronological(path) {
+            let file = match std::fs::File::open(&seg) {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            let mut reader = BufReader::new(file);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                if reader.read_until(b'\n', &mut buf)? == 0 {
+                    break;
+                }
+                let Ok(s) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
+                    if ev.org_id == org_id
+                        && (ev.task_id.as_deref() == Some(task_id)
+                            || ev.details.get("task_id").and_then(|v| v.as_str()) == Some(task_id)
+                            || ev.details.get("msg_id").and_then(|v| v.as_str()) == Some(task_id)
+                            || ev.details.get("correlation_id").and_then(|v| v.as_str())
+                                == Some(task_id)
+                            || ev.resource == task_res)
+                    {
+                        out.push(ev);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn last_hash_from_disk(path: &Path) -> anyhow::Result<Option<String>> {
-        use std::io::{Read, Seek, SeekFrom};
         let mut file = match std::fs::File::open(path) {
             Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -91,7 +273,7 @@ impl AegisFlightRecorder {
                 continue;
             }
             if start > 0 && idx == 0 {
-                // Trailing event exceeded 64 KiB and starts before `start`; fall back to strict full scan.
+                // Trailing event exceeded 64 KiB and starts before `start`; fall back to streaming scan.
                 break;
             }
             let s = std::str::from_utf8(slice).map_err(|e| {
@@ -119,10 +301,39 @@ impl AegisFlightRecorder {
         }
 
         if start > 0 {
-            let all = Self::read_events_strict(path).map_err(|(_, msg)| {
-                anyhow::anyhow!("corrupt audit log '{}': {}", path.display(), msg)
-            })?;
-            let last = all.last().ok_or_else(|| {
+            let file = std::fs::File::open(path)?;
+            let mut reader = BufReader::new(file);
+            let mut buf = Vec::new();
+            let mut last_ev: Option<AuditEvent> = None;
+            let mut line_idx = 0usize;
+            loop {
+                buf.clear();
+                if reader.read_until(b'\n', &mut buf)? == 0 {
+                    break;
+                }
+                let s = std::str::from_utf8(&buf).map_err(|e| {
+                    anyhow::anyhow!(
+                        "corrupt audit log '{}' invalid UTF-8 bytes on line {}: {}",
+                        path.display(),
+                        line_idx + 1,
+                        e
+                    )
+                })?;
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    let ev = serde_json::from_str::<AuditEvent>(trimmed).map_err(|e| {
+                        anyhow::anyhow!(
+                            "corrupt audit log '{}' malformed JSON on line {}: {}",
+                            path.display(),
+                            line_idx + 1,
+                            e
+                        )
+                    })?;
+                    last_ev = Some(ev);
+                }
+                line_idx += 1;
+            }
+            let last = last_ev.ok_or_else(|| {
                 anyhow::anyhow!(
                     "audit log '{}' is non-empty but contains no audit events",
                     path.display()
@@ -144,8 +355,90 @@ impl AegisFlightRecorder {
         )
     }
 
+    /// Detects an unterminated (no trailing `\n`) crash-truncated final line in `path`, writes it
+    /// to a `0o600` `.quarantine.<ts>` sibling file, and truncates `path` cleanly back to the end
+    /// of the last complete `\n`-terminated entry. Newline-terminated corrupt lines are NOT
+    /// quarantined so strict fail-closed integrity checks continue to reject them.
+    fn quarantine_incomplete_tail_blocking(path: &Path) -> anyhow::Result<Option<PathBuf>> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            anyhow::bail!("refusing symlink or non-regular audit log '{}'", path.display());
+        }
+        let len = meta.len();
+        if len == 0 {
+            return Ok(None);
+        }
+
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        file.seek(SeekFrom::End(-1))?;
+        let mut last_byte = [0u8; 1];
+        file.read_exact(&mut last_byte)?;
+        if last_byte[0] == b'\n' {
+            return Ok(None);
+        }
+
+        // Find the byte offset of the last '\n' (start of the unterminated final line).
+        file.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::new(&file);
+        let mut offset = 0u64;
+        let mut last_line_start = 0u64;
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if buf.ends_with(b"\n") {
+                offset += n as u64;
+                last_line_start = offset;
+            } else {
+                break;
+            }
+        }
+
+        let is_valid_complete_json = std::str::from_utf8(&buf)
+            .ok()
+            .and_then(|s| serde_json::from_str::<AuditEvent>(s.trim()).ok())
+            .is_some();
+        if is_valid_complete_json || buf.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(None);
+        }
+
+        let quarantine_name = format!(
+            "{}.quarantine.{}-{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("audit.jsonl"),
+            chrono::Utc::now().timestamp_millis(),
+            std::process::id()
+        );
+        let quarantine_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(quarantine_name);
+        let mut q_opts = std::fs::OpenOptions::new();
+        q_opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            q_opts.mode(0o600);
+        }
+        let mut q_file = q_opts.open(&quarantine_path)?;
+        q_file.write_all(&buf)?;
+        q_file.sync_all()?;
+
+        drop(reader);
+        file.set_len(last_line_start)?;
+        file.sync_all()?;
+        Ok(Some(quarantine_path))
+    }
+
     fn file_needs_leading_newline(path: &Path) -> bool {
-        use std::io::{Read, Seek, SeekFrom};
         let Ok(mut file) = std::fs::File::open(path) else {
             return false;
         };
@@ -165,37 +458,178 @@ impl AegisFlightRecorder {
         }
     }
 
-    fn tail_hash_and_needs_newline(path: &Path) -> anyhow::Result<(Option<String>, bool)> {
-        let last_hash = Self::last_hash_from_disk(path)?;
-        let needs_nl = Self::file_needs_leading_newline(path);
-        Ok((last_hash, needs_nl))
+    fn prepare_active_segment_for_append(
+        path: &Path,
+        max_segment_bytes: u64,
+    ) -> anyhow::Result<(Option<String>, bool)> {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                anyhow::bail!("refusing symlink or non-regular audit log '{}'", path.display());
+            }
+        }
+        let _ = Self::quarantine_incomplete_tail_blocking(path)?;
+
+        let active_len = match std::fs::metadata(path) {
+            Ok(m) => m.len(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => return Err(err.into()),
+        };
+
+        if active_len > 0 {
+            let last_hash = Self::last_hash_from_disk(path)?;
+            if active_len >= max_segment_bytes {
+                let rotated_path = Self::next_rotated_segment_path(path)?;
+                std::fs::rename(path, &rotated_path)?;
+                return Ok((last_hash, false));
+            }
+            let needs_nl = Self::file_needs_leading_newline(path);
+            return Ok((last_hash, needs_nl));
+        }
+
+        // Active segment does not exist or is empty: chain from the latest rotated segment if present.
+        if let Some((_, latest_rotated)) = Self::list_rotated_segments(path).into_iter().last() {
+            let last_hash = Self::last_hash_from_disk(&latest_rotated)?;
+            return Ok((last_hash, false));
+        }
+
+        Ok((None, false))
     }
 
-    fn read_events_strict(path: &Path) -> Result<Vec<AuditEvent>, (usize, String)> {
-        let raw = std::fs::read(path).map_err(|e| (0usize, format!("failed to read audit log: {e}")))?;
-        let mut out = Vec::new();
-        for (line_idx, slice) in raw.split(|&b| b == b'\n').enumerate() {
-            let trimmed_bytes = match std::str::from_utf8(slice) {
-                Ok(s) => s.trim(),
-                Err(e) => {
-                    return Err((
-                        line_idx,
-                        format!("invalid UTF-8 bytes on line {}: {}", line_idx + 1, e),
-                    ));
+    fn verify_chain_from_segments_blocking(
+        segments: Vec<PathBuf>,
+        org_id: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut expected_prev = AuditEvent::GENESIS_HASH.to_string();
+        let mut verified = true;
+        let mut tampered_event_id: Option<String> = None;
+        let mut tampered_index: Option<usize> = None;
+        let mut total_events = 0usize;
+        let mut chained_events = 0usize;
+        let mut org_events = 0usize;
+
+        for seg in segments {
+            let file = match std::fs::File::open(&seg) {
+                Ok(f) => f,
+                Err(err) => {
+                    return Ok(serde_json::json!({
+                        "verified": false,
+                        "total_events": total_events,
+                        "chained_events": 0,
+                        "org_events": 0,
+                        "head_hash": AuditEvent::GENESIS_HASH,
+                        "tampered_event_id": serde_json::Value::Null,
+                        "tampered_index": total_events,
+                        "error": format!("failed to read audit log '{}': {}", seg.display(), err),
+                    }));
                 }
             };
-            if trimmed_bytes.is_empty() {
-                continue;
+            let mut reader = BufReader::new(file);
+            let mut buf = Vec::new();
+            let mut line_num = 0usize;
+            loop {
+                buf.clear();
+                let n = match reader.read_until(b'\n', &mut buf) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        return Ok(serde_json::json!({
+                            "verified": false,
+                            "total_events": total_events,
+                            "chained_events": 0,
+                            "org_events": 0,
+                            "head_hash": AuditEvent::GENESIS_HASH,
+                            "tampered_event_id": serde_json::Value::Null,
+                            "tampered_index": total_events,
+                            "error": format!("failed to read audit log '{}': {}", seg.display(), err),
+                        }));
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                line_num += 1;
+                let s = match std::str::from_utf8(&buf) {
+                    Ok(s) => s.trim(),
+                    Err(e) => {
+                        return Ok(serde_json::json!({
+                            "verified": false,
+                            "total_events": total_events,
+                            "chained_events": 0,
+                            "org_events": 0,
+                            "head_hash": AuditEvent::GENESIS_HASH,
+                            "tampered_event_id": serde_json::Value::Null,
+                            "tampered_index": total_events,
+                            "error": format!("invalid UTF-8 bytes on line {}: {}", line_num, e),
+                        }));
+                    }
+                };
+                if s.is_empty() {
+                    continue;
+                }
+                let ev = match serde_json::from_str::<AuditEvent>(s) {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        return Ok(serde_json::json!({
+                            "verified": false,
+                            "total_events": total_events,
+                            "chained_events": 0,
+                            "org_events": 0,
+                            "head_hash": AuditEvent::GENESIS_HASH,
+                            "tampered_event_id": serde_json::Value::Null,
+                            "tampered_index": total_events,
+                            "error": format!("malformed audit JSON on line {}: {}", line_num, e),
+                        }));
+                    }
+                };
+
+                let idx = total_events;
+                total_events += 1;
+                if org_id.is_none_or(|o| ev.org_id == o) {
+                    org_events += 1;
+                }
+                if verified {
+                    let (Some(ref prev), Some(ref hash)) = (&ev.prev_hash, &ev.event_hash) else {
+                        verified = false;
+                        tampered_event_id = Some(ev.event_id.clone());
+                        tampered_index = Some(idx);
+                        continue;
+                    };
+                    chained_events += 1;
+                    let computed = ev.compute_hash(&expected_prev);
+                    if prev != &expected_prev || hash != &computed {
+                        verified = false;
+                        tampered_event_id = Some(ev.event_id.clone());
+                        tampered_index = Some(idx);
+                        continue;
+                    }
+                    expected_prev = hash.clone();
+                }
             }
-            let ev = serde_json::from_str::<AuditEvent>(trimmed_bytes).map_err(|e| {
-                (
-                    line_idx,
-                    format!("malformed audit JSON on line {}: {}", line_idx + 1, e),
-                )
-            })?;
-            out.push(ev);
         }
-        Ok(out)
+
+        Ok(serde_json::json!({
+            "verified": verified,
+            "total_events": total_events,
+            "chained_events": chained_events,
+            "org_events": org_events,
+            "head_hash": expected_prev,
+            "tampered_event_id": tampered_event_id,
+            "tampered_index": tampered_index,
+        }))
+    }
+
+    /// Explicitly quarantines any incomplete (non-newline-terminated, truncated) final JSONL line
+    /// on the active audit segment without corrupting valid prior entries.
+    pub async fn quarantine_truncated_tail(&self) -> anyhow::Result<Option<PathBuf>> {
+        let _guard = self.state_mutex.lock().await;
+        let Some(ref path) = self.jsonl_log_path else {
+            return Ok(None);
+        };
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let _file_lock = aos_core::session::acquire_file_lock(path).await?;
+        let p = path.clone();
+        tokio::task::spawn_blocking(move || Self::quarantine_incomplete_tail_blocking(&p)).await?
     }
 
     fn extract_task_id(event: &AuditEvent) -> Option<String> {
@@ -224,37 +658,25 @@ impl AegisFlightRecorder {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = if let Some(ref path) = self.jsonl_log_path {
             if let Some(parent) = path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
+                tokio::fs::create_dir_all(parent).await?;
             }
-            aos_core::session::acquire_file_lock(path).await.ok()
+            Some(aos_core::session::acquire_file_lock(path).await?)
         } else {
             None
         };
 
-        let all_events: Vec<AuditEvent> = if let Some(ref path) = self.jsonl_log_path {
-            if path.exists() {
-                match Self::read_events_strict(path) {
-                    Ok(ev) => ev,
-                    Err((bad_idx, reason)) => {
-                        return Ok(serde_json::json!({
-                            "verified": false,
-                            "total_events": bad_idx,
-                            "chained_events": 0,
-                            "org_events": 0,
-                            "head_hash": AuditEvent::GENESIS_HASH,
-                            "tampered_event_id": serde_json::Value::Null,
-                            "tampered_index": bad_idx,
-                            "error": reason,
-                        }));
-                    }
-                }
-            } else {
-                self.events.read().await.iter().cloned().collect()
+        if let Some(ref path) = self.jsonl_log_path {
+            let segments = Self::all_segments_chronological(path);
+            if !segments.is_empty() {
+                let org_owned = org_id.map(str::to_string);
+                return tokio::task::spawn_blocking(move || {
+                    Self::verify_chain_from_segments_blocking(segments, org_owned.as_deref())
+                })
+                .await?;
             }
-        } else {
-            self.events.read().await.iter().cloned().collect()
-        };
+        }
 
+        let events = self.events.read().await;
         let mut expected_prev = AuditEvent::GENESIS_HASH.to_string();
         let mut verified = true;
         let mut tampered_event_id: Option<String> = None;
@@ -262,7 +684,7 @@ impl AegisFlightRecorder {
         let mut chained_events = 0usize;
         let mut org_events = 0usize;
 
-        for (idx, ev) in all_events.iter().enumerate() {
+        for (idx, ev) in events.iter().enumerate() {
             if org_id.is_none_or(|o| ev.org_id == o) {
                 org_events += 1;
             }
@@ -285,7 +707,7 @@ impl AegisFlightRecorder {
 
         Ok(serde_json::json!({
             "verified": verified,
-            "total_events": all_events.len(),
+            "total_events": events.len(),
             "chained_events": chained_events,
             "org_events": org_events,
             "head_hash": expected_prev,
@@ -299,25 +721,26 @@ impl AegisFlightRecorder {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = if let Some(ref path) = self.jsonl_log_path {
             if let Some(parent) = path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
+                tokio::fs::create_dir_all(parent).await?;
             }
-            aos_core::session::acquire_file_lock(path).await.ok()
+            Some(aos_core::session::acquire_file_lock(path).await?)
         } else {
             None
         };
-        let all_events: Vec<AuditEvent> = if let Some(ref path) = self.jsonl_log_path {
-            if path.exists() {
+        if let Some(ref path) = self.jsonl_log_path {
+            if !Self::all_segments_chronological(path).is_empty() {
                 let p = path.clone();
-                tokio::task::spawn_blocking(move || Self::load_all_events_from_disk(&p)).await?
-            } else {
-                self.events.read().await.iter().cloned().collect()
+                let org_owned = org_id.to_string();
+                let task_owned = task_id.to_string();
+                return tokio::task::spawn_blocking(move || {
+                    Self::trace_task_from_disk(&p, &org_owned, &task_owned)
+                })
+                .await?;
             }
-        } else {
-            self.events.read().await.iter().cloned().collect()
-        };
-
-        Ok(all_events
-            .into_iter()
+        }
+        let events = self.events.read().await;
+        Ok(events
+            .iter()
             .filter(|ev| {
                 ev.org_id == org_id
                     && (ev.task_id.as_deref() == Some(task_id)
@@ -326,6 +749,7 @@ impl AegisFlightRecorder {
                         || ev.details.get("correlation_id").and_then(|v| v.as_str()) == Some(task_id)
                         || ev.resource == format!("task:{task_id}"))
             })
+            .cloned()
             .collect())
     }
 }
@@ -344,8 +768,9 @@ impl FlightRecorder for AegisFlightRecorder {
             }
             let _file_lock = aos_core::session::acquire_file_lock(path).await?;
             let path_for_blocking = path.clone();
+            let max_bytes = self.max_segment_bytes;
             let (last_hash, needs_leading_newline) = tokio::task::spawn_blocking(move || {
-                Self::tail_hash_and_needs_newline(&path_for_blocking)
+                Self::prepare_active_segment_for_append(&path_for_blocking, max_bytes)
             })
             .await??;
             let prev_hash =
@@ -403,27 +828,26 @@ impl FlightRecorder for AegisFlightRecorder {
         let _guard = self.state_mutex.lock().await;
         let _file_lock = if let Some(ref path) = self.jsonl_log_path {
             if let Some(parent) = path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
+                tokio::fs::create_dir_all(parent).await?;
             }
-            aos_core::session::acquire_file_lock(path).await.ok()
+            Some(aos_core::session::acquire_file_lock(path).await?)
         } else {
             None
         };
         if let Some(ref path) = self.jsonl_log_path {
-            if path.exists() {
+            if !Self::all_segments_chronological(path).is_empty() {
                 let p = path.clone();
-                let disk_events =
-                    tokio::task::spawn_blocking(move || Self::load_events_from_disk(&p)).await?;
-                if !disk_events.is_empty() {
-                    let filtered: Vec<AuditEvent> = disk_events
-                        .iter()
-                        .rev()
-                        .filter(|e| e.org_id == org_id && agent_id.is_none_or(|a| e.agent_id == a))
-                        .take(limit)
-                        .cloned()
-                        .collect();
-                    return Ok(filtered);
-                }
+                let org_owned = org_id.to_string();
+                let agent_owned = agent_id.map(str::to_string);
+                return tokio::task::spawn_blocking(move || {
+                    Self::query_events_from_disk(
+                        &p,
+                        &org_owned,
+                        agent_owned.as_deref(),
+                        limit,
+                    )
+                })
+                .await?;
             }
         }
         let events = self.events.read().await;
@@ -655,5 +1079,147 @@ mod tests {
         let no_hash_line = serde_json::to_string(&ev("ev-nohash")).unwrap();
         std::fs::write(&log_path, format!("{no_hash_line}\n")).unwrap();
         assert!(rec.record(ev("ev-4")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn query_events_filters_while_streaming_without_cross_org_eviction() {
+        let dir = std::env::temp_dir().join(format!("aos-rec-stream-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("audit.jsonl");
+
+        // Write 1 event for org-alpha followed by 4200 events for org-beta (> MAX_IN_MEMORY_EVENTS).
+        let mut raw = String::new();
+        let mut prev = AuditEvent::GENESIS_HASH.to_string();
+        let mut ev_a = AuditEvent {
+            event_id: "ev-alpha-1".to_string(),
+            timestamp_ms: 1000,
+            org_id: "org-alpha".to_string(),
+            agent_id: "agent-a".to_string(),
+            action: "fs_read".to_string(),
+            resource: "a.rs".to_string(),
+            policy_decision: "allow".to_string(),
+            snapshot_id: None,
+            details: json!({}),
+            task_id: None,
+            prev_hash: Some(prev.clone()),
+            event_hash: None,
+        };
+        let h_a = ev_a.compute_hash(&prev);
+        ev_a.event_hash = Some(h_a.clone());
+        prev = h_a;
+        raw.push_str(&serde_json::to_string(&ev_a).unwrap());
+        raw.push('\n');
+
+        for i in 0..4200 {
+            let mut ev_b = AuditEvent {
+                event_id: format!("ev-beta-{i}"),
+                timestamp_ms: 2000 + i as i64,
+                org_id: "org-beta".to_string(),
+                agent_id: "agent-b".to_string(),
+                action: "fs_read".to_string(),
+                resource: "b.rs".to_string(),
+                policy_decision: "allow".to_string(),
+                snapshot_id: None,
+                details: json!({}),
+                task_id: None,
+                prev_hash: Some(prev.clone()),
+                event_hash: None,
+            };
+            let h_b = ev_b.compute_hash(&prev);
+            ev_b.event_hash = Some(h_b.clone());
+            prev = h_b;
+            raw.push_str(&serde_json::to_string(&ev_b).unwrap());
+            raw.push('\n');
+        }
+        std::fs::write(&log_path, raw).unwrap();
+
+        let rec = AegisFlightRecorder::new(Some(log_path));
+        let alpha_events = rec.query_events("org-alpha", None, 10).await.unwrap();
+        assert_eq!(alpha_events.len(), 1);
+        assert_eq!(alpha_events[0].event_id, "ev-alpha-1");
+        let report = rec.verify_chain(Some("org-alpha")).await.unwrap();
+        assert_eq!(report["verified"], true);
+        assert_eq!(report["total_events"], 4201);
+        assert_eq!(report["org_events"], 1);
+    }
+
+    #[tokio::test]
+    async fn size_based_segment_rotation_and_crash_truncated_tail_quarantine() {
+        let dir = std::env::temp_dir().join(format!("aos-rec-rot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("audit.jsonl");
+        let rec = AegisFlightRecorder::new(Some(log_path.clone())).with_max_segment_bytes(450);
+
+        for i in 1..=6 {
+            rec.record(AuditEvent {
+                event_id: format!("ev-{i}"),
+                timestamp_ms: i * 1000,
+                org_id: "acme".to_string(),
+                agent_id: "agy-lead".to_string(),
+                action: "fs_write".to_string(),
+                resource: "task:t-rot".to_string(),
+                policy_decision: "allow".to_string(),
+                snapshot_id: None,
+                details: json!({ "idx": i }),
+                task_id: Some("t-rot".to_string()),
+                prev_hash: None,
+                event_hash: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        let rotated = AegisFlightRecorder::list_rotated_segments(&log_path);
+        assert!(
+            !rotated.is_empty(),
+            "expected at least one rotated audit segment"
+        );
+        let report = rec.verify_chain(None).await.unwrap();
+        assert_eq!(report["verified"], true, "report: {report}");
+        assert_eq!(report["chained_events"], 6);
+
+        let queried = rec.query_events("acme", None, 4).await.unwrap();
+        assert_eq!(
+            queried.iter().map(|e| e.event_id.as_str()).collect::<Vec<_>>(),
+            vec!["ev-6", "ev-5", "ev-4", "ev-3"]
+        );
+        let traced = rec.trace_task("acme", "t-rot").await.unwrap();
+        assert_eq!(traced.len(), 6);
+
+        // Simulate crash mid-write leaving an unterminated partial final JSONL line (no trailing '\n').
+        let mut active_bytes = std::fs::read(&log_path).unwrap();
+        active_bytes.extend_from_slice(b"{\"event_id\":\"ev-crash-partial\",\"timesta");
+        std::fs::write(&log_path, active_bytes).unwrap();
+
+        // Next record quarantines the partial tail safely and preserves the valid prior chain.
+        rec.record(AuditEvent {
+            event_id: "ev-7".to_string(),
+            timestamp_ms: 7000,
+            org_id: "acme".to_string(),
+            agent_id: "agy-lead".to_string(),
+            action: "fs_write".to_string(),
+            resource: "after_recovery.rs".to_string(),
+            policy_decision: "allow".to_string(),
+            snapshot_id: None,
+            details: json!({}),
+            task_id: None,
+            prev_hash: None,
+            event_hash: None,
+        })
+        .await
+        .unwrap();
+
+        let quarantine_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".quarantine."))
+            .collect();
+        assert_eq!(quarantine_files.len(), 1);
+        let q_contents = std::fs::read(quarantine_files[0].path()).unwrap();
+        assert_eq!(q_contents, b"{\"event_id\":\"ev-crash-partial\",\"timesta");
+
+        let report_after = rec.verify_chain(None).await.unwrap();
+        assert_eq!(report_after["verified"], true, "report_after: {report_after}");
+        assert_eq!(report_after["chained_events"], 7);
     }
 }

@@ -156,6 +156,27 @@ pub fn mapper_name(org_id: &str) -> String {
     format!("aegis-vault-{}", &sha256_hex(org_id)[..16])
 }
 
+/// Computes a collision-free dm-crypt mapper name bound to `(canonical_runtime_root, org_id)`.
+pub fn mapper_name_for(runtime_root: &Path, org_id: &str) -> String {
+    let canon = std::fs::canonicalize(runtime_root).unwrap_or_else(|_| runtime_root.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(canon.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(org_id.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("aegis-vault-{}", &digest[..16])
+}
+
+#[cfg(target_os = "linux")]
+fn runtime_root_from_mount_dir(mount_dir: &Path) -> PathBuf {
+    mount_dir
+        .parent()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(mount_dir)
+        .to_path_buf()
+}
+
 fn volume_label(org_id: &str) -> String {
     format!("aegis-{}", &sha256_hex(org_id)[..10])
 }
@@ -219,13 +240,116 @@ fn which_in_path(bin: &str) -> Option<PathBuf> {
 
 fn decode_hex_32(raw: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     let trimmed = raw.trim();
-    let bytes = hex::decode(trimmed).context("expected 64 hex characters for 256-bit key")?;
+    let bytes = Zeroizing::new(
+        hex::decode(trimmed).context("expected 64 hex characters for 256-bit key")?,
+    );
     if bytes.len() != 32 {
         bail!("expected 32-byte key, got {} bytes", bytes.len());
     }
     let mut arr = Zeroizing::new([0u8; 32]);
     arr.copy_from_slice(&bytes);
     Ok(arr)
+}
+
+fn read_regular_file_nofollow(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| anyhow::anyhow!("path '{}' contains interior NUL byte", path.display()))?;
+        let raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                bail!("refusing symlink at '{}'", path.display());
+            }
+            return Err(err.into());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            bail!("refusing non-regular file at '{}'", path.display());
+        }
+        let mut file = std::fs::File::from(fd);
+        let mut buf = Zeroizing::new(Vec::new());
+        file.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!("refusing symlink or non-regular file at '{}'", path.display());
+        }
+        let mut file = std::fs::File::open(path)?;
+        let mut buf = Zeroizing::new(Vec::new());
+        file.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+fn read_key_file_0600_nofollow(path: &Path) -> anyhow::Result<Zeroizing<String>> {
+    use std::io::Read;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| anyhow::anyhow!("key path '{}' contains interior NUL", path.display()))?;
+        let raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                bail!("refusing symlink key file '{}'", path.display());
+            }
+            return Err(err.into());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            bail!("refusing non-regular key file '{}'", path.display());
+        }
+        if (st.st_mode & 0o077) != 0 {
+            bail!(
+                "refusing key file '{}' with overly permissive mode {:04o} (expected 0600)",
+                path.display(),
+                st.st_mode & 0o777
+            );
+        }
+        let mut file = std::fs::File::from(fd);
+        let mut buf = Zeroizing::new(Vec::new());
+        file.read_to_end(&mut buf)?;
+        let s = String::from_utf8(std::mem::take(&mut *buf))
+            .map_err(|_| anyhow::anyhow!("key file '{}' is not valid UTF-8", path.display()))?;
+        Ok(Zeroizing::new(s))
+    }
+    #[cfg(not(unix))]
+    {
+        let bytes = read_regular_file_nofollow(path)?;
+        let s = String::from_utf8(bytes.to_vec())
+            .map_err(|_| anyhow::anyhow!("key file '{}' is not valid UTF-8", path.display()))?;
+        Ok(Zeroizing::new(s))
+    }
 }
 
 fn random_bytes_32() -> anyhow::Result<Zeroizing<[u8; 32]>> {
@@ -310,12 +434,12 @@ fn load_or_create_sealed_hex_file(
 ) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
-        let _ = set_dir_0700(parent);
+        set_dir_0700(parent)?;
     }
     let lock_path = path.with_extension("lock");
     let _lock = aos_core::session::acquire_file_lock_sync(&lock_path)?;
-    if path.exists() {
-        let raw = Zeroizing::new(std::fs::read_to_string(path)?);
+    if std::fs::symlink_metadata(path).is_ok() {
+        let raw = read_key_file_0600_nofollow(path)?;
         return decode_hex_32(&raw);
     }
     let generated = random_bytes_32()?;
@@ -337,6 +461,7 @@ fn load_or_create_sealed_hex_file(
             .create_new(true)
             .write(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp_path)?
     };
     #[cfg(not(unix))]
@@ -365,13 +490,13 @@ fn load_or_create_sealed_hex_file(
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 let _ = std::fs::remove_file(&tmp_path);
-                let raw = Zeroizing::new(std::fs::read_to_string(path)?);
+                let raw = read_key_file_0600_nofollow(path)?;
                 decode_hex_32(&raw)
             }
             Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-                if path.exists() {
+                if std::fs::symlink_metadata(path).is_ok() {
                     let _ = std::fs::remove_file(&tmp_path);
-                    let raw = Zeroizing::new(std::fs::read_to_string(path)?);
+                    let raw = read_key_file_0600_nofollow(path)?;
                     return decode_hex_32(&raw);
                 }
                 std::fs::rename(&tmp_path, path)?;
@@ -385,9 +510,9 @@ fn load_or_create_sealed_hex_file(
     }
     #[cfg(not(unix))]
     {
-        if path.exists() {
+        if std::fs::symlink_metadata(path).is_ok() {
             let _ = std::fs::remove_file(&tmp_path);
-            let raw = Zeroizing::new(std::fs::read_to_string(path)?);
+            let raw = read_key_file_0600_nofollow(path)?;
             return decode_hex_32(&raw);
         }
         std::fs::rename(&tmp_path, path)?;
@@ -433,7 +558,7 @@ impl MasterKekProvider for EphemeralRuntimeKekProvider {
                 self.kek_path.display()
             );
         }
-        let raw = Zeroizing::new(std::fs::read_to_string(&self.kek_path)?);
+        let raw = read_key_file_0600_nofollow(&self.kek_path)?;
         Ok(Some((decode_hex_32(&raw)?, "ephemeral_runtime_kek")))
     }
 }
@@ -474,7 +599,7 @@ impl DefaultOsKekProvider {
 
     #[cfg(target_os = "macos")]
     fn lookup_macos_keychain(&self) -> anyhow::Result<Option<Zeroizing<[u8; 32]>>> {
-        let find = Command::new("/usr/bin/security")
+        let mut find = Command::new("/usr/bin/security")
             .args([
                 "find-generic-password",
                 "-s",
@@ -486,7 +611,8 @@ impl DefaultOsKekProvider {
             .output()
             .context("spawning /usr/bin/security find-generic-password")?;
         if find.status.success() {
-            let stdout = Zeroizing::new(String::from_utf8_lossy(&find.stdout).to_string());
+            let raw_bytes = Zeroizing::new(std::mem::take(&mut find.stdout));
+            let stdout = Zeroizing::new(String::from_utf8_lossy(&raw_bytes).to_string());
             return Ok(Some(decode_hex_32(&stdout)?));
         }
         // Exit code 44 is errSecItemNotFound (`security` CLI). Any other failure (locked Keychain,
@@ -545,16 +671,44 @@ impl DefaultOsKekProvider {
         })
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    fn classify_secret_tool_lookup_failure(
+        status_code: Option<i32>,
+        stderr: &[u8],
+    ) -> anyhow::Result<bool> {
+        let stderr_str = String::from_utf8_lossy(stderr);
+        let trimmed = stderr_str.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if status_code == Some(1) && trimmed.is_empty() {
+            // Item genuinely absent in an unlocked keyring -> safe to generate and store.
+            return Ok(true);
+        }
+        if lower.contains("not provided")
+            || lower.contains("serviceunknown")
+            || lower.contains("cannot autolaunch")
+            || lower.contains("no such interface")
+            || lower.contains("could not connect")
+        {
+            // Secret Service D-Bus provider is not running; fall back without overwriting.
+            return Ok(false);
+        }
+        bail!(
+            "Linux Secret Service lookup failed (status {:?}): {} — refusing to overwrite potential existing KEK",
+            status_code,
+            trimmed
+        );
+    }
+
     #[cfg(target_os = "linux")]
-    fn try_linux_secret_service(&self) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    fn try_linux_secret_service(&self) -> anyhow::Result<Option<Zeroizing<[u8; 32]>>> {
         if which_in_path("secret-tool").is_none()
             || std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
                 .filter(|v| !v.is_empty())
                 .is_none()
         {
-            bail!("secret-tool or DBUS_SESSION_BUS_ADDRESS unavailable");
+            return Ok(None);
         }
-        let lookup = Command::new("secret-tool")
+        let mut lookup = Command::new("secret-tool")
             .args([
                 "lookup",
                 "service",
@@ -565,8 +719,12 @@ impl DefaultOsKekProvider {
             .output()
             .context("spawning secret-tool lookup")?;
         if lookup.status.success() {
-            let stdout = Zeroizing::new(String::from_utf8_lossy(&lookup.stdout).to_string());
-            return decode_hex_32(&stdout);
+            let raw_bytes = Zeroizing::new(std::mem::take(&mut lookup.stdout));
+            let stdout = Zeroizing::new(String::from_utf8_lossy(&raw_bytes).to_string());
+            return Ok(Some(decode_hex_32(&stdout)?));
+        }
+        if !Self::classify_secret_tool_lookup_failure(lookup.status.code(), &lookup.stderr)? {
+            return Ok(None);
         }
         let generated = random_bytes_32()?;
         let hex_key = Zeroizing::new(hex::encode(*generated));
@@ -588,13 +746,14 @@ impl DefaultOsKekProvider {
                 String::from_utf8_lossy(&store.stderr).trim()
             );
         }
-        Ok(generated)
+        Ok(Some(generated))
     }
 }
 
 impl MasterKekProvider for DefaultOsKekProvider {
     fn load_or_create_kek(&self) -> anyhow::Result<(Zeroizing<[u8; 32]>, &'static str)> {
-        if let Ok(master) = std::env::var("AOS_VAULT_MASTER_KEY") {
+        if let Ok(master_raw) = std::env::var("AOS_VAULT_MASTER_KEY") {
+            let master = Zeroizing::new(master_raw);
             let trimmed = master.trim();
             if !trimmed.is_empty() {
                 let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, HKDF_SALT);
@@ -610,7 +769,7 @@ impl MasterKekProvider for DefaultOsKekProvider {
         }
 
         std::fs::create_dir_all(&self.fallback_dir)?;
-        let _ = set_dir_0700(&self.fallback_dir);
+        set_dir_0700(&self.fallback_dir)?;
         let kek_lock_path = self.fallback_dir.join("master.kek.lock");
         let _lock = aos_core::session::acquire_file_lock_sync(&kek_lock_path)?;
 
@@ -620,7 +779,7 @@ impl MasterKekProvider for DefaultOsKekProvider {
         }
 
         #[cfg(target_os = "linux")]
-        if let Ok(kek) = self.try_linux_secret_service() {
+        if let Some(kek) = self.try_linux_secret_service()? {
             return Ok((kek, "linux_secret_service"));
         }
 
@@ -633,7 +792,9 @@ impl MasterKekProvider for DefaultOsKekProvider {
     ) -> anyhow::Result<Option<KekWithSource>> {
         match expected_source {
             "env_kms_kek" => {
-                let master = std::env::var("AOS_VAULT_MASTER_KEY").unwrap_or_default();
+                let master = Zeroizing::new(
+                    std::env::var("AOS_VAULT_MASTER_KEY").unwrap_or_default(),
+                );
                 let trimmed = master.trim();
                 if trimmed.is_empty() {
                     bail!("DEK envelope expects 'env_kms_kek' but AOS_VAULT_MASTER_KEY is unset");
@@ -669,7 +830,7 @@ impl MasterKekProvider for DefaultOsKekProvider {
                     {
                         bail!("secret-tool or DBUS_SESSION_BUS_ADDRESS unavailable for existing KEK");
                     }
-                    let lookup = Command::new("secret-tool")
+                    let mut lookup = Command::new("secret-tool")
                         .args([
                             "lookup",
                             "service",
@@ -682,7 +843,8 @@ impl MasterKekProvider for DefaultOsKekProvider {
                     if !lookup.status.success() {
                         bail!("DEK envelope expects 'linux_secret_service' KEK, lookup failed");
                     }
-                    let stdout = Zeroizing::new(String::from_utf8_lossy(&lookup.stdout).to_string());
+                    let raw_bytes = Zeroizing::new(std::mem::take(&mut lookup.stdout));
+                    let stdout = Zeroizing::new(String::from_utf8_lossy(&raw_bytes).to_string());
                     Ok(Some((decode_hex_32(&stdout)?, "linux_secret_service")))
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -696,7 +858,7 @@ impl MasterKekProvider for DefaultOsKekProvider {
                         path.display()
                     );
                 }
-                let raw = Zeroizing::new(std::fs::read_to_string(&path)?);
+                let raw = read_key_file_0600_nofollow(&path)?;
                 Ok(Some((decode_hex_32(&raw)?, "sealed_local_kek")))
             }
             other => bail!("unsupported or unknown KEK key_source '{}'", other),
@@ -750,7 +912,7 @@ impl VaultKeyStore {
                 org_id
             );
         }
-        let bytes = std::fs::read(dek_path).with_context(|| {
+        let bytes = read_regular_file_nofollow(dek_path).with_context(|| {
             format!("reading encrypted DEK envelope '{}'", dek_path.display())
         })?;
         let env: EncryptedDekEnvelope = serde_json::from_slice(&bytes).with_context(|| {
@@ -822,14 +984,14 @@ impl VaultKeyStore {
         let mut nonce_arr = [0u8; 12];
         rng.fill(&mut nonce_arr)
             .map_err(|_| anyhow::anyhow!("CSPRNG failure generating DEK nonce"))?;
-        let mut in_out = dek_hex.as_bytes().to_vec();
+        let mut in_out = Zeroizing::new(dek_hex.as_bytes().to_vec());
         let unbound = UnboundKey::new(&AES_256_GCM, &*kek)
             .map_err(|_| anyhow::anyhow!("failed initializing AES-256-GCM key"))?;
         let key = LessSafeKey::new(unbound);
         key.seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce_arr),
             Aad::from(org_id.as_bytes()),
-            &mut in_out,
+            &mut *in_out,
         )
         .map_err(|_| anyhow::anyhow!("AEAD sealing failure wrapping DEK for org '{}'", org_id))?;
 
@@ -838,10 +1000,11 @@ impl VaultKeyStore {
             org_id: org_id.to_string(),
             key_source: key_source.to_string(),
             nonce_hex: hex::encode(nonce_arr),
-            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&in_out),
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&*in_out),
             created_at_ms: Utc::now().timestamp_millis(),
         };
         aos_core::session::write_json_pretty_unlocked_sync(dek_path, &env)?;
+        let _ = set_dir_mode(dek_path, 0o600);
         Ok((dek_hex, key_source.to_string()))
     }
 
@@ -857,14 +1020,14 @@ impl VaultKeyStore {
         let mut nonce_arr = [0u8; 12];
         rng.fill(&mut nonce_arr)
             .map_err(|_| anyhow::anyhow!("CSPRNG failure generating secret nonce"))?;
-        let mut in_out = plaintext.to_vec();
+        let mut in_out = Zeroizing::new(plaintext.to_vec());
         let unbound = UnboundKey::new(&AES_256_GCM, &*kek)
             .map_err(|_| anyhow::anyhow!("failed initializing AES-256-GCM key"))?;
         let key = LessSafeKey::new(unbound);
         key.seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce_arr),
             Aad::from(aad_context.as_bytes()),
-            &mut in_out,
+            &mut *in_out,
         )
         .map_err(|_| {
             anyhow::anyhow!("AEAD sealing failure wrapping secret for '{}'", aad_context)
@@ -874,7 +1037,7 @@ impl VaultKeyStore {
             aad_context: aad_context.to_string(),
             key_source: key_source.to_string(),
             nonce_hex: hex::encode(nonce_arr),
-            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&in_out),
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&*in_out),
             created_at_ms: Utc::now().timestamp_millis(),
         })
     }
@@ -909,9 +1072,11 @@ impl VaultKeyStore {
         }
         let mut nonce_arr = [0u8; 12];
         nonce_arr.copy_from_slice(&nonce_bytes);
-        let mut in_out = base64::engine::general_purpose::STANDARD
-            .decode(blob.ciphertext_b64.trim())
-            .context("decoding sealed secret ciphertext_b64")?;
+        let mut in_out = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(blob.ciphertext_b64.trim())
+                .context("decoding sealed secret ciphertext_b64")?,
+        );
         let unbound = UnboundKey::new(&AES_256_GCM, &*kek)
             .map_err(|_| anyhow::anyhow!("failed initializing AES-256-GCM key"))?;
         let key = LessSafeKey::new(unbound);
@@ -968,6 +1133,16 @@ pub trait VolumeMounter: Send + Sync {
     ) -> anyhow::Result<()> {
         let _ = force;
         self.unmount(backend, org_id, mount_dir)
+    }
+
+    /// Cleans up any leftover backend device/mapper state when `mount_dir` is already detached.
+    fn cleanup_detached(
+        &self,
+        _backend: VaultBackendKind,
+        _org_id: &str,
+        _mount_dir: &Path,
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
 
     fn compact(
@@ -1184,7 +1359,7 @@ impl OsVolumeMounter {
         mount_dir: &Path,
         dek: &str,
     ) -> anyhow::Result<()> {
-        let mapper = mapper_name(org_id);
+        let mapper = mapper_name_for(&runtime_root_from_mount_dir(mount_dir), org_id);
         let mapper_dev = PathBuf::from("/dev/mapper").join(&mapper);
         let backing_str = backing_path.to_string_lossy();
         if !mapper_dev.exists() {
@@ -1283,7 +1458,7 @@ impl OsVolumeMounter {
             );
         }
 
-        let mapper = mapper_name(org_id);
+        let mapper = mapper_name_for(&runtime_root_from_mount_dir(mount_dir), org_id);
         let mapper_dev = PathBuf::from("/dev/mapper").join(&mapper);
         let open_out = run_cmd_with_stdin(
             "cryptsetup",
@@ -1346,7 +1521,7 @@ impl OsVolumeMounter {
                 );
             }
         }
-        let mapper = mapper_name(org_id);
+        let mapper = mapper_name_for(&runtime_root_from_mount_dir(mount_dir), org_id);
         if Path::new("/dev/mapper").join(&mapper).exists() {
             let close = Command::new("cryptsetup")
                 .args(["close", &mapper])
@@ -1615,6 +1790,22 @@ impl VolumeMounter for OsVolumeMounter {
         }
     }
 
+    fn cleanup_detached(
+        &self,
+        backend: VaultBackendKind,
+        org_id: &str,
+        mount_dir: &Path,
+    ) -> anyhow::Result<()> {
+        if backend == VaultBackendKind::LuksBtrfs {
+            #[cfg(target_os = "linux")]
+            {
+                return Self::luks_unmount(org_id, mount_dir);
+            }
+        }
+        let _ = (org_id, mount_dir);
+        Ok(())
+    }
+
     fn compact(
         &self,
         backend: VaultBackendKind,
@@ -1824,6 +2015,17 @@ impl OrgVaultManager {
         })
     }
 
+    fn cleanup_failed_vault_artifacts(backing_path: &Path, dek_path: &Path) {
+        if let Ok(meta) = std::fs::symlink_metadata(backing_path) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                let _ = std::fs::remove_dir_all(backing_path);
+            } else {
+                let _ = std::fs::remove_file(backing_path);
+            }
+        }
+        let _ = std::fs::remove_file(dek_path);
+    }
+
     /// Ensures the encrypted volume for `org_id` is unlocked and mounted at
     /// `<runtime_root>/orgs/<org_id>`. Idempotent and `<1ms` when already mounted.
     pub fn ensure_org_unlocked(&self, org_id: &str) -> anyhow::Result<VaultStatus> {
@@ -1832,8 +2034,8 @@ impl OrgVaultManager {
         let vaults_dir = self.vaults_dir();
         std::fs::create_dir_all(&orgs_root)?;
         std::fs::create_dir_all(&vaults_dir)?;
-        let _ = set_dir_0700(&orgs_root);
-        let _ = set_dir_0700(&vaults_dir);
+        set_dir_0700(&orgs_root)?;
+        set_dir_0700(&vaults_dir)?;
 
         let lock_target = vaults_dir.join(format!("{}.vault.json", safe_org));
         let _lock = aos_core::session::acquire_file_lock_sync(&lock_target)?;
@@ -1980,9 +2182,17 @@ impl OrgVaultManager {
             self.size_gb,
             &dek,
         ) {
+            let _ = self.mounter.cleanup_detached(backend, org_id, &mount_dir);
+            Self::cleanup_failed_vault_artifacts(&backing_path, &dek_path);
             let _ = std::fs::remove_dir(&mount_dir);
             if let Some(ref backup) = backup_dir {
-                let _ = std::fs::rename(backup, &mount_dir);
+                std::fs::rename(backup, &mount_dir).with_context(|| {
+                    format!(
+                        "restoring legacy org directory '{}' from '{}' after failed vault creation",
+                        mount_dir.display(),
+                        backup.display()
+                    )
+                })?;
             }
             if self.mode == VaultMode::Enforced {
                 return Err(err);
@@ -1999,14 +2209,27 @@ impl OrgVaultManager {
         if let Some(ref backup) = backup_dir {
             if let Err(copy_err) = Self::copy_tree_preserving(backup, &mount_dir) {
                 let _ = self.mounter.unmount(backend, org_id, &mount_dir);
+                let _ = self.mounter.cleanup_detached(backend, org_id, &mount_dir);
+                Self::cleanup_failed_vault_artifacts(&backing_path, &dek_path);
                 let _ = std::fs::remove_dir(&mount_dir);
-                let _ = std::fs::rename(backup, &mount_dir);
+                std::fs::rename(backup, &mount_dir).with_context(|| {
+                    format!(
+                        "restoring legacy org directory '{}' from '{}' after migration copy failure",
+                        mount_dir.display(),
+                        backup.display()
+                    )
+                })?;
                 return Err(copy_err).context("migrating legacy org data into encrypted vault");
             }
-            let _ = std::fs::remove_dir_all(backup);
+            std::fs::remove_dir_all(backup).with_context(|| {
+                format!(
+                    "removing temporary vault migration backup '{}'",
+                    backup.display()
+                )
+            })?;
         }
 
-        let _ = set_dir_0700(&mount_dir);
+        set_dir_0700(&mount_dir)?;
         Ok(VaultStatus {
             org_id: org_id.to_string(),
             mode: self.mode,
@@ -2024,6 +2247,7 @@ impl OrgVaultManager {
         let safe_org = sanitize_and_validate_org_id(org_id)?;
         let vaults_dir = self.vaults_dir();
         std::fs::create_dir_all(&vaults_dir)?;
+        set_dir_0700(&vaults_dir)?;
         let lock_target = vaults_dir.join(format!("{}.vault.json", safe_org));
         let _lock = aos_core::session::acquire_file_lock_sync(&lock_target)?;
 
@@ -2038,18 +2262,13 @@ impl OrgVaultManager {
             self.mounter
                 .unmount_with_force(backend, org_id, &mount_dir, false)?;
         }
-        #[cfg(target_os = "linux")]
-        {
-            if backend == VaultBackendKind::LuksBtrfs {
-                let _ = OsVolumeMounter::luks_unmount(org_id, &mount_dir);
-            }
-        }
+        let _ = self.mounter.cleanup_detached(backend, org_id, &mount_dir);
 
         let mounted_after = self.mounter.is_mounted(&mount_dir);
         if !mounted_after && mount_dir.is_dir() && backend.is_encrypted() {
             // Lock empty mountpoint shell read-only so companion processes cannot silently write
             // unencrypted plaintext into `<runtime>/orgs/<org_id>` while locked.
-            let _ = set_dir_mode(&mount_dir, 0o500);
+            set_dir_mode(&mount_dir, 0o500)?;
         }
         let key_source = self
             .read_envelope_key_source(&safe_org)
@@ -2075,13 +2294,14 @@ impl OrgVaultManager {
         let safe_org = sanitize_and_validate_org_id(org_id)?;
         let vaults_dir = self.vaults_dir();
         std::fs::create_dir_all(&vaults_dir)?;
+        set_dir_0700(&vaults_dir)?;
         let lock_target = vaults_dir.join(format!("{}.vault.json", safe_org));
         let _lock = aos_core::session::acquire_file_lock_sync(&lock_target)?;
 
         let mount_dir = self.mount_dir(org_id);
         let dek = self.dek_path(&safe_org);
         if dek.exists() {
-            let bytes = std::fs::read(&dek)?;
+            let bytes = read_regular_file_nofollow(&dek)?;
             let env: EncryptedDekEnvelope = serde_json::from_slice(&bytes)?;
             if env.org_id != org_id {
                 bail!(
@@ -2101,12 +2321,7 @@ impl OrgVaultManager {
             self.mounter
                 .unmount_with_force(backend, org_id, &mount_dir, true)?;
         }
-        #[cfg(target_os = "linux")]
-        {
-            if backend == VaultBackendKind::LuksBtrfs {
-                OsVolumeMounter::luks_unmount(org_id, &mount_dir)?;
-            }
-        }
+        self.mounter.cleanup_detached(backend, org_id, &mount_dir)?;
 
         if let Some((_, backing)) = existing_backing {
             match std::fs::symlink_metadata(&backing) {
@@ -2261,7 +2476,7 @@ impl OrgVaultManager {
         let safe_org = sanitize_and_validate_org_id(org_id)?;
         let vaults_dir = self.vaults_dir();
         std::fs::create_dir_all(&vaults_dir)?;
-        let _ = set_dir_0700(&vaults_dir);
+        set_dir_0700(&vaults_dir)?;
         let lock_target = vaults_dir.join(format!("{}.vault.json", safe_org));
         let _lock = aos_core::session::acquire_file_lock_sync(&lock_target)?;
 
@@ -3027,5 +3242,179 @@ pub mod tests {
                 & 0o777;
             assert_eq!(mode, 0o500);
         }
+    }
+
+    #[test]
+    fn mapper_name_for_hashes_runtime_root_and_org_id_without_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt1 = tmp.path().join("rt1");
+        let rt2 = tmp.path().join("rt2");
+        std::fs::create_dir_all(&rt1).unwrap();
+        std::fs::create_dir_all(&rt2).unwrap();
+
+        let m1 = mapper_name_for(&rt1, "acme");
+        let m2 = mapper_name_for(&rt2, "acme");
+        let m1_again = mapper_name_for(&rt1, "acme");
+        assert_eq!(m1, m1_again);
+        assert_ne!(
+            m1, m2,
+            "same org_id under different runtime roots must produce distinct LUKS mapper names"
+        );
+    }
+
+    #[test]
+    fn secret_tool_lookup_classification_refuses_locked_keyring_overwrite() {
+        // Genuine not-found (exit code 1, empty stderr) -> Ok(true) (may create & store)
+        assert!(
+            DefaultOsKekProvider::classify_secret_tool_lookup_failure(Some(1), b"").unwrap()
+        );
+        // D-Bus service unavailable -> Ok(false) (fall back without storing)
+        assert!(
+            !DefaultOsKekProvider::classify_secret_tool_lookup_failure(
+                Some(1),
+                b"The name org.freedesktop.secrets was not provided by any .service files"
+            )
+            .unwrap()
+        );
+        // Locked keyring / error -> Err (never overwrite)
+        assert!(DefaultOsKekProvider::classify_secret_tool_lookup_failure(
+            Some(1),
+            b"secret-tool: Cannot unlock keyring"
+        )
+        .is_err());
+        assert!(DefaultOsKekProvider::classify_secret_tool_lookup_failure(Some(2), b"").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_files_enforce_0600_and_nofollow() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let kek_path = tmp.path().join("vaults").join(".ephemeral.kek");
+        let provider = EphemeralRuntimeKekProvider::new(tmp.path());
+        let (kek1, src) = provider.load_or_create_kek().unwrap();
+        assert_eq!(src, "ephemeral_runtime_kek");
+
+        let mode = std::fs::metadata(&kek_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Weakening mode to 0o644 must fail closed on read.
+        std::fs::set_permissions(&kek_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(provider
+            .load_existing_kek_for_source("ephemeral_runtime_kek")
+            .is_err());
+        std::fs::set_permissions(&kek_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (kek2, _) = provider
+            .load_existing_kek_for_source("ephemeral_runtime_kek")
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*kek1, &*kek2);
+
+        // Symlinked key file must be refused via O_NOFOLLOW.
+        let target = tmp.path().join("other.kek");
+        std::fs::write(&target, hex::encode([0x11u8; 32])).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&kek_path).unwrap();
+        symlink(&target, &kek_path).unwrap();
+        assert!(provider.load_or_create_kek().is_err());
+        assert!(provider
+            .load_existing_kek_for_source("ephemeral_runtime_kek")
+            .is_err());
+    }
+
+    #[test]
+    fn failed_migration_rollback_deletes_backing_and_dek_and_routes_cleanup_through_mounter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailCreateAndTrackMounter {
+            cleanup_calls: AtomicUsize,
+        }
+        impl VolumeMounter for FailCreateAndTrackMounter {
+            fn detect_preferred_backend(&self) -> VaultBackendKind {
+                VaultBackendKind::LuksBtrfs
+            }
+            fn is_mounted(&self, _mount_dir: &Path) -> bool {
+                false
+            }
+            fn create_and_mount(
+                &self,
+                _backend: VaultBackendKind,
+                _org_id: &str,
+                backing_path: &Path,
+                _mount_dir: &Path,
+                _size_gb: u64,
+                _dek: &str,
+            ) -> anyhow::Result<()> {
+                // Simulate partial backing file created before failure.
+                std::fs::write(backing_path, b"partial-luks-image")?;
+                bail!("simulated create_and_mount failure")
+            }
+            fn mount_existing(
+                &self,
+                _backend: VaultBackendKind,
+                _org_id: &str,
+                _backing_path: &Path,
+                _mount_dir: &Path,
+                _dek: &str,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn unmount(
+                &self,
+                _backend: VaultBackendKind,
+                _org_id: &str,
+                _mount_dir: &Path,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn cleanup_detached(
+                &self,
+                _backend: VaultBackendKind,
+                _org_id: &str,
+                _mount_dir: &Path,
+            ) -> anyhow::Result<()> {
+                self.cleanup_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let legacy_file = rt.join("orgs/acme/work.txt");
+        std::fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_file, "important-data").unwrap();
+
+        let mounter = Arc::new(FailCreateAndTrackMounter {
+            cleanup_calls: AtomicUsize::new(0),
+        });
+        let mgr = OrgVaultManager::with_components(
+            &rt,
+            VaultMode::Enforced,
+            1,
+            Arc::new(InMemoryKekProvider::new([0x22u8; 32])),
+            mounter.clone(),
+        );
+
+        assert!(mgr.ensure_org_unlocked("acme").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&legacy_file).unwrap(),
+            "important-data",
+            "legacy data must be restored on rollback"
+        );
+        assert!(
+            !rt.join("vaults/acme.luks.img").exists(),
+            "backing_path must be deleted on failed migration rollback"
+        );
+        assert!(
+            !rt.join("vaults/acme.dek.enc.json").exists(),
+            "dek_path must be deleted on failed migration rollback"
+        );
+        assert!(mounter.cleanup_calls.load(Ordering::Relaxed) >= 1);
+
+        // lock_org and destroy_org route detached LUKS cleanup through self.mounter.
+        let before = mounter.cleanup_calls.load(Ordering::Relaxed);
+        mgr.lock_org("acme").unwrap();
+        mgr.destroy_org("acme").unwrap();
+        assert_eq!(mounter.cleanup_calls.load(Ordering::Relaxed), before + 2);
     }
 }
