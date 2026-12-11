@@ -29,54 +29,13 @@ pub(super) fn html_escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn is_loopback_host(raw_host: &str) -> bool {
-    let host = raw_host.trim();
-    if host.is_empty() {
-        return false;
-    }
-    if let Some(rest) = host.strip_prefix('[') {
-        let Some(end) = rest.find(']') else {
-            return false;
-        };
-        let inside = &rest[..end];
-        let port_part = &rest[end + 1..];
-        if !port_part.is_empty() {
-            let Some(port_str) = port_part.strip_prefix(':') else {
-                return false;
-            };
-            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
-                return false;
-            }
-        }
-        return inside
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    }
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    if host
-        .parse::<std::net::Ipv4Addr>()
-        .is_ok_and(|ip| ip.is_loopback())
-    {
-        return true;
-    }
-    if let Some((name, port_str)) = host.rsplit_once(':') {
-        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
-            return false;
-        }
-        return name.eq_ignore_ascii_case("localhost")
-            || name
-                .parse::<std::net::Ipv4Addr>()
-                .is_ok_and(|ip| ip.is_loopback());
-    }
-    false
-}
-
 async fn loopback_and_security_headers(request: Request, next: Next) -> Response {
     let mut host_headers = request.headers().get_all(header::HOST).iter();
     let host_ok = match (host_headers.next(), host_headers.next()) {
-        (Some(value), None) => value.to_str().ok().is_some_and(is_loopback_host),
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .is_some_and(aos_core::security::is_loopback_host_header),
         _ => false,
     };
     if !host_ok {
@@ -226,7 +185,10 @@ pub(crate) async fn approvals_serve(
     port: u16,
     token: Option<String>,
 ) -> anyhow::Result<()> {
-    let token = token.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+    let token = match token {
+        Some(t) => t,
+        None => aos_sandbox::bridge::new_secret_token()?,
+    };
     let state = ApprovalState {
         runtime_dir: runtime_dir.to_path_buf(),
         token: token.clone(),
@@ -601,12 +563,12 @@ mod tests {
 
     #[test]
     fn is_loopback_host_accepts_bare_ipv6_and_rejects_malformed() {
-        assert!(is_loopback_host("[::1]"));
-        assert!(is_loopback_host("[::1]:8080"));
-        assert!(is_loopback_host("127.0.0.1:4000"));
-        assert!(is_loopback_host("localhost"));
-        assert!(!is_loopback_host("[::1"));
-        assert!(!is_loopback_host("evil.example:8080"));
+        assert!(aos_core::security::is_loopback_host_header("[::1]"));
+        assert!(aos_core::security::is_loopback_host_header("[::1]:8080"));
+        assert!(aos_core::security::is_loopback_host_header("127.0.0.1:4000"));
+        assert!(aos_core::security::is_loopback_host_header("localhost"));
+        assert!(!aos_core::security::is_loopback_host_header("[::1"));
+        assert!(!aos_core::security::is_loopback_host_header("evil.example:8080"));
     }
 
     #[tokio::test]

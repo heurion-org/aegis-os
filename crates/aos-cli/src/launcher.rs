@@ -613,6 +613,10 @@ impl LauncherPlan {
             .iter()
             .any(|m| m.dest == self.project.join(".git"))
     }
+
+    pub(super) fn mount_fds(&self) -> Vec<libc::c_int> {
+        self.fds.iter().map(|m| m.file.as_raw_fd()).collect()
+    }
 }
 
 pub(crate) fn host_home() -> anyhow::Result<PathBuf> {
@@ -626,12 +630,13 @@ pub(super) fn fd_mount(path: &Path, dest: impl Into<PathBuf>, readonly: bool) ->
         .with_context(|| format!("opening {} for sandbox mount", path.display()))?;
     let raw = file.as_raw_fd();
     // Guarantee fd >= 3 even if the caller closed stdin/stdout/stderr; otherwise bwrap could
-    // interpret the mount fd as the agent's stdin.
-    let dup = unsafe { libc::fcntl(raw, libc::F_DUPFD, 3) };
+    // interpret the mount fd as the agent's stdin. Use F_DUPFD_CLOEXEC so unrelated child
+    // processes never inherit mount descriptors; the bwrap pre_exec hook clears FD_CLOEXEC
+    // exclusively inside the bwrap child before exec.
+    let dup = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3) };
     if dup < 0 {
         bail!("duplicating fd {raw} for {} failed", path.display());
     }
-    // F_DUPFD does not set CLOEXEC, so the descriptor survives exec into bwrap.
     drop(file);
     let file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(dup) };
     Ok(FdMount {
@@ -2023,11 +2028,13 @@ pub(super) async fn run_inner(
             local_only: egress_opts.local_only,
             headless_detached: egress_opts.internal_detached_host,
         };
+        let mount_fds = plan.mount_fds();
         return run_pty_command(
             &plan.bwrap.to_string_lossy(),
             &args,
             &project,
             &envs,
+            &mount_fds,
             &session_dir,
             &agent_home,
             host_home,
@@ -2040,12 +2047,23 @@ pub(super) async fn run_inner(
         .await;
     }
 
+    let mount_fds = plan.mount_fds();
     let mut cmd = Command::new(&plan.bwrap);
     cmd.args(plan.linux_args())
         .current_dir(&project)
         .env_clear();
     for (key, value) in &envs {
         cmd.env(key, value);
+    }
+    unsafe {
+        cmd.pre_exec(move || {
+            for &fd in &mount_fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
     }
     cmd.kill_on_drop(true);
 
@@ -3096,6 +3114,7 @@ pub(super) async fn run_macos_inner(
             &args,
             &shadow,
             &envs,
+            &[],
             &session_dir,
             &agent_home,
             host_home,
@@ -3178,6 +3197,16 @@ mod tests {
         assert!(args.windows(3).any(|w| {
             w[0] == "--ro-bind-fd" && w[2] == "/run/aegis/agent/.claude/settings.json"
         }));
+    }
+
+    #[test]
+    fn fd_mount_sets_cloexec_and_clears_only_in_bwrap_child() {
+        let mount = fd_mount(Path::new("/"), "/tmp/mount-test", true).unwrap();
+        let raw = mount.file.as_raw_fd();
+        assert!(raw >= 3);
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+        assert_ne!(flags, -1);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0, "fd_mount must set FD_CLOEXEC");
     }
 
     #[test]

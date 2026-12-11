@@ -26,8 +26,11 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
+
+const MAX_CONCURRENT_DESKTOP_TASKS: usize = 16;
+const MAX_TRACKED_DESKTOP_TASKS: usize = 256;
 
 use crate::adapter_manifest::{
     builtin_desktop_agents, probe_desktop_agents_with, resolve_agent_for_role,
@@ -246,6 +249,7 @@ pub struct DesktopDaemonState {
     pub workspace_sessions: Arc<RwLock<HashMap<PathBuf, String>>>,
     pub tasks: Arc<RwLock<HashMap<String, DesktopTaskRecord>>>,
     pub task_notify: Arc<Notify>,
+    pub task_semaphore: Arc<Semaphore>,
     pub kernel: Arc<AegisRuntimeKernel>,
 }
 
@@ -371,6 +375,22 @@ impl DesktopDaemonState {
         }
     }
 
+    async fn build_workspace_async(
+        &self,
+        path: PathBuf,
+        name: Option<String>,
+        org_override: Option<String>,
+        mode: String,
+        created_at: Option<String>,
+    ) -> Result<DesktopWorkspace> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            this.build_workspace(&path, name, org_override, mode, created_at)
+        })
+        .await
+        .context("building workspace metadata")
+    }
+
     async fn save_workspace_registry(&self) -> Result<()> {
         let entries: Vec<PersistedWorkspaceEntry> = {
             let guard = self.workspaces.read().await;
@@ -393,25 +413,40 @@ impl DesktopDaemonState {
     }
 
     async fn load_workspace_registry(&self) -> Result<()> {
-        let Ok(bytes) = std::fs::read(self.registry_path()) else {
-            return Ok(());
+        let reg_path = self.registry_path();
+        let bytes = match tokio::task::spawn_blocking(move || std::fs::read(&reg_path)).await? {
+            Ok(b) => b,
+            Err(_) => return Ok(()),
         };
         let entries: Vec<PersistedWorkspaceEntry> = serde_json::from_slice(&bytes)?;
         let mut pruned = false;
-        {
-            let mut guard = self.workspaces.write().await;
-            for entry in entries {
-                if !entry.path.is_dir() || is_unsafe_workspace_root(&entry.path, &self.home_dir) {
-                    pruned = true;
-                    continue;
-                }
-                let ws = self.build_workspace(
-                    &entry.path,
+        let mut loaded = Vec::new();
+        for entry in entries {
+            let home_dir = self.home_dir.clone();
+            let entry_path = entry.path.clone();
+            let valid = tokio::task::spawn_blocking(move || {
+                entry_path.is_dir() && !is_unsafe_workspace_root(&entry_path, &home_dir)
+            })
+            .await
+            .unwrap_or(false);
+            if !valid {
+                pruned = true;
+                continue;
+            }
+            let ws = self
+                .build_workspace_async(
+                    entry.path,
                     Some(entry.name),
                     Some(entry.org_id),
                     entry.mode,
                     Some(entry.created_at),
-                );
+                )
+                .await?;
+            loaded.push(ws);
+        }
+        {
+            let mut guard = self.workspaces.write().await;
+            for ws in loaded {
                 guard.insert(ws.id.clone(), ws);
             }
         }
@@ -420,50 +455,6 @@ impl DesktopDaemonState {
         }
         Ok(())
     }
-}
-
-fn is_loopback_host_header(raw_host: &str) -> bool {
-    let host = raw_host.trim();
-    if host.is_empty() {
-        return false;
-    }
-    if let Some(rest) = host.strip_prefix('[') {
-        let Some(end) = rest.find(']') else {
-            return false;
-        };
-        let inside = &rest[..end];
-        let port_part = &rest[end + 1..];
-        if !port_part.is_empty() {
-            let Some(port_str) = port_part.strip_prefix(':') else {
-                return false;
-            };
-            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
-                return false;
-            }
-        }
-        return inside
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    }
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    if host
-        .parse::<std::net::Ipv4Addr>()
-        .is_ok_and(|ip| ip.is_loopback())
-    {
-        return true;
-    }
-    if let Some((name, port_str)) = host.rsplit_once(':') {
-        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
-            return false;
-        }
-        return name.eq_ignore_ascii_case("localhost")
-            || name
-                .parse::<std::net::Ipv4Addr>()
-                .is_ok_and(|ip| ip.is_loopback());
-    }
-    false
 }
 
 async fn drain_tiny_rejected_body(req: Request) {
@@ -492,7 +483,7 @@ async fn require_human_token(
         (Some(host_val), None) => host_val
             .to_str()
             .ok()
-            .is_some_and(is_loopback_host_header),
+            .is_some_and(aos_core::security::is_loopback_host_header),
         _ => false,
     };
     if !host_ok {
@@ -573,7 +564,10 @@ async fn sandbox_health_handler() -> Json<Value> {
 }
 
 async fn list_agents_handler(State(state): State<DesktopDaemonState>) -> Json<Value> {
-    let agents = probe_desktop_agents_with(&state.home_dir, true);
+    let home_dir = state.home_dir.clone();
+    let agents = tokio::task::spawn_blocking(move || probe_desktop_agents_with(&home_dir, true))
+        .await
+        .unwrap_or_default();
     Json(json!({ "agents": agents }))
 }
 
@@ -664,13 +658,20 @@ async fn create_workspace_handler(
     State(state): State<DesktopDaemonState>,
     Json(req): Json<CreateWorkspaceRequest>,
 ) -> impl IntoResponse {
-    if !req.path.is_dir() {
+    let req_path = req.path.clone();
+    let home_dir = state.home_dir.clone();
+    let (is_dir, is_unsafe) = tokio::task::spawn_blocking(move || {
+        (req_path.is_dir(), is_unsafe_workspace_root(&req_path, &home_dir))
+    })
+    .await
+    .unwrap_or((false, true));
+    if !is_dir {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": format!("workspace path does not exist: {}", req.path.display()) })),
         );
     }
-    if is_unsafe_workspace_root(&req.path, &state.home_dir) {
+    if is_unsafe {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -678,7 +679,18 @@ async fn create_workspace_handler(
             })),
         );
     }
-    let ws = state.build_workspace(&req.path, req.name, req.org_id, req.mode, None);
+    let ws = match state
+        .build_workspace_async(req.path, req.name, req.org_id, req.mode, None)
+        .await
+    {
+        Ok(ws) => ws,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            );
+        }
+    };
     state.workspaces.write().await.insert(ws.id.clone(), ws.clone());
     let _ = state.save_workspace_registry().await;
     (StatusCode::CREATED, Json(json!({ "workspace": ws })))
@@ -730,11 +742,17 @@ fn collect_tree_entries(
             continue;
         }
         let path = ent.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let is_dir = path.is_dir();
+        let is_dir = meta.is_dir();
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -799,9 +817,24 @@ async fn workspace_tree_handler(
         Ok(res) => res,
         Err(resp) => return resp,
     };
-    let mut entries = Vec::new();
-    let mut budget = 1000usize;
-    collect_tree_entries(&ws.path, &scan_root, &ws.sync_policy, &mut entries, &mut budget);
+    let ws_path = ws.path.clone();
+    let sync_policy = ws.sync_policy.clone();
+    let entries = match tokio::task::spawn_blocking(move || {
+        let mut entries = Vec::new();
+        let mut budget = 1000usize;
+        collect_tree_entries(&ws_path, &scan_root, &sync_policy, &mut entries, &mut budget);
+        entries
+    })
+    .await
+    {
+        Ok(entries) => entries,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("workspace tree scan failed: {err}") })),
+            );
+        }
+    };
     (
         StatusCode::OK,
         Json(json!({
@@ -1197,6 +1230,7 @@ fn append_capped(buf: &mut String, line: &str, cap_bytes: usize) {
 #[allow(clippy::too_many_arguments)]
 async fn execute_desktop_task(
     state: DesktopDaemonState,
+    _task_permit: OwnedSemaphorePermit,
     task_id: String,
     workspace_id: String,
     target_dir: PathBuf,
@@ -1291,7 +1325,10 @@ async fn execute_desktop_task(
         }
     }
 
-    let statuses = probe_desktop_agents_with(&state.home_dir, false);
+    let home_dir = state.home_dir.clone();
+    let statuses = tokio::task::spawn_blocking(move || probe_desktop_agents_with(&home_dir, false))
+        .await
+        .unwrap_or_default();
     let agent_status = statuses
         .into_iter()
         .find(|s| s.id == resolved_agent)
@@ -1556,7 +1593,13 @@ async fn execute_desktop_task(
     .await;
 
     if captured_session_id.is_none() && enforcement != "direct" {
-        let sessions = crate::launcher::list_sessions_for_workspace(&state.runtime_dir, &target_dir);
+        let rt_dir = state.runtime_dir.clone();
+        let tdir = target_dir.clone();
+        let sessions = tokio::task::spawn_blocking(move || {
+            crate::launcher::list_sessions_for_workspace(&rt_dir, &tdir)
+        })
+        .await
+        .unwrap_or_default();
         for (_dir, val) in sessions {
             let created_ms = val
                 .get("created_at_ms")
@@ -1723,11 +1766,35 @@ fn infer_single_child_repo_for_refs(
     matched_repo.map(|repo| (repo, stripped_refs))
 }
 
+fn evict_oldest_completed_tasks(tasks: &mut HashMap<String, DesktopTaskRecord>, cap: usize) {
+    while tasks.len() >= cap {
+        let oldest_completed_id = tasks
+            .iter()
+            .filter(|(_, record)| record.status == "completed" || record.status == "failed")
+            .min_by(|(id_a, a), (id_b, b)| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| id_a.cmp(id_b))
+            })
+            .map(|(id, _)| id.clone());
+        let Some(id) = oldest_completed_id else {
+            break;
+        };
+        tasks.remove(&id);
+    }
+}
+
 async fn create_task_handler(
     State(state): State<DesktopDaemonState>,
     AxumPath(ws_id): AxumPath<String>,
     Json(req): Json<CreateTaskRequest>,
 ) -> impl IntoResponse {
+    let Ok(task_permit) = state.task_semaphore.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many concurrent desktop tasks" })),
+        );
+    };
     let ws = {
         let guard = state.workspaces.read().await;
         guard.get(&ws_id).cloned()
@@ -1757,7 +1824,10 @@ async fn create_task_handler(
     } else {
         normalize_task_enforcement(req.enforcement.as_deref())
     };
-    let statuses = probe_desktop_agents_with(&state.home_dir, false);
+    let home_dir = state.home_dir.clone();
+    let statuses = tokio::task::spawn_blocking(move || probe_desktop_agents_with(&home_dir, false))
+        .await
+        .unwrap_or_default();
     let resolved_agent =
         resolve_agent_for_role(&req.role, req.agent_override.as_deref(), &statuses)
             .or_else(|| req.agent_override.clone().filter(|s| s != "auto"))
@@ -1798,11 +1868,16 @@ async fn create_task_handler(
         steps: vec![step],
         created_at: now,
     };
-    state.tasks.write().await.insert(task_id.clone(), task.clone());
+    {
+        let mut guard = state.tasks.write().await;
+        evict_oldest_completed_tasks(&mut guard, MAX_TRACKED_DESKTOP_TASKS);
+        guard.insert(task_id.clone(), task.clone());
+    }
     state.task_notify.notify_waiters();
 
     tokio::spawn(execute_desktop_task(
         state,
+        task_permit,
         task_id,
         ws_id,
         target_dir,
@@ -1833,6 +1908,9 @@ async fn task_events_handler(
 ) -> impl IntoResponse {
     let wait_ms = q.wait_ms.min(25_000);
     if wait_ms > 0 {
+        let notified = state.task_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let should_wait = {
             let guard = state.tasks.read().await;
             guard.get(&task_id).is_some_and(|t| {
@@ -1842,11 +1920,7 @@ async fn task_events_handler(
             })
         };
         if should_wait {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(wait_ms),
-                state.task_notify.notified(),
-            )
-            .await;
+            let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
         }
     }
     let guard = state.tasks.read().await;
@@ -2107,41 +2181,63 @@ async fn find_pending_cow_session(
     target_dir: &Path,
     explicit_session_id: Option<&str>,
 ) -> Option<(String, PathBuf, Vec<aos_core::FileDiffEntry>, String)> {
-    let canon_target = std::fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
-    let mut candidates: Vec<(String, Value)> = Vec::new();
-    let mut seen = BTreeSet::new();
-
-    if let Some(sid) = explicit_session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(Some((_dir, val))) = crate::launcher::load_session_by_id(&state.runtime_dir, sid) {
-            seen.insert(sid.to_string());
-            candidates.push((sid.to_string(), val));
-        }
-    } else {
-        if let Some(tracked_sid) = state
-            .workspace_sessions
-            .read()
-            .await
-            .get(&canon_target)
-            .cloned()
-        {
-            if let Ok(Some((_dir, val))) =
-                crate::launcher::load_session_by_id(&state.runtime_dir, &tracked_sid)
+    let (canon_target, candidates) = if let Some(sid) =
+        explicit_session_id.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let rt_dir = state.runtime_dir.clone();
+        let tdir = target_dir.to_path_buf();
+        let sid_owned = sid.to_string();
+        tokio::task::spawn_blocking(move || {
+            let canon_target = std::fs::canonicalize(&tdir).unwrap_or(tdir);
+            let mut candidates = Vec::new();
+            if let Ok(Some((_dir, val))) = crate::launcher::load_session_by_id(&rt_dir, &sid_owned)
             {
-                if seen.insert(tracked_sid.clone()) {
-                    candidates.push((tracked_sid, val));
+                candidates.push((sid_owned, val));
+            }
+            (canon_target, candidates)
+        })
+        .await
+        .ok()?
+    } else {
+        let tracked_sid = {
+            let tdir = target_dir.to_path_buf();
+            let canon = tokio::task::spawn_blocking(move || {
+                std::fs::canonicalize(&tdir).unwrap_or(tdir)
+            })
+            .await
+            .ok()?;
+            state.workspace_sessions.read().await.get(&canon).cloned()
+        };
+        let rt_dir = state.runtime_dir.clone();
+        let tdir = target_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let canon_target = std::fs::canonicalize(&tdir).unwrap_or(tdir);
+            let mut candidates: Vec<(String, Value)> = Vec::new();
+            let mut seen = BTreeSet::new();
+            if let Some(tracked_sid) = tracked_sid {
+                if let Ok(Some((_dir, val))) =
+                    crate::launcher::load_session_by_id(&rt_dir, &tracked_sid)
+                {
+                    if seen.insert(tracked_sid.clone()) {
+                        candidates.push((tracked_sid, val));
+                    }
                 }
             }
-        }
-        for (_dir, val) in crate::launcher::list_sessions_for_workspace(&state.runtime_dir, &canon_target)
-        {
-            let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if seen.insert(sid.to_string()) {
-                candidates.push((sid.to_string(), val));
+            for (_dir, val) in
+                crate::launcher::list_sessions_for_workspace(&rt_dir, &canon_target)
+            {
+                let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if seen.insert(sid.to_string()) {
+                    candidates.push((sid.to_string(), val));
+                }
             }
-        }
-    }
+            (canon_target, candidates)
+        })
+        .await
+        .ok()?
+    };
 
     for (sid, val) in candidates {
         let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -2189,20 +2285,26 @@ async fn workspace_sessions_handler(
         Ok(res) => res,
         Err(resp) => return resp.into_response(),
     };
-    let items: Vec<Value> = crate::launcher::list_sessions_for_workspace(&state.runtime_dir, &target_dir)
-        .into_iter()
-        .take(20)
-        .map(|(_dir, val)| {
-            json!({
-                "session_id": val.get("session_id").cloned().unwrap_or(Value::Null),
-                "status": val.get("status").cloned().unwrap_or(Value::Null),
-                "enforcement": val.get("enforcement").cloned().unwrap_or(Value::Null),
-                "agent_id": val.get("agent_id").cloned().unwrap_or(Value::Null),
-                "created_at_ms": val.get("created_at_ms").cloned().unwrap_or(Value::Null),
-                "shadow": val.get("shadow").cloned().unwrap_or(Value::Null),
+    let rt_dir = state.runtime_dir.clone();
+    let tdir = target_dir.clone();
+    let items: Vec<Value> = tokio::task::spawn_blocking(move || {
+        crate::launcher::list_sessions_for_workspace(&rt_dir, &tdir)
+            .into_iter()
+            .take(20)
+            .map(|(_dir, val)| {
+                json!({
+                    "session_id": val.get("session_id").cloned().unwrap_or(Value::Null),
+                    "status": val.get("status").cloned().unwrap_or(Value::Null),
+                    "enforcement": val.get("enforcement").cloned().unwrap_or(Value::Null),
+                    "agent_id": val.get("agent_id").cloned().unwrap_or(Value::Null),
+                    "created_at_ms": val.get("created_at_ms").cloned().unwrap_or(Value::Null),
+                    "shadow": val.get("shadow").cloned().unwrap_or(Value::Null),
+                })
             })
-        })
-        .collect();
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({
         "workspace_id": id,
         "repo": active_repo,
@@ -2862,14 +2964,33 @@ pub fn build_desktop_router(state: DesktopDaemonState) -> Router {
         .with_state(state)
 }
 
+fn is_loopback_listen_addr(listen: &str) -> bool {
+    let trimmed = listen.trim();
+    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    aos_core::security::is_loopback_host_header(trimmed)
+}
+
+fn allow_non_loopback_listen() -> bool {
+    std::env::var("AOS_DESKTOP_ALLOW_NON_LOOPBACK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 pub async fn run_desktop_daemon(
     listen: &str,
     runtime_dir: &Path,
     home_dir: &Path,
     default_workspace: Option<&Path>,
 ) -> Result<()> {
+    if !is_loopback_listen_addr(listen) && !allow_non_loopback_listen() {
+        anyhow::bail!(
+            "refusing non-loopback desktop-daemon listen address '{listen}'; set AOS_DESKTOP_ALLOW_NON_LOOPBACK=1 to override"
+        );
+    }
     let kernel = Arc::new(AegisRuntimeKernel::new(runtime_dir).await?);
-    let human_token = format!("aht_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let human_token = format!("aht_{}", aos_sandbox::bridge::new_secret_token()?);
     let simulate_tasks = std::env::var("AOS_DESKTOP_TASK_DRY_RUN")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let state = DesktopDaemonState {
@@ -2882,18 +3003,30 @@ pub async fn run_desktop_daemon(
         workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
         tasks: Arc::new(RwLock::new(HashMap::new())),
         task_notify: Arc::new(Notify::new()),
+        task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
         kernel,
     };
 
     let _ = state.load_workspace_registry().await;
 
     if let Some(ws_dir) = default_workspace {
-        if ws_dir.is_dir() && !is_unsafe_workspace_root(ws_dir, home_dir) {
-            let ws = state.build_workspace(ws_dir, None, None, "local".to_string(), None);
-            let mut guard = state.workspaces.write().await;
-            guard.entry(ws.id.clone()).or_insert(ws);
-            drop(guard);
-            let _ = state.save_workspace_registry().await;
+        let ws_owned = ws_dir.to_path_buf();
+        let home_owned = home_dir.to_path_buf();
+        let valid_ws = tokio::task::spawn_blocking(move || {
+            ws_owned.is_dir() && !is_unsafe_workspace_root(&ws_owned, &home_owned)
+        })
+        .await
+        .unwrap_or(false);
+        if valid_ws {
+            if let Ok(ws) = state
+                .build_workspace_async(ws_dir.to_path_buf(), None, None, "local".to_string(), None)
+                .await
+            {
+                let mut guard = state.workspaces.write().await;
+                guard.entry(ws.id.clone()).or_insert(ws);
+                drop(guard);
+                let _ = state.save_workspace_registry().await;
+            }
         }
     }
 
@@ -3019,6 +3152,42 @@ mod tests {
         assert_eq!(classify_tier_for_ext("tex"), "cloud_pro");
     }
 
+    #[test]
+    fn evict_oldest_completed_tasks_preserves_running_and_bounds_map() {
+        let mut tasks = HashMap::new();
+        let make = |id: &str, status: &str, created_at: &str| DesktopTaskRecord {
+            task_id: id.to_string(),
+            workspace_id: "ws".to_string(),
+            role: "writer".to_string(),
+            resolved_agent: "claude".to_string(),
+            prompt: "p".to_string(),
+            status: status.to_string(),
+            enforcement: "enforced".to_string(),
+            session_id: None,
+            steps: vec![],
+            created_at: created_at.to_string(),
+        };
+        tasks.insert("t1".into(), make("t1", "completed", "2026-01-01T00:00:01Z"));
+        tasks.insert("t2".into(), make("t2", "running", "2026-01-01T00:00:00Z"));
+        tasks.insert("t3".into(), make("t3", "failed", "2026-01-01T00:00:02Z"));
+        evict_oldest_completed_tasks(&mut tasks, 3);
+        assert_eq!(tasks.len(), 2);
+        assert!(!tasks.contains_key("t1"));
+        assert!(tasks.contains_key("t2"));
+        assert!(tasks.contains_key("t3"));
+    }
+
+    #[test]
+    fn desktop_daemon_rejects_non_loopback_listen_by_default() {
+        assert!(is_loopback_listen_addr("127.0.0.1:0"));
+        assert!(is_loopback_listen_addr("127.0.0.1:9000"));
+        assert!(is_loopback_listen_addr("[::1]:9000"));
+        assert!(is_loopback_listen_addr("localhost:9000"));
+        assert!(!is_loopback_listen_addr("0.0.0.0:9000"));
+        assert!(!is_loopback_listen_addr("192.168.1.10:9000"));
+        assert!(!is_loopback_listen_addr("[::]:9000"));
+    }
+
     #[tokio::test]
     async fn desktop_daemon_serves_three_layer_workspaces_repo_git_ops_approvals_and_tasks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3060,6 +3229,7 @@ mod tests {
             workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
             tasks: Arc::new(RwLock::new(HashMap::new())),
             task_notify: Arc::new(Notify::new()),
+            task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
             kernel: Arc::clone(&kernel),
         };
         let listener = bind_test_loopback_listener().await;
@@ -3292,6 +3462,7 @@ mod tests {
             workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
             tasks: Arc::new(RwLock::new(HashMap::new())),
             task_notify: Arc::new(Notify::new()),
+            task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
             kernel,
         };
         state_reloaded.load_workspace_registry().await.unwrap();
@@ -3452,6 +3623,7 @@ echo "Second streamed chunk"
             workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
             tasks: Arc::new(RwLock::new(HashMap::new())),
             task_notify: Arc::new(Notify::new()),
+            task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
             kernel,
         };
         let listener = bind_test_loopback_listener().await;
@@ -3651,6 +3823,7 @@ echo "Second streamed chunk"
             workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
             tasks: Arc::new(RwLock::new(HashMap::new())),
             task_notify: Arc::new(Notify::new()),
+            task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
             kernel,
         };
 
@@ -3807,6 +3980,7 @@ echo "Second streamed chunk"
             workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
             tasks: Arc::new(RwLock::new(HashMap::new())),
             task_notify: Arc::new(Notify::new()),
+            task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
             kernel,
         };
         let listener = bind_test_loopback_listener().await;
@@ -3989,6 +4163,7 @@ echo "Second streamed chunk"
             workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
             tasks: Arc::new(RwLock::new(HashMap::new())),
             task_notify: Arc::new(Notify::new()),
+            task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
             kernel,
         };
         let listener = bind_test_loopback_listener().await;
@@ -4212,6 +4387,7 @@ echo "Second streamed chunk"
             workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
             tasks: Arc::new(RwLock::new(HashMap::new())),
             task_notify: Arc::new(Notify::new()),
+            task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
             kernel,
         };
         let listener = bind_test_loopback_listener().await;
@@ -4514,6 +4690,7 @@ echo "Second streamed chunk"
             workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
             tasks: Arc::new(RwLock::new(HashMap::new())),
             task_notify: Arc::new(Notify::new()),
+            task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
             kernel,
         };
         state.workspaces.write().await.insert(ws_id.clone(), ws);
@@ -4537,6 +4714,7 @@ echo "Second streamed chunk"
         );
         execute_desktop_task(
             state.clone(),
+            state.task_semaphore.clone().acquire_owned().await.unwrap(),
             sim_task_id.clone(),
             ws_id.clone(),
             canon_ws.clone(),
@@ -4574,6 +4752,7 @@ echo "Second streamed chunk"
         );
         execute_desktop_task(
             state.clone(),
+            state.task_semaphore.clone().acquire_owned().await.unwrap(),
             real_task_id.clone(),
             ws_id.clone(),
             canon_ws.clone(),
@@ -4644,6 +4823,7 @@ echo "Second streamed chunk"
         );
         execute_desktop_task(
             state.clone(),
+            state.task_semaphore.clone().acquire_owned().await.unwrap(),
             warn_task_id.clone(),
             ws_id,
             canon_ws,

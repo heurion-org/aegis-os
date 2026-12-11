@@ -10,12 +10,63 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 
 pub const PTY_RING_CAPACITY: usize = 256 * 1024;
 const BROADCAST_CAPACITY: usize = 512;
+const PTY_WRITER_QUEUE_CAP: usize = 256;
+const MAX_PTY_UNIX_CLIENTS: usize = 16;
+const MAX_PTY_CLIENT_LINE_BYTES: usize = 64 * 1024;
+
+struct SpawnChildGuard(Option<std::process::Child>);
+
+impl SpawnChildGuard {
+    fn take(&mut self) -> Option<std::process::Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for SpawnChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+pub(crate) fn is_allowed_client_signal(sig: libc::c_int) -> bool {
+    matches!(
+        sig,
+        libc::SIGINT | libc::SIGTERM | libc::SIGKILL | libc::SIGWINCH | libc::SIGHUP
+    )
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = AsyncReadExt::take(reader, (max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        bail!("PTY client line exceeded {max_bytes} byte limit");
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    }
+    let s = String::from_utf8(buf).context("PTY client line is not valid UTF-8")?;
+    Ok(Some(s))
+}
 
 #[derive(Debug, Clone)]
 pub enum PtyAction {
@@ -99,6 +150,8 @@ impl DetachEscapeFilter {
 pub struct PtyHub {
     pid: libc::pid_t,
     master_file: Option<Arc<File>>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    reaped_status: Arc<Mutex<Option<ExitStatus>>>,
     ring: Arc<Mutex<VecDeque<u8>>>,
     winsize: Arc<Mutex<(u16, u16)>>,
     out_tx: broadcast::Sender<Vec<u8>>,
@@ -115,6 +168,7 @@ impl PtyHub {
         args: &[String],
         cwd: &Path,
         envs: &[(String, String)],
+        inherit_fds: &[libc::c_int],
         initial_winsize: libc::winsize,
         session_dir: Option<&Path>,
     ) -> Result<(Arc<Self>, tokio::task::JoinHandle<std::io::Result<ExitStatus>>)> {
@@ -149,6 +203,8 @@ impl PtyHub {
 
         let master_file = Arc::new(unsafe { File::from_raw_fd(master) });
         let slave_file = unsafe { File::from_raw_fd(slave) };
+        let mut reader = master_file.try_clone()?;
+        let mut writer = master_file.try_clone()?;
         let stdin = slave_file.try_clone()?;
         let stdout = slave_file.try_clone()?;
         let stderr = slave_file.try_clone()?;
@@ -163,8 +219,9 @@ impl PtyHub {
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        let fds_to_inherit = inherit_fds.to_vec();
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -181,15 +238,25 @@ impl PtyHub {
                 ] {
                     libc::signal(sig, libc::SIG_DFL);
                 }
+                for &fd in &fds_to_inherit {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 Ok(())
             });
         }
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .with_context(|| format!("spawning '{}' under a PTY", program))?;
         drop(slave_file);
+        let mut child_guard = SpawnChildGuard(Some(child));
 
-        let pid = child.id() as libc::pid_t;
+        let pid = child_guard
+            .0
+            .as_ref()
+            .expect("child just spawned")
+            .id() as libc::pid_t;
         let ring = Arc::new(Mutex::new(VecDeque::with_capacity(8192)));
         let (out_tx, _) = broadcast::channel::<Vec<u8>>(BROADCAST_CAPACITY);
         let (action_tx, mut action_rx) = mpsc::channel::<PtyAction>(256);
@@ -208,9 +275,13 @@ impl PtyHub {
         let winsize = Arc::new(Mutex::new((cols, rows)));
         let sock_path = session_dir.map(|d| d.join("pty.sock"));
 
+        let child_arc = Arc::new(Mutex::new(child_guard.take()));
+        let reaped_status = Arc::new(Mutex::new(None));
         let hub = Arc::new(Self {
             pid,
             master_file: Some(master_file.clone()),
+            child: child_arc,
+            reaped_status,
             ring: ring.clone(),
             winsize: winsize.clone(),
             out_tx: out_tx.clone(),
@@ -222,7 +293,6 @@ impl PtyHub {
         });
 
         // Reader thread: reads master PTY output -> ring buffer + broadcast channel.
-        let mut reader = master_file.try_clone()?;
         let ring_reader = ring;
         let out_tx_reader = out_tx;
         std::thread::spawn(move || {
@@ -248,10 +318,21 @@ impl PtyHub {
             }
         });
 
-        // Action task: serializes PTY input writes, resizes, and signal delivery.
-        let mut writer = master_file.try_clone()?;
+        // Dedicated writer thread + bounded sync_channel so blocking PTY writes never stall Tokio workers.
+        let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(PTY_WRITER_QUEUE_CAP);
+        std::thread::spawn(move || {
+            while let Ok(data) = write_rx.recv() {
+                if writer.write_all(&data).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        // Action task: serializes PTY input forwarding, resizes, and signal delivery.
+        let hub_for_act = hub.clone();
         let master_for_resize = master_file;
-        let alive_for_act = alive.clone();
+        let alive_for_act = alive;
         let winsize_for_act = winsize;
         tokio::spawn(async move {
             while let Some(action) = action_rx.recv().await {
@@ -259,10 +340,17 @@ impl PtyHub {
                     break;
                 }
                 match action {
-                    PtyAction::WriteInput(data) => {
-                        let _ = writer.write_all(&data);
-                        let _ = writer.flush();
-                    }
+                    PtyAction::WriteInput(data) => match write_tx.try_send(data) {
+                        Ok(()) => {}
+                        Err(std::sync::mpsc::TrySendError::Full(data)) => {
+                            let tx = write_tx.clone();
+                            let res = tokio::task::spawn_blocking(move || tx.send(data)).await;
+                            if !matches!(res, Ok(Ok(()))) {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                    },
                     PtyAction::Resize { cols, rows } => {
                         if let Ok(mut guard) = winsize_for_act.lock() {
                             *guard = (cols, rows);
@@ -280,41 +368,28 @@ impl PtyHub {
                                 &ws,
                             );
                         }
-                        if pid > 0 {
-                            unsafe {
-                                libc::kill(pid, libc::SIGWINCH);
-                            }
-                        }
+                        hub_for_act.send_signal(libc::SIGWINCH);
                     }
                     PtyAction::Signal(sig) => {
-                        if pid > 0 {
-                            unsafe {
-                                libc::kill(pid, sig);
-                            }
-                        }
+                        hub_for_act.send_signal(sig);
                     }
                 }
             }
         });
 
-        // Child wait task marks hub exited once the child terminates.
-        let hub_for_wait = hub.clone();
-        let wait_handle = tokio::task::spawn_blocking(move || {
-            let res = child.wait();
-            hub_for_wait.alive.store(false, Ordering::Release);
-            let code = match &res {
-                Ok(st) => super::pty::exit_code(*st),
-                Err(_) => 1,
-            };
-            let _ = hub_for_wait.exit_tx.send(Some(code));
-            res
-        });
-
         if let Some(ref sp) = sock_path {
             if sp.as_os_str().len() < 103 {
-                hub.clone().spawn_unix_socket_server(sp.clone())?;
+                if let Err(err) = hub.clone().spawn_unix_socket_server(sp.clone()) {
+                    hub.shutdown();
+                    return Err(err);
+                }
             }
         }
+
+        // Child wait task waits without reaping (WNOWAIT) then reaps under the `child` mutex
+        // so `kill()` can never race with PID reuse after `wait()`.
+        let hub_for_wait = hub.clone();
+        let wait_handle = tokio::task::spawn_blocking(move || hub_for_wait.wait_and_reap());
 
         Ok((hub, wait_handle))
     }
@@ -340,14 +415,31 @@ impl PtyHub {
         for (key, value) in envs {
             cmd.env(key, value);
         }
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .with_context(|| format!("spawning '{}' piped", program))?;
-        let mut stdin = child.stdin.take().context("missing piped stdin")?;
-        let stdout = child.stdout.take().context("missing piped stdout")?;
-        let stderr = child.stderr.take().context("missing piped stderr")?;
+        let mut child_guard = SpawnChildGuard(Some(child));
+        let mut stdin = child_guard
+            .0
+            .as_mut()
+            .and_then(|c| c.stdin.take())
+            .context("missing piped stdin")?;
+        let stdout = child_guard
+            .0
+            .as_mut()
+            .and_then(|c| c.stdout.take())
+            .context("missing piped stdout")?;
+        let stderr = child_guard
+            .0
+            .as_mut()
+            .and_then(|c| c.stderr.take())
+            .context("missing piped stderr")?;
 
-        let pid = child.id() as libc::pid_t;
+        let pid = child_guard
+            .0
+            .as_ref()
+            .expect("child just spawned")
+            .id() as libc::pid_t;
         let ring = Arc::new(Mutex::new(VecDeque::with_capacity(8192)));
         let (out_tx, _) = broadcast::channel::<Vec<u8>>(BROADCAST_CAPACITY);
         let (action_tx, mut action_rx) = mpsc::channel::<PtyAction>(256);
@@ -366,9 +458,13 @@ impl PtyHub {
         let winsize = Arc::new(Mutex::new((cols, rows)));
         let sock_path = session_dir.map(|d| d.join("pty.sock"));
 
+        let child_arc = Arc::new(Mutex::new(child_guard.take()));
+        let reaped_status = Arc::new(Mutex::new(None));
         let hub = Arc::new(Self {
             pid,
             master_file: None,
+            child: child_arc,
+            reaped_status,
             ring: ring.clone(),
             winsize: winsize.clone(),
             out_tx: out_tx.clone(),
@@ -408,7 +504,18 @@ impl PtyHub {
         spawn_pipe_reader(Box::new(stdout), ring.clone(), out_tx.clone());
         spawn_pipe_reader(Box::new(stderr), ring, out_tx);
 
-        let alive_for_act = alive.clone();
+        let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(PTY_WRITER_QUEUE_CAP);
+        std::thread::spawn(move || {
+            while let Ok(data) = write_rx.recv() {
+                if stdin.write_all(&data).is_err() {
+                    break;
+                }
+                let _ = stdin.flush();
+            }
+        });
+
+        let hub_for_act = hub.clone();
+        let alive_for_act = alive;
         let winsize_for_act = winsize;
         tokio::spawn(async move {
             while let Some(action) = action_rx.recv().await {
@@ -416,45 +523,97 @@ impl PtyHub {
                     break;
                 }
                 match action {
-                    PtyAction::WriteInput(data) => {
-                        let _ = stdin.write_all(&data);
-                        let _ = stdin.flush();
-                    }
+                    PtyAction::WriteInput(data) => match write_tx.try_send(data) {
+                        Ok(()) => {}
+                        Err(std::sync::mpsc::TrySendError::Full(data)) => {
+                            let tx = write_tx.clone();
+                            let res = tokio::task::spawn_blocking(move || tx.send(data)).await;
+                            if !matches!(res, Ok(Ok(()))) {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                    },
                     PtyAction::Resize { cols, rows } => {
                         if let Ok(mut guard) = winsize_for_act.lock() {
                             *guard = (cols, rows);
                         }
                     }
                     PtyAction::Signal(sig) => {
-                        if pid > 0 {
-                            unsafe {
-                                libc::kill(pid, sig);
-                            }
-                        }
+                        hub_for_act.send_signal(sig);
                     }
                 }
             }
         });
 
-        let hub_for_wait = hub.clone();
-        let wait_handle = tokio::task::spawn_blocking(move || {
-            let res = child.wait();
-            hub_for_wait.alive.store(false, Ordering::Release);
-            let code = match &res {
-                Ok(st) => super::pty::exit_code(*st),
-                Err(_) => 1,
-            };
-            let _ = hub_for_wait.exit_tx.send(Some(code));
-            res
-        });
-
         if let Some(ref sp) = sock_path {
             if sp.as_os_str().len() < 103 {
-                hub.clone().spawn_unix_socket_server(sp.clone())?;
+                if let Err(err) = hub.clone().spawn_unix_socket_server(sp.clone()) {
+                    hub.shutdown();
+                    return Err(err);
+                }
             }
         }
 
+        let hub_for_wait = hub.clone();
+        let wait_handle = tokio::task::spawn_blocking(move || hub_for_wait.wait_and_reap());
+
         Ok((hub, wait_handle))
+    }
+
+    fn send_signal(&self, sig: libc::c_int) {
+        let guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() || self.pid <= 0 {
+            return;
+        }
+        unsafe {
+            libc::kill(self.pid, sig);
+        }
+    }
+
+    fn wait_and_reap(&self) -> std::io::Result<ExitStatus> {
+        if self.pid > 0 {
+            loop {
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        self.pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if rc == -1
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                break;
+            }
+        }
+        let res = {
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut child) = guard.take() {
+                let wait_res = child.wait();
+                if let Ok(st) = wait_res {
+                    *self.reaped_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(st);
+                }
+                wait_res
+            } else if let Some(st) = *self.reaped_status.lock().unwrap_or_else(|e| e.into_inner()) {
+                Ok(st)
+            } else {
+                Err(std::io::Error::other(
+                    "PTY child already reaped during shutdown",
+                ))
+            }
+        };
+        self.alive.store(false, Ordering::Release);
+        let code = match &res {
+            Ok(st) => super::pty::exit_code(*st),
+            Err(_) => 1,
+        };
+        let _ = self.exit_tx.send(Some(code));
+        res
     }
 
     #[allow(dead_code)]
@@ -511,10 +670,8 @@ impl PtyHub {
     }
 
     pub fn signal_sync(&self, sig: libc::c_int) {
-        if self.alive.load(Ordering::Acquire) && self.pid > 0 {
-            unsafe {
-                libc::kill(self.pid, sig);
-            }
+        if self.alive.load(Ordering::Acquire) {
+            self.send_signal(sig);
         }
     }
 
@@ -539,12 +696,51 @@ impl PtyHub {
         if let Some(ref sp) = self.sock_path {
             let _ = std::fs::remove_file(sp);
         }
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = guard.take() {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    *self.reaped_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(st);
+                    let _ = self.exit_tx.send(Some(super::pty::exit_code(st)));
+                }
+                _ => {
+                    if self.pid > 0 {
+                        unsafe {
+                            libc::kill(self.pid, libc::SIGTERM);
+                        }
+                    }
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(100);
+                    let mut reaped = None;
+                    while std::time::Instant::now() < deadline {
+                        if let Ok(Some(st)) = child.try_wait() {
+                            reaped = Some(st);
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    let final_st = match reaped {
+                        Some(st) => Ok(st),
+                        None => {
+                            let _ = child.kill();
+                            child.wait()
+                        }
+                    };
+                    if let Ok(st) = final_st {
+                        *self.reaped_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(st);
+                        let _ = self.exit_tx.send(Some(super::pty::exit_code(st)));
+                    } else {
+                        let _ = self.exit_tx.send(Some(1));
+                    }
+                }
+            }
+        }
     }
 
     fn spawn_unix_socket_server(self: Arc<Self>, sock_path: PathBuf) -> Result<()> {
         let _ = std::fs::remove_file(&sock_path);
         if let Some(parent) = sock_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            aos_core::security::create_private_dir_0700(parent)?;
         }
         let listener = UnixListener::bind(&sock_path).with_context(|| {
             format!("binding local PTY attach socket at {}", sock_path.display())
@@ -555,6 +751,7 @@ impl PtyHub {
             let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
         }
 
+        let client_semaphore = Arc::new(Semaphore::new(MAX_PTY_UNIX_CLIENTS));
         let mut exit_rx = self.subscribe_exit();
         tokio::spawn(async move {
             loop {
@@ -567,8 +764,13 @@ impl PtyHub {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
+                                let Ok(permit) = client_semaphore.clone().try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let hub = self.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     let _ = hub.handle_unix_client(stream).await;
                                 });
                             }
@@ -606,7 +808,7 @@ impl PtyHub {
             }
         });
 
-        let mut reader = BufReader::new(read_half).lines();
+        let mut reader = BufReader::new(read_half);
         loop {
             tokio::select! {
                 chunk = out_rx.recv() => {
@@ -635,7 +837,7 @@ impl PtyHub {
                         break;
                     }
                 }
-                line_res = reader.next_line() => {
+                line_res = read_bounded_line(&mut reader, MAX_PTY_CLIENT_LINE_BYTES) => {
                     match line_res {
                         Ok(Some(line)) => {
                             let Ok(msg) = serde_json::from_str::<LocalPtyClientMsg>(&line) else {
@@ -651,7 +853,9 @@ impl PtyHub {
                                     let _ = self.resize(cols, rows).await;
                                 }
                                 LocalPtyClientMsg::Signal { signal } => {
-                                    let _ = self.signal(signal).await;
+                                    if is_allowed_client_signal(signal) {
+                                        let _ = self.signal(signal).await;
+                                    }
                                 }
                                 LocalPtyClientMsg::Detach => break,
                             }
@@ -805,6 +1009,7 @@ mod tests {
             &["-c".to_string(), "echo REAL_PTY_OK".to_string()],
             dir.path(),
             &[("PATH".to_string(), "/bin:/usr/bin".to_string())],
+            &[],
             ws,
             None,
         );
@@ -841,5 +1046,75 @@ mod tests {
             String::from_utf8_lossy(&snap)
         );
         hub.shutdown();
+    }
+
+    #[test]
+    fn client_signal_allowlist_restricts_signals() {
+        for sig in [
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGKILL,
+            libc::SIGWINCH,
+            libc::SIGHUP,
+        ] {
+            assert!(is_allowed_client_signal(sig));
+        }
+        assert!(!is_allowed_client_signal(libc::SIGSTOP));
+        assert!(!is_allowed_client_signal(libc::SIGUSR1));
+        assert!(!is_allowed_client_signal(libc::SIGSEGV));
+        assert!(!is_allowed_client_signal(0));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_rejects_oversized_lines() {
+        let mut ok_reader = BufReader::new(std::io::Cursor::new(b"hello\n".to_vec()));
+        assert_eq!(
+            read_bounded_line(&mut ok_reader, 16).await.unwrap(),
+            Some("hello".to_string())
+        );
+
+        let oversized = vec![b'a'; MAX_PTY_CLIENT_LINE_BYTES + 10];
+        let mut bad_reader = BufReader::new(std::io::Cursor::new(oversized));
+        assert!(read_bounded_line(&mut bad_reader, MAX_PTY_CLIENT_LINE_BYTES)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_terminates_and_reaps_child_and_enforces_0700_sock_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new().prefix("p").tempdir().unwrap();
+        let sock_dir = dir.path().join("ses");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ws = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let (hub, wait_handle) = PtyHub::spawn_piped(
+            "/bin/sh",
+            &["-c".to_string(), "sleep 30".to_string()],
+            dir.path(),
+            &[("PATH".to_string(), "/bin:/usr/bin".to_string())],
+            ws,
+            Some(&sock_dir),
+        )
+        .unwrap();
+
+        let dir_mode = std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        hub.shutdown();
+        let wait_res = tokio::time::timeout(std::time::Duration::from_secs(3), wait_handle)
+            .await
+            .expect("wait_handle should resolve promptly after shutdown")
+            .unwrap();
+        assert!(wait_res.is_ok());
+        // Subsequent signal_sync after reap must be a safe no-op.
+        hub.signal_sync(libc::SIGTERM);
     }
 }

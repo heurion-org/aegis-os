@@ -33,6 +33,16 @@ pub struct ConsentRequest {
     pub granted_scopes: Option<MemoryScopes>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ConsentExchangeMeta {
+    pub session_id: String,
+    pub agent_id: String,
+    pub expires_at: String,
+    pub granted_scopes: MemoryScopes,
+    pub profile: String,
+    pub audience: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApproveConsentOutcome {
     Approved,
@@ -75,9 +85,13 @@ pub struct AuthStore {
 
 impl AuthStore {
     pub fn open(path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
+        let path = path.as_ref();
+        ensure_private_db_parent(path)?;
+        reject_symlink(path)?;
         let conn = Connection::open(path)?;
         let store = Self { conn };
         store.init_schema()?;
+        enforce_db_permissions(path)?;
         Ok(store)
     }
 
@@ -275,24 +289,22 @@ impl AuthStore {
         request_id: &str,
         session_id: &str,
         granted_scopes: &MemoryScopes,
-        token_hash: &str,
-        token: &str,
     ) -> anyhow::Result<ApproveConsentOutcome> {
         let scopes_json = serde_json::to_string(granted_scopes)?;
         let tx = ImmediateTx::begin(&self.conn)?;
         let session_updated = self.conn.execute(
-            "UPDATE sessions SET status = 'active', granted_scopes = ?, token_hash = ?
+            "UPDATE sessions SET status = 'active', granted_scopes = ?, token_hash = NULL
              WHERE session_id = ? AND status = 'created'",
-            params![scopes_json, token_hash, session_id],
+            params![scopes_json, session_id],
         )?;
         if session_updated == 0 {
             return Ok(ApproveConsentOutcome::SessionConflict);
         }
         let consent_updated = self.conn.execute(
             "UPDATE consent_requests
-             SET status = 'approved', approved_at = ?, granted_scopes = ?, token = ?, token_delivered = 0
+             SET status = 'approved', approved_at = ?, granted_scopes = ?, token = NULL, token_delivered = 0
              WHERE request_id = ? AND status = 'pending'",
-            params![Utc::now().to_rfc3339(), scopes_json, token, request_id],
+            params![Utc::now().to_rfc3339(), scopes_json, request_id],
         )?;
         if consent_updated == 0 {
             return Ok(ApproveConsentOutcome::ConsentNotPending);
@@ -517,16 +529,14 @@ impl AuthStore {
         &self,
         request_id: &str,
         granted_scopes: &MemoryScopes,
-        token: &str,
     ) -> anyhow::Result<bool> {
         let updated = self.conn.execute(
             "UPDATE consent_requests
-             SET status = 'approved', approved_at = ?, granted_scopes = ?, token = ?, token_delivered = 0
+             SET status = 'approved', approved_at = ?, granted_scopes = ?, token = NULL, token_delivered = 0
              WHERE request_id = ? AND status = 'pending'",
             params![
                 Utc::now().to_rfc3339(),
                 serde_json::to_string(granted_scopes)?,
-                token,
                 request_id
             ],
         )?;
@@ -590,39 +600,155 @@ impl AuthStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    pub fn take_consent_token(&self, request_id: &str) -> anyhow::Result<Option<String>> {
+    /// Atomically consume an approved consent request and mint/bind its one-time JWT without ever
+    /// persisting a plaintext JWT in `consent_requests.token`.
+    pub fn exchange_consent_token<F>(
+        &self,
+        request_id: &str,
+        mint: F,
+    ) -> anyhow::Result<Option<String>>
+    where
+        F: FnOnce(&ConsentExchangeMeta) -> anyhow::Result<(String, String)>,
+    {
+        let tx = ImmediateTx::begin(&self.conn)?;
         let row = self
             .conn
             .query_row(
-                "SELECT status, token, token_delivered FROM consent_requests WHERE request_id = ?",
+                "SELECT session_id, agent_id, status, expires_at, granted_scopes, token_delivered, profile, audience
+                 FROM consent_requests WHERE request_id = ?",
                 params![request_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((status, token, delivered)) = row else {
+        let Some((
+            session_id,
+            agent_id,
+            status,
+            expires_at,
+            granted_raw,
+            delivered,
+            profile,
+            audience,
+        )) = row
+        else {
             return Ok(None);
         };
         if status != "approved" || delivered != 0 {
             return Ok(None);
         }
-        let Some(token) = token else {
+        let session_row = self
+            .conn
+            .query_row(
+                "SELECT status, expires_at FROM sessions WHERE session_id = ?",
+                params![session_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((session_status, session_expires_at)) = session_row else {
             return Ok(None);
         };
-        let updated = self.conn.execute(
-            "UPDATE consent_requests SET token_delivered = 1, token = NULL WHERE request_id = ? AND status = 'approved' AND token_delivered = 0",
-            params![request_id],
-        )?;
-        if updated == 0 {
+        let unexpired = chrono::DateTime::parse_from_rfc3339(&session_expires_at)
+            .map(|value| value > Utc::now())
+            .unwrap_or(false);
+        if session_status != "active" || !unexpired {
             return Ok(None);
         }
+        let Some(scopes_json) = granted_raw else {
+            return Ok(None);
+        };
+        let granted_scopes: MemoryScopes = serde_json::from_str(&scopes_json)?;
+        let updated = self.conn.execute(
+            "UPDATE consent_requests SET token_delivered = 1, token = NULL
+             WHERE request_id = ? AND status = 'approved' AND token_delivered = 0",
+            params![request_id],
+        )?;
+        if updated != 1 {
+            return Ok(None);
+        }
+        let meta = ConsentExchangeMeta {
+            session_id: session_id.clone(),
+            agent_id,
+            expires_at: if session_expires_at.is_empty() {
+                expires_at
+            } else {
+                session_expires_at
+            },
+            granted_scopes,
+            profile,
+            audience,
+        };
+        let (token, token_hash) = mint(&meta)?;
+        let session_updated = self.conn.execute(
+            "UPDATE sessions SET token_hash = ? WHERE session_id = ? AND status = 'active'",
+            params![token_hash, session_id],
+        )?;
+        if session_updated != 1 {
+            return Ok(None);
+        }
+        tx.commit()?;
         Ok(Some(token))
     }
+}
+
+fn reject_symlink(path: &std::path::Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("refusing symlink at '{}'", path.display());
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn ensure_private_db_parent(db_path: &std::path::Path) -> anyhow::Result<()> {
+    let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    reject_symlink(parent)?;
+    if !parent.exists()
+        || parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == ".uomp" || n == ".secrets")
+    {
+        aos_core::security::create_private_dir_0700(parent)?;
+    }
+    Ok(())
+}
+
+fn enforce_db_permissions(db_path: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let base = db_path.as_os_str().to_string_lossy();
+        for candidate in [
+            db_path.to_path_buf(),
+            std::path::PathBuf::from(format!("{base}-wal")),
+            std::path::PathBuf::from(format!("{base}-shm")),
+        ] {
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+                if meta.file_type().is_symlink() {
+                    anyhow::bail!("refusing symlink at '{}'", candidate.display());
+                }
+                std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
+    Ok(())
 }
 
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
@@ -684,38 +810,60 @@ mod tests {
         assert_eq!(loaded.status, "expired");
         assert_eq!(loaded.task_id.as_deref(), Some("task-1"));
         assert!(!store
-            .approve_consent(&consent.request_id, &scopes, "token")
+            .approve_consent(&consent.request_id, &scopes)
             .unwrap());
     }
 
     #[test]
-    fn take_consent_token_clears_stored_token_and_tx_rolls_back_on_conflict() {
+    fn exchange_consent_token_mints_once_never_stores_jwt_and_rolls_back_on_conflict() {
         let temp = tempfile::tempdir().unwrap();
-        let store = AuthStore::open(temp.path().join("auth.db")).unwrap();
+        let auth_db_path = temp.path().join("auth.db");
+        let store = AuthStore::open(&auth_db_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&auth_db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let scopes = MemoryScopes::default();
         let session = store
             .create_session("agent", None, &scopes, 5, Some("task-2"))
             .unwrap();
         let consent = store.create_consent(&session, &scopes).unwrap();
 
-        // Atomic approval succeeds when both rows match.
+        // Atomic approval succeeds without storing any plaintext JWT in consent_requests.token.
         let outcome = store
             .approve_consent_and_grant_session(
                 &consent.request_id,
                 &session.session_id,
                 &scopes,
-                "hash-1",
-                "secret-jwt",
             )
             .unwrap();
         assert_eq!(outcome, ApproveConsentOutcome::Approved);
+        let pre_exchange_token: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT token FROM consent_requests WHERE request_id = ?",
+                params![consent.request_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(pre_exchange_token.is_none());
 
-        // Delivery returns token once and clears `token = NULL` in SQLite.
-        assert_eq!(
-            store.take_consent_token(&consent.request_id).unwrap().as_deref(),
-            Some("secret-jwt")
-        );
-        assert!(store.take_consent_token(&consent.request_id).unwrap().is_none());
+        // One-time exchange mints token once and consumes the request.
+        let minted = store
+            .exchange_consent_token(&consent.request_id, |meta| {
+                assert_eq!(meta.session_id, session.session_id);
+                Ok(("secret-jwt".to_string(), "hash-1".to_string()))
+            })
+            .unwrap();
+        assert_eq!(minted.as_deref(), Some("secret-jwt"));
+        assert!(store
+            .exchange_consent_token(&consent.request_id, |_| {
+                panic!("mint closure must not run after consumption");
+            })
+            .unwrap()
+            .is_none());
         let stored_token: Option<String> = store
             .conn
             .query_row(
@@ -725,6 +873,10 @@ mod tests {
             )
             .unwrap();
         assert!(stored_token.is_none());
+        assert!(store
+            .verify_active_session(&session.session_id, "hash-1")
+            .unwrap()
+            .is_some());
 
         // Atomic rollback if consent is not pending even if session is created.
         let s2 = store
@@ -733,13 +885,7 @@ mod tests {
         let c2 = store.create_consent(&s2, &scopes).unwrap();
         store.deny_consent(&c2.request_id).unwrap();
         let outcome2 = store
-            .approve_consent_and_grant_session(
-                &c2.request_id,
-                &s2.session_id,
-                &scopes,
-                "hash-2",
-                "jwt-2",
-            )
+            .approve_consent_and_grant_session(&c2.request_id, &s2.session_id, &scopes)
             .unwrap();
         assert_eq!(outcome2, ApproveConsentOutcome::ConsentNotPending);
         assert_eq!(

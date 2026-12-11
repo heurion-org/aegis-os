@@ -429,29 +429,38 @@ async fn load_live_agents(runtime_dir: &Path) -> BTreeSet<(String, String)> {
         }
     }
 
-    let now = SystemTime::now();
-    let sessions_dir = runtime_dir.join("sessions");
-    if let Ok(rd) = std::fs::read_dir(&sessions_dir) {
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            if !name.to_string_lossy().starts_with("ses_") {
-                continue;
-            }
-            let dir = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&dir) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                continue;
-            }
-            let (status, _, agent_ref) = session_status_and_age(&dir, meta.modified().ok(), now);
-            if status == "running" {
-                if let Some((org_id, agent_id)) = agent_ref {
-                    live.insert((org_id, agent_id));
+    let rt_dir = runtime_dir.to_path_buf();
+    let session_live = tokio::task::spawn_blocking(move || {
+        let mut live_from_sessions = BTreeSet::new();
+        let now = SystemTime::now();
+        let sessions_dir = rt_dir.join("sessions");
+        if let Ok(rd) = std::fs::read_dir(&sessions_dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with("ses_") {
+                    continue;
+                }
+                let dir = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                let (status, _, agent_ref) =
+                    session_status_and_age(&dir, meta.modified().ok(), now);
+                if status == "running" {
+                    if let Some((org_id, agent_id)) = agent_ref {
+                        live_from_sessions.insert((org_id, agent_id));
+                    }
                 }
             }
         }
-    }
+        live_from_sessions
+    })
+    .await
+    .unwrap_or_default();
+    live.extend(session_live);
 
     live
 }
@@ -567,8 +576,17 @@ fn vault_entries_and_backing_map(
 }
 
 pub async fn analyze_runtime_disk(runtime_dir: &Path) -> anyhow::Result<DiskReport> {
-    let now = SystemTime::now();
     let live_agents = load_live_agents(runtime_dir).await;
+    let runtime_dir = runtime_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || analyze_runtime_disk_blocking(&runtime_dir, live_agents))
+        .await?
+}
+
+fn analyze_runtime_disk_blocking(
+    runtime_dir: &Path,
+    live_agents: BTreeSet<(String, String)>,
+) -> anyhow::Result<DiskReport> {
+    let now = SystemTime::now();
     let statuses = OrgVaultManager::new(runtime_dir)
         .list_org_statuses()
         .unwrap_or_default();
@@ -1160,8 +1178,16 @@ pub(crate) fn quick_reclaimable_sessions_summary(runtime_dir: &Path) -> (usize, 
 }
 
 pub async fn run_gc_plan(opts: &GcOptions) -> anyhow::Result<GcReport> {
-    let now = SystemTime::now();
     let live_agents = load_live_agents(&opts.runtime_dir).await;
+    let opts = opts.clone();
+    tokio::task::spawn_blocking(move || run_gc_plan_blocking(&opts, live_agents)).await?
+}
+
+fn run_gc_plan_blocking(
+    opts: &GcOptions,
+    live_agents: BTreeSet<(String, String)>,
+) -> anyhow::Result<GcReport> {
+    let now = SystemTime::now();
     let mut report = GcReport {
         dry_run: !opts.apply,
         older_than_days: opts.older_than_days,

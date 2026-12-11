@@ -429,7 +429,7 @@ pub fn tls_acceptor(
     // provider explicitly keeps `cargo test --workspace` (and release builds) deterministic.
     let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let builder = ServerConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?;
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])?;
     let config = if let Some(ca_path) = client_ca_path {
         let mut roots = RootCertStore::empty();
         for cert in load_certs(ca_path)? {
@@ -932,9 +932,13 @@ async fn session_is_active(guard: &GuardTarget, token: &str) -> anyhow::Result<b
         let mut response = Vec::new();
         upstream.take(1024 * 1024).read_to_end(&mut response).await?;
         let response = String::from_utf8_lossy(&response);
-        let Some((_, body)) = response.split_once("\r\n\r\n") else {
+        let Some((head, body)) = response.split_once("\r\n\r\n") else {
             return Ok(false);
         };
+        let status_line = head.lines().next().unwrap_or_default();
+        if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+            return Ok(false);
+        }
         let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         Ok(value
             .get("valid")

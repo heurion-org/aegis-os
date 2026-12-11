@@ -89,6 +89,16 @@ pub enum Sensitivity {
     High,
 }
 
+/// Parse a sensitivity string (`low`, `medium`, `high`), failing closed on unknown values.
+pub fn parse_sensitivity_str(value: &str) -> Result<Sensitivity, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "low" => Ok(Sensitivity::Low),
+        "medium" => Ok(Sensitivity::Medium),
+        "high" => Ok(Sensitivity::High),
+        other => Err(format!("unknown sensitivity '{other}'")),
+    }
+}
+
 /// Minimal memory item shape used for deny/field filtering tests.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryItem {
@@ -208,14 +218,26 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
 /// Hierarchical tag boundary check (`notes` matches `notes` and `notes/work`,
 /// `portfolio` matches `portfolio:holdings`, but `notes` does NOT match `notes_secret`).
 pub fn tag_hierarchy_matches(granted: &str, tag: &str) -> bool {
-    if granted.is_empty() {
+    if granted.is_empty() || tag.is_empty() {
         return false;
     }
     if granted == "*" || granted == tag {
         return true;
     }
     if let Some(prefix) = granted.strip_suffix('*') {
-        return tag.starts_with(prefix);
+        if prefix.is_empty() {
+            return true;
+        }
+        if prefix.ends_with('/') || prefix.ends_with(':') {
+            return tag.starts_with(prefix);
+        }
+        return tag == prefix
+            || tag
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with(':'));
+    }
+    if granted == "/" || granted == ":" {
+        return false;
     }
     if let Some(rest) = tag.strip_prefix(granted) {
         return granted.ends_with('/')
@@ -378,6 +400,24 @@ pub enum RemoteAccessError {
     ScopeDenied,
 }
 
+fn endpoint_matches(allowed: &str, request_endpoint: &str) -> bool {
+    let allowed = allowed.trim();
+    if allowed.is_empty() {
+        return false;
+    }
+    if allowed == "*" {
+        return true;
+    }
+    let Some(rest) = request_endpoint.strip_prefix(allowed) else {
+        return false;
+    };
+    rest.is_empty()
+        || allowed.ends_with('/')
+        || rest.starts_with('/')
+        || rest.starts_with('?')
+        || rest.starts_with('#')
+}
+
 /// Validate a remote request before forwarding it to local Memory Guard.
 ///
 /// This is the pure policy core of Aegis Memory Gateway: transport (mTLS),
@@ -409,7 +449,7 @@ pub fn validate_remote_identity(
         && !profile
             .allowed_endpoints
             .iter()
-            .any(|allowed| request_endpoint.starts_with(allowed))
+            .any(|allowed| endpoint_matches(allowed, request_endpoint))
     {
         return Err(RemoteAccessError::EndpointNotAllowed);
     }
@@ -787,5 +827,72 @@ mod tests {
             MemoryAction::Write,
             "memory:tag:notes/projects"
         ));
+    }
+
+    #[test]
+    fn tag_hierarchy_respects_segment_boundaries() {
+        assert!(tag_hierarchy_matches("work", "work"));
+        assert!(tag_hierarchy_matches("work", "work/a"));
+        assert!(tag_hierarchy_matches("work", "work/a/b"));
+        assert!(tag_hierarchy_matches("work/*", "work/a"));
+        assert!(tag_hierarchy_matches("work*", "work/a"));
+        assert!(tag_hierarchy_matches("portfolio", "portfolio:holdings"));
+        assert!(!tag_hierarchy_matches("work", "workshop"));
+        assert!(!tag_hierarchy_matches("work*", "workshop"));
+        assert!(!tag_hierarchy_matches("notes", "notes_secret"));
+        assert!(!tag_hierarchy_matches("/", "/etc"));
+        assert!(!tag_hierarchy_matches("", "work"));
+        assert!(!tag_hierarchy_matches("work", ""));
+    }
+
+    #[test]
+    fn parse_sensitivity_fails_closed_on_unknown_values() {
+        assert_eq!(parse_sensitivity_str("low").unwrap(), Sensitivity::Low);
+        assert_eq!(parse_sensitivity_str(" MEDIUM ").unwrap(), Sensitivity::Medium);
+        assert_eq!(parse_sensitivity_str("High").unwrap(), Sensitivity::High);
+        assert!(parse_sensitivity_str("public").is_err());
+        assert!(parse_sensitivity_str("secret").is_err());
+        assert!(parse_sensitivity_str("").is_err());
+    }
+
+    #[test]
+    fn allowed_endpoints_enforces_path_segment_boundaries() {
+        let profile = RemoteProfile {
+            gateway_id: "gw-1".to_string(),
+            audience: "https://gateway.example.com".to_string(),
+            allowed_endpoints: vec!["/v1/memory".to_string()],
+            max_token_ttl_secs: 600,
+        };
+        let claims = RemoteTokenClaims {
+            profile: "remote".to_string(),
+            audience: profile.audience.clone(),
+            session_id: "sess-1".to_string(),
+            agent_id: "remote-agent".to_string(),
+            expires_at_ms: 1_300_000,
+            scopes: MemoryScopes {
+                read: scope(&["notes"], &[]),
+                write: MemoryScope::default(),
+            },
+        };
+        assert_eq!(
+            validate_remote_identity(&profile, &claims, false, "/v1/memory", 1_000_000),
+            Ok(())
+        );
+        assert_eq!(
+            validate_remote_identity(&profile, &claims, false, "/v1/memory/k1", 1_000_000),
+            Ok(())
+        );
+        assert_eq!(
+            validate_remote_identity(&profile, &claims, false, "/v1/memory?tag=notes", 1_000_000),
+            Ok(())
+        );
+        assert_eq!(
+            validate_remote_identity(&profile, &claims, false, "/v1/memory_admin", 1_000_000),
+            Err(RemoteAccessError::EndpointNotAllowed)
+        );
+        assert_eq!(
+            validate_remote_identity(&profile, &claims, false, "/v1/memory-evil", 1_000_000),
+            Err(RemoteAccessError::EndpointNotAllowed)
+        );
     }
 }

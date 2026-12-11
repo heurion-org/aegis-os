@@ -1496,7 +1496,7 @@ async fn run_exp3_live_cow_and_daemon_latencies() -> anyhow::Result<(Vec<Exp3Cow
         action: "fs_edit".to_string(),
         target_org_id: "acme".to_string(),
         target_resource: "/workspace/src/main.rs".to_string(),
-        metadata: json!({}),
+        metadata: json!({ "owner_agent_id": "agy-agent" }),
     };
 
     let mut pol_us = Vec::with_capacity(2000);

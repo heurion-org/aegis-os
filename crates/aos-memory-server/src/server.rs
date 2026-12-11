@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use aos_memory::{MemoryScope, MemoryScopes, RemoteTokenClaims};
 use aos_memory_store::SqliteMemoryStore;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -13,7 +16,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::auth::{IssueClaims, TokenIssuer};
-use crate::auth_store::{ApproveConsentOutcome, AuthStore};
+use crate::auth_store::{ApproveConsentOutcome, AuthStore, ConsentExchangeMeta};
+
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct ServerConfig {
     pub listen: String,
@@ -63,6 +69,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(list_consent).post(create_consent),
         )
         .route("/v1/consent/requests/:id/status", get(consent_status))
+        .route("/v1/consent/requests/:id/token", post(exchange_consent_token_handler))
         .route("/v1/consent/requests/:id/approve", post(approve_consent))
         .route("/v1/consent/requests/:id/deny", post(deny_consent))
         .route("/v1/memory/:key", get(get_memory).put(stage_write))
@@ -73,7 +80,60 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/payload", get(list_payloads).post(upload_payload))
         .route("/v1/payload/:id", get(get_payload).delete(delete_payload))
         .route("/v1/audit", get(list_audit).post(record_audit))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(middleware::from_fn(request_timeout_layer))
         .with_state(state)
+}
+
+async fn request_timeout_layer(req: Request, next: Next) -> Response {
+    match tokio::time::timeout(REQUEST_TIMEOUT, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => api_error(
+            StatusCode::REQUEST_TIMEOUT,
+            "REQUEST_TIMEOUT",
+            "request timed out",
+        )
+        .into_response(),
+    }
+}
+
+fn internal_store_error(
+    context: &str,
+    error: impl std::fmt::Display,
+) -> (StatusCode, Json<Value>) {
+    eprintln!("memory server {context} failed: {error}");
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "STORE_ERROR",
+        "internal storage error",
+    )
+}
+
+fn internal_token_error(
+    context: &str,
+    error: impl std::fmt::Display,
+) -> (StatusCode, Json<Value>) {
+    eprintln!("memory server {context} failed: {error}");
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "TOKEN_ERROR",
+        "internal token error",
+    )
+}
+
+async fn run_blocking<F, T>(context: &'static str, f: F) -> Result<T, (StatusCode, Json<Value>)>
+where
+    F: FnOnce() -> Result<T, (StatusCode, Json<Value>)> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|err| {
+        eprintln!("memory server {context} task panicked or cancelled: {err}");
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "internal server error",
+        )
+    })?
 }
 
 pub async fn run_server(config: ServerConfig) -> anyhow::Result<()> {
@@ -143,8 +203,8 @@ fn check_bridge(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode
     }
 }
 
-fn claims_from_headers(
-    state: &AppState,
+async fn claims_from_headers(
+    state: &Arc<AppState>,
     headers: &HeaderMap,
 ) -> Result<RemoteTokenClaims, (StatusCode, Json<Value>)> {
     let authorization = headers
@@ -181,30 +241,28 @@ fn claims_from_headers(
         check_bridge(state, headers)?;
     }
     let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
-    let db_scopes = state
-        .auth
-        .lock()
-        .unwrap_or_else(|value| value.into_inner())
-        .verify_active_session(&claims.session_id, &token_hash)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::UNAUTHORIZED,
-                "SESSION_NOT_ACTIVE",
-                "session is not active",
-            )
-        })?;
+    let st = Arc::clone(state);
+    let sid = claims.session_id.clone();
+    let db_scopes = run_blocking("verify_active_session", move || {
+        st.auth
+            .lock()
+            .unwrap_or_else(|value| value.into_inner())
+            .verify_active_session(&sid, &token_hash)
+            .map_err(|error| internal_store_error("verify_active_session", error))
+    })
+    .await?
+    .ok_or_else(|| {
+        api_error(
+            StatusCode::UNAUTHORIZED,
+            "SESSION_NOT_ACTIVE",
+            "session is not active",
+        )
+    })?;
     claims.scopes = db_scopes;
     Ok(claims)
 }
 
-fn log_audit(
+fn log_audit_sync(
     state: &AppState,
     session_id: &str,
     agent_id: &str,
@@ -218,6 +276,29 @@ fn log_audit(
         .lock()
         .unwrap_or_else(|value| value.into_inner())
         .log_audit(session_id, agent_id, action, resource, decision, reason);
+}
+
+fn mint_token_for_consent(
+    state: &AppState,
+    meta: &ConsentExchangeMeta,
+) -> anyhow::Result<(String, String)> {
+    let audience = meta
+        .audience
+        .clone()
+        .unwrap_or_else(|| state.public_url.clone());
+    let expires_at_ms = chrono::DateTime::parse_from_rfc3339(&meta.expires_at)
+        .map(|value| value.timestamp_millis())
+        .unwrap_or_else(|_| Utc::now().timestamp_millis() + 30 * 60 * 1000);
+    let token = state.issuer.issue(&IssueClaims {
+        session_id: meta.session_id.clone(),
+        agent_id: meta.agent_id.clone(),
+        expires_at_ms,
+        scopes: meta.granted_scopes.clone(),
+        profile: meta.profile.clone(),
+        audience,
+    })?;
+    let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
+    Ok((token, token_hash))
 }
 
 fn check_task_revoke(headers: &HeaderMap, task_id: &str) -> bool {
@@ -328,7 +409,8 @@ async fn create_session(
     let agent_id = body
         .get("agent_id")
         .and_then(|value| value.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     if agent_id.is_empty() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -336,8 +418,14 @@ async fn create_session(
             "agent_id is required",
         ));
     }
-    let agent_name = body.get("agent_name").and_then(|value| value.as_str());
-    let task_id = body.get("task_id").and_then(|value| value.as_str());
+    let agent_name = body
+        .get("agent_name")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let task_id = body
+        .get("task_id")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
     let profile = parse_requested_profile(&body)?.unwrap_or_else(|| "local".to_string());
     let audience = parse_requested_audience(&body)?;
     let requested: MemoryScopes =
@@ -360,29 +448,29 @@ async fn create_session(
         .unwrap_or(30)
         .clamp(1, 1440);
 
-    let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
-    let session = auth
-        .create_session(agent_id, agent_name, &requested, duration, task_id)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
+    let st = Arc::clone(&state);
+    let prof_for_resp = profile.clone();
+    let session = run_blocking("create_session", move || {
+        let auth = st.auth.lock().unwrap_or_else(|value| value.into_inner());
+        let session = auth
+            .create_session(
+                &agent_id,
+                agent_name.as_deref(),
+                &requested,
+                duration,
+                task_id.as_deref(),
             )
-        })?;
-    auth.set_session_profile(&session.session_id, &profile, audience.as_deref())
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?;
+            .map_err(|error| internal_store_error("create_session", error))?;
+        auth.set_session_profile(&session.session_id, &profile, audience.as_deref())
+            .map_err(|error| internal_store_error("set_session_profile", error))?;
+        Ok(session)
+    })
+    .await?;
     Ok(Json(json!({
         "session_id": session.session_id,
         "status": session.status,
         "expires_at": session.expires_at,
-        "profile": profile
+        "profile": prof_for_resp
     })))
 }
 
@@ -410,83 +498,66 @@ async fn grant_session(
                 "invalid granted_scopes",
             )
         })?;
-    let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
-    let session = auth
-        .get_session(&id)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?
-        .ok_or_else(|| {
-            api_error(
+    let st = Arc::clone(&state);
+    let (token, session_id, expires_at, profile) = run_blocking("grant_session", move || {
+        let auth = st.auth.lock().unwrap_or_else(|value| value.into_inner());
+        let session = auth
+            .get_session(&id)
+            .map_err(|error| internal_store_error("get_session", error))?
+            .ok_or_else(|| {
+                api_error(
+                    StatusCode::NOT_FOUND,
+                    "SESSION_NOT_FOUND",
+                    "session not found",
+                )
+            })?;
+        if session.status != "created" {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                "SESSION_NOT_FOUND",
+                "session is not in created state",
+            ));
+        }
+        let (stored_profile, stored_audience) = auth
+            .get_session_profile(&id)
+            .map_err(|error| internal_store_error("get_session_profile", error))?;
+        let profile = requested_profile.unwrap_or(stored_profile);
+        let audience = requested_audience
+            .or(stored_audience)
+            .unwrap_or_else(|| st.public_url.clone());
+        let expires_at_ms = chrono::DateTime::parse_from_rfc3339(&session.expires_at)
+            .map(|value| value.timestamp_millis())
+            .unwrap_or_else(|_| Utc::now().timestamp_millis() + 30 * 60 * 1000);
+        let token = st
+            .issuer
+            .issue(&IssueClaims {
+                session_id: session.session_id.clone(),
+                agent_id: session.agent_id.clone(),
+                expires_at_ms,
+                scopes: granted.clone(),
+                profile: profile.clone(),
+                audience,
+            })
+            .map_err(|error| internal_token_error("grant_session.issue", error))?;
+        let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
+        let updated = auth
+            .grant_session(&id, &granted, &token_hash)
+            .map_err(|error| internal_store_error("grant_session", error))?;
+        if !updated {
+            return Err(api_error(
                 StatusCode::NOT_FOUND,
                 "SESSION_NOT_FOUND",
                 "session not found",
-            )
-        })?;
-    if session.status != "created" {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "SESSION_NOT_FOUND",
-            "session is not in created state",
-        ));
-    }
-    let (stored_profile, stored_audience) = auth.get_session_profile(&id).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })?;
-    let profile = requested_profile.unwrap_or(stored_profile);
-    let audience = requested_audience
-        .or(stored_audience)
-        .unwrap_or_else(|| state.public_url.clone());
-    let expires_at_ms = chrono::DateTime::parse_from_rfc3339(&session.expires_at)
-        .map(|value| value.timestamp_millis())
-        .unwrap_or_else(|_| Utc::now().timestamp_millis() + 30 * 60 * 1000);
-    let token = state
-        .issuer
-        .issue(&IssueClaims {
-            session_id: session.session_id.clone(),
-            agent_id: session.agent_id.clone(),
-            expires_at_ms,
-            scopes: granted.clone(),
-            profile: profile.clone(),
-            audience,
-        })
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "TOKEN_ERROR",
-                &error.to_string(),
-            )
-        })?;
-    let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
-    let updated = auth
-        .grant_session(&id, &granted, &token_hash)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?;
-    if !updated {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "SESSION_NOT_FOUND",
-            "session not found",
-        ));
-    }
+            ));
+        }
+        Ok((token, session.session_id, session.expires_at, profile))
+    })
+    .await?;
     Ok(Json(json!({
         "token": token,
         "token_type": "Bearer",
-        "session_id": session.session_id,
-        "expires_at": session.expires_at,
+        "session_id": session_id,
+        "expires_at": expires_at,
         "profile": profile
     })))
 }
@@ -497,42 +568,39 @@ async fn revoke_session(
     Path(id): Path<String>,
 ) -> ApiResult {
     check_admin(&state, &headers)?;
-    let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
-    let session = auth.get_session(&id).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })?;
-    let revoked = auth.revoke_session(&id).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })?;
-    if !revoked {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "SESSION_NOT_FOUND",
-            "session not found",
-        ));
-    }
-    if let Some(ref session) = session {
-        let _ = auth.log_audit(
-            &session.session_id,
-            &session.agent_id,
-            "revoke",
-            &format!("session:{}", session.session_id),
-            "allow",
-            "user revoked the session",
-        );
-    }
+    let st = Arc::clone(&state);
+    let (id, task_id) = run_blocking("revoke_session", move || {
+        let auth = st.auth.lock().unwrap_or_else(|value| value.into_inner());
+        let session = auth
+            .get_session(&id)
+            .map_err(|error| internal_store_error("get_session", error))?;
+        let revoked = auth
+            .revoke_session(&id)
+            .map_err(|error| internal_store_error("revoke_session", error))?;
+        if !revoked {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                "SESSION_NOT_FOUND",
+                "session not found",
+            ));
+        }
+        if let Some(ref session) = session {
+            let _ = auth.log_audit(
+                &session.session_id,
+                &session.agent_id,
+                "revoke",
+                &format!("session:{}", session.session_id),
+                "allow",
+                "user revoked the session",
+            );
+        }
+        Ok((id, session.and_then(|session| session.task_id)))
+    })
+    .await?;
     Ok(Json(json!({
         "session_id": id,
         "status": "revoked",
-        "task_id": session.and_then(|session| session.task_id)
+        "task_id": task_id
     })))
 }
 
@@ -544,7 +612,8 @@ async fn revoke_sessions_by_task(
     let task_id = body
         .get("task_id")
         .and_then(|value| value.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     if task_id.is_empty() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -552,35 +621,36 @@ async fn revoke_sessions_by_task(
             "task_id is required",
         ));
     }
-    if check_bridge(&state, &headers).is_err() && !check_task_revoke(&headers, task_id) {
+    if check_bridge(&state, &headers).is_err() && !check_task_revoke(&headers, &task_id) {
         return Err(api_error(
             StatusCode::UNAUTHORIZED,
             "UNAUTHORIZED",
             "bridge token or task-scoped revoke token required",
         ));
     }
-    let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
-    let sessions = auth.revoke_sessions_for_task(task_id).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })?;
-    for session in &sessions {
-        let _ = auth.log_audit(
-            &session.session_id,
-            &session.agent_id,
-            "revoke",
-            &format!("session:{}", session.session_id),
-            "allow",
-            &format!("A2A task {task_id} reached a terminal state"),
-        );
-    }
-    let ids: Vec<&str> = sessions
-        .iter()
-        .map(|session| session.session_id.as_str())
-        .collect();
+    let st = Arc::clone(&state);
+    let (task_id, ids) = run_blocking("revoke_sessions_by_task", move || {
+        let auth = st.auth.lock().unwrap_or_else(|value| value.into_inner());
+        let sessions = auth
+            .revoke_sessions_for_task(&task_id)
+            .map_err(|error| internal_store_error("revoke_sessions_for_task", error))?;
+        for session in &sessions {
+            let _ = auth.log_audit(
+                &session.session_id,
+                &session.agent_id,
+                "revoke",
+                &format!("session:{}", session.session_id),
+                "allow",
+                &format!("A2A task {task_id} reached a terminal state"),
+            );
+        }
+        let ids: Vec<String> = sessions
+            .into_iter()
+            .map(|session| session.session_id)
+            .collect();
+        Ok((task_id, ids))
+    })
+    .await?;
     Ok(Json(json!({
         "task_id": task_id,
         "status": "revoked",
@@ -591,18 +661,15 @@ async fn revoke_sessions_by_task(
 
 async fn list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult {
     check_admin(&state, &headers)?;
-    let sessions = state
-        .auth
-        .lock()
-        .unwrap_or_else(|value| value.into_inner())
-        .list_sessions(false)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?;
+    let st = Arc::clone(&state);
+    let sessions = run_blocking("list_sessions", move || {
+        st.auth
+            .lock()
+            .unwrap_or_else(|value| value.into_inner())
+            .list_sessions(false)
+            .map_err(|error| internal_store_error("list_sessions", error))
+    })
+    .await?;
     Ok(Json(json!({ "sessions": sessions })))
 }
 
@@ -615,28 +682,31 @@ async fn validate_token(
     let token = body
         .get("token")
         .and_then(|value| value.as_str())
-        .unwrap_or("");
-    let claims = state.issuer.verify(token).ok();
+        .unwrap_or("")
+        .to_string();
+    let claims = state.issuer.verify(&token).ok();
     let now_ms = Utc::now().timestamp_millis();
+    let Some(claims) = claims.filter(|c| c.expires_at_ms > now_ms) else {
+        return Ok(Json(json!({ "valid": false })));
+    };
     let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
-    let valid = claims
-        .as_ref()
-        .map(|claims| {
-            claims.expires_at_ms > now_ms
-                && state
-                    .auth
-                    .lock()
-                    .unwrap_or_else(|value| value.into_inner())
-                    .verify_active_session(&claims.session_id, &token_hash)
-                    .ok()
-                    .flatten()
-                    .is_some()
-        })
-        .unwrap_or(false);
+    let sid = claims.session_id.clone();
+    let st = Arc::clone(&state);
+    let valid = run_blocking("validate_token", move || {
+        Ok(st
+            .auth
+            .lock()
+            .unwrap_or_else(|value| value.into_inner())
+            .verify_active_session(&sid, &token_hash)
+            .ok()
+            .flatten()
+            .is_some())
+    })
+    .await?;
     if valid {
         Ok(Json(json!({
             "valid": true,
-            "session_id": claims.as_ref().map(|value| value.session_id.clone()),
+            "session_id": claims.session_id,
         })))
     } else {
         Ok(Json(json!({ "valid": false })))
@@ -652,7 +722,8 @@ async fn create_consent(
     let agent_id = body
         .get("agent_id")
         .and_then(|value| value.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     if agent_id.is_empty() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -680,50 +751,46 @@ async fn create_consent(
         .and_then(|value| value.as_i64())
         .unwrap_or(10)
         .clamp(1, 1440);
-    let agent_name = body.get("agent_name").and_then(|value| value.as_str());
-    let task_id = body.get("task_id").and_then(|value| value.as_str());
+    let agent_name = body
+        .get("agent_name")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let task_id = body
+        .get("task_id")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
     let profile = parse_requested_profile(&body)?.unwrap_or_else(|| "local".to_string());
     let audience = parse_requested_audience(&body)?;
 
-    let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
-    let session = auth
-        .create_session(agent_id, agent_name, &requested, duration, task_id)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
+    let st = Arc::clone(&state);
+    let prof_for_resp = profile.clone();
+    let consent = run_blocking("create_consent", move || {
+        let auth = st.auth.lock().unwrap_or_else(|value| value.into_inner());
+        let session = auth
+            .create_session(
+                &agent_id,
+                agent_name.as_deref(),
+                &requested,
+                duration,
+                task_id.as_deref(),
             )
-        })?;
-    auth.set_session_profile(&session.session_id, &profile, audience.as_deref())
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?;
-    let consent = auth.create_consent(&session, &requested).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })?;
-    auth.set_consent_profile(&consent.request_id, &profile, audience.as_deref())
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?;
+            .map_err(|error| internal_store_error("create_session", error))?;
+        auth.set_session_profile(&session.session_id, &profile, audience.as_deref())
+            .map_err(|error| internal_store_error("set_session_profile", error))?;
+        let consent = auth
+            .create_consent(&session, &requested)
+            .map_err(|error| internal_store_error("create_consent", error))?;
+        auth.set_consent_profile(&consent.request_id, &profile, audience.as_deref())
+            .map_err(|error| internal_store_error("set_consent_profile", error))?;
+        Ok(consent)
+    })
+    .await?;
     Ok(Json(json!({
         "request_id": consent.request_id,
         "status": consent.status,
         "expires_at": consent.expires_at,
         "approval_required": true,
-        "profile": profile
+        "profile": prof_for_resp
     })))
 }
 
@@ -733,34 +800,69 @@ async fn consent_status(
     Path(id): Path<String>,
 ) -> ApiResult {
     check_bridge(&state, &headers)?;
-    let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
-    let consent = auth
-        .get_consent(&id)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "REQUEST_NOT_FOUND",
-                "consent request not found",
-            )
-        })?;
-    let token = auth.take_consent_token(&id).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })?;
+    let st = Arc::clone(&state);
+    let (consent, token) = run_blocking("consent_status", move || {
+        let auth = st.auth.lock().unwrap_or_else(|value| value.into_inner());
+        let consent = auth
+            .get_consent(&id)
+            .map_err(|error| internal_store_error("get_consent", error))?
+            .ok_or_else(|| {
+                api_error(
+                    StatusCode::NOT_FOUND,
+                    "REQUEST_NOT_FOUND",
+                    "consent request not found",
+                )
+            })?;
+        let token = auth
+            .exchange_consent_token(&id, |meta| mint_token_for_consent(&st, meta))
+            .map_err(|error| internal_store_error("exchange_consent_token", error))?;
+        Ok((consent, token))
+    })
+    .await?;
     Ok(Json(json!({
         "request_id": consent.request_id,
         "status": consent.status,
         "token": token,
+        "expires_at": consent.expires_at
+    })))
+}
+
+async fn exchange_consent_token_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    check_bridge(&state, &headers)?;
+    let st = Arc::clone(&state);
+    let (consent, token) = run_blocking("exchange_consent_token", move || {
+        let auth = st.auth.lock().unwrap_or_else(|value| value.into_inner());
+        let consent = auth
+            .get_consent(&id)
+            .map_err(|error| internal_store_error("get_consent", error))?
+            .ok_or_else(|| {
+                api_error(
+                    StatusCode::NOT_FOUND,
+                    "REQUEST_NOT_FOUND",
+                    "consent request not found",
+                )
+            })?;
+        let token = auth
+            .exchange_consent_token(&id, |meta| mint_token_for_consent(&st, meta))
+            .map_err(|error| internal_store_error("exchange_consent_token", error))?;
+        Ok((consent, token))
+    })
+    .await?;
+    let Some(token) = token else {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "TOKEN_UNAVAILABLE",
+            "consent token is unavailable or already consumed",
+        ));
+    };
+    Ok(Json(json!({
+        "request_id": consent.request_id,
+        "token": token,
+        "token_type": "Bearer",
         "expires_at": consent.expires_at
     })))
 }
@@ -771,19 +873,16 @@ async fn list_consent(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult {
     check_admin(&state, &headers)?;
-    let status = query.get("status").map(String::as_str);
-    let requests = state
-        .auth
-        .lock()
-        .unwrap_or_else(|value| value.into_inner())
-        .list_consent(status)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?;
+    let status = query.get("status").cloned();
+    let st = Arc::clone(&state);
+    let requests = run_blocking("list_consent", move || {
+        st.auth
+            .lock()
+            .unwrap_or_else(|value| value.into_inner())
+            .list_consent(status.as_deref())
+            .map_err(|error| internal_store_error("list_consent", error))
+    })
+    .await?;
     Ok(Json(json!({ "requests": requests })))
 }
 
@@ -796,24 +895,7 @@ async fn approve_consent(
     check_admin(&state, &headers)?;
     let requested_profile = parse_requested_profile(&body)?;
     let requested_audience = parse_requested_audience(&body)?;
-    let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
-    let consent = auth
-        .get_consent(&id)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "REQUEST_NOT_FOUND",
-                "consent request not found",
-            )
-        })?;
-    let granted: MemoryScopes = body
+    let granted_override: Option<MemoryScopes> = body
         .get("granted_scopes")
         .cloned()
         .map(serde_json::from_value)
@@ -824,97 +906,83 @@ async fn approve_consent(
                 "INVALID_REQUEST",
                 "invalid granted_scopes",
             )
-        })?
-        .unwrap_or_else(|| consent.requested_scopes.clone());
-    if consent.status != "pending" {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "REQUEST_NOT_PENDING",
-            "consent request is no longer pending",
-        ));
-    }
-    let session = auth
-        .get_session(&consent.session_id)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "SESSION_NOT_FOUND",
-                "session not found",
-            )
         })?;
-    let (stored_profile, stored_audience) = auth.get_consent_profile(&id).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })?;
-    let profile = requested_profile.unwrap_or(stored_profile);
-    let audience = requested_audience
-        .or(stored_audience)
-        .unwrap_or_else(|| state.public_url.clone());
-    let expires_at_ms = chrono::DateTime::parse_from_rfc3339(&session.expires_at)
-        .map(|value| value.timestamp_millis())
-        .unwrap_or_else(|_| Utc::now().timestamp_millis() + 30 * 60 * 1000);
-    let token = state
-        .issuer
-        .issue(&IssueClaims {
-            session_id: session.session_id.clone(),
-            agent_id: session.agent_id.clone(),
-            expires_at_ms,
-            scopes: granted.clone(),
-            profile: profile.clone(),
-            audience,
-        })
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "TOKEN_ERROR",
-                &error.to_string(),
-            )
-        })?;
-    let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
-    match auth
-        .approve_consent_and_grant_session(&id, &session.session_id, &granted, &token_hash, &token)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })? {
-        ApproveConsentOutcome::Approved => {}
-        ApproveConsentOutcome::SessionConflict => {
-            return Err(api_error(
-                StatusCode::CONFLICT,
-                "SESSION_CONFLICT",
-                "session is no longer in 'created' state",
-            ));
-        }
-        ApproveConsentOutcome::ConsentNotPending => {
+    let st = Arc::clone(&state);
+    let (req_id, profile) = run_blocking("approve_consent", move || {
+        let auth = st.auth.lock().unwrap_or_else(|value| value.into_inner());
+        let consent = auth
+            .get_consent(&id)
+            .map_err(|error| internal_store_error("get_consent", error))?
+            .ok_or_else(|| {
+                api_error(
+                    StatusCode::NOT_FOUND,
+                    "REQUEST_NOT_FOUND",
+                    "consent request not found",
+                )
+            })?;
+        let granted = granted_override.unwrap_or_else(|| consent.requested_scopes.clone());
+        if consent.status != "pending" {
             return Err(api_error(
                 StatusCode::CONFLICT,
                 "REQUEST_NOT_PENDING",
                 "consent request is no longer pending",
             ));
         }
-    }
-    let _ = auth.log_audit(
-        &session.session_id,
-        &session.agent_id,
-        "consent",
-        &format!("consent:{id}"),
-        "allow",
-        "user approved the consent request",
-    );
-    Ok(Json(json!({ "request_id": id, "status": "approved", "profile": profile })))
+        let session = auth
+            .get_session(&consent.session_id)
+            .map_err(|error| internal_store_error("get_session", error))?
+            .ok_or_else(|| {
+                api_error(
+                    StatusCode::NOT_FOUND,
+                    "SESSION_NOT_FOUND",
+                    "session not found",
+                )
+            })?;
+        let (stored_profile, stored_audience) = auth
+            .get_consent_profile(&id)
+            .map_err(|error| internal_store_error("get_consent_profile", error))?;
+        let profile = requested_profile.unwrap_or(stored_profile);
+        let audience = requested_audience
+            .or(stored_audience)
+            .unwrap_or_else(|| st.public_url.clone());
+        auth.set_consent_profile(&id, &profile, Some(&audience))
+            .map_err(|error| internal_store_error("set_consent_profile", error))?;
+        auth.set_session_profile(&session.session_id, &profile, Some(&audience))
+            .map_err(|error| internal_store_error("set_session_profile", error))?;
+        match auth
+            .approve_consent_and_grant_session(&id, &session.session_id, &granted)
+            .map_err(|error| internal_store_error("approve_consent_and_grant_session", error))?
+        {
+            ApproveConsentOutcome::Approved => {}
+            ApproveConsentOutcome::SessionConflict => {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "SESSION_CONFLICT",
+                    "session is no longer in 'created' state",
+                ));
+            }
+            ApproveConsentOutcome::ConsentNotPending => {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "REQUEST_NOT_PENDING",
+                    "consent request is no longer pending",
+                ));
+            }
+        }
+        let _ = auth.log_audit(
+            &session.session_id,
+            &session.agent_id,
+            "consent",
+            &format!("consent:{id}"),
+            "allow",
+            "user approved the consent request",
+        );
+        Ok((id, profile))
+    })
+    .await?;
+    Ok(Json(
+        json!({ "request_id": req_id, "status": "approved", "profile": profile }),
+    ))
 }
 
 async fn deny_consent(
@@ -923,39 +991,36 @@ async fn deny_consent(
     Path(id): Path<String>,
 ) -> ApiResult {
     check_admin(&state, &headers)?;
-    let auth = state.auth.lock().unwrap_or_else(|value| value.into_inner());
-    let consent = auth.get_consent(&id).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })?;
-    let denied = auth.deny_consent(&id).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })?;
-    if !denied {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "REQUEST_NOT_FOUND",
-            "consent request not found",
-        ));
-    }
-    if let Some(consent) = consent {
-        let _ = auth.log_audit(
-            &consent.session_id,
-            &consent.agent_id,
-            "consent",
-            &format!("consent:{id}"),
-            "deny",
-            "user denied the consent request",
-        );
-    }
-    Ok(Json(json!({ "request_id": id, "status": "denied" })))
+    let st = Arc::clone(&state);
+    let req_id = run_blocking("deny_consent", move || {
+        let auth = st.auth.lock().unwrap_or_else(|value| value.into_inner());
+        let consent = auth
+            .get_consent(&id)
+            .map_err(|error| internal_store_error("get_consent", error))?;
+        let denied = auth
+            .deny_consent(&id)
+            .map_err(|error| internal_store_error("deny_consent", error))?;
+        if !denied {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                "REQUEST_NOT_FOUND",
+                "consent request not found",
+            ));
+        }
+        if let Some(consent) = consent {
+            let _ = auth.log_audit(
+                &consent.session_id,
+                &consent.agent_id,
+                "consent",
+                &format!("consent:{id}"),
+                "deny",
+                "user denied the consent request",
+            );
+        }
+        Ok(id)
+    })
+    .await?;
+    Ok(Json(json!({ "request_id": req_id, "status": "denied" })))
 }
 
 async fn get_memory(
@@ -963,47 +1028,46 @@ async fn get_memory(
     headers: HeaderMap,
     Path(key): Path<String>,
 ) -> ApiResult {
-    let claims = claims_from_headers(&state, &headers)?;
-    let store = state
-        .store
-        .lock()
-        .unwrap_or_else(|value| value.into_inner());
-    let mut item = store
-        .get(&key)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "memory item not found"))?;
-    if !item_allowed(&claims.scopes.read, &item) {
-        log_audit(
-            &state,
+    let claims = claims_from_headers(&state, &headers).await?;
+    let st = Arc::clone(&state);
+    let item = run_blocking("get_memory", move || {
+        let maybe_item = {
+            let store = st.store.lock().unwrap_or_else(|value| value.into_inner());
+            store
+                .get(&key)
+                .map_err(|error| internal_store_error("get_memory", error))?
+        };
+        let mut item = maybe_item
+            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "memory item not found"))?;
+        if !item_allowed(&claims.scopes.read, &item) {
+            log_audit_sync(
+                &st,
+                &claims.session_id,
+                &claims.agent_id,
+                "read",
+                &format!("memory:key:{key}"),
+                "deny",
+                "key is outside the token scope",
+            );
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "ACCESS_DENIED",
+                "key is outside the token scope",
+            ));
+        }
+        item.value = aos_memory::project_json_fields(&item.key, &item.value, &claims.scopes.read);
+        log_audit_sync(
+            &st,
             &claims.session_id,
             &claims.agent_id,
             "read",
             &format!("memory:key:{key}"),
-            "deny",
-            "key is outside the token scope",
+            "allow",
+            "key allowed",
         );
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "ACCESS_DENIED",
-            "key is outside the token scope",
-        ));
-    }
-    item.value = aos_memory::project_json_fields(&item.key, &item.value, &claims.scopes.read);
-    log_audit(
-        &state,
-        &claims.session_id,
-        &claims.agent_id,
-        "read",
-        &format!("memory:key:{key}"),
-        "allow",
-        "key allowed",
-    );
+        Ok(item)
+    })
+    .await?;
     Ok(Json(json!({ "item": item })))
 }
 
@@ -1012,71 +1076,72 @@ async fn list_memory(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let claims = claims_from_headers(&state, &headers)?;
-    let tag = query.get("tag").ok_or_else(|| {
-        api_error(
-            StatusCode::BAD_REQUEST,
-            "INVALID_REQUEST",
-            "tag is required",
-        )
-    })?;
+    let claims = claims_from_headers(&state, &headers).await?;
+    let tag = query
+        .get("tag")
+        .cloned()
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST", "tag is required"))?;
     let tag_denied = claims
         .scopes
         .read
         .deny_tags
         .iter()
-        .any(|denied| aos_memory::tag_hierarchy_matches(denied, tag));
+        .any(|denied| aos_memory::tag_hierarchy_matches(denied, &tag));
     let tag_granted = claims
         .scopes
         .read
         .tags
         .iter()
-        .any(|granted| aos_memory::tag_hierarchy_matches(granted, tag));
+        .any(|granted| aos_memory::tag_hierarchy_matches(granted, &tag));
+    let st = Arc::clone(&state);
     if tag_denied || !tag_granted {
-        log_audit(
-            &state,
-            &claims.session_id,
-            &claims.agent_id,
-            "read",
-            &format!("memory:tag:{tag}"),
-            "deny",
-            "tag is outside the token scope",
-        );
+        run_blocking("list_memory.audit_deny", move || {
+            log_audit_sync(
+                &st,
+                &claims.session_id,
+                &claims.agent_id,
+                "read",
+                &format!("memory:tag:{tag}"),
+                "deny",
+                "tag is outside the token scope",
+            );
+            Ok(())
+        })
+        .await?;
         return Err(api_error(
             StatusCode::FORBIDDEN,
             "ACCESS_DENIED",
             "tag is outside the token scope",
         ));
     }
-    let store = state
-        .store
-        .lock()
-        .unwrap_or_else(|value| value.into_inner());
-    let items = store.get_by_tag(tag).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })?;
-    let visible: Vec<aos_memory_store::MemoryItem> = items
-        .into_iter()
-        .filter(|item| item_allowed(&claims.scopes.read, item))
-        .map(|mut item| {
-            item.value =
-                aos_memory::project_json_fields(&item.key, &item.value, &claims.scopes.read);
-            item
-        })
-        .collect();
-    log_audit(
-        &state,
-        &claims.session_id,
-        &claims.agent_id,
-        "read",
-        &format!("memory:tag:{tag}"),
-        "allow",
-        "tag allowed",
-    );
+    let visible = run_blocking("list_memory", move || {
+        let items = {
+            let store = st.store.lock().unwrap_or_else(|value| value.into_inner());
+            store
+                .get_by_tag(&tag)
+                .map_err(|error| internal_store_error("list_memory", error))?
+        };
+        let visible: Vec<aos_memory_store::MemoryItem> = items
+            .into_iter()
+            .filter(|item| item_allowed(&claims.scopes.read, item))
+            .map(|mut item| {
+                item.value =
+                    aos_memory::project_json_fields(&item.key, &item.value, &claims.scopes.read);
+                item
+            })
+            .collect();
+        log_audit_sync(
+            &st,
+            &claims.session_id,
+            &claims.agent_id,
+            "read",
+            &format!("memory:tag:{tag}"),
+            "allow",
+            "tag allowed",
+        );
+        Ok(visible)
+    })
+    .await?;
     Ok(Json(json!({ "items": visible })))
 }
 
@@ -1086,7 +1151,7 @@ async fn stage_write(
     Path(key): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let claims = claims_from_headers(&state, &headers)?;
+    let claims = claims_from_headers(&state, &headers).await?;
     let value = body.get("value").cloned().ok_or_else(|| {
         api_error(
             StatusCode::BAD_REQUEST,
@@ -1122,110 +1187,110 @@ async fn stage_write(
             ));
         }
     };
-    let scope = &claims.scopes.write;
-    if scope.deny_keys.iter().any(|denied| denied == &key)
-        || tags.iter().any(|tag| {
-            scope
-                .deny_tags
-                .iter()
-                .any(|denied| aos_memory::tag_hierarchy_matches(denied, tag))
-        })
+    let description = body
+        .get("description")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
     {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "ACCESS_DENIED",
-            "write is denied by token scope",
-        ));
-    }
-    let key_allowed = scope.keys.iter().any(|granted| granted == &key);
-    let tag_allowed = !tags.is_empty()
-        && tags.iter().all(|tag| {
-            scope
-                .tags
-                .iter()
-                .any(|granted| aos_memory::tag_hierarchy_matches(granted, tag))
-        });
-    if !key_allowed && !tag_allowed {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "ACCESS_DENIED",
-            "write is outside the token scope",
-        ));
-    }
-    let store = state
-        .store
-        .lock()
-        .unwrap_or_else(|value| value.into_inner());
-    if let Some(existing) = store.get(&key).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })? {
-        if existing.sensitivity == aos_memory::Sensitivity::High {
-            return Err(api_error(
-                StatusCode::FORBIDDEN,
-                "HIGH_SENSITIVITY_WRITE_DENIED",
-                "high-sensitivity items cannot be overwritten via staged write",
-            ));
-        }
-        if existing.tags.iter().any(|tag| {
-            scope
-                .deny_tags
-                .iter()
-                .any(|denied| aos_memory::tag_hierarchy_matches(denied, tag))
-        }) {
-            return Err(api_error(
-                StatusCode::FORBIDDEN,
-                "ACCESS_DENIED",
-                "existing item has a denied tag",
-            ));
-        }
-        if !key_allowed
-            && !existing.tags.iter().any(|tag| {
+        let scope = &claims.scopes.write;
+        if scope.deny_keys.iter().any(|denied| denied == &key)
+            || tags.iter().any(|tag| {
                 scope
-                    .tags
+                    .deny_tags
                     .iter()
-                    .any(|granted| aos_memory::tag_hierarchy_matches(granted, tag))
+                    .any(|denied| aos_memory::tag_hierarchy_matches(denied, tag))
             })
         {
             return Err(api_error(
                 StatusCode::FORBIDDEN,
                 "ACCESS_DENIED",
-                "existing item is outside the token tag scope",
+                "write is denied by token scope",
+            ));
+        }
+        let key_allowed = scope.keys.iter().any(|granted| granted == &key);
+        let tag_allowed = !tags.is_empty()
+            && tags.iter().all(|tag| {
+                scope
+                    .tags
+                    .iter()
+                    .any(|granted| aos_memory::tag_hierarchy_matches(granted, tag))
+            });
+        if !key_allowed && !tag_allowed {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "ACCESS_DENIED",
+                "write is outside the token scope",
             ));
         }
     }
-    let staged = store
-        .stage_write(aos_memory_store::StageWriteInput {
-            session_id: claims.session_id.clone(),
-            agent_id: claims.agent_id.clone(),
-            key,
-            value,
-            tags,
-            sensitivity,
-            description: body
-                .get("description")
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-        })
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?;
-    log_audit(
-        &state,
-        &claims.session_id,
-        &claims.agent_id,
-        "write",
-        &format!("memory:key:{}", staged.key),
-        "allow",
-        "staged for approval",
-    );
+    let st = Arc::clone(&state);
+    let staged = run_blocking("stage_write", move || {
+        let scope = &claims.scopes.write;
+        let key_allowed = scope.keys.iter().any(|granted| granted == &key);
+        let staged = {
+            let store = st.store.lock().unwrap_or_else(|value| value.into_inner());
+            if let Some(existing) = store
+                .get(&key)
+                .map_err(|error| internal_store_error("stage_write.get", error))?
+            {
+                if existing.sensitivity == aos_memory::Sensitivity::High {
+                    return Err(api_error(
+                        StatusCode::FORBIDDEN,
+                        "HIGH_SENSITIVITY_WRITE_DENIED",
+                        "high-sensitivity items cannot be overwritten via staged write",
+                    ));
+                }
+                if existing.tags.iter().any(|tag| {
+                    scope
+                        .deny_tags
+                        .iter()
+                        .any(|denied| aos_memory::tag_hierarchy_matches(denied, tag))
+                }) {
+                    return Err(api_error(
+                        StatusCode::FORBIDDEN,
+                        "ACCESS_DENIED",
+                        "existing item has a denied tag",
+                    ));
+                }
+                if !key_allowed
+                    && !existing.tags.iter().any(|tag| {
+                        scope
+                            .tags
+                            .iter()
+                            .any(|granted| aos_memory::tag_hierarchy_matches(granted, tag))
+                    })
+                {
+                    return Err(api_error(
+                        StatusCode::FORBIDDEN,
+                        "ACCESS_DENIED",
+                        "existing item is outside the token tag scope",
+                    ));
+                }
+            }
+            store
+                .stage_write(aos_memory_store::StageWriteInput {
+                    session_id: claims.session_id.clone(),
+                    agent_id: claims.agent_id.clone(),
+                    key,
+                    value,
+                    tags,
+                    sensitivity,
+                    description,
+                })
+                .map_err(|error| internal_store_error("stage_write", error))?
+        };
+        log_audit_sync(
+            &st,
+            &claims.session_id,
+            &claims.agent_id,
+            "write",
+            &format!("memory:key:{}", staged.key),
+            "allow",
+            "staged for approval",
+        );
+        Ok(staged)
+    })
+    .await?;
     Ok(Json(json!({
         "staged_write_id": staged.id,
         "status": staged.status,
@@ -1239,19 +1304,16 @@ async fn list_staged_writes(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult {
     check_admin(&state, &headers)?;
-    let store = state
-        .store
-        .lock()
-        .unwrap_or_else(|value| value.into_inner());
-    let writes = store
-        .list_staged_writes(query.get("status").map(String::as_str))
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?;
+    let status = query.get("status").cloned();
+    let st = Arc::clone(&state);
+    let writes = run_blocking("list_staged_writes", move || {
+        st.store
+            .lock()
+            .unwrap_or_else(|value| value.into_inner())
+            .list_staged_writes(status.as_deref())
+            .map_err(|error| internal_store_error("list_staged_writes", error))
+    })
+    .await?;
     Ok(Json(json!({ "staged_writes": writes })))
 }
 
@@ -1265,27 +1327,24 @@ async fn approve_staged_write(
     let reviewed_by = body
         .get("reviewed_by")
         .and_then(|value| value.as_str())
-        .unwrap_or("user");
-    let store = state
-        .store
-        .lock()
-        .unwrap_or_else(|value| value.into_inner());
-    let item = store
-        .approve_staged_write(&id, reviewed_by)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "STAGED_WRITE_NOT_FOUND",
-                "staged write not found",
-            )
-        })?;
+        .unwrap_or("user")
+        .to_string();
+    let st = Arc::clone(&state);
+    let item = run_blocking("approve_staged_write", move || {
+        st.store
+            .lock()
+            .unwrap_or_else(|value| value.into_inner())
+            .approve_staged_write(&id, &reviewed_by)
+            .map_err(|error| internal_store_error("approve_staged_write", error))?
+            .ok_or_else(|| {
+                api_error(
+                    StatusCode::NOT_FOUND,
+                    "STAGED_WRITE_NOT_FOUND",
+                    "staged write not found",
+                )
+            })
+    })
+    .await?;
     Ok(Json(json!({ "status": "approved", "item": item })))
 }
 
@@ -1299,27 +1358,24 @@ async fn deny_staged_write(
     let reviewed_by = body
         .get("reviewed_by")
         .and_then(|value| value.as_str())
-        .unwrap_or("user");
-    let store = state
-        .store
-        .lock()
-        .unwrap_or_else(|value| value.into_inner());
-    let write = store
-        .deny_staged_write(&id, reviewed_by)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "STAGED_WRITE_NOT_FOUND",
-                "staged write not found",
-            )
-        })?;
+        .unwrap_or("user")
+        .to_string();
+    let st = Arc::clone(&state);
+    let write = run_blocking("deny_staged_write", move || {
+        st.store
+            .lock()
+            .unwrap_or_else(|value| value.into_inner())
+            .deny_staged_write(&id, &reviewed_by)
+            .map_err(|error| internal_store_error("deny_staged_write", error))?
+            .ok_or_else(|| {
+                api_error(
+                    StatusCode::NOT_FOUND,
+                    "STAGED_WRITE_NOT_FOUND",
+                    "staged write not found",
+                )
+            })
+    })
+    .await?;
     Ok(Json(json!({ "status": "denied", "staged_write": write })))
 }
 
@@ -1328,7 +1384,7 @@ async fn upload_payload(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let claims = claims_from_headers(&state, &headers)?;
+    let claims = claims_from_headers(&state, &headers).await?;
     if body
         .get("ciphertext")
         .and_then(|value| value.as_str())
@@ -1351,28 +1407,26 @@ async fn upload_payload(
             "encryption metadata is required",
         ));
     }
-    let store = state
-        .store
-        .lock()
-        .unwrap_or_else(|value| value.into_inner());
-    let payload_id = store
-        .store_payload(&claims.session_id, &claims.agent_id, body)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?;
-    log_audit(
-        &state,
-        &claims.session_id,
-        &claims.agent_id,
-        "write",
-        &format!("payload:{payload_id}"),
-        "allow",
-        "encrypted payload stored",
-    );
+    let st = Arc::clone(&state);
+    let payload_id = run_blocking("upload_payload", move || {
+        let payload_id = {
+            let store = st.store.lock().unwrap_or_else(|value| value.into_inner());
+            store
+                .store_payload(&claims.session_id, &claims.agent_id, body)
+                .map_err(|error| internal_store_error("upload_payload", error))?
+        };
+        log_audit_sync(
+            &st,
+            &claims.session_id,
+            &claims.agent_id,
+            "write",
+            &format!("payload:{payload_id}"),
+            "allow",
+            "encrypted payload stored",
+        );
+        Ok(payload_id)
+    })
+    .await?;
     Ok(Json(
         json!({ "payload_id": payload_id, "status": "stored" }),
     ))
@@ -1387,28 +1441,23 @@ async fn get_payload(
     let claims = if admin {
         None
     } else {
-        Some(claims_from_headers(&state, &headers)?)
+        Some(claims_from_headers(&state, &headers).await?)
     };
-    let store = state
-        .store
-        .lock()
-        .unwrap_or_else(|value| value.into_inner());
-    let envelope = store
-        .get_payload(&id)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "PAYLOAD_NOT_FOUND",
-                "payload not found",
-            )
-        })?;
+    let st = Arc::clone(&state);
+    let envelope = run_blocking("get_payload", move || {
+        let store = st.store.lock().unwrap_or_else(|value| value.into_inner());
+        store
+            .get_payload(&id)
+            .map_err(|error| internal_store_error("get_payload", error))?
+            .ok_or_else(|| {
+                api_error(
+                    StatusCode::NOT_FOUND,
+                    "PAYLOAD_NOT_FOUND",
+                    "payload not found",
+                )
+            })
+    })
+    .await?;
     let owner = envelope
         .get("session_id")
         .and_then(|value: &Value| value.as_str());
@@ -1429,17 +1478,15 @@ async fn get_payload(
 
 async fn list_payloads(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult {
     check_admin(&state, &headers)?;
-    let store = state
-        .store
-        .lock()
-        .unwrap_or_else(|value| value.into_inner());
-    let payloads = store.list_payloads().map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })?;
+    let st = Arc::clone(&state);
+    let payloads = run_blocking("list_payloads", move || {
+        st.store
+            .lock()
+            .unwrap_or_else(|value| value.into_inner())
+            .list_payloads()
+            .map_err(|error| internal_store_error("list_payloads", error))
+    })
+    .await?;
     Ok(Json(json!({ "payloads": payloads })))
 }
 
@@ -1449,24 +1496,25 @@ async fn delete_payload(
     Path(id): Path<String>,
 ) -> ApiResult {
     check_admin(&state, &headers)?;
-    let store = state
-        .store
-        .lock()
-        .unwrap_or_else(|value| value.into_inner());
-    if !store.delete_payload(&id).map_err(|error| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "STORE_ERROR",
-            &error.to_string(),
-        )
-    })? {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "PAYLOAD_NOT_FOUND",
-            "payload not found",
-        ));
-    }
-    Ok(Json(json!({ "status": "deleted", "payload_id": id })))
+    let st = Arc::clone(&state);
+    let deleted_id = run_blocking("delete_payload", move || {
+        let deleted = st
+            .store
+            .lock()
+            .unwrap_or_else(|value| value.into_inner())
+            .delete_payload(&id)
+            .map_err(|error| internal_store_error("delete_payload", error))?;
+        if !deleted {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                "PAYLOAD_NOT_FOUND",
+                "payload not found",
+            ));
+        }
+        Ok(id)
+    })
+    .await?;
+    Ok(Json(json!({ "status": "deleted", "payload_id": deleted_id })))
 }
 
 async fn list_audit(
@@ -1480,18 +1528,15 @@ async fn list_audit(
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(50)
         .min(500);
-    let events = state
-        .auth
-        .lock()
-        .unwrap_or_else(|value| value.into_inner())
-        .list_audit(limit)
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "STORE_ERROR",
-                &error.to_string(),
-            )
-        })?;
+    let st = Arc::clone(&state);
+    let events = run_blocking("list_audit", move || {
+        st.auth
+            .lock()
+            .unwrap_or_else(|value| value.into_inner())
+            .list_audit(limit)
+            .map_err(|error| internal_store_error("list_audit", error))
+    })
+    .await?;
     Ok(Json(json!({ "events": events })))
 }
 
@@ -1500,7 +1545,7 @@ async fn record_audit(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let (session_id, agent_id) = if let Ok(claims) = claims_from_headers(&state, &headers) {
+    let (session_id, agent_id) = if let Ok(claims) = claims_from_headers(&state, &headers).await {
         (claims.session_id, claims.agent_id)
     } else if check_admin(&state, &headers).is_ok() || check_bridge(&state, &headers).is_ok() {
         (
@@ -1523,28 +1568,37 @@ async fn record_audit(
     let action = body
         .get("action")
         .and_then(|value| value.as_str())
-        .unwrap_or("access");
+        .unwrap_or("access")
+        .to_string();
     let resource = body
         .get("resource")
         .and_then(|value| value.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let decision = body
         .get("decision")
         .and_then(|value| value.as_str())
-        .unwrap_or("allow");
+        .unwrap_or("allow")
+        .to_string();
     let reason = body
         .get("reason")
         .and_then(|value| value.as_str())
-        .unwrap_or("");
-    log_audit(
-        &state,
-        &session_id,
-        &agent_id,
-        action,
-        resource,
-        decision,
-        reason,
-    );
+        .unwrap_or("")
+        .to_string();
+    let st = Arc::clone(&state);
+    run_blocking("record_audit", move || {
+        log_audit_sync(
+            &st,
+            &session_id,
+            &agent_id,
+            &action,
+            &resource,
+            &decision,
+            &reason,
+        );
+        Ok(())
+    })
+    .await?;
     Ok(Json(json!({ "status": "recorded" })))
 }
 

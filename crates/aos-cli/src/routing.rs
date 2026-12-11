@@ -433,6 +433,30 @@ fn host_boundary_reason(words: &[String], full_cmd: &str, host_root: &Path) -> O
     })
 }
 
+/// Returns `true` when `cmd` (including chained segments and subshell substitutions)
+/// invokes a host-boundary or external network command that must escalate rather than
+/// matching a broad workspace `proc_exec` permit.
+pub fn is_boundary_command(cmd: &str, host_root: &Path) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut segments = split_segments(trimmed);
+    segments.extend(extract_subshell_segments(trimmed));
+    for seg in &segments {
+        let (_env, words) = leading_words(seg);
+        if host_boundary_reason(&words, trimmed, host_root).is_some() {
+            return true;
+        }
+        if let Some(bin) = words.first().map(|w| basename(w.as_str())) {
+            if matches!(bin, "curl" | "wget" | "nc" | "ncat") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Shell-escapes `s` for embedding inside a JSON string shown to the agent.
 fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("\"{}\"", s))

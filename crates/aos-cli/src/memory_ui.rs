@@ -15,7 +15,6 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use uuid::Uuid;
 
 pub struct UiConfig {
     pub listen: String,
@@ -57,7 +56,7 @@ pub async fn run(config: UiConfig) -> anyhow::Result<()> {
         Err(error) => return Err(error.into()),
     };
     let addr = listener.local_addr()?;
-    let ui_token = Uuid::new_v4().to_string();
+    let ui_token = aos_sandbox::bridge::new_secret_token()?;
     let state = Arc::new(UiState {
         memory_url: config.memory_url.trim_end_matches('/').to_string(),
         admin_token: config.admin_token,
@@ -66,10 +65,7 @@ pub async fn run(config: UiConfig) -> anyhow::Result<()> {
     });
     let url = format!("http://{addr}/?token={}", state.ui_token);
 
-    if let Some(parent) = config.pid_file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&config.pid_file, std::process::id().to_string())?;
+    write_private(&config.pid_file, &std::process::id().to_string())?;
     write_private(&config.url_file, &url)?;
 
     if config.open_on_start {
@@ -127,21 +123,16 @@ async fn index() -> impl IntoResponse {
     )
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let hostname = host
-        .rsplit_once(':')
-        .map(|(hostname, _)| hostname)
-        .unwrap_or(host);
-    matches!(hostname, "127.0.0.1" | "localhost" | "[::1]")
-}
-
 async fn loopback_only(request: Request, next: Next) -> Response {
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    if is_loopback_host(host) {
+    let mut host_headers = request.headers().get_all(header::HOST).iter();
+    let host_ok = match (host_headers.next(), host_headers.next()) {
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .is_some_and(aos_core::security::is_loopback_host_header),
+        _ => false,
+    };
+    if host_ok {
         next.run(request).await
     } else {
         (
@@ -254,16 +245,7 @@ fn ui_health_ok(listen: &str) -> bool {
 }
 
 fn write_private(path: &std::path::Path, contents: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, contents)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    crate::memory_cli::write_private_file_atomic(path, contents.as_bytes())
 }
 
 fn open_browser(url: &str) -> bool {
@@ -400,11 +382,11 @@ mod tests {
 
     #[test]
     fn only_loopback_hosts_are_accepted() {
-        assert!(is_loopback_host("127.0.0.1:9375"));
-        assert!(is_loopback_host("localhost:9375"));
-        assert!(is_loopback_host("[::1]:9375"));
-        assert!(!is_loopback_host("evil.example:9375"));
-        assert!(!is_loopback_host("127.0.0.1.evil.example"));
+        assert!(aos_core::security::is_loopback_host_header("127.0.0.1:9375"));
+        assert!(aos_core::security::is_loopback_host_header("localhost:9375"));
+        assert!(aos_core::security::is_loopback_host_header("[::1]:9375"));
+        assert!(!aos_core::security::is_loopback_host_header("evil.example:9375"));
+        assert!(!aos_core::security::is_loopback_host_header("127.0.0.1.evil.example"));
     }
 
     #[test]

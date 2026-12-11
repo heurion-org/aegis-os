@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use aos_memory::Sensitivity;
+use aos_memory::{parse_sensitivity_str, Sensitivity};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,7 @@ pub struct StagedWrite {
 }
 
 const MAX_MARKDOWN_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LIST_ITEMS: i64 = 1000;
 const MAX_LIST_PAYLOADS: i64 = 500;
 
 pub struct SqliteMemoryStore {
@@ -81,9 +82,13 @@ pub struct SqliteMemoryStore {
 
 impl SqliteMemoryStore {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let path = path.as_ref();
+        ensure_private_db_parent(path)?;
+        reject_symlink(path)?;
         let conn = Connection::open(path)?;
         let store = Self { conn };
         store.init_schema()?;
+        enforce_db_permissions(path)?;
         Ok(store)
     }
 
@@ -166,13 +171,39 @@ impl SqliteMemoryStore {
     }
 
     pub fn get_by_tag(&self, tag: &str) -> anyhow::Result<Vec<MemoryItem>> {
+        if tag.is_empty() || tag == "/" || tag == ":" {
+            return Ok(Vec::new());
+        }
+        let base = tag.trim_end_matches(['/', ':']);
+        if base.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slash_prefix = if tag.ends_with('/') {
+            format!("{}%", escape_like(tag))
+        } else {
+            format!("{}/%", escape_like(base))
+        };
+        let colon_prefix = if tag.ends_with(':') {
+            format!("{}%", escape_like(tag))
+        } else {
+            format!("{}:%", escape_like(base))
+        };
         let mut stmt = self.conn.prepare(
             "SELECT key, value, tags, sensitivity, source, created_at, updated_at, description
              FROM memory_items
-             WHERE EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
-             ORDER BY key",
+             WHERE EXISTS (
+                 SELECT 1 FROM json_each(tags)
+                 WHERE value = ?1
+                    OR value LIKE ?2 ESCAPE '\\'
+                    OR value LIKE ?3 ESCAPE '\\'
+             )
+             ORDER BY key
+             LIMIT ?4",
         )?;
-        let rows = stmt.query_map(params![tag], row_to_item)?;
+        let rows = stmt.query_map(
+            params![tag, slash_prefix, colon_prefix, MAX_LIST_ITEMS],
+            row_to_item,
+        )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -592,7 +623,7 @@ impl SqliteMemoryStore {
             .filter(|line| !line.is_empty())
             .unwrap_or(stem)
             .to_string();
-        let sensitivity = parse_sensitivity(&content);
+        let sensitivity = parse_sensitivity(&content)?;
         let now = Utc::now().to_rfc3339();
 
         self.set(&MemoryItem {
@@ -613,10 +644,110 @@ impl SqliteMemoryStore {
     }
 }
 
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn reject_symlink(path: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("refusing symlink at '{}'", path.display());
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn ensure_private_db_parent(db_path: &Path) -> anyhow::Result<()> {
+    let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    reject_symlink(parent)?;
+    if !parent.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut missing_ancestors = Vec::new();
+            let mut cur = Some(parent);
+            while let Some(dir) = cur {
+                if dir.exists() {
+                    break;
+                }
+                missing_ancestors.push(dir.to_path_buf());
+                cur = dir.parent().filter(|p| !p.as_os_str().is_empty());
+            }
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            use std::os::unix::fs::PermissionsExt;
+            for dir in missing_ancestors {
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+    } else {
+        #[cfg(unix)]
+        if parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == ".uomp" || n == ".secrets")
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn enforce_db_permissions(db_path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let base = db_path.as_os_str().to_string_lossy();
+        for candidate in [
+            db_path.to_path_buf(),
+            std::path::PathBuf::from(format!("{base}-wal")),
+            std::path::PathBuf::from(format!("{base}-shm")),
+        ] {
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+                if meta.file_type().is_symlink() {
+                    anyhow::bail!("refusing symlink at '{}'", candidate.display());
+                }
+                std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
+    Ok(())
+}
+
 fn row_to_staged(row: &rusqlite::Row<'_>) -> rusqlite::Result<StagedWrite> {
     let value: String = row.get(4)?;
     let tags: String = row.get(5)?;
-    let sensitivity: String = row.get(6)?;
+    let sensitivity_raw: String = row.get(6)?;
+    let sensitivity = parse_sensitivity_str(&sensitivity_raw).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
+        )
+    })?;
     Ok(StagedWrite {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -624,7 +755,7 @@ fn row_to_staged(row: &rusqlite::Row<'_>) -> rusqlite::Result<StagedWrite> {
         key: row.get(3)?,
         value: serde_json::from_str(&value).unwrap_or(Value::Null),
         tags: serde_json::from_str(&tags).unwrap_or_default(),
-        sensitivity: parse_sensitivity_str(&sensitivity),
+        sensitivity,
         description: row.get(7)?,
         status: row.get(8)?,
         created_at: row.get(9)?,
@@ -636,12 +767,19 @@ fn row_to_staged(row: &rusqlite::Row<'_>) -> rusqlite::Result<StagedWrite> {
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
     let value: String = row.get(1)?;
     let tags: String = row.get(2)?;
-    let sensitivity: String = row.get(3)?;
+    let sensitivity_raw: String = row.get(3)?;
+    let sensitivity = parse_sensitivity_str(&sensitivity_raw).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
+        )
+    })?;
     Ok(MemoryItem {
         key: row.get(0)?,
         value: serde_json::from_str(&value).unwrap_or(Value::Null),
         tags: serde_json::from_str(&tags).unwrap_or_default(),
-        sensitivity: parse_sensitivity_str(&sensitivity),
+        sensitivity,
         source: row.get(4)?,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
@@ -657,21 +795,14 @@ fn sensitivity_str(value: Sensitivity) -> &'static str {
     }
 }
 
-fn parse_sensitivity_str(value: &str) -> Sensitivity {
-    match value {
-        "high" => Sensitivity::High,
-        "medium" => Sensitivity::Medium,
-        _ => Sensitivity::Low,
-    }
-}
-
-fn parse_sensitivity(content: &str) -> Sensitivity {
+fn parse_sensitivity(content: &str) -> anyhow::Result<Sensitivity> {
     for line in content.lines().take(30) {
         if let Some(value) = line.trim().strip_prefix("sensitivity:") {
-            return parse_sensitivity_str(value.trim().trim_matches('"').trim_matches('\''));
+            return parse_sensitivity_str(value.trim().trim_matches('"').trim_matches('\''))
+                .map_err(|msg| anyhow::anyhow!(msg));
         }
     }
-    Sensitivity::Low
+    Ok(Sensitivity::Low)
 }
 
 #[cfg(test)]
@@ -844,5 +975,71 @@ mod tests {
         assert!(store.get("note.link").unwrap().is_none());
         assert!(store.get("note.huge").unwrap().is_none());
         assert!(store.get("note.ok").unwrap().is_some());
+    }
+
+    #[test]
+    fn get_by_tag_matches_hierarchy_and_escapes_like_wildcards() {
+        let store = SqliteMemoryStore::in_memory().unwrap();
+        store.set(&item("k.work", &["work"])).unwrap();
+        store.set(&item("k.work.a", &["work/a"])).unwrap();
+        store.set(&item("k.workshop", &["workshop"])).unwrap();
+        store.set(&item("k.pct", &["a%b/1"])).unwrap();
+        store.set(&item("k.axb", &["axb/1"])).unwrap();
+
+        let work_keys: Vec<String> = store
+            .get_by_tag("work")
+            .unwrap()
+            .into_iter()
+            .map(|i| i.key)
+            .collect();
+        assert_eq!(work_keys, vec!["k.work", "k.work.a"]);
+
+        let pct_keys: Vec<String> = store
+            .get_by_tag("a%b")
+            .unwrap()
+            .into_iter()
+            .map(|i| i.key)
+            .collect();
+        assert_eq!(pct_keys, vec!["k.pct"]);
+    }
+
+    #[test]
+    fn unknown_sensitivity_fails_closed() {
+        let store = SqliteMemoryStore::in_memory().unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO memory_items (key, value, tags, sensitivity, source, created_at, updated_at, description)
+                 VALUES ('k.bad', '{}', '[]', 'public', 'user', 'now', 'now', NULL)",
+                [],
+            )
+            .unwrap();
+        assert!(store.get("k.bad").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("bad.md"),
+            "---\nsensitivity: secret\n---\n# Bad\n",
+        )
+        .unwrap();
+        let res = store.import_markdown_dir(dir.path(), "notes").unwrap();
+        assert_eq!(res.imported, 0);
+        assert_eq!(res.errors.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_enforces_0700_uomp_dir_and_0600_db_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outer = tempfile::tempdir().unwrap();
+        let uomp_dir = outer.path().join(".uomp");
+        let db_path = uomp_dir.join("memory.db");
+        let _store = SqliteMemoryStore::open(&db_path).unwrap();
+
+        let dir_mode = std::fs::metadata(&uomp_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(db_mode, 0o600);
     }
 }

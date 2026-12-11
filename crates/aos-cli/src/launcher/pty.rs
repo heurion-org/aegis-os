@@ -105,6 +105,7 @@ pub(super) async fn run_pty_command(
     args: &[String],
     cwd: &Path,
     envs: &[(String, String)],
+    inherit_fds: &[libc::c_int],
     session_dir: &Path,
     agent_home: &Path,
     host_home: &Path,
@@ -120,6 +121,7 @@ pub(super) async fn run_pty_command(
         args,
         cwd,
         envs,
+        inherit_fds,
         winsize,
         Some(session_dir),
     )?;

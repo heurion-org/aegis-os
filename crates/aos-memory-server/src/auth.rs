@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 pub struct TokenIssuer {
     signing_key: SigningKey,
     public_jwk: Value,
+    verify_config: GatewayConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +26,21 @@ pub struct IssueClaims {
 }
 
 impl TokenIssuer {
+    fn build_verify_config(signing_key: &SigningKey) -> GatewayConfig {
+        GatewayConfig {
+            profile: RemoteProfile {
+                gateway_id: "local".to_string(),
+                audience: "local".to_string(),
+                allowed_endpoints: vec![],
+                max_token_ttl_secs: 86_400,
+            },
+            verifying_key: signing_key.verifying_key(),
+            check_session: false,
+            rate_limit_per_minute: 0,
+            audit_log: None,
+        }
+    }
+
     pub fn load_or_generate(secrets_dir: impl AsRef<Path>) -> anyhow::Result<Self> {
         let dir = secrets_dir.as_ref();
         aos_core::security::create_private_dir_0700(dir)?;
@@ -44,9 +60,11 @@ impl TokenIssuer {
                 .map_err(|_| anyhow::anyhow!("Ed25519 private key must be 32 bytes"))?;
             let signing_key = SigningKey::from_bytes(&bytes);
             let public_jwk = public_jwk_for(&signing_key);
+            let verify_config = Self::build_verify_config(&signing_key);
             return Ok(Self {
                 signing_key,
                 public_jwk,
+                verify_config,
             });
         }
 
@@ -69,9 +87,11 @@ impl TokenIssuer {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&public_path, std::fs::Permissions::from_mode(0o644))?;
         }
+        let verify_config = Self::build_verify_config(&signing_key);
         Ok(Self {
             signing_key,
             public_jwk,
+            verify_config,
         })
     }
 
@@ -104,16 +124,7 @@ impl TokenIssuer {
     }
 
     pub fn verify(&self, token: &str) -> anyhow::Result<RemoteTokenClaims> {
-        let config = GatewayConfig::from_jwk(
-            RemoteProfile {
-                gateway_id: "local".to_string(),
-                audience: "local".to_string(),
-                allowed_endpoints: vec![],
-                max_token_ttl_secs: 86_400,
-            },
-            &serde_json::to_string(&self.public_jwk)?,
-        )?;
-        Ok(verify_token(token, &config)?)
+        Ok(verify_token(token, &self.verify_config)?)
     }
 }
 

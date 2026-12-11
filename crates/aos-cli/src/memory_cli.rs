@@ -9,10 +9,66 @@ pub(crate) fn memory_db_path(db: Option<&Path>) -> PathBuf {
     })
 }
 
+pub(crate) fn write_private_file_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists()
+        || parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| matches!(n, ".uomp" | ".secrets" | "sessions"))
+    {
+        aos_core::security::create_private_dir_0700(parent)?;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.tmp-{}-{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("secret"),
+        std::process::id(),
+        nanos
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    use std::io::Write;
+    if let Err(err) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn open_memory_store(db: Option<&Path>) -> anyhow::Result<SqliteMemoryStore> {
     let path = memory_db_path(db);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if db.is_none() || !parent.exists() {
+            aos_core::security::create_private_dir_0700(parent)?;
+        }
     }
     SqliteMemoryStore::open(&path)
 }
@@ -169,18 +225,24 @@ pub(crate) fn memory_ui_healthy() -> bool {
 
 pub(crate) fn load_or_create_secret(path: &Path) -> anyhow::Result<String> {
     if path.exists() {
+        #[cfg(unix)]
+        {
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing symlink secret file '{}'", path.display());
+            }
+        }
         return Ok(std::fs::read_to_string(path)?.trim().to_string());
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let data_dir = default_data_dir();
+    if path.starts_with(&data_dir) {
+        aos_core::security::create_private_dir_0700(&data_dir)?;
     }
-    let secret = format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-    std::fs::write(path, &secret)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        aos_core::security::create_private_dir_0700(parent)?;
     }
+    let secret = aos_sandbox::bridge::new_secret_token()?;
+    write_private_file_atomic(path, secret.as_bytes())?;
     Ok(secret)
 }
 
@@ -253,8 +315,8 @@ pub(crate) fn ensure_memory_server(listen: &str, no_server: bool) -> anyhow::Res
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|error| anyhow::anyhow!("failed to start memory server: {error}"))?;
-    std::fs::create_dir_all(default_data_dir())?;
-    std::fs::write(default_pid_file(), child.id().to_string())?;
+    aos_core::security::create_private_dir_0700(&default_data_dir())?;
+    write_private_file_atomic(&default_pid_file(), child.id().to_string().as_bytes())?;
     wait_health(&base_url)?;
     Ok(base_url)
 }
@@ -357,23 +419,17 @@ pub(crate) fn memory_connect(
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("grant response missing token"))?;
 
-    let env_path = default_data_dir()
-        .join("sessions")
-        .join(format!("{client}.env"));
-    std::fs::create_dir_all(env_path.parent().unwrap_or(Path::new(".")))?;
-    std::fs::write(
-        &env_path,
-        format!(
-            "UOMP_TOKEN={token}\nUOMP_BASE_URL={base_url}\nUOMP_SESSION_ID={session_id}\nUOMP_STORE={}\nUOMP_PUBLIC_KEY={}\n",
-            store_path.display(),
-            default_secrets_dir().join("ed25519-public.jwk").display()
-        ),
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600));
-    }
+    let data_dir = default_data_dir();
+    aos_core::security::create_private_dir_0700(&data_dir)?;
+    let sessions_dir = data_dir.join("sessions");
+    aos_core::security::create_private_dir_0700(&sessions_dir)?;
+    let env_path = sessions_dir.join(format!("{client}.env"));
+    let env_contents = format!(
+        "UOMP_TOKEN={token}\nUOMP_BASE_URL={base_url}\nUOMP_SESSION_ID={session_id}\nUOMP_STORE={}\nUOMP_PUBLIC_KEY={}\n",
+        store_path.display(),
+        default_secrets_dir().join("ed25519-public.jwk").display()
+    );
+    write_private_file_atomic(&env_path, env_contents.as_bytes())?;
     let config_path = write_mcp_config(client, config_path, &store_path, &env_path, "UOMP_TOKEN_FILE")?;
 
     println!("UOMP is connected for {client} (pre-authorized).");
@@ -403,21 +459,17 @@ pub(crate) fn memory_setup(
     let base_url = ensure_memory_server(listen, no_server)?;
 
     let bridge_token = load_or_create_secret(&default_secrets_dir().join("bridge-token"))?;
-    let env_path = default_data_dir().join("sessions").join(format!("{client}.env"));
-    std::fs::create_dir_all(env_path.parent().unwrap_or(Path::new(".")))?;
-    std::fs::write(
-        &env_path,
-        format!(
-            "UOMP_BRIDGE_URL={base_url}\nUOMP_BRIDGE_TOKEN={bridge_token}\nUOMP_AGENT_ID={client}\nUOMP_STORE={}\nUOMP_PUBLIC_KEY={}\n",
-            store_path.display(),
-            default_secrets_dir().join("ed25519-public.jwk").display()
-        ),
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600));
-    }
+    let data_dir = default_data_dir();
+    aos_core::security::create_private_dir_0700(&data_dir)?;
+    let sessions_dir = data_dir.join("sessions");
+    aos_core::security::create_private_dir_0700(&sessions_dir)?;
+    let env_path = sessions_dir.join(format!("{client}.env"));
+    let env_contents = format!(
+        "UOMP_BRIDGE_URL={base_url}\nUOMP_BRIDGE_TOKEN={bridge_token}\nUOMP_AGENT_ID={client}\nUOMP_STORE={}\nUOMP_PUBLIC_KEY={}\n",
+        store_path.display(),
+        default_secrets_dir().join("ed25519-public.jwk").display()
+    );
+    write_private_file_atomic(&env_path, env_contents.as_bytes())?;
 
     let config_path = write_mcp_config(
         client,
@@ -732,14 +784,21 @@ pub(crate) fn scopes_for_tool(name: &str, args: &Value) -> Option<MemoryScopes> 
 
 pub(crate) fn token_covers(granted: &MemoryScopes, requested: &MemoryScopes) -> bool {
     let tags_cover = requested.read.tags.iter().all(|tag| {
-        granted
+        !granted
             .read
-            .tags
+            .deny_tags
             .iter()
-            .any(|allowed| tag == allowed || tag.starts_with(allowed))
+            .any(|denied| aos_memory::tag_hierarchy_matches(denied, tag))
+            && granted
+                .read
+                .tags
+                .iter()
+                .any(|allowed| aos_memory::tag_hierarchy_matches(allowed, tag))
     });
     let keys_cover = requested.read.keys.iter().all(|key| {
-        granted.read.keys.iter().any(|allowed| allowed == key) || !granted.read.tags.is_empty()
+        !granted.read.deny_keys.iter().any(|denied| denied == key)
+            && (granted.read.keys.iter().any(|allowed| allowed == key)
+                || !granted.read.tags.is_empty())
     });
     tags_cover && keys_cover
 }
@@ -783,6 +842,15 @@ pub(crate) fn request_bridge_consent(
                 if let Some(token) = status["token"].as_str() {
                     return Ok(token.to_string());
                 }
+                let exchanged = http_json_with_headers(
+                    "POST",
+                    &format!("{}/v1/consent/requests/{request_id}/token", bridge.url),
+                    &[("x-uomp-bridge-token", bridge.token.as_str())],
+                    Some(json!({})),
+                )?;
+                if let Some(token) = exchanged["token"].as_str() {
+                    return Ok(token.to_string());
+                }
                 anyhow::bail!("consent {request_id} was approved but no token was issued");
             }
             Some("denied") => anyhow::bail!("consent {request_id} was denied"),
@@ -793,16 +861,57 @@ pub(crate) fn request_bridge_consent(
     anyhow::bail!("timed out waiting for consent {request_id}")
 }
 
+fn validate_cached_session_token(
+    base_url: &str,
+    bridge_token: &str,
+    token: &str,
+) -> anyhow::Result<bool> {
+    let resp = http_json_with_headers(
+        "POST",
+        &format!("{}/v1/tokens/validate", base_url.trim_end_matches('/')),
+        &[("x-uomp-bridge-token", bridge_token)],
+        Some(json!({ "token": token })),
+    )?;
+    Ok(resp["valid"].as_bool().unwrap_or(false))
+}
+
 pub(crate) fn ensure_mcp_claims(
     auth: &mut McpAuth,
     requested: Option<&MemoryScopes>,
 ) -> anyhow::Result<RemoteTokenClaims> {
-    if let (Some(_token), Some(claims)) = (&auth.token, &auth.claims) {
+    if let (Some(token), Some(claims)) = (&auth.token, &auth.claims) {
         let fresh = claims.expires_at_ms > chrono::Utc::now().timestamp_millis() + 5_000;
         let covers = requested
             .map(|requested| token_covers(&claims.scopes, requested))
             .unwrap_or(true);
         if fresh && covers {
+            let validation_target = if let Some(ref bridge) = auth.bridge {
+                Some((bridge.url.clone(), bridge.token.clone()))
+            } else if let Some(ref base_url) = auth.base_url {
+                std::env::var("AOS_MEMORY_BRIDGE_TOKEN")
+                    .or_else(|_| std::env::var("UOMP_BRIDGE_TOKEN"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|tok| (base_url.clone(), tok))
+            } else {
+                None
+            };
+            if let Some((validate_url, bridge_tok)) = validation_target {
+                match validate_cached_session_token(&validate_url, &bridge_tok, token) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        auth.token = None;
+                        auth.claims = None;
+                        anyhow::bail!("cached memory session is revoked or inactive");
+                    }
+                    Err(err) => {
+                        auth.token = None;
+                        auth.claims = None;
+                        return Err(err);
+                    }
+                }
+            }
             return Ok(claims.clone());
         }
     }
@@ -1092,9 +1201,19 @@ pub(crate) fn memory_mcp_call(
                 .into_iter()
                 .filter(|item| mcp_item_allowed(&claims.scopes.read, item))
                 .filter(|item| {
-                    format!("{} {} {}", item.key, item.description.as_deref().unwrap_or(""), item.value)
-                        .to_lowercase()
-                        .contains(&needle)
+                    let projected = aos_memory::project_json_fields(
+                        &item.key,
+                        &item.value,
+                        &claims.scopes.read,
+                    );
+                    format!(
+                        "{} {} {}",
+                        item.key,
+                        item.description.as_deref().unwrap_or(""),
+                        projected
+                    )
+                    .to_lowercase()
+                    .contains(&needle)
                 })
                 .map(|item| json!({
                     "key": item.key,
@@ -1116,9 +1235,11 @@ pub(crate) fn memory_mcp_call(
             if !mcp_item_allowed(&claims.scopes.read, &item) {
                 anyhow::bail!("ACCESS_DENIED: key is outside the token scope");
             }
+            let projected_value =
+                aos_memory::project_json_fields(&item.key, &item.value, &claims.scopes.read);
             Ok(json!({
                 "key": item.key,
-                "value": item.value,
+                "value": projected_value,
                 "tags": item.tags,
                 "sensitivity": sensitivity_label(item.sensitivity),
                 "description": item.description
@@ -1132,11 +1253,12 @@ pub(crate) fn mcp_item_allowed(scope: &aos_memory::MemoryScope, item: &aos_memor
     if scope.deny_keys.iter().any(|key| key == &item.key) {
         return false;
     }
-    if item
-        .tags
-        .iter()
-        .any(|tag| scope.deny_tags.iter().any(|denied| denied == tag))
-    {
+    if item.tags.iter().any(|tag| {
+        scope
+            .deny_tags
+            .iter()
+            .any(|denied| aos_memory::tag_hierarchy_matches(denied, tag))
+    }) {
         return false;
     }
     if scope.keys.iter().any(|key| key == &item.key) {
@@ -1145,7 +1267,12 @@ pub(crate) fn mcp_item_allowed(scope: &aos_memory::MemoryScope, item: &aos_memor
     if item.sensitivity == aos_memory::Sensitivity::High {
         return false;
     }
-    item.tags.iter().any(|tag| scope.tags.iter().any(|granted| granted == tag))
+    item.tags.iter().any(|tag| {
+        scope
+            .tags
+            .iter()
+            .any(|granted| aos_memory::tag_hierarchy_matches(granted, tag))
+    })
 }
 
 pub(crate) fn native_memory_payload_list(db: Option<&Path>) -> anyhow::Result<()> {
@@ -1241,5 +1368,109 @@ pub(crate) fn sensitivity_label(value: aos_memory::Sensitivity) -> &'static str 
         aos_memory::Sensitivity::Low => "low",
         aos_memory::Sensitivity::Medium => "medium",
         aos_memory::Sensitivity::High => "high",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_item_allowed_and_read_memory_enforce_hierarchy_and_field_projection() {
+        let store = SqliteMemoryStore::in_memory().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        store
+            .set(&aos_memory_store::MemoryItem {
+                key: "note.work.a".to_string(),
+                value: json!({ "title": "Public", "secret": "hidden" }),
+                tags: vec!["work/a".to_string()],
+                sensitivity: aos_memory::Sensitivity::Low,
+                source: "user".to_string(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                description: None,
+            })
+            .unwrap();
+        store
+            .set(&aos_memory_store::MemoryItem {
+                key: "note.work.secret".to_string(),
+                value: json!({ "title": "Denied" }),
+                tags: vec!["work/private/x".to_string()],
+                sensitivity: aos_memory::Sensitivity::Low,
+                source: "user".to_string(),
+                created_at: now.clone(),
+                updated_at: now,
+                description: None,
+            })
+            .unwrap();
+
+        let scope = aos_memory::MemoryScope {
+            tags: vec!["work".to_string()],
+            deny_tags: vec!["work/private".to_string()],
+            allowed_fields: vec!["title".to_string()],
+            ..Default::default()
+        };
+        let claims = RemoteTokenClaims {
+            profile: "local".to_string(),
+            audience: "local".to_string(),
+            session_id: "s1".to_string(),
+            agent_id: "a1".to_string(),
+            expires_at_ms: i64::MAX,
+            scopes: MemoryScopes {
+                read: scope,
+                write: Default::default(),
+            },
+        };
+
+        let listed = memory_mcp_call(
+            &store,
+            &claims,
+            &json!({ "name": "list_memory", "arguments": { "tag": "work" } }),
+        )
+        .unwrap();
+        let keys: Vec<&str> = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["key"].as_str())
+            .collect();
+        assert_eq!(keys, vec!["note.work.a"]);
+
+        let read = memory_mcp_call(
+            &store,
+            &claims,
+            &json!({ "name": "read_memory", "arguments": { "key": "note.work.a" } }),
+        )
+        .unwrap();
+        assert_eq!(read["value"]["title"], "Public");
+        assert!(read["value"].get("secret").is_none());
+
+        let denied = memory_mcp_call(
+            &store,
+            &claims,
+            &json!({ "name": "read_memory", "arguments": { "key": "note.work.secret" } }),
+        );
+        assert!(denied.is_err());
+
+        assert!(token_covers(
+            &claims.scopes,
+            &MemoryScopes {
+                read: aos_memory::MemoryScope {
+                    tags: vec!["work/a".to_string()],
+                    ..Default::default()
+                },
+                write: Default::default(),
+            }
+        ));
+        assert!(!token_covers(
+            &claims.scopes,
+            &MemoryScopes {
+                read: aos_memory::MemoryScope {
+                    tags: vec!["workshop".to_string()],
+                    ..Default::default()
+                },
+                write: Default::default(),
+            }
+        ));
     }
 }
