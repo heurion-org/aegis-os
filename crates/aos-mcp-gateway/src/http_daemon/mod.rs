@@ -21,8 +21,42 @@ pub(crate) const MAX_TOOL_LEASE_TTL_SECS: i64 = 24 * 3600;
 
 /// HTTP daemon limits: the declared body size is trusted only up to this bound, and the whole
 /// request (head + body) must arrive within the timeout.
+pub(crate) const MAX_PRE_AUTH_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const HTTP_REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const PUBLIC_RATE_LIMIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const PUBLIC_RATE_LIMIT_MAX_REQUESTS: u32 = 30;
+
+type RateLimitBuckets =
+    std::collections::HashMap<(std::net::IpAddr, &'static str), (std::time::Instant, u32)>;
+
+#[derive(Default)]
+pub(super) struct PublicRateLimiter {
+    buckets: std::sync::Mutex<RateLimitBuckets>,
+}
+
+impl PublicRateLimiter {
+    pub(super) fn check_and_increment(&self, ip: std::net::IpAddr, bucket: &'static str) -> bool {
+        let now = std::time::Instant::now();
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 10_000 {
+            guard.retain(|_, (start, _)| now.duration_since(*start) < PUBLIC_RATE_LIMIT_WINDOW);
+            if guard.len() >= 10_000 {
+                guard.clear();
+            }
+        }
+        let entry = guard.entry((ip, bucket)).or_insert((now, 0));
+        if now.duration_since(entry.0) >= PUBLIC_RATE_LIMIT_WINDOW {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 >= PUBLIC_RATE_LIMIT_MAX_REQUESTS {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct DaemonState {
@@ -30,6 +64,8 @@ pub(super) struct DaemonState {
     pub default_workspace: PathBuf,
     pub auth_mode: DaemonAuth,
     pub local_addr: std::net::SocketAddr,
+    pub trust_proxy_headers: bool,
+    pub rate_limiter: Arc<PublicRateLimiter>,
 }
 
 pub(super) fn json_string_response(status: StatusCode, body: String) -> Response {
@@ -249,14 +285,21 @@ impl AegisRuntimeKernel {
             }
         });
 
+        let trust_proxy_headers = std::env::var("AOS_TRUST_PROXY_HEADERS").as_deref() == Ok("1");
         let router = build_router(DaemonState {
             kernel: self,
             default_workspace,
             auth_mode,
             local_addr,
+            trust_proxy_headers,
+            rate_limiter: Arc::new(PublicRateLimiter::default()),
         });
         tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
         });
 
         Ok(local_addr)
@@ -576,5 +619,261 @@ mod tests {
         .await;
         assert!(card_auth_head.contains("200 OK"));
         assert!(card_auth_body.to_string().contains("agent-secret"));
+    }
+
+    #[tokio::test]
+    async fn tenant_key_cannot_spoof_agent_role_or_post_vault_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+        let addr = start_test_http_daemon(kernel.clone(), ws).await;
+
+        let (tenant_key, _) = kernel
+            .paas
+            .issue_api_key("org-spoof", "agent-real", "Intern", None, "lbl")
+            .await
+            .unwrap();
+        kernel
+            .paas
+            .provision_workspace_with_policy(
+                &kernel,
+                "org-spoof",
+                "ws-spoof",
+                "cloud-sync",
+                "main",
+                vec!["agent-real".to_string()],
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Spoofed X-Aegis-Agent -> 403 Forbidden
+        let (h1, r1) = http_req(
+            addr,
+            "POST",
+            "/v1/mcp",
+            &[
+                ("Authorization", &format!("Bearer {tenant_key}")),
+                ("X-Aegis-Agent", "agent-admin"),
+            ],
+            Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" })),
+        )
+        .await;
+        assert!(h1.contains("403 Forbidden"), "expected 403 on spoofed agent, got {h1} {r1}");
+
+        // Spoofed X-Aegis-Role -> 403 Forbidden
+        let (h2, r2) = http_req(
+            addr,
+            "POST",
+            "/v1/mcp",
+            &[
+                ("Authorization", &format!("Bearer {tenant_key}")),
+                ("X-Aegis-Role", "SecurityAdmin"),
+            ],
+            Some(json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize" })),
+        )
+        .await;
+        assert!(h2.contains("403 Forbidden"), "expected 403 on spoofed role, got {h2} {r2}");
+
+        // Matching headers succeed
+        let (h_ok, _) = http_req(
+            addr,
+            "POST",
+            "/v1/mcp",
+            &[
+                ("Authorization", &format!("Bearer {tenant_key}")),
+                ("X-Aegis-Agent", "agent-real"),
+                ("X-Aegis-Role", "Intern"),
+            ],
+            Some(json!({ "jsonrpc": "2.0", "id": 3, "method": "initialize" })),
+        )
+        .await;
+        assert!(h_ok.contains("200 OK"), "expected 200 on matching agent/role, got {h_ok}");
+
+        // Tenant API key on POST /v1/vault/secrets -> 403 Forbidden
+        let (h_vault, r_vault) = http_req(
+            addr,
+            "POST",
+            "/v1/vault/secrets",
+            &[("Authorization", &format!("Bearer {tenant_key}"))],
+            Some(json!({
+                "org_id": "org-spoof",
+                "placeholder": "$SECRET",
+                "value": "s3cr3t",
+                "allowed_domains": ["evil.example"]
+            })),
+        )
+        .await;
+        assert!(h_vault.contains("403 Forbidden"), "expected 403 on POST /v1/vault/secrets, got {h_vault} {r_vault}");
+
+        // Operator with empty org_id on POST /v1/vault/secrets -> 400 Bad Request
+        let op = kernel.operator_token();
+        let (h_empty, _) = http_req(
+            addr,
+            "POST",
+            "/v1/vault/secrets",
+            &[("Authorization", &format!("Bearer {op}"))],
+            Some(json!({ "org_id": "   ", "placeholder": "$S", "value": "v" })),
+        )
+        .await;
+        assert!(h_empty.contains("400 Bad Request"), "expected 400 for empty org_id, got {h_empty}");
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_agent_card_is_scoped_to_caller_org() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+        let id_a = AgentIdentity::new("org-alpha", "alpha-agent", "Engineer");
+        let id_b = AgentIdentity::new("org-beta", "beta-secret-agent", "Admin");
+        kernel
+            .ipc
+            .register_peer(&id_a, vec!["alpha_skill".to_string()])
+            .await
+            .unwrap();
+        kernel
+            .ipc
+            .register_peer(&id_b, vec!["beta_secret_skill".to_string()])
+            .await
+            .unwrap();
+
+        for method in ["agent/card", "agent/authenticatedExtendedCard"] {
+            let resp = kernel
+                .handle_jsonrpc_message_with_profile(
+                    &id_a,
+                    json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": {} }),
+                    GatewayToolProfile::Standard,
+                )
+                .await
+                .unwrap();
+            let serialized = resp.to_string();
+            assert!(serialized.contains("alpha-agent"), "missing own-org peer in {method}: {resp}");
+            assert!(!serialized.contains("beta-secret-agent"), "leaked cross-org peer in {method}: {resp}");
+            assert!(!serialized.contains("beta_secret_skill"), "leaked cross-org skill in {method}: {resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_rebinding_forwarded_headers_rejected_and_pre_auth_body_limit_enforced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+        let addr = start_test_http_daemon(kernel.clone(), ws).await;
+        let op = kernel.operator_token();
+
+        // Host: evil.com + X-Forwarded-Host: evil.com + X-Forwarded-For must NOT bypass loopback DNS rebinding guard.
+        let (rebind_head, _) = http_req(
+            addr,
+            "GET",
+            "/mcp-ui",
+            &[
+                ("Host", "evil.com"),
+                ("X-Forwarded-Host", "evil.com"),
+                ("X-Forwarded-For", "1.2.3.4"),
+            ],
+            None,
+        )
+        .await;
+        assert!(rebind_head.contains("403 Forbidden"), "expected 403 DNS rebinding rejection, got {rebind_head}");
+
+        // Origin mismatch cannot be spoofed via X-Forwarded-Host when trust_proxy_headers is false.
+        let (orig_head, _) = http_req(
+            addr,
+            "GET",
+            "/v1/mcp/inventory",
+            &[
+                ("Authorization", &format!("Bearer {op}")),
+                ("Origin", "https://evil.com"),
+                ("X-Forwarded-Host", "evil.com"),
+            ],
+            None,
+        )
+        .await;
+        assert!(orig_head.contains("403 Forbidden"), "expected 403 Origin rejection, got {orig_head}");
+
+        // > 2 MiB unauthenticated/normal JSON POST gets 413 Payload Too Large.
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /v1/tenants/keys HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{{",
+            MAX_PRE_AUTH_BODY_BYTES + 1
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let raw_resp = String::from_utf8_lossy(&resp);
+        assert!(raw_resp.starts_with("HTTP/1.1 413"), "expected 413 for >2 MiB POST, got {raw_resp}");
+
+        // Also verify streaming > 2 MiB without Content-Length oversized header check (or exact streaming body) on public route.
+        let oversized_json = format!("{{\"org_id\":\"{}\"}}", "a".repeat(MAX_PRE_AUTH_BODY_BYTES + 32));
+        let mut stream2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req2 = format!(
+            "POST /v1/tenants/keys HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{}",
+            oversized_json.len(),
+            oversized_json
+        );
+        stream2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = Vec::new();
+        stream2.read_to_end(&mut resp2).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 413"),
+            "expected 413 for >2 MiB body"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_anonymous_signup_is_atomic_and_public_routes_rate_limited() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+        let addr = start_test_http_daemon(kernel.clone(), ws).await;
+
+        // Concurrent anonymous signups for the same brand-new org: at most 1 succeeds.
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            handles.push(tokio::spawn(async move {
+                http_req(
+                    addr,
+                    "POST",
+                    "/v1/tenants/keys",
+                    &[],
+                    Some(json!({ "org_id": "race-new-org" })),
+                )
+                .await
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut forbidden_count = 0usize;
+        for h in handles {
+            let (head, _) = h.await.unwrap();
+            if head.contains("200 OK") {
+                ok_count += 1;
+            } else if head.contains("403 Forbidden") {
+                forbidden_count += 1;
+            } else {
+                panic!("unexpected status during concurrent signup: {head}");
+            }
+        }
+        assert_eq!(ok_count, 1, "exactly one concurrent signup may mint the first key");
+        assert_eq!(forbidden_count, 4);
+
+        // Per-IP fixed-window rate limiter enforces 429 Too Many Requests after PUBLIC_RATE_LIMIT_MAX_REQUESTS.
+        let mut got_429 = false;
+        for i in 0..(PUBLIC_RATE_LIMIT_MAX_REQUESTS + 5) {
+            let (head, _) = http_req(
+                addr,
+                "GET",
+                &format!("/v1/billing/checkout?org_id=rl-org-{i}"),
+                &[],
+                None,
+            )
+            .await;
+            if head.contains("429 Too Many Requests") {
+                got_429 = true;
+                break;
+            }
+        }
+        assert!(got_429, "expected 429 Too Many Requests on public checkout burst");
     }
 }

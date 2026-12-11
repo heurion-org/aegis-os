@@ -747,17 +747,21 @@ impl PaasControlPlane {
         Ok(())
     }
 
+    pub(super) fn state_has_org(state: &PersistedPaasState, org_id: &str) -> bool {
+        state.api_keys.iter().any(|k| k.org_id == org_id)
+            || state.tenants.iter().any(|t| t.org_id == org_id)
+            || state.workspaces.iter().any(|w| w.org_id == org_id)
+            || state.subscriptions.iter().any(|s| s.org_id == org_id)
+            || state.approvers.iter().any(|a| a.org_id == org_id)
+            || state.approver_enrollments.iter().any(|e| e.org_id == org_id)
+    }
+
     /// Returns true if `org_id` is already present in any PaaS store (`api_keys`, `tenants`,
     /// `workspaces`, `subscriptions`, `approvers`, or `approver_enrollments`).
     pub async fn org_exists(&self, org_id: &str) -> bool {
         self.reload().await;
         let guard = self.state.read().await;
-        guard.api_keys.iter().any(|k| k.org_id == org_id)
-            || guard.tenants.iter().any(|t| t.org_id == org_id)
-            || guard.workspaces.iter().any(|w| w.org_id == org_id)
-            || guard.subscriptions.iter().any(|s| s.org_id == org_id)
-            || guard.approvers.iter().any(|a| a.org_id == org_id)
-            || guard.approver_enrollments.iter().any(|e| e.org_id == org_id)
+        Self::state_has_org(&guard, org_id)
     }
 
     /// Issue a new scoped `ak_live_*` API key for a tenant organization and agent principal.
@@ -768,6 +772,21 @@ impl PaasControlPlane {
         role: &str,
         workspace_id: Option<String>,
         label: &str,
+    ) -> anyhow::Result<(String, TenantApiKeyRecord)> {
+        self.issue_api_key_with_new_org_guard(org_id, agent_id, role, workspace_id, label, false)
+            .await
+    }
+
+    /// Issue a new scoped `ak_live_*` API key, optionally failing atomically inside `with_state_mut`
+    /// when `fail_if_org_exists` is true and `org_id` already exists in any PaaS store.
+    pub async fn issue_api_key_with_new_org_guard(
+        &self,
+        org_id: &str,
+        agent_id: &str,
+        role: &str,
+        workspace_id: Option<String>,
+        label: &str,
+        fail_if_org_exists: bool,
     ) -> anyhow::Result<(String, TenantApiKeyRecord)> {
         let clean_org = org_id.trim();
         Self::validate_identifier("org_id", clean_org)?;
@@ -790,7 +809,11 @@ impl PaasControlPlane {
             created_at_ms: Utc::now().timestamp_millis(),
         };
         let rec_insert = record.clone();
+        let org_owned = clean_org.to_string();
         self.with_state_mut(move |state| {
+            if fail_if_org_exists && Self::state_has_org(state, &org_owned) {
+                bail!("KEY_MINT_ORG_EXISTS: org '{}' already exists", org_owned);
+            }
             state.api_keys.push(rec_insert);
             Ok(())
         })

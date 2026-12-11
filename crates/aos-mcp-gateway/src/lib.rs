@@ -2668,7 +2668,7 @@ impl AegisRuntimeKernel {
                 {
                     return Ok(err_resp);
                 }
-                let peers = self.ipc.list_all_peers().await.unwrap_or_default();
+                let peers = self.ipc.list_peers(&identity.org_id).await.unwrap_or_default();
                 let cards: Vec<_> = peers
                     .into_iter()
                     .filter(|p| p.online)

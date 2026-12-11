@@ -70,6 +70,7 @@ pub(crate) fn is_operator_only_route(method: &str, target: &str) -> bool {
         && !path.starts_with("/v1/approvals/decide")
         && !path.starts_with("/v1/approvals/diff"))
         || (method == "DELETE" && path.starts_with("/v1/approver"))
+        || (method == "POST" && path.starts_with("/v1/vault/secrets"))
         || path.starts_with("/v1/orgs")
         || path.starts_with("/v1/workspaces/gc-idle")
         || path.starts_with("/v1/telemetry/stats")
@@ -215,8 +216,9 @@ pub(super) async fn guard_and_auth_middleware(
         ));
     }
 
-    // Reject duplicate Content-Length headers, invalid Content-Length values, or oversized payloads
-    // before reading the body stream.
+    // Reject duplicate Content-Length headers or invalid Content-Length values before reading
+    // headers/body. Exact size limits depend on auth & route (2 MiB pre-auth/normal, 64 MiB
+    // authenticated handoff) and are enforced once headers are authenticated.
     let cl_values: Vec<_> = parts.headers.get_all(header::CONTENT_LENGTH).iter().collect();
     if cl_values.len() > 1 {
         return attach_security_headers(json_response(
@@ -224,6 +226,7 @@ pub(super) async fn guard_and_auth_middleware(
             json!({ "error": "Invalid Content-Length header" }),
         ));
     }
+    let mut declared_content_length: Option<usize> = None;
     if let Some(cl_hdr) = cl_values.first() {
         let parsed = cl_hdr
             .to_str()
@@ -236,13 +239,7 @@ pub(super) async fn guard_and_auth_middleware(
                     json!({ "error": "Invalid Content-Length header" }),
                 ));
             }
-            Some(cl) if cl > MAX_HTTP_BODY_BYTES => {
-                return attach_security_headers(json_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    json!({ "error": format!("Request body exceeds {MAX_HTTP_BODY_BYTES} byte limit") }),
-                ));
-            }
-            Some(_) => {}
+            Some(cl) => declared_content_length = Some(cl),
         }
     }
 
@@ -257,41 +254,12 @@ pub(super) async fn guard_and_auth_middleware(
         return attach_security_headers(resp);
     }
 
-    let body_bytes = match tokio::time::timeout(
-        HTTP_REQUEST_READ_TIMEOUT,
-        axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(b)) => b,
-        Ok(Err(err)) => {
-            let msg = err.to_string().to_ascii_lowercase();
-            if msg.contains("length limit") || msg.contains("too large") {
-                return attach_security_headers(json_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    json!({ "error": format!("Request body exceeds {MAX_HTTP_BODY_BYTES} byte limit") }),
-                ));
-            }
-            return attach_security_headers(json_response(
-                StatusCode::REQUEST_TIMEOUT,
-                json!({ "error": "Request read timed out before complete body arrived" }),
-            ));
-        }
-        Err(_) => {
-            return attach_security_headers(json_response(
-                StatusCode::REQUEST_TIMEOUT,
-                json!({ "error": "Request read timed out before complete body arrived" }),
-            ));
-        }
-    };
-
     let method = parts.method.as_str().to_string();
     let full_target = parts
         .uri
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| parts.uri.path().to_string());
-    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
 
     let mut headers = HashMap::new();
     for (k, v) in parts.headers.iter() {
@@ -304,9 +272,10 @@ pub(super) async fn guard_and_auth_middleware(
     let k = &state.kernel;
     let auth_mode = state.auth_mode;
 
+    let has_trusted_proxy = state.trust_proxy_headers
+        && (headers.contains_key("x-forwarded-host") || headers.contains_key("x-forwarded-for"));
     if state.local_addr.ip().is_loopback()
-        && !headers.contains_key("x-forwarded-host")
-        && !headers.contains_key("x-forwarded-for")
+        && !has_trusted_proxy
         && (req_path == "/mcp-ui"
             || req_path == "/mcp-ui/session"
             || req_path.starts_with("/v1/mcp/"))
@@ -334,9 +303,13 @@ pub(super) async fn guard_and_auth_middleware(
             ));
         }
         if let Some(origin) = headers.get("origin") {
-            let expected_host = headers
-                .get("x-forwarded-host")
-                .or_else(|| headers.get("host"));
+            let expected_host = if state.trust_proxy_headers {
+                headers
+                    .get("x-forwarded-host")
+                    .or_else(|| headers.get("host"))
+            } else {
+                headers.get("host")
+            };
             if !expected_host.is_some_and(|h| origin_matches_host(origin, h)) {
                 return attach_security_headers(json_response(
                     StatusCode::FORBIDDEN,
@@ -383,6 +356,7 @@ pub(super) async fn guard_and_auth_middleware(
 
     let mut key_org: Option<String> = None;
     let mut scoped_ticket: Option<paas::ScopedEscalationTicket> = None;
+    let mut identity_mismatch: Option<String> = None;
     let mut workspace_mismatch: Option<String> = None;
     let mut auth_failed = false;
     let mut is_mcp_ui_session = false;
@@ -404,12 +378,34 @@ pub(super) async fn guard_and_auth_middleware(
         } else if let Some(key_rec) = k.paas.authenticate_token(token_hdr).await {
             key_org = Some(key_rec.org_id.clone());
             org_id = key_rec.org_id;
-            if !headers.contains_key("x-aegis-agent") {
-                agent_id = key_rec.agent_id;
+            if let Some(hdr_agent) = headers
+                .get("x-aegis-agent")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                if hdr_agent != key_rec.agent_id {
+                    identity_mismatch = Some(format!(
+                        "Tenant API key cannot spoof agent_id or role (bound to agent_id '{}', got '{}')",
+                        key_rec.agent_id, hdr_agent
+                    ));
+                }
             }
-            if !headers.contains_key("x-aegis-role") {
-                role = key_rec.role;
+            if identity_mismatch.is_none() {
+                if let Some(hdr_role) = headers
+                    .get("x-aegis-role")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    if hdr_role != key_rec.role {
+                        identity_mismatch = Some(format!(
+                            "Tenant API key cannot spoof agent_id or role (bound to role '{}', got '{}')",
+                            key_rec.role, hdr_role
+                        ));
+                    }
+                }
             }
+            agent_id = key_rec.agent_id;
+            role = key_rec.role;
             if let Some(ref key_ws_id) = key_rec.workspace_id {
                 if let Some(hdr_ws) = bound_ws_id.as_deref() {
                     if hdr_ws.trim() != key_ws_id.trim() {
@@ -463,7 +459,158 @@ pub(super) async fn guard_and_auth_middleware(
         }
     }
 
-    let forbidden: Option<String> = if auth_mode == DaemonAuth::Disabled || auth_failed {
+    // Enforce 2 MiB limit before authentication / on non-handoff routes; only authenticated
+    // handoff routes may stream up to MAX_HTTP_BODY_BYTES (64 MiB).
+    let is_handoff_route = req_path.starts_with("/v1/relay/handoff/")
+        || (req_path.starts_with("/v1/sessions/") && req_path.contains("/handoff"));
+    let is_authenticated_principal =
+        is_operator || key_org.is_some() || auth_mode == DaemonAuth::Disabled;
+    let max_body_bytes = if !auth_failed && is_handoff_route && is_authenticated_principal {
+        MAX_HTTP_BODY_BYTES
+    } else {
+        MAX_PRE_AUTH_BODY_BYTES
+    };
+    if let Some(cl) = declared_content_length {
+        if cl > max_body_bytes {
+            return attach_security_headers(json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "error": format!("Request body exceeds {max_body_bytes} byte limit") }),
+            ));
+        }
+    }
+
+    if auth_failed {
+        return attach_security_headers(json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({
+                "error": "Invalid or missing Aegis Cloud API key (expected `Authorization: Bearer ak_live_...`)"
+            }),
+        ));
+    }
+
+    // Per-IP fixed-window rate limiter for unauthenticated mutation / public routes.
+    let is_unauthenticated =
+        !is_operator && key_org.is_none() && scoped_ticket.is_none() && !is_mcp_ui_session;
+    if auth_mode == DaemonAuth::Required && is_unauthenticated {
+        let public_bucket: Option<&'static str> =
+            if method == "POST" && req_path.starts_with("/v1/tenants/keys") {
+                Some("tenants_keys")
+            } else if req_path.starts_with("/v1/billing/checkout") {
+                Some("billing_checkout")
+            } else if method == "POST" && req_path.starts_with("/v1/billing/claim") {
+                Some("billing_claim")
+            } else if method == "POST"
+                && (req_path.starts_with("/v1/telemetry/ping")
+                    || req_path == "/v1/telemetry/friction")
+            {
+                Some("telemetry")
+            } else if method == "POST" && req_path == "/v1/devices/pair/claim" {
+                Some("pair_claim")
+            } else if method == "POST" && req_path.starts_with("/approver/enroll") {
+                Some("approver_enroll")
+            } else {
+                None
+            };
+        if let Some(bucket) = public_bucket {
+            let peer_ip = parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|ci| ci.0.ip())
+                .unwrap_or_else(|| std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            let client_ip = if state.trust_proxy_headers {
+                headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.split(',').next())
+                    .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                    .unwrap_or(peer_ip)
+            } else {
+                peer_ip
+            };
+            if !state.rate_limiter.check_and_increment(client_ip, bucket) {
+                let mut resp = json_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({ "error": "Rate limit exceeded; please retry shortly" }),
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+                return attach_security_headers(resp);
+            }
+        }
+    }
+
+    // Reject header-level spoofing / operator-only route violations before reading the body.
+    if auth_mode == DaemonAuth::Required {
+        if let Some(ref reason) = identity_mismatch {
+            return attach_security_headers(json_response(
+                StatusCode::FORBIDDEN,
+                json!({ "error": reason }),
+            ));
+        }
+        if is_operator_only_route(&method, &full_target)
+            && !is_operator
+            && !(is_mcp_ui_session && req_path.starts_with("/v1/mcp/"))
+        {
+            return attach_security_headers(json_response(
+                StatusCode::FORBIDDEN,
+                json!({
+                    "error": "This endpoint is reserved for the operator (Authorization: Bearer <operator token> or X-Aegis-Admin-Secret); tenant/agent API keys cannot use it."
+                }),
+            ));
+        }
+    }
+
+    let body_bytes = match tokio::time::timeout(
+        HTTP_REQUEST_READ_TIMEOUT,
+        axum::body::to_bytes(body, max_body_bytes),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(err)) => {
+            let msg = err.to_string().to_ascii_lowercase();
+            if msg.contains("length limit") || msg.contains("too large") {
+                return attach_security_headers(json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": format!("Request body exceeds {max_body_bytes} byte limit") }),
+                ));
+            }
+            return attach_security_headers(json_response(
+                StatusCode::REQUEST_TIMEOUT,
+                json!({ "error": "Request read timed out before complete body arrived" }),
+            ));
+        }
+        Err(_) => {
+            return attach_security_headers(json_response(
+                StatusCode::REQUEST_TIMEOUT,
+                json!({ "error": "Request read timed out before complete body arrived" }),
+            ));
+        }
+    };
+
+    let body_str = if body_bytes.is_empty() {
+        String::new()
+    } else if body_bytes.len() <= MAX_PRE_AUTH_BODY_BYTES {
+        let vec: Vec<u8> = body_bytes.into();
+        match String::from_utf8(vec) {
+            Ok(s) => s,
+            Err(e) => {
+                if e.as_bytes().contains(&0) {
+                    String::new()
+                } else {
+                    String::from_utf8_lossy(e.as_bytes()).into_owned()
+                }
+            }
+        }
+    } else {
+        let vec: Vec<u8> = body_bytes.into();
+        if vec.contains(&0) {
+            String::new()
+        } else {
+            String::from_utf8(vec).unwrap_or_default()
+        }
+    };
+
+    let forbidden: Option<String> = if auth_mode == DaemonAuth::Disabled {
         None
     } else if let Some(ref ticket) = scoped_ticket {
         let allowed_route = (method == "GET"
@@ -509,11 +656,6 @@ pub(super) async fn guard_and_auth_middleware(
         } else {
             None
         }
-    } else if is_operator_only_route(&method, &full_target)
-        && !is_operator
-        && !(is_mcp_ui_session && req_path.starts_with("/v1/mcp/"))
-    {
-        Some("This endpoint is reserved for the operator (Authorization: Bearer <operator token> or X-Aegis-Admin-Secret); tenant/agent API keys cannot use it.".to_string())
     } else {
         key_org
             .as_deref()
@@ -526,8 +668,7 @@ pub(super) async fn guard_and_auth_middleware(
             .or(workspace_mismatch)
     };
 
-    let host_exec_locked: Option<&'static str> = if auth_failed
-        || forbidden.is_some()
+    let host_exec_locked: Option<&'static str> = if forbidden.is_some()
         || k.active_host_exec_runs() == 0
     {
         None
@@ -553,14 +694,6 @@ pub(super) async fn guard_and_auth_middleware(
         None
     };
 
-    if auth_failed {
-        return attach_security_headers(json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({
-                "error": "Invalid or missing Aegis Cloud API key (expected `Authorization: Bearer ak_live_...`)"
-            }),
-        ));
-    }
     if let Some(reason) = forbidden {
         return attach_security_headers(json_response(
             StatusCode::FORBIDDEN,
@@ -589,7 +722,7 @@ pub(super) async fn guard_and_auth_middleware(
         auth_mode,
     });
 
-    let rebuilt = Request::from_parts(parts, Body::from(body_bytes));
+    let rebuilt = Request::from_parts(parts, Body::empty());
     let resp = next.run(rebuilt).await;
     attach_security_headers(resp)
 }

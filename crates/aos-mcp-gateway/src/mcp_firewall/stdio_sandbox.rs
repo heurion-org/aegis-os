@@ -395,6 +395,17 @@ fn collect_safe_arg_tmp_paths(
     rw_tmp_paths
 }
 
+/// Escapes a string/path for safe interpolation inside a macOS Seatbelt (SBPL) double-quoted
+/// literal. Rejects `\r`, `\n`, and `\0` and escapes backslashes before double quotes so a
+/// trailing backslash cannot break out of the string literal.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn escape_sbpl_string(raw: &str) -> anyhow::Result<String> {
+    if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        anyhow::bail!("SBPL string contains forbidden control character (\\0, \\n, or \\r)");
+    }
+    Ok(raw.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// Full OS-confined `stdio` MCP command plan builder supporting network namespace isolation,
 /// Linux `egress-shim` bridge or macOS Seatbelt loopback proxy allowlisting, and read-only `.mcpb`
 /// bundle mounts.
@@ -618,12 +629,26 @@ pub fn build_stdio_sandbox_plan_full(
     {
         if Path::new("/usr/bin/sandbox-exec").is_file() {
             let iso_tmp = iso_home.join("tmp");
-            let sb_q = |raw: &str| raw.replace('"', "\\\"");
-            let push_private_mirror = |sb: &mut String, rule: &str, p: &str| {
+            let fail_closed_plan = || {
+                let mut pargs = vec![
+                    "-p".to_string(),
+                    "(version 1)\n(deny default)\n".to_string(),
+                    command.to_string(),
+                ];
+                pargs.extend(args.iter().cloned());
+                StdioSandboxPlan {
+                    program: "/usr/bin/sandbox-exec".to_string(),
+                    args: pargs,
+                    sandbox_mode: "macos_seatbelt",
+                    isolated_tmp_dir: Some(iso_tmp.clone()),
+                }
+            };
+            let push_private_mirror = |sb: &mut String, rule: &str, p: &str| -> anyhow::Result<()> {
                 if p.starts_with("/var/") || p.starts_with("/tmp/") {
-                    let pq = sb_q(&format!("/private{p}"));
+                    let pq = escape_sbpl_string(&format!("/private{p}"))?;
                     sb.push_str(&format!("({rule} (subpath \"{pq}\"))\n"));
                 }
+                Ok(())
             };
 
             let mut sb = String::from(
@@ -644,50 +669,68 @@ pub fn build_stdio_sandbox_plan_full(
             );
             if let Some(hh) = host_home {
                 let hh_s = hh.display().to_string();
-                let hh_q = sb_q(&hh_s);
+                let Ok(hh_q) = escape_sbpl_string(&hh_s) else {
+                    return fail_closed_plan();
+                };
                 sb.push_str(&format!("    (subpath \"{hh_q}\")\n"));
                 if hh_s.starts_with("/var/") || hh_s.starts_with("/tmp/") {
-                    let pq = sb_q(&format!("/private{hh_s}"));
+                    let Ok(pq) = escape_sbpl_string(&format!("/private{hh_s}")) else {
+                        return fail_closed_plan();
+                    };
                     sb.push_str(&format!("    (subpath \"{pq}\")\n"));
                 }
                 let hh_canon = resolve_path_preserving_nonexistent(hh)
                     .display()
                     .to_string();
                 if hh_canon != hh_s {
-                    let hcq = sb_q(&hh_canon);
+                    let Ok(hcq) = escape_sbpl_string(&hh_canon) else {
+                        return fail_closed_plan();
+                    };
                     sb.push_str(&format!("    (subpath \"{hcq}\")\n"));
                 }
             }
             sb.push_str(")\n");
 
             let iso_str = iso_home.display().to_string();
-            let iso_q = sb_q(&iso_str);
+            let Ok(iso_q) = escape_sbpl_string(&iso_str) else {
+                return fail_closed_plan();
+            };
             sb.push_str(&format!("(allow file-read* file-write* (subpath \"{iso_q}\"))\n"));
-            push_private_mirror(&mut sb, "allow file-read* file-write*", &iso_str);
+            if push_private_mirror(&mut sb, "allow file-read* file-write*", &iso_str).is_err() {
+                return fail_closed_plan();
+            }
             let iso_canon = resolve_path_preserving_nonexistent(iso_home);
             let iso_canon_str = iso_canon.display().to_string();
             if iso_canon_str != iso_str {
-                let ic_q = sb_q(&iso_canon_str);
+                let Ok(ic_q) = escape_sbpl_string(&iso_canon_str) else {
+                    return fail_closed_plan();
+                };
                 sb.push_str(&format!("(allow file-read* file-write* (subpath \"{ic_q}\"))\n"));
             }
 
             let tmp_str = iso_tmp.display().to_string();
-            let tmp_q = sb_q(&tmp_str);
+            let Ok(tmp_q) = escape_sbpl_string(&tmp_str) else {
+                return fail_closed_plan();
+            };
             sb.push_str(&format!("(allow file-read* file-write* (subpath \"{tmp_q}\"))\n"));
-            push_private_mirror(&mut sb, "allow file-read* file-write*", &tmp_str);
+            if push_private_mirror(&mut sb, "allow file-read* file-write*", &tmp_str).is_err() {
+                return fail_closed_plan();
+            }
 
             let cmd_p = Path::new(command);
             if cmd_p.is_absolute()
                 && host_home.is_none_or(|hh| !is_unsafe_home_subpath(hh, cmd_p))
             {
                 let cs = cmd_p.display().to_string();
-                let cq = sb_q(&cs);
-                sb.push_str(&format!("(allow file-read* (literal \"{cq}\"))\n"));
-                if let Ok(canon_cmd) = std::fs::canonicalize(cmd_p) {
-                    let ccs = canon_cmd.display().to_string();
-                    if ccs != cs {
-                        let ccq = sb_q(&ccs);
-                        sb.push_str(&format!("(allow file-read* (literal \"{ccq}\"))\n"));
+                if let Ok(cq) = escape_sbpl_string(&cs) {
+                    sb.push_str(&format!("(allow file-read* (literal \"{cq}\"))\n"));
+                    if let Ok(canon_cmd) = std::fs::canonicalize(cmd_p) {
+                        let ccs = canon_cmd.display().to_string();
+                        if ccs != cs {
+                            if let Ok(ccq) = escape_sbpl_string(&ccs) {
+                                sb.push_str(&format!("(allow file-read* (literal \"{ccq}\"))\n"));
+                            }
+                        }
                     }
                 }
             }
@@ -699,9 +742,10 @@ pub fn build_stdio_sandbox_plan_full(
                     continue;
                 }
                 let d_str = dir.display().to_string();
-                let d_q = sb_q(&d_str);
-                sb.push_str(&format!("(allow file-read* (subpath \"{d_q}\"))\n"));
-                push_private_mirror(&mut sb, "allow file-read*", &d_str);
+                if let Ok(d_q) = escape_sbpl_string(&d_str) {
+                    sb.push_str(&format!("(allow file-read* (subpath \"{d_q}\"))\n"));
+                    let _ = push_private_mirror(&mut sb, "allow file-read*", &d_str);
+                }
             }
 
             if let Some(dir) = cwd {
@@ -715,13 +759,15 @@ pub fn build_stdio_sandbox_plan_full(
                     })
                 {
                     let c_str = dir.display().to_string();
-                    let c_q = sb_q(&c_str);
-                    sb.push_str(&format!("(allow file-read* (subpath \"{c_q}\"))\n"));
-                    push_private_mirror(&mut sb, "allow file-read*", &c_str);
-                    let cc_str = canon_dir.display().to_string();
-                    if cc_str != c_str {
-                        let cc_q = sb_q(&cc_str);
-                        sb.push_str(&format!("(allow file-read* (subpath \"{cc_q}\"))\n"));
+                    if let Ok(c_q) = escape_sbpl_string(&c_str) {
+                        sb.push_str(&format!("(allow file-read* (subpath \"{c_q}\"))\n"));
+                        let _ = push_private_mirror(&mut sb, "allow file-read*", &c_str);
+                        let cc_str = canon_dir.display().to_string();
+                        if cc_str != c_str {
+                            if let Ok(cc_q) = escape_sbpl_string(&cc_str) {
+                                sb.push_str(&format!("(allow file-read* (subpath \"{cc_q}\"))\n"));
+                            }
+                        }
                     }
                 }
             }
@@ -736,25 +782,29 @@ pub fn build_stdio_sandbox_plan_full(
                 }
                 let matcher = if path.is_dir() { "subpath" } else { "literal" };
                 let p_str = path.display().to_string();
-                let p_q = sb_q(&p_str);
+                let Ok(p_q) = escape_sbpl_string(&p_str) else {
+                    continue;
+                };
                 sb.push_str(&format!(
                     "(allow file-read* file-write* ({matcher} \"{p_q}\"))\n"
                 ));
                 let emitted_priv = (p_str.starts_with("/var/") || p_str.starts_with("/tmp/"))
                     .then(|| format!("/private{p_str}"));
                 if let Some(ref priv_p) = emitted_priv {
-                    let priv_q = sb_q(priv_p);
-                    sb.push_str(&format!(
-                        "(allow file-read* file-write* ({matcher} \"{priv_q}\"))\n"
-                    ));
+                    if let Ok(priv_q) = escape_sbpl_string(priv_p) {
+                        sb.push_str(&format!(
+                            "(allow file-read* file-write* ({matcher} \"{priv_q}\"))\n"
+                        ));
+                    }
                 }
                 if let Ok(canon_p) = std::fs::canonicalize(path) {
                     let cs = canon_p.display().to_string();
                     if cs != p_str && emitted_priv.as_deref() != Some(cs.as_str()) {
-                        let cq = sb_q(&cs);
-                        sb.push_str(&format!(
-                            "(allow file-read* file-write* ({matcher} \"{cq}\"))\n"
-                        ));
+                        if let Ok(cq) = escape_sbpl_string(&cs) {
+                            sb.push_str(&format!(
+                                "(allow file-read* file-write* ({matcher} \"{cq}\"))\n"
+                            ));
+                        }
                     }
                 }
             }
@@ -787,9 +837,13 @@ pub fn build_stdio_sandbox_plan_full(
                     "Library/Keychains",
                 ] {
                     let p_str = hh.join(sub).display().to_string();
-                    let p = sb_q(&p_str);
+                    let Ok(p) = escape_sbpl_string(&p_str) else {
+                        return fail_closed_plan();
+                    };
                     sb.push_str(&format!("(deny file-read* file-write* (subpath \"{p}\"))\n"));
-                    push_private_mirror(&mut sb, "deny file-read* file-write*", &p_str);
+                    if push_private_mirror(&mut sb, "deny file-read* file-write*", &p_str).is_err() {
+                        return fail_closed_plan();
+                    }
                 }
                 let hh_str = hh.display().to_string();
                 let escape_re = |s: &str| {
@@ -827,7 +881,9 @@ pub fn build_stdio_sandbox_plan_full(
             if opts.isolate_network {
                 let mut outbound_targets = vec![format!("(remote unix-socket (subpath \"{iso_q}\"))")];
                 if iso_str.starts_with("/var/") || iso_str.starts_with("/tmp/") {
-                    let pq = sb_q(&format!("/private{iso_str}"));
+                    let Ok(pq) = escape_sbpl_string(&format!("/private{iso_str}")) else {
+                        return fail_closed_plan();
+                    };
                     outbound_targets.push(format!("(remote unix-socket (subpath \"{pq}\"))"));
                 }
                 if let Some(ref purl) = opts.proxy_url {
@@ -1611,4 +1667,25 @@ pub(super) async fn warm_stdio_tool_annotations(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_sbpl_string;
+
+    #[test]
+    fn escape_sbpl_string_escapes_backslash_before_quote_and_rejects_control_chars() {
+        assert_eq!(escape_sbpl_string("/tmp/normal-path").unwrap(), "/tmp/normal-path");
+        assert_eq!(
+            escape_sbpl_string(r#"/tmp/foo\"bar"#).unwrap(),
+            r#"/tmp/foo\\\"bar"#
+        );
+        assert_eq!(
+            escape_sbpl_string(r#"a\b"c\"#).unwrap(),
+            r#"a\\b\"c\\"#
+        );
+        assert!(escape_sbpl_string("/tmp/bad\npath").is_err());
+        assert!(escape_sbpl_string("/tmp/bad\rpath").is_err());
+        assert!(escape_sbpl_string("/tmp/bad\0path").is_err());
+    }
 }

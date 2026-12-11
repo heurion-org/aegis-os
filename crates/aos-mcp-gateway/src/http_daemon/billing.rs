@@ -313,9 +313,19 @@ pub(super) async fn post_tenants_keys(
         );
     }
 
+    let fail_if_org_exists =
+        ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator && !has_same_org_auth;
+
     match k
         .paas
-        .issue_api_key(k_org, k_agent, k_role, k_ws, k_label)
+        .issue_api_key_with_new_org_guard(
+            k_org,
+            k_agent,
+            k_role,
+            k_ws,
+            k_label,
+            fail_if_org_exists,
+        )
         .await
     {
         Ok((raw_key, record)) => json_response(
@@ -324,6 +334,14 @@ pub(super) async fn post_tenants_keys(
                 "status": "issued",
                 "api_key": raw_key,
                 "record": record
+            }),
+        ),
+        Err(e) if e.to_string().contains("KEY_MINT_ORG_EXISTS") => json_response(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": "This org already has API keys: minting another requires an existing key for that org or the operator token. If this is a different project that happens to share the name, use a distinct org id.",
+                "code": "KEY_MINT_ORG_EXISTS",
+                "org_id": k_org
             }),
         ),
         Err(e) => json_response(
@@ -353,7 +371,20 @@ pub(super) async fn post_vault_secrets(
         .get("org_id")
         .and_then(|v| v.as_str())
         .unwrap_or(&ctx.org_id)
+        .trim()
         .to_string();
+    if s_org.is_empty() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "org_id must not be empty" }),
+        );
+    }
+    if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator && s_org != ctx.org_id {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Cannot register vault secrets for another org" }),
+        );
+    }
     let placeholder = payload
         .get("placeholder")
         .and_then(|v| v.as_str())
