@@ -1220,11 +1220,16 @@ impl UsageAccumulator {
     }
 }
 
+const MAX_CHUNK_SIZE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_TRAILERS: usize = 32;
+
 /// Incremental HTTP `Transfer-Encoding: chunked` decoder yielding exact de-chunked body slices.
 #[derive(Debug, Default)]
 pub struct HttpChunkedDecoder {
     buf: Vec<u8>,
     state: ChunkDecodeState,
+    trailer_lines: usize,
 }
 
 #[derive(Debug, Default)]
@@ -1255,13 +1260,34 @@ impl HttpChunkedDecoder {
                 ChunkDecodeState::Done => break,
                 ChunkDecodeState::SizeLine => {
                     let Some(pos) = self.buf.windows(2).position(|w| w == b"\r\n") else {
+                        if self.buf.len() > MAX_CHUNK_LINE_BYTES {
+                            return Err(format!(
+                                "chunk size line exceeds {} byte limit",
+                                MAX_CHUNK_LINE_BYTES
+                            ));
+                        }
                         break;
                     };
+                    if pos > MAX_CHUNK_LINE_BYTES {
+                        return Err(format!(
+                            "chunk size line exceeds {} byte limit",
+                            MAX_CHUNK_LINE_BYTES
+                        ));
+                    }
                     let line = String::from_utf8_lossy(&self.buf[..pos]).to_string();
                     self.buf.drain(..pos + 2);
                     let hex_part = line.split(';').next().unwrap_or("").trim();
+                    if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!("invalid chunked size line: '{line}'"));
+                    }
                     let size = usize::from_str_radix(hex_part, 16)
                         .map_err(|_| format!("invalid chunked size line: '{line}'"))?;
+                    if size > MAX_CHUNK_SIZE_BYTES {
+                        return Err(format!(
+                            "chunk size {size} exceeds {} byte limit",
+                            MAX_CHUNK_SIZE_BYTES
+                        ));
+                    }
                     if size == 0 {
                         self.state = ChunkDecodeState::Trailer;
                     } else {
@@ -1269,14 +1295,28 @@ impl HttpChunkedDecoder {
                     }
                 }
                 ChunkDecodeState::Data { remaining } => {
-                    if self.buf.len() < remaining + 2 {
+                    let need = remaining
+                        .checked_add(2)
+                        .ok_or_else(|| "chunk size overflow".to_string())?;
+                    if self.buf.len() < need {
                         let take = self.buf.len().min(remaining);
                         if take > 0 {
                             out.extend_from_slice(&self.buf[..take]);
                             self.buf.drain(..take);
+                            let new_remaining = remaining.saturating_sub(take);
                             self.state = ChunkDecodeState::Data {
-                                remaining: remaining - take,
+                                remaining: new_remaining,
                             };
+                            if new_remaining == 0 {
+                                continue;
+                            }
+                        }
+                        if remaining == 0
+                            && self.buf.len() == 1
+                            && self.buf[0] != b'\r'
+                            && self.buf[0] != b'\n'
+                        {
+                            return Err("invalid chunk terminator".to_string());
                         }
                         break;
                     }
@@ -1287,11 +1327,8 @@ impl HttpChunkedDecoder {
                     if self.buf.len() >= 2 && &self.buf[..2] == b"\r\n" {
                         self.buf.drain(..2);
                         self.state = ChunkDecodeState::SizeLine;
-                    } else if self.buf.first() == Some(&b'\n') {
-                        self.buf.drain(..1);
-                        self.state = ChunkDecodeState::SizeLine;
                     } else {
-                        break;
+                        return Err("invalid chunk terminator".to_string());
                     }
                 }
                 ChunkDecodeState::Trailer => {
@@ -1301,8 +1338,24 @@ impl HttpChunkedDecoder {
                         break;
                     }
                     if let Some(pos) = self.buf.windows(2).position(|w| w == b"\r\n") {
+                        if pos > MAX_CHUNK_LINE_BYTES {
+                            return Err(format!(
+                                "chunk trailer line exceeds {} byte limit",
+                                MAX_CHUNK_LINE_BYTES
+                            ));
+                        }
+                        self.trailer_lines += 1;
+                        if self.trailer_lines > MAX_CHUNK_TRAILERS {
+                            return Err("too many chunk trailer lines".to_string());
+                        }
                         self.buf.drain(..pos + 2);
                     } else {
+                        if self.buf.len() > MAX_CHUNK_LINE_BYTES {
+                            return Err(format!(
+                                "chunk trailer line exceeds {} byte limit",
+                                MAX_CHUNK_LINE_BYTES
+                            ));
+                        }
                         break;
                     }
                 }
@@ -1582,5 +1635,47 @@ mod tests {
         assert_eq!(report.input_tokens, 1100);
         assert_eq!(report.cached_input_tokens, 2000);
         assert_eq!(report.output_tokens, 50);
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_usize_max_and_invalid_sizes_without_panic() {
+        let mut dec = HttpChunkedDecoder::new();
+        assert!(dec.push(b"ffffffffffffffff\r\n").is_err());
+
+        let mut dec_plus = HttpChunkedDecoder::new();
+        assert!(dec_plus.push(b"+10\r\n").is_err());
+
+        let mut dec_huge = HttpChunkedDecoder::new();
+        assert!(dec_huge.push(b"4000001\r\n").is_err());
+
+        let mut dec_long_line = HttpChunkedDecoder::new();
+        let long_line = vec![b'1'; MAX_CHUNK_LINE_BYTES + 1];
+        assert!(dec_long_line.push(&long_line).is_err());
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_invalid_terminator_and_excess_trailers() {
+        let mut dec = HttpChunkedDecoder::new();
+        assert!(dec.push(b"5\r\nhelloXY").is_err());
+
+        let mut dec_split = HttpChunkedDecoder::new();
+        assert_eq!(dec_split.push(b"5\r\nhello").unwrap(), b"hello");
+        assert!(dec_split.push(b"X").is_err());
+
+        let mut dec_lf = HttpChunkedDecoder::new();
+        assert!(dec_lf.push(b"5\r\nhello\n0\r\n\r\n").is_err());
+
+        let mut dec_trailers = HttpChunkedDecoder::new();
+        let mut wire = b"0\r\n".to_vec();
+        for i in 0..=MAX_CHUNK_TRAILERS {
+            wire.extend_from_slice(format!("X-T{i}: v\r\n").as_bytes());
+        }
+        wire.extend_from_slice(b"\r\n");
+        assert!(dec_trailers.push(&wire).is_err());
+
+        let mut dec_ok = HttpChunkedDecoder::new();
+        let out = dec_ok.push(b"5\r\nhello\r\n0\r\nX-Ok: 1\r\n\r\n").unwrap();
+        assert_eq!(out, b"hello");
+        assert!(dec_ok.is_done());
     }
 }

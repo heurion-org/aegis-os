@@ -2256,30 +2256,19 @@ fn parse_status_line(line: &str) -> anyhow::Result<(u16, String)> {
 }
 
 fn decode_chunked_body(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut dec = crate::breaker::HttpChunkedDecoder::new();
     let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < raw.len() {
-        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])?;
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(hex_part, 16)?;
-        pos += rel_end + 2;
-        if size == 0 {
-            break;
-        }
-        if pos + size > raw.len() {
-            bail!("truncated HTTP chunked response");
-        }
-        if out.len() + size > MAX_BUFFERED_RESPONSE_BYTES {
+    for chunk in raw.chunks(64 * 1024) {
+        let part = dec
+            .push(chunk)
+            .map_err(|e| anyhow::anyhow!("malformed HTTP chunked response: {e}"))?;
+        if out.len().saturating_add(part.len()) > MAX_BUFFERED_RESPONSE_BYTES {
             bail!("chunked response exceeds maximum buffer size");
         }
-        out.extend_from_slice(&raw[pos..pos + size]);
-        pos += size;
-        if raw.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
-        }
+        out.extend_from_slice(&part);
+    }
+    if !dec.is_done() {
+        bail!("truncated HTTP chunked response");
     }
     Ok(out)
 }
@@ -3139,5 +3128,18 @@ mod tests {
         assert!(r_trip.starts_with("HTTP/1.1 429"), "expected 429 after 2 misses, got: {r_trip}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_usize_max_and_truncated_or_bad_terminator() {
+        assert!(decode_chunked_body(b"ffffffffffffffff\r\n").is_err());
+        assert!(decode_chunked_body(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"5\r\nhello\r\n").is_err());
+        assert!(decode_chunked_body(b"5\r\nhel").is_err());
+        assert!(decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n").is_err());
+        assert_eq!(
+            decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n").unwrap(),
+            b"hello"
+        );
     }
 }

@@ -109,9 +109,15 @@ struct SanitizedToolHistoryBody {
 /// forward-proxy request; keep a bounded buffer for DLP and reject oversized requests instead of
 /// silently truncating them.
 const MAX_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROXY_HEADERS: usize = 128;
+const MAX_PROXY_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_TRAILERS: usize = 32;
+const MAX_INFLIGHT_PROXY_BODY_BYTES: usize = MAX_PROXY_BODY_BYTES * 4;
+const PROXY_BODY_READ_CHUNK_BYTES: usize = 64 * 1024;
 const UPSTREAM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const UPSTREAM_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const UPSTREAM_IDLE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+const CONNECT_TUNNEL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 fn header_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
     headers
@@ -126,6 +132,61 @@ fn has_header_ci(headers: &HashMap<String, String>, name: &str) -> bool {
 
 trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ProxyStream for T {}
+
+struct ActivityTrackStream<'a, S> {
+    inner: &'a mut S,
+    start: tokio::time::Instant,
+    last_activity_ms: &'a std::sync::atomic::AtomicU64,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityTrackStream<'_, S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            let elapsed = self.start.elapsed().as_millis() as u64;
+            self.last_activity_ms
+                .store(elapsed, std::sync::atomic::Ordering::Relaxed);
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackStream<'_, S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = res {
+            if n > 0 {
+                let elapsed = self.start.elapsed().as_millis() as u64;
+                self.last_activity_ms
+                    .store(elapsed, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
 
 mod dlp;
 use dlp::*;
@@ -154,6 +215,9 @@ pub struct AegisEgressGateway {
     registry_engine: Arc<RwLock<Option<Arc<RegistryProxyEngine>>>>,
     claude_bridge: Arc<RwLock<Option<ClaudeBridgeConfig>>>,
     claude_bridge_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    body_budget_sem: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    test_idle_read_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
     tls_config: Arc<ClientConfig>,
 }
 
@@ -191,8 +255,32 @@ impl AegisEgressGateway {
             registry_engine: Arc::new(RwLock::new(None)),
             claude_bridge: Arc::new(RwLock::new(None)),
             claude_bridge_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            body_budget_sem: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_PROXY_BODY_BYTES)),
+            #[cfg(test)]
+            test_idle_read_timeout_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             tls_config,
         }
+    }
+
+    fn upstream_idle_read_timeout(&self) -> std::time::Duration {
+        #[cfg(test)]
+        {
+            let ms = self
+                .test_idle_read_timeout_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if ms > 0 {
+                return std::time::Duration::from_millis(ms);
+            }
+        }
+        UPSTREAM_IDLE_READ_TIMEOUT
+    }
+
+    #[cfg(test)]
+    fn set_test_idle_read_timeout(&self, timeout: std::time::Duration) {
+        self.test_idle_read_timeout_ms.store(
+            timeout.as_millis().max(1) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Attaches or clears the Claude Harness model bridge configuration (`/__aegis/base/claude-bridge/...`).
@@ -1207,6 +1295,18 @@ impl AegisEgressGateway {
         upstream_addr: &str,
         allow_override_local: bool,
     ) -> anyhow::Result<Vec<SocketAddr>> {
+        #[cfg(test)]
+        if allow_override_local && upstream_addr.contains(',') {
+            let mut out = Vec::new();
+            for part in upstream_addr.split(',') {
+                if let Ok(sa) = part.trim().parse::<SocketAddr>() {
+                    out.push(sa);
+                }
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
         let mut addrs: Vec<SocketAddr> = tokio::time::timeout(
             UPSTREAM_CONNECT_TIMEOUT,
             tokio::net::lookup_host(upstream_addr),
@@ -1395,8 +1495,9 @@ impl AegisEgressGateway {
             let mut buf = [0u8; 8192];
             let mut wrote_any = false;
             let mut read_err: Option<std::io::Error> = None;
+            let idle_read_timeout = self.upstream_idle_read_timeout();
             loop {
-                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut buf)).await {
+                match tokio::time::timeout(idle_read_timeout, upstream.read(&mut buf)).await {
                     Ok(Ok(0)) => break,
                     Ok(Ok(n)) => {
                         wrote_any = true;
@@ -1434,8 +1535,7 @@ impl AegisEgressGateway {
                 return Ok(());
             }
             if let Some(err) = write_res.err().or(read_err) {
-                last_err = Some(err.into());
-                continue;
+                return Err(err.into());
             }
             return Ok(());
         }
@@ -1553,8 +1653,9 @@ impl AegisEgressGateway {
             let mut tmp = [0u8; 8192];
             let mut hdr_bounds: Option<(usize, usize)> = None;
             let mut header_read_err: Option<std::io::Error> = None;
+            let idle_read_timeout = self.upstream_idle_read_timeout();
             loop {
-                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
                     Ok(Ok(0)) => break,
                     Ok(Ok(n)) => {
                         resp_buf.extend_from_slice(&tmp[..n]);
@@ -1581,19 +1682,15 @@ impl AegisEgressGateway {
             }
 
             let Some((hdrs_only_end, body_start)) = hdr_bounds else {
-                if !resp_buf.is_empty() {
-                    let _ = client.write_all(&resp_buf).await;
-                    let _ = client.flush().await;
-                    return Ok(UsageReport::default());
+                if resp_buf.len() > 64 * 1024 {
+                    return Err(anyhow::anyhow!("upstream response headers exceeded 64 KiB"));
                 }
                 if let Some(err) = write_res.err().or(header_read_err) {
-                    last_err = Some(err.into());
-                    continue;
+                    return Err(err.into());
                 }
-                last_err = Some(anyhow::anyhow!(
+                return Err(anyhow::anyhow!(
                     "upstream {domain} closed connection before sending HTTP headers"
                 ));
-                continue;
             };
 
             let head_bytes = &resp_buf[..body_start];
@@ -1635,7 +1732,8 @@ impl AegisEgressGateway {
 
                 if !initial_body.is_empty() {
                     let plain = if let Some(ref mut dec) = chunk_dec {
-                        dec.push(initial_body).unwrap_or_default()
+                        dec.push(initial_body)
+                            .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?
                     } else {
                         initial_body.to_vec()
                     };
@@ -1657,11 +1755,12 @@ impl AegisEgressGateway {
                     if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
                         break;
                     }
-                    match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                    match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
                         Ok(Ok(0)) => break,
                         Ok(Ok(n)) => {
                             let plain = if let Some(ref mut dec) = chunk_dec {
-                                dec.push(&tmp[..n]).unwrap_or_default()
+                                dec.push(&tmp[..n])
+                                    .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?
                             } else {
                                 tmp[..n].to_vec()
                             };
@@ -1708,9 +1807,10 @@ impl AegisEgressGateway {
                 };
                 if let Some(ref mut dec) = chunk_dec {
                     if !initial_body.is_empty() {
-                        if let Ok(part) = dec.push(initial_body) {
-                            decoded_body.extend_from_slice(&part);
-                        }
+                        let part = dec
+                            .push(initial_body)
+                            .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?;
+                        decoded_body.extend_from_slice(&part);
                     }
                 } else {
                     decoded_body.extend_from_slice(initial_body);
@@ -1728,13 +1828,14 @@ impl AegisEgressGateway {
                     if decoded_body.len() >= MAX_PROXY_BODY_BYTES {
                         break;
                     }
-                    match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                    match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
                         Ok(Ok(0)) => break,
                         Ok(Ok(n)) => {
                             if let Some(ref mut dec) = chunk_dec {
-                                if let Ok(part) = dec.push(&tmp[..n]) {
-                                    decoded_body.extend_from_slice(&part);
-                                }
+                                let part = dec
+                                    .push(&tmp[..n])
+                                    .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?;
+                                decoded_body.extend_from_slice(&part);
                             } else {
                                 decoded_body.extend_from_slice(&tmp[..n]);
                             }
@@ -1786,7 +1887,7 @@ impl AegisEgressGateway {
             let _ = client.flush().await;
 
             loop {
-                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
                     Ok(Ok(0)) => break,
                     Ok(Ok(n)) => {
                         tap.push_wire_bytes(&tmp[..n]);
@@ -1924,8 +2025,9 @@ impl AegisEgressGateway {
             let mut tmp = [0u8; 8192];
             let mut hdr_bounds: Option<(usize, usize)> = None;
             let mut header_read_err: Option<std::io::Error> = None;
+            let idle_read_timeout = self.upstream_idle_read_timeout();
             loop {
-                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
                     Ok(Ok(0)) => break,
                     Ok(Ok(n)) => {
                         resp_buf.extend_from_slice(&tmp[..n]);
@@ -1952,15 +2054,16 @@ impl AegisEgressGateway {
             }
 
             let Some((hdrs_only_end, body_start)) = hdr_bounds else {
-                if let Some(err) = write_res.err().or(header_read_err) {
-                    last_err = Some(err.into());
-                    continue;
+                if resp_buf.len() > 64 * 1024 {
+                    return Err(anyhow::anyhow!("upstream response headers exceeded 64 KiB"));
                 }
-                last_err = Some(anyhow::anyhow!(
+                if let Some(err) = write_res.err().or(header_read_err) {
+                    return Err(err.into());
+                }
+                return Err(anyhow::anyhow!(
                     "upstream {} closed connection before sending HTTP headers",
                     bridge.upstream_domain
                 ));
-                continue;
             };
 
             let initial_body = &resp_buf[body_start..];
@@ -1981,9 +2084,10 @@ impl AegisEgressGateway {
                 };
                 if let Some(ref mut dec) = chunk_dec {
                     if !initial_body.is_empty() {
-                        if let Ok(part) = dec.push(initial_body) {
-                            err_body.extend_from_slice(&part);
-                        }
+                        let part = dec
+                            .push(initial_body)
+                            .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?;
+                        err_body.extend_from_slice(&part);
                     }
                 } else {
                     err_body.extend_from_slice(initial_body);
@@ -2000,13 +2104,14 @@ impl AegisEgressGateway {
                     if err_body.len() >= MAX_PROXY_BODY_BYTES {
                         break;
                     }
-                    match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                    match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
                         Ok(Ok(0)) => break,
                         Ok(Ok(n)) => {
                             if let Some(ref mut dec) = chunk_dec {
-                                if let Ok(part) = dec.push(&tmp[..n]) {
-                                    err_body.extend_from_slice(&part);
-                                }
+                                let part = dec.push(&tmp[..n]).map_err(|e| {
+                                    anyhow::anyhow!("malformed upstream chunked body: {e}")
+                                })?;
+                                err_body.extend_from_slice(&part);
                             } else {
                                 err_body.extend_from_slice(&tmp[..n]);
                             }
@@ -2046,7 +2151,8 @@ impl AegisEgressGateway {
 
                 if !initial_body.is_empty() {
                     let plain = if let Some(ref mut dec) = chunk_dec {
-                        dec.push(initial_body).unwrap_or_default()
+                        dec.push(initial_body)
+                            .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?
                     } else {
                         initial_body.to_vec()
                     };
@@ -2065,11 +2171,13 @@ impl AegisEgressGateway {
                     if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
                         break;
                     }
-                    match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                    match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
                         Ok(Ok(0)) => break,
                         Ok(Ok(n)) => {
                             let plain = if let Some(ref mut dec) = chunk_dec {
-                                dec.push(&tmp[..n]).unwrap_or_default()
+                                dec.push(&tmp[..n]).map_err(|e| {
+                                    anyhow::anyhow!("malformed upstream chunked body: {e}")
+                                })?
                             } else {
                                 tmp[..n].to_vec()
                             };
@@ -2109,9 +2217,10 @@ impl AegisEgressGateway {
             };
             if let Some(ref mut dec) = chunk_dec {
                 if !initial_body.is_empty() {
-                    if let Ok(part) = dec.push(initial_body) {
-                        decoded_body.extend_from_slice(&part);
-                    }
+                    let part = dec
+                        .push(initial_body)
+                        .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?;
+                    decoded_body.extend_from_slice(&part);
                 }
             } else {
                 decoded_body.extend_from_slice(initial_body);
@@ -2128,13 +2237,14 @@ impl AegisEgressGateway {
                 if decoded_body.len() >= MAX_PROXY_BODY_BYTES {
                     break;
                 }
-                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
                     Ok(Ok(0)) => break,
                     Ok(Ok(n)) => {
                         if let Some(ref mut dec) = chunk_dec {
-                            if let Ok(part) = dec.push(&tmp[..n]) {
-                                decoded_body.extend_from_slice(&part);
-                            }
+                            let part = dec.push(&tmp[..n]).map_err(|e| {
+                                anyhow::anyhow!("malformed upstream chunked body: {e}")
+                            })?;
+                            decoded_body.extend_from_slice(&part);
                         } else {
                             decoded_body.extend_from_slice(&tmp[..n]);
                         }
@@ -2652,13 +2762,9 @@ impl AegisEgressGateway {
                 let mut tmp = [0u8; 8192];
                 let mut hdr_bounds: Option<(usize, usize)> = None;
                 let mut header_read_err: Option<std::io::Error> = None;
+                let idle_read_timeout = self.upstream_idle_read_timeout();
                 loop {
-                    match tokio::time::timeout(
-                        UPSTREAM_IDLE_READ_TIMEOUT,
-                        upstream.read(&mut tmp),
-                    )
-                    .await
-                    {
+                    match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
                         Ok(Ok(0)) => break,
                         Ok(Ok(n)) => {
                             resp_buf.extend_from_slice(&tmp[..n]);
@@ -2685,15 +2791,16 @@ impl AegisEgressGateway {
                 }
 
                 let Some((hdrs_only_end, body_start)) = hdr_bounds else {
-                    if let Some(err) = write_res.err().or(header_read_err) {
-                        last_err = Some(err.into());
-                        continue;
+                    if resp_buf.len() > 64 * 1024 {
+                        return Err(anyhow::anyhow!("upstream response headers exceeded 64 KiB"));
                     }
-                    last_err = Some(anyhow::anyhow!(
+                    if let Some(err) = write_res.err().or(header_read_err) {
+                        return Err(err.into());
+                    }
+                    return Err(anyhow::anyhow!(
                         "upstream {} closed connection before sending HTTP headers",
                         active_bridge.upstream_domain
                     ));
-                    continue;
                 };
 
                 connected_resp = Some(ConnectedUpstreamResponse {
@@ -2736,6 +2843,7 @@ impl AegisEgressGateway {
             }
 
             let mut tmp = [0u8; 8192];
+            let idle_read_timeout = self.upstream_idle_read_timeout();
             if !(200..300).contains(&status_code) {
                 let mut err_body = Vec::new();
                 let mut chunk_dec = if parsed_head.is_chunked {
@@ -2745,9 +2853,10 @@ impl AegisEgressGateway {
                 };
                 if let Some(ref mut dec) = chunk_dec {
                     if !initial_body.is_empty() {
-                        if let Ok(part) = dec.push(initial_body) {
-                            err_body.extend_from_slice(&part);
-                        }
+                        let part = dec
+                            .push(initial_body)
+                            .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?;
+                        err_body.extend_from_slice(&part);
                     }
                 } else {
                     err_body.extend_from_slice(initial_body);
@@ -2765,7 +2874,7 @@ impl AegisEgressGateway {
                         break;
                     }
                     match tokio::time::timeout(
-                        UPSTREAM_IDLE_READ_TIMEOUT,
+                        idle_read_timeout,
                         upstream.read(&mut tmp),
                     )
                     .await
@@ -2773,9 +2882,10 @@ impl AegisEgressGateway {
                         Ok(Ok(0)) => break,
                         Ok(Ok(n)) => {
                             if let Some(ref mut dec) = chunk_dec {
-                                if let Ok(part) = dec.push(&tmp[..n]) {
-                                    err_body.extend_from_slice(&part);
-                                }
+                                let part = dec.push(&tmp[..n]).map_err(|e| {
+                                    anyhow::anyhow!("malformed upstream chunked body: {e}")
+                                })?;
+                                err_body.extend_from_slice(&part);
                             } else {
                                 err_body.extend_from_slice(&tmp[..n]);
                             }
@@ -2823,7 +2933,8 @@ impl AegisEgressGateway {
 
             if !initial_body.is_empty() {
                 let plain = if let Some(ref mut dec) = chunk_dec {
-                    dec.push(initial_body).unwrap_or_default()
+                    dec.push(initial_body)
+                        .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?
                 } else {
                     initial_body.to_vec()
                 };
@@ -2851,12 +2962,14 @@ impl AegisEgressGateway {
                 if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
                     break;
                 }
-                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await
+                match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await
                 {
                     Ok(Ok(0)) => break,
                     Ok(Ok(n)) => {
                         let plain = if let Some(ref mut dec) = chunk_dec {
-                            dec.push(&tmp[..n]).unwrap_or_default()
+                            dec.push(&tmp[..n]).map_err(|e| {
+                                anyhow::anyhow!("malformed upstream chunked body: {e}")
+                            })?
                         } else {
                             tmp[..n].to_vec()
                         };
@@ -3004,6 +3117,8 @@ impl AegisEgressGateway {
                 body.len()
             );
             let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
         }
 
         async fn read_proxy_line_with_deadline(
@@ -3027,8 +3142,14 @@ impl AegisEgressGateway {
         let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
 
         let handle = tokio::spawn(async move {
+            let mut conn_tasks = tokio::task::JoinSet::new();
             loop {
-                let (mut stream, _) = match listener.accept().await {
+                while conn_tasks.try_join_next().is_some() {}
+                let accept_res = tokio::select! {
+                    res = listener.accept() => res,
+                    Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => continue,
+                };
+                let (mut stream, _) = match accept_res {
                     Ok(v) => v,
                     Err(err) => {
                         if Self::should_continue_after_accept_error(&err).await {
@@ -3043,7 +3164,7 @@ impl AegisEgressGateway {
                 };
                 let gw_conn = gw.clone();
                 let bound_id = pinned_identity.clone();
-                tokio::spawn(async move {
+                conn_tasks.spawn(async move {
                     let _permit = permit;
                     let read_deadline = tokio::time::Instant::now() + PROXY_REQUEST_READ_TIMEOUT;
                     let mut reader = BufReader::new(&mut stream);
@@ -3051,7 +3172,19 @@ impl AegisEgressGateway {
                     let request_line =
                         match read_proxy_line_with_deadline(&mut reader, read_deadline).await {
                             ProxyLineRead::Line(line) => line,
-                            ProxyLineRead::Eof | ProxyLineRead::Malformed => return,
+                            ProxyLineRead::Eof => return,
+                            ProxyLineRead::Malformed => {
+                                write_proxy_json_error(
+                                    reader.get_mut(),
+                                    "HTTP/1.1 400 Bad Request",
+                                    json!({
+                                        "egress": "invalid_http_request_line",
+                                        "reason": "Malformed HTTP request line"
+                                    }),
+                                )
+                                .await;
+                                return;
+                            }
                             ProxyLineRead::Timeout => {
                                 write_proxy_json_error(
                                     reader.get_mut(),
@@ -3065,10 +3198,16 @@ impl AegisEgressGateway {
                                 return;
                             }
                         };
-                    let parts: Vec<&str> = request_line.split_whitespace().collect();
+                    let req_line_trimmed = request_line
+                        .strip_suffix("\r\n")
+                        .or_else(|| request_line.strip_suffix('\n'))
+                        .unwrap_or(request_line.as_str());
+                    let parts: Vec<&str> = req_line_trimmed.split_whitespace().collect();
                     let method = parts.first().copied().unwrap_or("").to_string();
                     let raw_target = parts.get(1).copied().unwrap_or("/").to_string();
-                    if parts.len() < 2
+                    let http_version = parts.get(2).copied().unwrap_or("");
+                    if parts.len() != 3
+                        || !matches!(http_version, "HTTP/1.1" | "HTTP/1.0")
                         || !matches!(
                             method.as_str(),
                             "GET"
@@ -3096,8 +3235,11 @@ impl AegisEgressGateway {
                     let mut headers: HashMap<String, String> = HashMap::new();
                     let mut seen_content_length: Option<usize> = None;
                     let mut has_transfer_encoding = false;
+                    let mut seen_host = false;
                     let mut malformed_framing = false;
                     let mut body_too_large = false;
+                    let mut header_count: usize = 0;
+                    let mut total_header_bytes: usize = 0;
                     loop {
                         let line =
                             match read_proxy_line_with_deadline(&mut reader, read_deadline).await {
@@ -3120,58 +3262,97 @@ impl AegisEgressGateway {
                                     break;
                                 }
                             };
-                        if line.trim().is_empty() {
+                        let line_body = line
+                            .strip_suffix("\r\n")
+                            .or_else(|| line.strip_suffix('\n'))
+                            .unwrap_or(line.as_str());
+                        if line_body.is_empty() {
                             break;
                         }
-                        if let Some((k, v)) = line.split_once(':') {
-                            let key = k.trim().to_string();
-                            let val = v.trim().to_string();
-                            if key.eq_ignore_ascii_case("transfer-encoding") {
-                                has_transfer_encoding = true;
+                        if line_body.trim().is_empty() {
+                            malformed_framing = true;
+                            break;
+                        }
+                        total_header_bytes = total_header_bytes.saturating_add(line.len());
+                        header_count += 1;
+                        if total_header_bytes > MAX_PROXY_HEADER_BYTES
+                            || header_count > MAX_PROXY_HEADERS
+                        {
+                            malformed_framing = true;
+                            break;
+                        }
+                        let Some((k, v)) = line_body.split_once(':') else {
+                            malformed_framing = true;
+                            break;
+                        };
+                        if !claude_bridge::is_valid_http_header_name(k)
+                            || !claude_bridge::is_safe_http_header_value(v)
+                        {
+                            malformed_framing = true;
+                            break;
+                        }
+                        let key = k.to_string();
+                        let val = v.trim().to_string();
+                        if key.eq_ignore_ascii_case("host") {
+                            if seen_host {
+                                malformed_framing = true;
+                                break;
                             }
-                            if key.eq_ignore_ascii_case("content-length") {
-                                match val.parse::<usize>() {
-                                    Ok(declared) => {
-                                        if let Some(prev) = seen_content_length {
-                                            if prev != declared {
-                                                malformed_framing = true;
-                                            }
-                                        }
-                                        seen_content_length = Some(declared);
-                                        if declared > MAX_PROXY_BODY_BYTES {
-                                            body_too_large = true;
+                            seen_host = true;
+                        }
+                        if key.eq_ignore_ascii_case("transfer-encoding") {
+                            if has_transfer_encoding || !val.eq_ignore_ascii_case("chunked") {
+                                malformed_framing = true;
+                                break;
+                            }
+                            has_transfer_encoding = true;
+                        }
+                        if key.eq_ignore_ascii_case("content-length") {
+                            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                                malformed_framing = true;
+                                break;
+                            }
+                            match val.parse::<usize>() {
+                                Ok(declared) => {
+                                    if let Some(prev) = seen_content_length {
+                                        if prev != declared {
+                                            malformed_framing = true;
                                         }
                                     }
-                                    Err(_) => {
-                                        malformed_framing = true;
+                                    seen_content_length = Some(declared);
+                                    if declared > MAX_PROXY_BODY_BYTES {
+                                        body_too_large = true;
                                     }
                                 }
-                            }
-                            if let Some(existing_key) = headers
-                                .keys()
-                                .find(|existing| existing.eq_ignore_ascii_case(&key))
-                                .cloned()
-                            {
-                                let lower = key.to_ascii_lowercase();
-                                if matches!(
-                                    lower.as_str(),
-                                    "host"
-                                        | "content-length"
-                                        | "content-type"
-                                        | "authorization"
-                                        | "x-api-key"
-                                        | "user-agent"
-                                ) {
-                                    headers.insert(existing_key, val);
-                                } else if let Some(prev) = headers.get_mut(&existing_key) {
-                                    if !prev.is_empty() {
-                                        prev.push_str(", ");
-                                    }
-                                    prev.push_str(&val);
+                                Err(_) => {
+                                    malformed_framing = true;
                                 }
-                            } else {
-                                headers.insert(key, val);
                             }
+                        }
+                        if let Some(existing_key) = headers
+                            .keys()
+                            .find(|existing| existing.eq_ignore_ascii_case(&key))
+                            .cloned()
+                        {
+                            let lower = key.to_ascii_lowercase();
+                            if matches!(
+                                lower.as_str(),
+                                "host"
+                                    | "content-length"
+                                    | "content-type"
+                                    | "authorization"
+                                    | "x-api-key"
+                                    | "user-agent"
+                            ) {
+                                headers.insert(existing_key, val);
+                            } else if let Some(prev) = headers.get_mut(&existing_key) {
+                                if !prev.is_empty() {
+                                    prev.push_str(", ");
+                                }
+                                prev.push_str(&val);
+                            }
+                        } else {
+                            headers.insert(key, val);
                         }
                     }
 
@@ -3201,10 +3382,7 @@ impl AegisEgressGateway {
                         return;
                     }
 
-                    let chunked = headers.iter().any(|(k, v)| {
-                        k.eq_ignore_ascii_case("transfer-encoding")
-                            && v.to_ascii_lowercase().contains("chunked")
-                    });
+                    let chunked = has_transfer_encoding;
                     if headers.iter().any(|(k, v)| {
                         k.eq_ignore_ascii_case("expect")
                             && v.to_ascii_lowercase().contains("100-continue")
@@ -3216,8 +3394,10 @@ impl AegisEgressGateway {
                     }
 
                     let mut req_body: Vec<u8> = Vec::new();
+                    let mut _body_permits: Vec<tokio::sync::OwnedSemaphorePermit> = Vec::new();
                     if chunked {
                         let mut raw = Vec::new();
+                        let mut chunk_buf: Vec<u8> = Vec::new();
                         loop {
                             let size_line = match read_proxy_line_with_deadline(
                                 &mut reader,
@@ -3274,14 +3454,38 @@ impl AegisEgressGateway {
                                 }
                             };
                             if size == 0 {
-                                // Consume optional trailers.
+                                // Consume optional trailers up to MAX_CHUNK_TRAILERS.
+                                let mut trailer_count = 0usize;
                                 loop {
                                     match read_proxy_line_with_deadline(&mut reader, read_deadline)
                                         .await
                                     {
                                         ProxyLineRead::Line(trailer) => {
-                                            if trailer.trim().is_empty() {
+                                            let trailer_body = trailer
+                                                .strip_suffix("\r\n")
+                                                .or_else(|| trailer.strip_suffix('\n'))
+                                                .unwrap_or(trailer.as_str());
+                                            if trailer_body.is_empty() {
                                                 break;
+                                            }
+                                            if trailer_body.trim().is_empty() {
+                                                write_proxy_json_error(
+                                                    reader.get_mut(),
+                                                    "HTTP/1.1 400 Bad Request",
+                                                    json!({ "egress": "malformed_chunked_body" }),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            trailer_count += 1;
+                                            if trailer_count > MAX_CHUNK_TRAILERS {
+                                                write_proxy_json_error(
+                                                    reader.get_mut(),
+                                                    "HTTP/1.1 400 Bad Request",
+                                                    json!({ "egress": "malformed_chunked_body" }),
+                                                )
+                                                .await;
+                                                return;
                                             }
                                         }
                                         ProxyLineRead::Timeout => {
@@ -3313,46 +3517,86 @@ impl AegisEgressGateway {
                                 body_too_large = true;
                                 break;
                             }
-                            let mut buf = vec![0u8; size];
-                            match tokio::time::timeout_at(read_deadline, reader.read_exact(&mut buf))
+                            let mut chunk_remaining = size;
+                            while chunk_remaining > 0 {
+                                let to_read = chunk_remaining.min(PROXY_BODY_READ_CHUNK_BYTES);
+                                if chunk_buf.len() < to_read {
+                                    chunk_buf.resize(to_read, 0);
+                                }
+                                let n = match tokio::time::timeout_at(
+                                    read_deadline,
+                                    reader.read(&mut chunk_buf[..to_read]),
+                                )
                                 .await
-                            {
-                                Ok(Ok(_)) => {}
-                                Err(_) => {
-                                    write_proxy_json_error(
-                                        reader.get_mut(),
-                                        "HTTP/1.1 408 Request Timeout",
-                                        json!({
-                                            "egress": "request_timeout",
-                                            "reason": "Timed out reading chunked body bytes"
-                                        }),
-                                    )
-                                    .await;
-                                    return;
-                                }
-                                Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
-                                    write_proxy_json_error(
-                                        reader.get_mut(),
-                                        "HTTP/1.1 408 Request Timeout",
-                                        json!({
-                                            "egress": "request_timeout",
-                                            "reason": "Timed out reading chunked body bytes"
-                                        }),
-                                    )
-                                    .await;
-                                    return;
-                                }
-                                Ok(Err(_)) => {
-                                    write_proxy_json_error(
-                                        reader.get_mut(),
-                                        "HTTP/1.1 400 Bad Request",
-                                        json!({ "egress": "malformed_chunked_body" }),
-                                    )
-                                    .await;
-                                    return;
-                                }
+                                {
+                                    Ok(Ok(0)) => {
+                                        write_proxy_json_error(
+                                            reader.get_mut(),
+                                            "HTTP/1.1 400 Bad Request",
+                                            json!({ "egress": "malformed_chunked_body" }),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    Ok(Ok(n)) => n,
+                                    Err(_) => {
+                                        write_proxy_json_error(
+                                            reader.get_mut(),
+                                            "HTTP/1.1 408 Request Timeout",
+                                            json!({
+                                                "egress": "request_timeout",
+                                                "reason": "Timed out reading chunked body bytes"
+                                            }),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                                        write_proxy_json_error(
+                                            reader.get_mut(),
+                                            "HTTP/1.1 408 Request Timeout",
+                                            json!({
+                                                "egress": "request_timeout",
+                                                "reason": "Timed out reading chunked body bytes"
+                                            }),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    Ok(Err(_)) => {
+                                        write_proxy_json_error(
+                                            reader.get_mut(),
+                                            "HTTP/1.1 400 Bad Request",
+                                            json!({ "egress": "malformed_chunked_body" }),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                };
+                                let permit = match tokio::time::timeout_at(
+                                    read_deadline,
+                                    gw_conn.body_budget_sem.clone().acquire_many_owned(n as u32),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(p)) => p,
+                                    _ => {
+                                        write_proxy_json_error(
+                                            reader.get_mut(),
+                                            "HTTP/1.1 503 Service Unavailable",
+                                            json!({
+                                                "egress": "body_memory_budget_exhausted",
+                                                "reason": "Gateway in-flight request body memory budget exhausted"
+                                            }),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                };
+                                _body_permits.push(permit);
+                                raw.extend_from_slice(&chunk_buf[..n]);
+                                chunk_remaining -= n;
                             }
-                            raw.extend_from_slice(&buf);
                             let mut crlf = [0u8; 2];
                             match tokio::time::timeout_at(
                                 read_deadline,
@@ -3410,49 +3654,93 @@ impl AegisEgressGateway {
                         }
                         req_body = raw;
                     } else if content_length > 0 {
-                        let mut buf = vec![0u8; content_length];
-                        match tokio::time::timeout_at(read_deadline, reader.read_exact(&mut buf))
+                        req_body = Vec::with_capacity(
+                            content_length.min(PROXY_BODY_READ_CHUNK_BYTES),
+                        );
+                        let mut chunk_buf =
+                            vec![0u8; content_length.min(PROXY_BODY_READ_CHUNK_BYTES)];
+                        let mut remaining = content_length;
+                        while remaining > 0 {
+                            let to_read = remaining.min(chunk_buf.len());
+                            let n = match tokio::time::timeout_at(
+                                read_deadline,
+                                reader.read(&mut chunk_buf[..to_read]),
+                            )
                             .await
-                        {
-                            Ok(Ok(_)) => {
-                                req_body = buf;
-                            }
-                            Err(_) => {
-                                write_proxy_json_error(
-                                    reader.get_mut(),
-                                    "HTTP/1.1 408 Request Timeout",
-                                    json!({
-                                        "egress": "request_timeout",
-                                        "reason": "Timed out reading request body"
-                                    }),
-                                )
-                                .await;
-                                return;
-                            }
-                            Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
-                                write_proxy_json_error(
-                                    reader.get_mut(),
-                                    "HTTP/1.1 408 Request Timeout",
-                                    json!({
-                                        "egress": "request_timeout",
-                                        "reason": "Timed out reading request body"
-                                    }),
-                                )
-                                .await;
-                                return;
-                            }
-                            Ok(Err(_)) => {
-                                write_proxy_json_error(
-                                    reader.get_mut(),
-                                    "HTTP/1.1 400 Bad Request",
-                                    json!({
-                                        "egress": "truncated_request_body",
-                                        "expected_bytes": content_length
-                                    }),
-                                )
-                                .await;
-                                return;
-                            }
+                            {
+                                Ok(Ok(0)) => {
+                                    write_proxy_json_error(
+                                        reader.get_mut(),
+                                        "HTTP/1.1 400 Bad Request",
+                                        json!({
+                                            "egress": "truncated_request_body",
+                                            "expected_bytes": content_length
+                                        }),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                Ok(Ok(n)) => n,
+                                Err(_) => {
+                                    write_proxy_json_error(
+                                        reader.get_mut(),
+                                        "HTTP/1.1 408 Request Timeout",
+                                        json!({
+                                            "egress": "request_timeout",
+                                            "reason": "Timed out reading request body"
+                                        }),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                                    write_proxy_json_error(
+                                        reader.get_mut(),
+                                        "HTTP/1.1 408 Request Timeout",
+                                        json!({
+                                            "egress": "request_timeout",
+                                            "reason": "Timed out reading request body"
+                                        }),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                Ok(Err(_)) => {
+                                    write_proxy_json_error(
+                                        reader.get_mut(),
+                                        "HTTP/1.1 400 Bad Request",
+                                        json!({
+                                            "egress": "truncated_request_body",
+                                            "expected_bytes": content_length
+                                        }),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            };
+                            let permit = match tokio::time::timeout_at(
+                                read_deadline,
+                                gw_conn.body_budget_sem.clone().acquire_many_owned(n as u32),
+                            )
+                            .await
+                            {
+                                Ok(Ok(p)) => p,
+                                _ => {
+                                    write_proxy_json_error(
+                                        reader.get_mut(),
+                                        "HTTP/1.1 503 Service Unavailable",
+                                        json!({
+                                            "egress": "body_memory_budget_exhausted",
+                                            "reason": "Gateway in-flight request body memory budget exhausted"
+                                        }),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            };
+                            _body_permits.push(permit);
+                            req_body.extend_from_slice(&chunk_buf[..n]);
+                            remaining -= n;
                         }
                     }
                     let req_body_text = String::from_utf8_lossy(&req_body);
@@ -4413,11 +4701,45 @@ impl AegisEgressGateway {
                                             if !buffered_tail.is_empty() {
                                                 let _ = upstream.write_all(&buffered_tail).await;
                                             }
-                                            let _ = tokio::io::copy_bidirectional(
-                                                &mut stream,
-                                                &mut upstream,
-                                            )
-                                            .await;
+                                            let start = tokio::time::Instant::now();
+                                            let last_activity_ms =
+                                                std::sync::atomic::AtomicU64::new(0);
+                                            let mut c_wrapped = ActivityTrackStream {
+                                                inner: &mut stream,
+                                                start,
+                                                last_activity_ms: &last_activity_ms,
+                                            };
+                                            let mut u_wrapped = ActivityTrackStream {
+                                                inner: &mut upstream,
+                                                start,
+                                                last_activity_ms: &last_activity_ms,
+                                            };
+                                            tokio::select! {
+                                                res = tokio::io::copy_bidirectional(
+                                                    &mut c_wrapped,
+                                                    &mut u_wrapped,
+                                                ) => {
+                                                    let _ = res;
+                                                }
+                                                _ = async {
+                                                    loop {
+                                                        let last = last_activity_ms
+                                                            .load(std::sync::atomic::Ordering::Relaxed);
+                                                        let wake_at = start
+                                                            + std::time::Duration::from_millis(last)
+                                                            + CONNECT_TUNNEL_IDLE_TIMEOUT;
+                                                        tokio::time::sleep_until(wake_at).await;
+                                                        let now_last = last_activity_ms
+                                                            .load(std::sync::atomic::Ordering::Relaxed);
+                                                        if start.elapsed()
+                                                            >= std::time::Duration::from_millis(now_last)
+                                                                + CONNECT_TUNNEL_IDLE_TIMEOUT
+                                                        {
+                                                            break;
+                                                        }
+                                                    }
+                                                } => {}
+                                            }
                                         }
                                     }
                                     Err(err) => {
@@ -7542,5 +7864,296 @@ Connection: close\r\n\r\n";
 
         proxy_handle.abort();
         codex_server.abort();
+    }
+
+    #[tokio::test]
+    async fn rfc9112_smuggling_and_header_limits_return_400() {
+        let gw = Arc::new(AegisEgressGateway::new());
+        let agent = AgentIdentity::new("acme", "rfc9112-tester", "Engineer");
+        gw.allow_domains("acme", vec!["example.com".to_string()]).await;
+        let (proxy_addr, handle) = gw
+            .clone()
+            .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+            .await
+            .unwrap();
+
+        let send_raw = |raw: Vec<u8>| async move {
+            let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+            let _ = client.write_all(&raw).await;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            String::from_utf8_lossy(&resp).to_string()
+        };
+
+        // 1. Trailing whitespace before colon (`Header : val`)
+        let r1 = send_raw(
+            b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nX-Bad : val\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        assert!(r1.starts_with("HTTP/1.1 400 Bad Request"), "{r1}");
+
+        // 2. Duplicate Host header
+        let r2 = send_raw(
+            b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nHost: evil.com\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        assert!(r2.starts_with("HTTP/1.1 400 Bad Request"), "{r2}");
+
+        // 3. Unsupported Transfer-Encoding (`gzip` and `gzip, chunked`)
+        let r3 = send_raw(
+            b"POST http://example.com/a HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        assert!(r3.starts_with("HTTP/1.1 400 Bad Request"), "{r3}");
+
+        let r3b = send_raw(
+            b"POST http://example.com/a HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        assert!(r3b.starts_with("HTTP/1.1 400 Bad Request"), "{r3b}");
+
+        // 4. Non-empty line missing `:` and whitespace-only non-empty line
+        let r4 = send_raw(
+            b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nNoColonHere\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        assert!(r4.starts_with("HTTP/1.1 400 Bad Request"), "{r4}");
+
+        let r4b = send_raw(
+            b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n   \r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(r4b.starts_with("HTTP/1.1 400 Bad Request"), "{r4b}");
+
+        // 5. Invalid request line (missing version / unsupported HTTP/2.0)
+        let r5 = send_raw(b"GET http://example.com/a\r\nHost: example.com\r\n\r\n".to_vec()).await;
+        assert!(r5.starts_with("HTTP/1.1 400 Bad Request"), "{r5}");
+        let r5b = send_raw(
+            b"GET http://example.com/a HTTP/2.0\r\nHost: example.com\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(r5b.starts_with("HTTP/1.1 400 Bad Request"), "{r5b}");
+
+        // 6. >128 headers
+        let mut many = String::from("GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n");
+        for i in 0..MAX_PROXY_HEADERS {
+            many.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        many.push_str("\r\n");
+        let r6 = send_raw(many.into_bytes()).await;
+        assert!(r6.starts_with("HTTP/1.1 400 Bad Request"), "{r6}");
+
+        // 7. Oversized header block (>64 KiB across multiple lines)
+        let mut big = String::from("GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n");
+        let val = "a".repeat(2048);
+        for i in 0..40 {
+            big.push_str(&format!("X-Big-{i}: {val}\r\n"));
+        }
+        big.push_str("\r\n");
+        let r7 = send_raw(big.into_bytes()).await;
+        assert!(r7.starts_with("HTTP/1.1 400 Bad Request"), "{r7}");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn post_request_not_retried_on_second_ip_when_first_hangs_after_receiving_body() {
+        let up1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up1_addr = up1.local_addr().unwrap();
+        let up2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up2_addr = up2.local_addr().unwrap();
+
+        let up1_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let up2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let up1_hits_bg = up1_hits.clone();
+        let up2_hits_bg = up2_hits.clone();
+
+        let up1_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = up1.accept().await else {
+                    break;
+                };
+                let hits = up1_hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // Hang without sending response headers/body.
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                });
+            }
+        });
+        let up2_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = up2.accept().await else {
+                    break;
+                };
+                up2_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let gw = Arc::new(AegisEgressGateway::new());
+        gw.set_test_idle_read_timeout(std::time::Duration::from_millis(120));
+        gw.allow_domains("acme", vec!["api.anthropic.com".to_string()])
+            .await;
+        gw.set_upstream_override(
+            "api.anthropic.com",
+            &format!("{up1_addr},{up2_addr}"),
+            false,
+        )
+        .await;
+
+        let agent_rev = AgentIdentity::new("acme", "rev-no-retry", "Engineer");
+        let agent_l7 = AgentIdentity::new("acme", "l7-no-retry", "Engineer");
+        gw.set_dlp_config_for_agent(
+            &agent_l7,
+            DlpGatewayConfig {
+                pseudonym_mode: PseudonymMode::Pseudonymize,
+                custom_patterns: Vec::new(),
+                budget: None,
+            },
+            None,
+            None,
+        )
+        .await;
+
+        // 1. Reverse proxy path (forward_reverse_proxy)
+        let (p1, h1) = gw
+            .clone()
+            .start_local_proxy_abortable("127.0.0.1:0", Some(agent_rev))
+            .await
+            .unwrap();
+        let body = r#"{"messages":[{"role":"user","content":"contact alice@secret-corp.com"}]}"#;
+        let req = format!(
+            "POST /__aegis/base/anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut c1 = TcpStream::connect(p1).await.unwrap();
+        c1.write_all(req.as_bytes()).await.unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        let s1 = String::from_utf8_lossy(&r1);
+        assert!(s1.starts_with("HTTP/1.1 502 Bad Gateway"), "{s1}");
+        assert_eq!(up1_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            up2_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "POST must not be retried on second IP after body was written"
+        );
+        h1.abort();
+
+        // 2. L7 model proxy path (forward_l7_model_proxy)
+        let (p2, h2) = gw
+            .clone()
+            .start_local_proxy_abortable("127.0.0.1:0", Some(agent_l7))
+            .await
+            .unwrap();
+        let mut c2 = TcpStream::connect(p2).await.unwrap();
+        c2.write_all(req.as_bytes()).await.unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        let s2 = String::from_utf8_lossy(&r2);
+        assert!(s2.starts_with("HTTP/1.1 502 Bad Gateway"), "{s2}");
+        assert_eq!(up1_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            up2_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "L7 POST must not be retried on second IP after body was written"
+        );
+        h2.abort();
+        up1_srv.abort();
+        up2_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn l7_model_proxy_returns_502_on_oversized_headers_and_bad_chunked_body() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = up_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/oversized-hdr") {
+                        let mut resp = String::from("HTTP/1.1 200 OK\r\n");
+                        let val = "x".repeat(1024);
+                        for i in 0..80 {
+                            resp.push_str(&format!("X-Big-{i}: {val}\r\n"));
+                        }
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhelloXX",
+                            )
+                            .await;
+                    }
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let gw = Arc::new(AegisEgressGateway::new());
+        gw.allow_domains("acme", vec!["api.anthropic.com".to_string()])
+            .await;
+        gw.set_upstream_override("api.anthropic.com", &up_addr.to_string(), false)
+            .await;
+        let agent = AgentIdentity::new("acme", "l7-hdr-test", "Engineer");
+        gw.set_dlp_config_for_agent(
+            &agent,
+            DlpGatewayConfig {
+                pseudonym_mode: PseudonymMode::Pseudonymize,
+                custom_patterns: Vec::new(),
+                budget: None,
+            },
+            None,
+            None,
+        )
+        .await;
+
+        let (proxy_addr, handle) = gw
+            .clone()
+            .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+            .await
+            .unwrap();
+
+        let body = r#"{"messages":[{"role":"user","content":"contact alice@secret-corp.com"}]}"#;
+        let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+        let req1 = format!(
+            "POST /__aegis/base/anthropic/oversized-hdr HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        c1.write_all(req1.as_bytes()).await.unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        let s1 = String::from_utf8_lossy(&r1);
+        assert!(s1.starts_with("HTTP/1.1 502 Bad Gateway"), "{s1}");
+        assert!(s1.contains("64 KiB"), "{s1}");
+
+        let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+        let req2 = format!(
+            "POST /__aegis/base/anthropic/bad-chunk HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        c2.write_all(req2.as_bytes()).await.unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        let s2 = String::from_utf8_lossy(&r2);
+        assert!(s2.starts_with("HTTP/1.1 502 Bad Gateway"), "{s2}");
+
+        handle.abort();
+        up_srv.abort();
     }
 }
