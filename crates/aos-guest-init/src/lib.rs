@@ -14,12 +14,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::process::Command;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 pub const GUEST_CONTROL_VSOCK_PORT: u32 = 10700;
 pub const GUEST_EGRESS_VSOCK_PORT: u32 = 18080;
@@ -28,6 +28,9 @@ pub const VMADDR_CID_HOST: u32 = 2;
 
 const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 pub const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PIPE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+const PIPE_TRUNCATION_MARKER: &[u8] = b"\n...[output truncated after 4 MiB]";
+const MAX_GUEST_ACCEPT_CONNS: usize = 64;
 const TIMEOUT_TAIL_BYTES: usize = 4096;
 
 /// Reads a single newline-delimited line bounded to `max_bytes` using `.take(...)` so an
@@ -346,6 +349,63 @@ fn signal_pgid(pgid: u32, sig: libc::c_int) {
 #[cfg(not(unix))]
 fn signal_pgid(_pgid: u32, _sig: i32) {}
 
+static DIRECT_CHILD_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+
+fn direct_child_pids() -> &'static Mutex<HashSet<u32>> {
+    DIRECT_CHILD_PIDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn register_direct_child(pid: u32) {
+    if pid > 0 {
+        direct_child_pids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid);
+    }
+}
+
+fn unregister_direct_child(pid: u32) {
+    if pid > 0 {
+        direct_child_pids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+    }
+}
+
+pub fn has_active_direct_children() -> bool {
+    !direct_child_pids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+}
+
+pub fn is_direct_child_pid(pid: u32) -> bool {
+    direct_child_pids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&pid)
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn drop_linux_root_privileges_in_pre_exec() -> std::io::Result<()> {
+    if libc::geteuid() == 0 {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::setgroups(0, std::ptr::null()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::setgid(65534) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::setuid(65534) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 struct ActivePgidGuard {
     pgid: u32,
     registry: Arc<Mutex<HashSet<u32>>>,
@@ -354,6 +414,7 @@ struct ActivePgidGuard {
 impl Drop for ActivePgidGuard {
     fn drop(&mut self) {
         if self.pgid > 0 {
+            unregister_direct_child(self.pgid);
             if let Ok(mut guard) = self.registry.lock() {
                 guard.remove(&self.pgid);
             }
@@ -370,13 +431,24 @@ where
     let handle = tokio::spawn(async move {
         let Some(mut pipe) = pipe else { return };
         let mut chunk = [0u8; 8192];
+        let mut truncated = false;
         while let Ok(n) = pipe.read(&mut chunk).await {
             if n == 0 {
                 break;
             }
-            sink.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_from_slice(&chunk[..n]);
+            if !truncated {
+                let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                let remaining = MAX_PIPE_CAPTURE_BYTES.saturating_sub(guard.len());
+                if n <= remaining {
+                    guard.extend_from_slice(&chunk[..n]);
+                } else {
+                    if remaining > 0 {
+                        guard.extend_from_slice(&chunk[..remaining]);
+                    }
+                    guard.extend_from_slice(PIPE_TRUNCATION_MARKER);
+                    truncated = true;
+                }
+            }
         }
     });
     (buf, handle)
@@ -557,6 +629,10 @@ impl GuestRuntimeState {
 
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| drop_linux_root_privileges_in_pre_exec());
+        }
 
         if background {
             let bg_dir = self.cfg.home_dest.join("bg_jobs");
@@ -587,6 +663,7 @@ impl GuestRuntimeState {
             };
             let pid = child.id().unwrap_or(0);
             if pid > 0 {
+                register_direct_child(pid);
                 self.active_pgids
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -603,6 +680,7 @@ impl GuestRuntimeState {
                     let _ = tokio::fs::write(&pid_exit, st.code().unwrap_or(-1).to_string()).await;
                 }
                 if pid > 0 {
+                    unregister_direct_child(pid);
                     active.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
                 }
             });
@@ -638,6 +716,7 @@ impl GuestRuntimeState {
         };
         let pid = child.id().unwrap_or(0);
         if pid > 0 {
+            register_direct_child(pid);
             self.active_pgids
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -880,6 +959,8 @@ async fn handle_exec_pty_session<R, W>(
             ] {
                 libc::signal(sig, libc::SIG_DFL);
             }
+            #[cfg(target_os = "linux")]
+            drop_linux_root_privileges_in_pre_exec()?;
             Ok(())
         });
     }
@@ -901,6 +982,7 @@ async fn handle_exec_pty_session<R, W>(
 
     let pid = child.id();
     if pid > 0 {
+        register_direct_child(pid);
         state
             .active_pgids
             .lock()
@@ -917,6 +999,36 @@ async fn handle_exec_pty_session<R, W>(
         let _ = tokio::task::spawn_blocking(move || child.wait()).await;
         return;
     }
+
+    enum PtyWriterMsg {
+        Stdin(Vec<u8>),
+        Resize { cols: u16, rows: u16 },
+    }
+    let (pty_in_tx, mut pty_in_rx) = tokio::sync::mpsc::channel::<PtyWriterMsg>(64);
+    let _in_writer_task = tokio::task::spawn_blocking(move || {
+        let mut w = master_writer_f;
+        while let Some(msg) = pty_in_rx.blocking_recv() {
+            match msg {
+                PtyWriterMsg::Stdin(bytes) => {
+                    if w.write_all(&bytes).is_err() {
+                        break;
+                    }
+                    let _ = w.flush();
+                }
+                PtyWriterMsg::Resize { cols, rows } => {
+                    let ws = libc::winsize {
+                        ws_row: rows.max(1),
+                        ws_col: cols.max(1),
+                        ws_xpixel: 0,
+                        ws_ypixel: 0,
+                    };
+                    unsafe {
+                        libc::ioctl(w.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
+                    }
+                }
+            }
+        }
+    });
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let _out_reader_task = tokio::task::spawn_blocking(move || {
@@ -1004,24 +1116,15 @@ async fn handle_exec_pty_session<R, W>(
                                     match serde_json::from_str::<GuestPtyClientFrame>(trimmed) {
                                         Ok(GuestPtyClientFrame::Stdin { data_b64 }) => {
                                             if let Ok(bytes) = B64_STD.decode(data_b64.as_bytes()) {
-                                                let _ = (&master_writer_f).write_all(&bytes);
-                                                let _ = (&master_writer_f).flush();
+                                                let _ = pty_in_tx
+                                                    .send(PtyWriterMsg::Stdin(bytes))
+                                                    .await;
                                             }
                                         }
                                         Ok(GuestPtyClientFrame::Resize { cols, rows }) => {
-                                            let ws = libc::winsize {
-                                                ws_row: rows.max(1),
-                                                ws_col: cols.max(1),
-                                                ws_xpixel: 0,
-                                                ws_ypixel: 0,
-                                            };
-                                            unsafe {
-                                                libc::ioctl(
-                                                    master_writer_f.as_raw_fd(),
-                                                    libc::TIOCSWINSZ as _,
-                                                    &ws,
-                                                );
-                                            }
+                                            let _ = pty_in_tx
+                                                .send(PtyWriterMsg::Resize { cols, rows })
+                                                .await;
                                         }
                                         Ok(GuestPtyClientFrame::Signal { signal }) => {
                                             signal_pgid(pid, signal);
@@ -1060,7 +1163,7 @@ async fn handle_exec_pty_session<R, W>(
             }
         }
     }
-    drop(master_writer_f);
+    drop(pty_in_tx);
     let _ = wait_handle.await;
 }
 
@@ -1170,11 +1273,16 @@ pub async fn serve_guest_unix(
             .await
             .with_context(|| format!("binding guest egress listener {proxy_bind_addr}"))?;
         let local_addr = tcp_listener.local_addr()?;
+        let proxy_sem = Arc::new(Semaphore::new(MAX_GUEST_ACCEPT_CONNS));
         proxy_handle = Some(tokio::spawn(async move {
             loop {
+                let Ok(permit) = proxy_sem.clone().acquire_owned().await else {
+                    break;
+                };
                 let (mut tcp, _) = match tcp_listener.accept().await {
                     Ok(v) => v,
                     Err(err) => {
+                        drop(permit);
                         if should_continue_after_accept_error(&err).await {
                             continue;
                         }
@@ -1184,6 +1292,7 @@ pub async fn serve_guest_unix(
                 let target = target_sock.clone();
                 let tok = bridge_tok.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Ok(mut unix) = UnixStream::connect(&target).await {
                         if unix.write_all(tok.as_bytes()).await.is_ok() {
                             let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
@@ -1205,19 +1314,36 @@ pub async fn serve_guest_unix(
         shutdown: shutdown.clone(),
     };
 
+    let rpc_sem = Arc::new(Semaphore::new(MAX_GUEST_ACCEPT_CONNS));
     let handle = tokio::spawn(async move {
         let _proxy_keep = proxy_handle;
         loop {
+            let permit = tokio::select! {
+                _ = shutdown.notified() => break,
+                p = rpc_sem.clone().acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            };
             tokio::select! {
                 _ = shutdown.notified() => break,
                 accepted = exec_listener.accept() => {
-                    let Ok((stream, _)) = accepted else {
-                        break;
-                    };
-                    let st = state.clone();
-                    tokio::spawn(async move {
-                        handle_rpc_stream(stream, st).await;
-                    });
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let st = state.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                handle_rpc_stream(stream, st).await;
+                            });
+                        }
+                        Err(err) => {
+                            drop(permit);
+                            if should_continue_after_accept_error(&err).await {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1430,31 +1556,37 @@ mod vsock_io {
                     std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
                 )
             };
-            if rc != 0 {
+            let in_progress = if rc != 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::EINPROGRESS) {
                     return Err(err);
                 }
-            }
-            let stream = Self::from_nonblocking_fd(fd)?;
-            let mut guard = stream.inner.writable().await?;
-            guard.clear_ready();
-            let mut so_err: libc::c_int = 0;
-            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            let g_rc = unsafe {
-                libc::getsockopt(
-                    stream.inner.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    (&mut so_err as *mut libc::c_int).cast(),
-                    &mut len,
-                )
+                true
+            } else {
+                false
             };
-            if g_rc != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if so_err != 0 {
-                return Err(io::Error::from_raw_os_error(so_err));
+            let stream = Self::from_nonblocking_fd(fd)?;
+            if in_progress {
+                let _guard = stream.inner.writable().await?;
+                // Do not call `clear_ready()` after connect completes: edge-triggered epoll
+                // will not re-emit EPOLLOUT unless a subsequent write hits EWOULDBLOCK.
+                let mut so_err: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let g_rc = unsafe {
+                    libc::getsockopt(
+                        stream.inner.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut so_err as *mut libc::c_int).cast(),
+                        &mut len,
+                    )
+                };
+                if g_rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if so_err != 0 {
+                    return Err(io::Error::from_raw_os_error(so_err));
+                }
             }
             Ok(stream)
         }
@@ -1580,16 +1712,29 @@ mod vsock_io {
         pub async fn accept(&self) -> io::Result<VsockStream> {
             loop {
                 let mut guard = self.inner.readable().await?;
+                let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+                let mut peer_len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
                 let conn_raw = unsafe {
                     libc::accept4(
                         self.inner.as_raw_fd(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
+                        (&mut peer as *mut libc::sockaddr_vm).cast::<libc::sockaddr>(),
+                        &mut peer_len,
                         libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
                     )
                 };
                 if conn_raw >= 0 {
                     let fd = unsafe { OwnedFd::from_raw_fd(conn_raw) };
+                    if peer.svm_family != libc::AF_VSOCK as libc::sa_family_t
+                        || peer.svm_cid != VMADDR_CID_HOST
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "rejected vsock connection from non-host CID {}",
+                                peer.svm_cid
+                            ),
+                        ));
+                    }
                     return VsockStream::from_nonblocking_fd(fd);
                 }
                 let err = io::Error::last_os_error();
@@ -1615,11 +1760,16 @@ pub async fn serve_guest_vsock(cfg: GuestBootConfig) -> anyhow::Result<()> {
             .with_context(|| format!("binding guest TCP proxy 127.0.0.1:{}", cfg.proxy_port))?;
         let local_port = tcp_listener.local_addr()?.port();
         let tok = bt.clone();
+        let proxy_sem = Arc::new(Semaphore::new(MAX_GUEST_ACCEPT_CONNS));
         proxy_handle = Some(tokio::spawn(async move {
             loop {
+                let Ok(permit) = proxy_sem.clone().acquire_owned().await else {
+                    break;
+                };
                 let (mut tcp, _) = match tcp_listener.accept().await {
                     Ok(v) => v,
                     Err(err) => {
+                        drop(permit);
                         if should_continue_after_accept_error(&err).await {
                             continue;
                         }
@@ -1628,6 +1778,7 @@ pub async fn serve_guest_vsock(cfg: GuestBootConfig) -> anyhow::Result<()> {
                 };
                 let tok = tok.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Ok(mut vsock) =
                         vsock_io::VsockStream::connect_host(GUEST_EGRESS_VSOCK_PORT).await
                     {
@@ -1651,17 +1802,36 @@ pub async fn serve_guest_vsock(cfg: GuestBootConfig) -> anyhow::Result<()> {
         shutdown: shutdown.clone(),
     };
 
+    let rpc_sem = Arc::new(Semaphore::new(MAX_GUEST_ACCEPT_CONNS));
     loop {
+        let permit = tokio::select! {
+            _ = shutdown.notified() => break,
+            p = rpc_sem.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
         tokio::select! {
             _ = shutdown.notified() => break,
             accepted = listener.accept() => {
-                let Ok(stream) = accepted else {
-                    break;
-                };
-                let st = state.clone();
-                tokio::spawn(async move {
-                    handle_rpc_stream(stream, st).await;
-                });
+                match accepted {
+                    Ok(stream) => {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_rpc_stream(stream, st).await;
+                        });
+                    }
+                    Err(err) => {
+                        drop(permit);
+                        if err.kind() == std::io::ErrorKind::PermissionDenied
+                            || should_continue_after_accept_error(&err).await
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                }
             }
         }
     }
@@ -2069,5 +2239,32 @@ mod tests {
         )
         .await;
         let _ = tokio::time::timeout(Duration::from_secs(2), guest_handle).await;
+    }
+
+    #[tokio::test]
+    async fn guest_spawn_pipe_reader_caps_at_4mib_and_drains() {
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let (buf, task) = spawn_pipe_reader(Some(reader));
+
+        let total = MAX_PIPE_CAPTURE_BYTES + 16 * 1024;
+        let write_task = tokio::spawn(async move {
+            let block = vec![b'G'; 8192];
+            let mut written = 0;
+            while written < total {
+                let take = (total - written).min(block.len());
+                writer.write_all(&block[..take]).await.unwrap();
+                written += take;
+            }
+            writer.shutdown().await.unwrap();
+        });
+
+        write_task.await.unwrap();
+        task.await.unwrap();
+        let captured = buf.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            captured.len(),
+            MAX_PIPE_CAPTURE_BYTES + PIPE_TRUNCATION_MARKER.len()
+        );
+        assert!(captured.ends_with(PIPE_TRUNCATION_MARKER));
     }
 }

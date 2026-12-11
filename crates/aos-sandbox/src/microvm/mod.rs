@@ -25,7 +25,7 @@ use aos_guest_init::{
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
 use cloud_hv::{
-    cloud_hv_api_put, try_build_cloud_hypervisor_args, try_build_virtiofsd_args,
+    cloud_hv_api_put, try_build_cloud_hypervisor_args, try_build_virtiofsd_args_with_readonly,
     CloudHvLaunchSpec, CloudHvMountSpec,
 };
 #[cfg(test)]
@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -49,6 +49,21 @@ use vfkit::{
 use vsock_proto::{
     egress_host_socket_path, open_guest_control_stream, send_guest_rpc, VsockTransportMode,
 };
+
+static NEXT_VSOCK_CID: AtomicU32 = AtomicU32::new(3);
+
+fn allocate_vsock_cid() -> u32 {
+    loop {
+        let cur = NEXT_VSOCK_CID.load(Ordering::Relaxed);
+        let next = if cur == u32::MAX { 3 } else { cur + 1 };
+        if NEXT_VSOCK_CID
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return cur.max(3);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -486,8 +501,8 @@ impl MicroVmSandboxInstance {
         );
         let cpus = (config.limits.cpu_millicores / 1000).max(1);
         let memory_mb = config.limits.memory_mb.max(512);
-        let serial_log = config.agent_home_dir.join("vm-serial.log");
-        let vmm_stderr_log = config.agent_home_dir.join("vmm-stderr.log");
+        let serial_log = sock_dir.join("vm-serial.log");
+        let vmm_stderr_log = sock_dir.join("vmm-stderr.log");
 
         let transport = match backend {
             VmmBackendKind::Vfkit | VmmBackendKind::Krunkit => VsockTransportMode::DirectUnix {
@@ -578,14 +593,14 @@ impl MicroVmSandboxInstance {
                 let virtiofsd = probe.virtiofsd_path.expect("checked above");
                 let mut aux = Vec::new();
                 let mut fs_mounts = Vec::new();
-                for (tag, dir) in [
-                    ("aegis_ws", &config.workspace_dir),
-                    ("aegis_home", &config.agent_home_dir),
-                    ("aegis_ro", &config.org_shared_ro_dir),
-                    ("aegis_pub", &config.org_agent_pub_dir),
+                for (tag, dir, readonly) in [
+                    ("aegis_ws", &config.workspace_dir, false),
+                    ("aegis_home", &config.agent_home_dir, false),
+                    ("aegis_ro", &config.org_shared_ro_dir, true),
+                    ("aegis_pub", &config.org_agent_pub_dir, false),
                 ] {
                     let fs_sock = sock_dir.join(format!("fs_{tag}.s"));
-                    let vargs = try_build_virtiofsd_args(&fs_sock, dir)?;
+                    let vargs = try_build_virtiofsd_args_with_readonly(&fs_sock, dir, readonly)?;
                     let mut vcmd = Command::new(&virtiofsd);
                     vcmd.args(&vargs)
                         .stdin(Stdio::null())
@@ -621,7 +636,7 @@ impl MicroVmSandboxInstance {
                     api_sock: api_sock.clone(),
                     serial_log: serial_log.clone(),
                     vsock_mux_sock: mux_sock.clone(),
-                    vsock_cid: 3,
+                    vsock_cid: allocate_vsock_cid(),
                     fs_mounts,
                 })?;
                 let mut cmd = Command::new(&vmm_path);
@@ -1712,5 +1727,60 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("byte limit"), "{err}");
+    }
+
+    #[test]
+    fn virtiofsd_readonly_and_unique_vsock_cid() {
+        let rw = cloud_hv::try_build_virtiofsd_args_with_readonly(
+            Path::new("/tmp/fs.s"),
+            Path::new("/tmp/ws"),
+            false,
+        )
+        .unwrap();
+        assert!(!rw.iter().any(|a| a == "--readonly"), "{rw:?}");
+
+        let ro = cloud_hv::try_build_virtiofsd_args_with_readonly(
+            Path::new("/tmp/fs.s"),
+            Path::new("/tmp/ro"),
+            true,
+        )
+        .unwrap();
+        assert!(ro.iter().any(|a| a == "--readonly"), "{ro:?}");
+
+        let c1 = allocate_vsock_cid();
+        let c2 = allocate_vsock_cid();
+        assert!(c1 >= 3 && c2 >= 3);
+        assert_ne!(c1, c2);
+    }
+
+    #[tokio::test]
+    async fn vmm_rest_clients_bound_response_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vf_sock = tmp.path().join("vf.s");
+        let ch_sock = tmp.path().join("ch.s");
+
+        let vf_listener = UnixListener::bind(&vf_sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = vf_listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                let spam = vec![b'x'; 512 * 1024];
+                let _ = s.write_all(&spam).await;
+            }
+        });
+        vfkit_set_vm_state(&vf_sock, "Pause").await.unwrap();
+
+        let ch_listener = UnixListener::bind(&ch_sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = ch_listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let _ = s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+                let spam = vec![b'y'; 512 * 1024];
+                let _ = s.write_all(&spam).await;
+            }
+        });
+        cloud_hv_api_put(&ch_sock, "/api/v1/vm.pause").await.unwrap();
     }
 }

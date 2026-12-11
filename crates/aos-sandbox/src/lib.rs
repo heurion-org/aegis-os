@@ -9,7 +9,7 @@
 use aos_core::{
     ExecOutput, ExecSpec, IsolationTier, SandboxConfig, SandboxDriver, SandboxInstance,
 };
-use anyhow::bail;
+use anyhow::{bail, Context};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -194,7 +194,12 @@ impl Drop for ActivePgidGuard {
     }
 }
 
+const MAX_PIPE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+const PIPE_TRUNCATION_MARKER: &[u8] = b"\n...[output truncated after 4 MiB]";
+
 /// Reads a pipe into a shared buffer so partial output survives the reader being aborted.
+/// Caps stored output at 4 MiB while continuing to drain the pipe so children never deadlock
+/// or receive SIGPIPE.
 fn spawn_pipe_reader<R>(pipe: Option<R>) -> (Arc<Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>)
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -204,13 +209,24 @@ where
     let handle = tokio::spawn(async move {
         let Some(mut pipe) = pipe else { return };
         let mut chunk = [0u8; 8192];
+        let mut truncated = false;
         while let Ok(n) = pipe.read(&mut chunk).await {
             if n == 0 {
                 break;
             }
-            sink.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_from_slice(&chunk[..n]);
+            if !truncated {
+                let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                let remaining = MAX_PIPE_CAPTURE_BYTES.saturating_sub(guard.len());
+                if n <= remaining {
+                    guard.extend_from_slice(&chunk[..n]);
+                } else {
+                    if remaining > 0 {
+                        guard.extend_from_slice(&chunk[..remaining]);
+                    }
+                    guard.extend_from_slice(PIPE_TRUNCATION_MARKER);
+                    truncated = true;
+                }
+            }
         }
     });
     (buf, handle)
@@ -388,8 +404,8 @@ async fn run_foreground_tracked(
         abort_tasks(&mut out_task, &mut err_task);
     }
 
-    let stdout = std::mem::take(&mut *out_buf.lock().unwrap());
-    let mut stderr = std::mem::take(&mut *err_buf.lock().unwrap());
+    let stdout = std::mem::take(&mut *out_buf.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut stderr = std::mem::take(&mut *err_buf.lock().unwrap_or_else(|e| e.into_inner()));
     if pipes_held_open {
         // The exit status only covers the leader; make the forced cleanup visible to the caller.
         stderr.extend_from_slice(
@@ -1280,6 +1296,10 @@ impl NativeOsSandboxInstance {
             // Detach from the caller's controlling terminal so TIOCSTI cannot inject keystrokes
             // into the user's shell on kernels that still allow it.
             "--new-session".to_string(),
+            // Start with an empty environment inside the namespace; `exec()` forwards only
+            // sanitized sandbox variables via `--setenv`, never exposing `spec.env` to `bwrap`'s
+            // host dynamic linker.
+            "--clearenv".to_string(),
             // The private `/tmp` and `/run` must be mounted *before* the writable binds below:
             // bwrap applies mounts in order, so a later `--tmpfs` would hide any workspace/home
             // living under `/tmp` or `/run`. Masking `/run` hides host Docker/containerd/D-Bus/
@@ -1630,6 +1650,9 @@ fn build_sandbox_path_with_brew_dirs(
 
 fn is_reserved_sandbox_env_key(k: &str) -> bool {
     let ku = k.to_ascii_uppercase();
+    if ku.starts_with("LD_") || ku.starts_with("DYLD_") {
+        return true;
+    }
     matches!(
         ku.as_str(),
         "HOME"
@@ -1649,11 +1672,15 @@ fn is_reserved_sandbox_env_key(k: &str) -> bool {
             | "AOS_PREVIEW_TOKEN"
             | "SSH_AUTH_SOCK"
             | "SSH_AGENT_PID"
-            | "LD_PRELOAD"
-            | "LD_LIBRARY_PATH"
-            | "DYLD_INSERT_LIBRARIES"
-            | "DYLD_LIBRARY_PATH"
-            | "DYLD_FRAMEWORK_PATH"
+            | "GCONV_PATH"
+            | "GLIBC_TUNABLES"
+            | "HOSTALIASES"
+            | "GETCONF_DIR"
+            | "NLSPATH"
+            | "MALLOC_TRACE"
+            | "PYTHONSTARTUP"
+            | "PERL5OPT"
+            | "RUBYOPT"
     )
 }
 
@@ -1673,6 +1700,230 @@ fn current_process_is_macos_sandboxed() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+struct PreparedBgJobLogs {
+    out_file: std::fs::File,
+    err_file: std::fs::File,
+    bg_dir: PathBuf,
+    tmp_out_name: String,
+    tmp_err_name: String,
+    #[cfg(unix)]
+    bg_dir_fd: std::os::fd::OwnedFd,
+}
+
+impl PreparedBgJobLogs {
+    #[cfg(unix)]
+    fn open_anchored(agent_home: &Path, tag: &str) -> anyhow::Result<Self> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let bg_dir = agent_home.join("bg_jobs");
+        let c_home = CString::new(agent_home.as_os_str().as_bytes())
+            .map_err(|_| anyhow::anyhow!("agent_home_dir contains interior NUL byte"))?;
+        let home_raw = unsafe {
+            libc::open(
+                c_home.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if home_raw < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let home_fd = unsafe { OwnedFd::from_raw_fd(home_raw) };
+
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut bg_raw = unsafe { libc::openat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), flags) };
+        if bg_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                let mk = unsafe { libc::mkdirat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), 0o700) };
+                if mk < 0 {
+                    let mk_err = std::io::Error::last_os_error();
+                    if mk_err.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(mk_err.into());
+                    }
+                }
+                bg_raw = unsafe { libc::openat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), flags) };
+            }
+        }
+        if bg_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink or non-directory at '{}'", bg_dir.display()),
+                )
+                .into());
+            }
+            return Err(err.into());
+        }
+        let bg_dir_fd = unsafe { OwnedFd::from_raw_fd(bg_raw) };
+
+        let tmp_out_name = format!("job-{tag}.stdout.log");
+        let tmp_err_name = format!("job-{tag}.stderr.log");
+        let c_out = CString::new(tmp_out_name.as_bytes())?;
+        let c_err = CString::new(tmp_err_name.as_bytes())?;
+        let open_flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mode: libc::c_uint = 0o600;
+        let out_raw = unsafe { libc::openat(bg_dir_fd.as_raw_fd(), c_out.as_ptr(), open_flags, mode) };
+        if out_raw < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let out_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(out_raw) });
+        let err_raw = unsafe { libc::openat(bg_dir_fd.as_raw_fd(), c_err.as_ptr(), open_flags, mode) };
+        if err_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::unlinkat(bg_dir_fd.as_raw_fd(), c_out.as_ptr(), 0);
+            }
+            return Err(err.into());
+        }
+        let err_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(err_raw) });
+        Ok(Self {
+            out_file,
+            err_file,
+            bg_dir,
+            tmp_out_name,
+            tmp_err_name,
+            bg_dir_fd,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn open_anchored(agent_home: &Path, tag: &str) -> anyhow::Result<Self> {
+        let bg_dir = agent_home.join("bg_jobs");
+        if let Ok(meta) = std::fs::symlink_metadata(&bg_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink or non-directory at '{}'", bg_dir.display()),
+                )
+                .into());
+            }
+        } else {
+            std::fs::create_dir_all(&bg_dir)?;
+        }
+        let tmp_out_name = format!("job-{tag}.stdout.log");
+        let tmp_err_name = format!("job-{tag}.stderr.log");
+        let out_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(bg_dir.join(&tmp_out_name))?;
+        let err_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(bg_dir.join(&tmp_err_name))?;
+        Ok(Self {
+            out_file,
+            err_file,
+            bg_dir,
+            tmp_out_name,
+            tmp_err_name,
+        })
+    }
+
+    fn finalize_for_pid(self, pid: u32) -> (PathBuf, PathBuf) {
+        let dst_out_name = format!("{pid}.stdout.log");
+        let dst_err_name = format!("{pid}.stderr.log");
+        let pid_out = self.bg_dir.join(&dst_out_name);
+        let pid_err = self.bg_dir.join(&dst_err_name);
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::fd::AsRawFd;
+            for (tmp_name, dst_name) in [
+                (&self.tmp_out_name, &dst_out_name),
+                (&self.tmp_err_name, &dst_err_name),
+            ] {
+                if let (Ok(c_tmp), Ok(c_dst)) = (
+                    CString::new(tmp_name.as_bytes()),
+                    CString::new(dst_name.as_bytes()),
+                ) {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    let rc = unsafe {
+                        libc::fstatat(
+                            self.bg_dir_fd.as_raw_fd(),
+                            c_dst.as_ptr(),
+                            &mut st,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    };
+                    let safe_dst = rc != 0 || (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+                    if safe_dst {
+                        let r_rc = unsafe {
+                            libc::renameat(
+                                self.bg_dir_fd.as_raw_fd(),
+                                c_tmp.as_ptr(),
+                                self.bg_dir_fd.as_raw_fd(),
+                                c_dst.as_ptr(),
+                            )
+                        };
+                        if r_rc == 0 {
+                            continue;
+                        }
+                    }
+                    unsafe {
+                        libc::unlinkat(self.bg_dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            for (tmp_name, dst_path) in [
+                (&self.tmp_out_name, &pid_out),
+                (&self.tmp_err_name, &pid_err),
+            ] {
+                let tmp_path = self.bg_dir.join(tmp_name);
+                let safe_dst = match std::fs::symlink_metadata(dst_path) {
+                    Ok(m) => !m.file_type().is_symlink() && m.is_file(),
+                    Err(_) => true,
+                };
+                if !safe_dst || std::fs::rename(&tmp_path, dst_path).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+            }
+        }
+        (pid_out, pid_err)
+    }
+
+    fn cleanup_tmp(self) {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::fd::AsRawFd;
+            for tmp_name in [&self.tmp_out_name, &self.tmp_err_name] {
+                if let Ok(c_tmp) = CString::new(tmp_name.as_bytes()) {
+                    unsafe {
+                        libc::unlinkat(self.bg_dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(self.bg_dir.join(&self.tmp_out_name));
+            let _ = std::fs::remove_file(self.bg_dir.join(&self.tmp_err_name));
+        }
+    }
+}
+
+impl Drop for NativeOsSandboxInstance {
+    fn drop(&mut self) {
+        self.paused.store(true, Ordering::SeqCst);
+        let pgids: Vec<u32> = self
+            .active_pgids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for pgid in pgids {
+            kill_process_group(pgid);
+        }
     }
 }
 
@@ -1747,6 +1998,100 @@ impl SandboxInstance for NativeOsSandboxInstance {
             && std::env::var("AEGIS_ALLOW_NESTED_TEST_SANDBOX").as_deref() == Ok("1")
             && std::env::var("AOS_SANDBOX_ID").is_ok()
             && current_process_is_macos_sandboxed();
+
+        // Build all sanitized sandbox env vars before spawning so Linux `bwrap` can receive them
+        // exclusively via `--setenv` inside `--clearenv` without exposing `spec.env` to `bwrap`'s
+        // host dynamic linker.
+        let agent_tmp = ensure_agent_tmp_dir(&self.config.agent_home_dir);
+        let host_home = std::env::var("HOME").ok().map(PathBuf::from);
+        let isolated_deps_cargo = self.config.agent_home_dir.join("deps/cargo_home");
+        let cargo_home = if isolated_deps_cargo.is_dir() {
+            Some(isolated_deps_cargo)
+        } else {
+            std::env::var("CARGO_HOME")
+                .ok()
+                .map(PathBuf::from)
+                .or_else(|| host_home.as_ref().map(|h| h.join(".cargo")))
+                .filter(|p| p.is_dir())
+        };
+        let rustup_home = std::env::var("RUSTUP_HOME")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| host_home.as_ref().map(|h| h.join(".rustup")))
+            .filter(|p| p.is_dir());
+        let rustup_toolchain = std::env::var("RUSTUP_TOOLCHAIN").ok();
+
+        let mut passthrough_toolchain_env: Vec<(&'static str, std::ffi::OsString)> = Vec::new();
+        if let Some(ref p) = cargo_home {
+            passthrough_toolchain_env.push(("CARGO_HOME", p.as_os_str().to_os_string()));
+        }
+        if let Some(ref p) = rustup_home {
+            passthrough_toolchain_env.push(("RUSTUP_HOME", p.as_os_str().to_os_string()));
+        }
+        for var in [
+            "RUSTUP_TOOLCHAIN",
+            "DEVELOPER_DIR",
+            "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET",
+        ] {
+            if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                passthrough_toolchain_env.push((var, val));
+            }
+        }
+
+        let path_val = build_sandbox_path(
+            &work_dir,
+            &self.config.workspace_dir,
+            host_home.as_deref(),
+            cargo_home.as_deref(),
+            rustup_home.as_deref(),
+            rustup_toolchain.as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        );
+
+        let mut base_env: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+            ("PATH".into(), path_val.clone().into()),
+            ("HOME".into(), self.config.agent_home_dir.as_os_str().to_os_string()),
+            ("TMPDIR".into(), agent_tmp.as_os_str().to_os_string()),
+            ("TMP".into(), agent_tmp.as_os_str().to_os_string()),
+            ("TEMP".into(), agent_tmp.as_os_str().to_os_string()),
+            ("CARGO_TARGET_DIR".into(), cargo_target_dir.as_os_str().to_os_string()),
+            ("PNPM_STORE_DIR".into(), pnpm_store_dir.as_os_str().to_os_string()),
+            ("npm_config_store_dir".into(), pnpm_store_dir.as_os_str().to_os_string()),
+            ("AOS_SANDBOX_ID".into(), self.instance_id.clone().into()),
+            ("AOS_ORG_ID".into(), self.config.identity.org_id.clone().into()),
+            ("AOS_AGENT_ID".into(), self.config.identity.agent_id.clone().into()),
+            ("AOS_AGENT_ROLE".into(), self.config.identity.role.clone().into()),
+            ("AOS_WORKSPACE".into(), self.config.workspace_dir.as_os_str().to_os_string()),
+            ("AOS_ORG_SHARED_RO".into(), self.config.org_shared_ro_dir.as_os_str().to_os_string()),
+            ("AOS_ORG_AGENT_PUB".into(), self.config.org_agent_pub_dir.as_os_str().to_os_string()),
+        ];
+        for (k, v) in &passthrough_toolchain_env {
+            base_env.push(((*k).into(), v.clone()));
+        }
+        let ws_node_modules = self.config.workspace_dir.join("node_modules");
+        if ws_node_modules.exists() {
+            base_env.push(("NODE_PATH".into(), ws_node_modules.as_os_str().to_os_string()));
+        }
+        if let Some(ref proxy) = self.config.egress_proxy_addr {
+            base_env.push(("HTTP_PROXY".into(), proxy.into()));
+            base_env.push(("HTTPS_PROXY".into(), proxy.into()));
+        }
+        if let Some(&first_port) = leased_ports.first().or_else(|| active_loopback_ports.first()) {
+            let joined: Vec<String> = active_loopback_ports
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            base_env.push(("AOS_LOOPBACK_PORTS".into(), joined.join(",").into()));
+            base_env.push(("AOS_DEV_PORT".into(), first_port.to_string().into()));
+        }
+        for (k, v) in &spec.env {
+            if is_reserved_sandbox_env_key(k) || k.is_empty() || k.contains('=') {
+                continue;
+            }
+            base_env.push((k.into(), v.into()));
+        }
+
         let (mut cmd, profile_label) = if cfg!(target_os = "macos")
             && !kernel_sandbox_disabled
             && !nested_bg_inherited
@@ -1755,6 +2100,10 @@ impl SandboxInstance for NativeOsSandboxInstance {
             let sbpl = self.generate_macos_seatbelt_profile();
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(sbpl).arg(&spec.command).args(&spec.args);
+            c.env_clear();
+            for (k, v) in &base_env {
+                c.env(k, v);
+            }
             (c, "macos-seatbelt-kernel-enforced".to_string())
         } else if let Some(bwrap) = linux_bwrap_path()
             .filter(|_| !kernel_sandbox_disabled && !nested_bg_inherited)
@@ -1816,12 +2165,29 @@ impl SandboxInstance for NativeOsSandboxInstance {
                 }
             }
             let mut c = Command::new(bwrap);
-            c.args(bwrap_args).arg("--").args(shim_prefix);
+            c.env_clear().args(bwrap_args);
+            for (k, v) in &base_env {
+                c.arg("--setenv").arg(k).arg(v);
+            }
+            if let Some(ref guard) = egress_bridge {
+                c.arg("--setenv")
+                    .arg(bridge::BRIDGE_TOKEN_ENV)
+                    .arg(&guard.token);
+            }
+            if let Some(ref pguard) = preview_bridge {
+                c.arg("--setenv")
+                    .arg(bridge::PREVIEW_TOKEN_ENV)
+                    .arg(&pguard.token);
+            }
+            c.arg("--").args(shim_prefix);
             c.arg(&spec.command).args(&spec.args);
             (c, "linux-bwrap-namespace-enforced".to_string())
         } else if kernel_sandbox_disabled || nested_bg_inherited {
             let mut c = Command::new(&spec.command);
-            c.args(&spec.args);
+            c.args(&spec.args).env_clear();
+            for (k, v) in &base_env {
+                c.env(k, v);
+            }
             (c, "posix-isolated-env".to_string())
         } else {
             // Fail closed: running unconfined while reporting a sandbox would silently hand the
@@ -1834,152 +2200,68 @@ impl SandboxInstance for NativeOsSandboxInstance {
         };
 
         cmd.current_dir(&work_dir)
-            .env_clear()
-            .env(
-                "PATH",
-                "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-            )
-            .env("HOME", &self.config.agent_home_dir);
-        let agent_tmp = ensure_agent_tmp_dir(&self.config.agent_home_dir);
-        cmd.env("TMPDIR", &agent_tmp)
-            .env("TMP", &agent_tmp)
-            .env("TEMP", &agent_tmp)
-            .env("CARGO_TARGET_DIR", &cargo_target_dir)
-            .env("PNPM_STORE_DIR", &pnpm_store_dir)
-            .env("npm_config_store_dir", &pnpm_store_dir)
-            .env("AOS_SANDBOX_ID", &self.instance_id)
-            .env("AOS_ORG_ID", &self.config.identity.org_id)
-            .env("AOS_AGENT_ID", &self.config.identity.agent_id)
-            .env("AOS_AGENT_ROLE", &self.config.identity.role)
-            .env("AOS_WORKSPACE", &self.config.workspace_dir)
-            .env("AOS_ORG_SHARED_RO", &self.config.org_shared_ro_dir)
-            .env("AOS_ORG_AGENT_PUB", &self.config.org_agent_pub_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        // `HOME` is redirected to the agent home, which would hide the host Rust/cargo toolchain
-        // (registry cache, installed toolchains) and Node/Python virtualenvs inside `proc_exec`.
-        // Expose them read-only by path; Seatbelt still denies writes outside the CoW roots.
-        let host_home = std::env::var("HOME").ok().map(PathBuf::from);
-        let isolated_deps_cargo = self.config.agent_home_dir.join("deps/cargo_home");
-        let cargo_home = if isolated_deps_cargo.is_dir() {
-            Some(isolated_deps_cargo)
-        } else {
-            std::env::var("CARGO_HOME")
-                .ok()
-                .map(PathBuf::from)
-                .or_else(|| host_home.as_ref().map(|h| h.join(".cargo")))
-                .filter(|p| p.is_dir())
-        };
-        let rustup_home = std::env::var("RUSTUP_HOME")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| host_home.as_ref().map(|h| h.join(".rustup")))
-            .filter(|p| p.is_dir());
-        let rustup_toolchain = std::env::var("RUSTUP_TOOLCHAIN").ok();
-
-        let mut passthrough_toolchain_env: Vec<(&'static str, std::ffi::OsString)> = Vec::new();
-        if let Some(ref p) = cargo_home {
-            passthrough_toolchain_env.push(("CARGO_HOME", p.as_os_str().to_os_string()));
-        }
-        if let Some(ref p) = rustup_home {
-            passthrough_toolchain_env.push(("RUSTUP_HOME", p.as_os_str().to_os_string()));
-        }
-        for var in [
-            "RUSTUP_TOOLCHAIN",
-            "DEVELOPER_DIR",
-            "SDKROOT",
-            "MACOSX_DEPLOYMENT_TARGET",
-        ] {
-            if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-                passthrough_toolchain_env.push((var, val));
-            }
-        }
-        for (k, v) in &passthrough_toolchain_env {
-            cmd.env(k, v);
-        }
-
-        let path_val = build_sandbox_path(
-            &work_dir,
-            &self.config.workspace_dir,
-            host_home.as_deref(),
-            cargo_home.as_deref(),
-            rustup_home.as_deref(),
-            rustup_toolchain.as_deref(),
-            std::env::var_os("PATH").as_deref(),
-        );
-        cmd.env("PATH", &path_val);
-
-        let ws_node_modules = self.config.workspace_dir.join("node_modules");
-        if ws_node_modules.exists() {
-            cmd.env("NODE_PATH", &ws_node_modules);
-        }
-
-        if let Some(ref proxy) = self.config.egress_proxy_addr {
-            cmd.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
-        }
-
-        if let Some(&first_port) = leased_ports.first().or_else(|| active_loopback_ports.first()) {
-            let joined: Vec<String> = active_loopback_ports
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            cmd.env("AOS_LOOPBACK_PORTS", joined.join(","))
-                .env("AOS_DEV_PORT", first_port.to_string());
-        }
-
-        for (k, v) in &spec.env {
-            if is_reserved_sandbox_env_key(k) {
-                continue;
-            }
-            cmd.env(k, v);
-        }
-
-        if let Some(ref guard) = egress_bridge {
-            cmd.env(bridge::BRIDGE_TOKEN_ENV, &guard.token);
-        }
-        if let Some(ref pguard) = preview_bridge {
-            cmd.env(bridge::PREVIEW_TOKEN_ENV, &pguard.token);
-        }
-
         if spec.background {
-            let bg_dir = self.config.agent_home_dir.join("bg_jobs");
-            std::fs::create_dir_all(&bg_dir)?;
             let tag = uuid::Uuid::new_v4().to_string();
-            let tmp_out = bg_dir.join(format!("job-{}.stdout.log", tag));
-            let tmp_err = bg_dir.join(format!("job-{}.stderr.log", tag));
-            let out_file = std::fs::File::create(&tmp_out)?;
-            let err_file = std::fs::File::create(&tmp_err)?;
+            let bg_logs = PreparedBgJobLogs::open_anchored(&self.config.agent_home_dir, &tag)?;
+            let out_stdio = Stdio::from(
+                bg_logs
+                    .out_file
+                    .try_clone()
+                    .context("cloning background stdout log fd")?,
+            );
+            let err_stdio = Stdio::from(
+                bg_logs
+                    .err_file
+                    .try_clone()
+                    .context("cloning background stderr log fd")?,
+            );
             // Never inherit the server's stdin: under MCP stdio it is the JSON-RPC stream.
             cmd.stdin(Stdio::null())
-                .stdout(Stdio::from(out_file))
-                .stderr(Stdio::from(err_file))
+                .stdout(out_stdio)
+                .stderr(err_stdio)
                 .kill_on_drop(false);
             #[cfg(unix)]
             cmd.process_group(0);
 
-            let mut child = cmd.spawn()?;
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(err) => {
+                    bg_logs.cleanup_tmp();
+                    return Err(err.into());
+                }
+            };
             let pid = child.id().unwrap_or(0);
             if pid > 0 {
-                self.active_pgids.lock().unwrap().insert(pid);
+                self.active_pgids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(pid);
             }
-            let pid_out = bg_dir.join(format!("{}.stdout.log", pid));
-            let pid_err = bg_dir.join(format!("{}.stderr.log", pid));
-            let pid_exit = bg_dir.join(format!("{}.exit", pid));
-            let _ = std::fs::rename(&tmp_out, &pid_out);
-            let _ = std::fs::rename(&tmp_err, &pid_err);
+            let (pid_out, pid_err) = bg_logs.finalize_for_pid(pid);
 
             let active_pgids = self.active_pgids.clone();
+            let agent_home_dir = self.config.agent_home_dir.clone();
+            let exit_rel = PathBuf::from(format!("bg_jobs/{pid}.exit"));
             tokio::spawn(async move {
                 let _keep_bridge = egress_bridge;
                 let _keep_preview = preview_bridge;
                 let _keep_ports = port_lease;
                 if let Ok(status) = child.wait().await {
                     let code = status.code().unwrap_or(-1);
-                    let _ = tokio::fs::write(&pid_exit, code.to_string()).await;
+                    let _ = aos_core::security::write_file_no_symlink_under_root(
+                        &agent_home_dir,
+                        &exit_rel,
+                        code.to_string().as_bytes(),
+                    );
                 }
                 if pid > 0 {
-                    active_pgids.lock().unwrap().remove(&pid);
+                    active_pgids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&pid);
                 }
             });
 
@@ -2026,47 +2308,9 @@ impl SandboxInstance for NativeOsSandboxInstance {
                 .args(&spec.args)
                 .current_dir(&work_dir)
                 .env_clear()
-                .env("PATH", &path_val)
-                .env("HOME", &self.config.agent_home_dir);
-            let agent_tmp = ensure_agent_tmp_dir(&self.config.agent_home_dir);
-            fallback
-                .env("TMPDIR", &agent_tmp)
-                .env("TMP", &agent_tmp)
-                .env("TEMP", &agent_tmp)
-                .env("CARGO_TARGET_DIR", &cargo_target_dir)
-                .env("PNPM_STORE_DIR", &pnpm_store_dir)
-                .env("npm_config_store_dir", &pnpm_store_dir)
-                .env("AOS_SANDBOX_ID", &self.instance_id)
-                .env("AOS_ORG_ID", &self.config.identity.org_id)
-                .env("AOS_AGENT_ID", &self.config.identity.agent_id)
-                .env("AOS_AGENT_ROLE", &self.config.identity.role)
-                .env("AOS_WORKSPACE", &self.config.workspace_dir)
-                .env("AOS_ORG_SHARED_RO", &self.config.org_shared_ro_dir)
-                .env("AOS_ORG_AGENT_PUB", &self.config.org_agent_pub_dir)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            for (k, v) in &passthrough_toolchain_env {
-                fallback.env(k, v);
-            }
-            if ws_node_modules.exists() {
-                fallback.env("NODE_PATH", &ws_node_modules);
-            }
-            if let Some(ref proxy) = self.config.egress_proxy_addr {
-                fallback.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
-            }
-            if let Some(&first_port) = leased_ports.first().or_else(|| active_loopback_ports.first()) {
-                let joined: Vec<String> = active_loopback_ports
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect();
-                fallback
-                    .env("AOS_LOOPBACK_PORTS", joined.join(","))
-                    .env("AOS_DEV_PORT", first_port.to_string());
-            }
-            for (k, v) in &spec.env {
-                if is_reserved_sandbox_env_key(k) {
-                    continue;
-                }
+            for (k, v) in &base_env {
                 fallback.env(k, v);
             }
             let fb_out =
@@ -2096,7 +2340,13 @@ impl SandboxInstance for NativeOsSandboxInstance {
         self.paused.store(true, Ordering::SeqCst);
         #[cfg(unix)]
         {
-            let pgids: Vec<u32> = self.active_pgids.lock().unwrap().iter().copied().collect();
+            let pgids: Vec<u32> = self
+                .active_pgids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .collect();
             for pgid in pgids {
                 signal_process_group(pgid, libc::SIGSTOP);
             }
@@ -2108,7 +2358,13 @@ impl SandboxInstance for NativeOsSandboxInstance {
         self.paused.store(false, Ordering::SeqCst);
         #[cfg(unix)]
         {
-            let pgids: Vec<u32> = self.active_pgids.lock().unwrap().iter().copied().collect();
+            let pgids: Vec<u32> = self
+                .active_pgids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .collect();
             for pgid in pgids {
                 signal_process_group(pgid, libc::SIGCONT);
             }
@@ -2118,7 +2374,12 @@ impl SandboxInstance for NativeOsSandboxInstance {
 
     async fn destroy(&self) -> anyhow::Result<()> {
         self.paused.store(true, Ordering::SeqCst);
-        let pgids: Vec<u32> = self.active_pgids.lock().unwrap().drain().collect();
+        let pgids: Vec<u32> = self
+            .active_pgids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
         for pgid in pgids {
             kill_process_group(pgid);
         }
@@ -3583,5 +3844,138 @@ t.join(timeout=2)
         assert!(NativeOsSandboxInstance::SAFE_TOOLCHAIN_SUBDIRS.contains(&".m2/repository"));
         assert!(NativeOsSandboxInstance::SAFE_TOOLCHAIN_SUBDIRS.contains(&".cache/uv"));
         assert!(NativeOsSandboxInstance::SAFE_TOOLCHAIN_SUBDIRS.contains(&".scarb"));
+    }
+
+    #[test]
+    fn reserved_env_filters_all_ld_dyld_and_dangerous_loader_vars() {
+        for bad in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "LD_PROFILE",
+            "ld_debug",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "dyld_framework_path",
+            "GCONV_PATH",
+            "GLIBC_TUNABLES",
+            "HOSTALIASES",
+            "GETCONF_DIR",
+            "NLSPATH",
+            "MALLOC_TRACE",
+            "PYTHONSTARTUP",
+            "PERL5OPT",
+            "RUBYOPT",
+        ] {
+            assert!(
+                super::is_reserved_sandbox_env_key(bad),
+                "expected {bad} to be rejected"
+            );
+        }
+        assert!(!super::is_reserved_sandbox_env_key("MY_APP_CONFIG"));
+        assert!(!super::is_reserved_sandbox_env_key("RUST_LOG"));
+    }
+
+    #[test]
+    fn bwrap_args_include_clearenv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SandboxConfig {
+            identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+            tier: IsolationTier::NativeOsSandbox,
+            limits: ResourceLimits::default(),
+            workspace_dir: tmp.path().join("ws"),
+            agent_home_dir: tmp.path().join("home"),
+            org_shared_ro_dir: tmp.path().join("ro"),
+            org_agent_pub_dir: tmp.path().join("pub"),
+            egress_proxy_addr: None,
+            host_source_dir: None,
+            tighten_home_read: true,
+            allowed_loopback_ports: Vec::new(),
+            isolate_loopback_only: true,
+        };
+        let args = NativeOsSandboxInstance::new(cfg).generate_linux_bwrap_args();
+        assert!(args.iter().any(|a| a == "--clearenv"), "{args:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_bg_jobs_is_refused() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, home.join("bg_jobs")).unwrap();
+
+        let err = match PreparedBgJobLogs::open_anchored(&home, "test-tag") {
+            Ok(_) => panic!("expected symlinked bg_jobs to be refused"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        if !nested_in_aegis_sandbox() {
+            let sbx = NativeOsSandboxDriver
+                .create_sandbox(SandboxConfig {
+                    identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+                    tier: IsolationTier::NativeOsSandbox,
+                    limits: ResourceLimits::default(),
+                    workspace_dir: ws,
+                    agent_home_dir: home,
+                    org_shared_ro_dir: tmp.path().join("ro"),
+                    org_agent_pub_dir: tmp.path().join("pub"),
+                    egress_proxy_addr: None,
+                    host_source_dir: None,
+                    tighten_home_read: true,
+                    allowed_loopback_ports: Vec::new(),
+                    isolate_loopback_only: true,
+                })
+                .await
+                .unwrap();
+            let exec_err = sbx
+                .exec(ExecSpec {
+                    command: "true".to_string(),
+                    args: vec![],
+                    cwd: None,
+                    env: HashMap::new(),
+                    timeout_ms: Some(5_000),
+                    background: true,
+                })
+                .await
+                .unwrap_err();
+            assert!(exec_err.to_string().contains("symlink"), "{exec_err}");
+        }
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn spawn_pipe_reader_caps_at_4mib_and_drains_rest() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let (buf, task) = spawn_pipe_reader(Some(reader));
+
+        let total = MAX_PIPE_CAPTURE_BYTES + 32 * 1024;
+        let write_task = tokio::spawn(async move {
+            let block = vec![b'A'; 8192];
+            let mut written = 0;
+            while written < total {
+                let take = (total - written).min(block.len());
+                writer.write_all(&block[..take]).await.unwrap();
+                written += take;
+            }
+            writer.shutdown().await.unwrap();
+        });
+
+        write_task.await.unwrap();
+        task.await.unwrap();
+        let captured = buf.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            captured.len(),
+            MAX_PIPE_CAPTURE_BYTES + PIPE_TRUNCATION_MARKER.len()
+        );
+        assert!(captured.ends_with(PIPE_TRUNCATION_MARKER));
     }
 }

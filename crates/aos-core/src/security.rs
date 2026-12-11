@@ -82,6 +82,63 @@ pub fn is_forbidden_outbound_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` when an HTTP `Host` header refers strictly to a loopback host
+/// (`localhost`, any `127.0.0.0/8` IPv4 address, or bracketed `[::1]` / IPv6 loopback),
+/// with an optional valid numeric `:port`. Rejects empty values, invalid ports,
+/// unbracketed colons, userinfo, paths, or trailing characters.
+pub fn is_loopback_host_header(host_header: &str) -> bool {
+    let host = host_header.trim();
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let inside = &rest[..end];
+        let port_part = &rest[end + 1..];
+        if !port_part.is_empty() {
+            let Some(port_str) = port_part.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().is_err()
+            {
+                return false;
+            }
+        }
+        return inside
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
+    {
+        return true;
+    }
+    if let Some((name, port_str)) = host.rsplit_once(':') {
+        if name.contains(':') {
+            return false;
+        }
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().is_err()
+        {
+            return false;
+        }
+        return name.eq_ignore_ascii_case("localhost")
+            || name
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback());
+    }
+    false
+}
+
 /// Returns `true` when `file_name` names a dotenv secret file (case-insensitive), allowing
 /// non-secret templates (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `.env.schema`).
 pub fn is_dotenv_secret_filename(file_name: &str) -> bool {
@@ -440,11 +497,12 @@ mod unix_anchored {
         let c_leaf = to_cstring(leaf[0])?;
 
         // SAFETY: `parent_fd` is a valid directory FD and `c_leaf` is NUL-terminated.
+        // O_NONBLOCK prevents opening a FIFO/named pipe from blocking indefinitely before fstat.
         let raw = unsafe {
             libc::openat(
                 parent_fd.as_raw_fd(),
                 c_leaf.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if raw < 0 {
@@ -864,5 +922,69 @@ mod tests {
         // Parent traversal and absolute path are rejected
         assert!(write_file_no_symlink_under_root(&root, Path::new("../x"), b"a").is_err());
         assert!(write_file_no_symlink_under_root(&root, Path::new("/etc/passwd"), b"a").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anchored_read_file_rejects_fifo_immediately() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let fifo_path = root.join("pipe.fifo");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+        let err = read_file_no_symlink_under_root(&root, Path::new("pipe.fifo")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn loopback_host_header_accepts_loopback_and_rejects_invalid() {
+        for ok in [
+            "localhost",
+            "LOCALHOST",
+            "localhost:8080",
+            "LocalHost:443",
+            "127.0.0.1",
+            "127.0.0.1:18080",
+            "127.0.1.5:3000",
+            "[::1]",
+            "[::1]:8080",
+            "[0:0:0:0:0:0:0:1]:9000",
+            " 127.0.0.1:80 ",
+        ] {
+            assert!(is_loopback_host_header(ok), "expected loopback for {ok:?}");
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "example.com",
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+            "127.0.0.1:",
+            "127.0.0.1:abc",
+            "127.0.0.1:+80",
+            "127.0.0.1:99999",
+            "127.0.0.1:80/path",
+            "127.0.0.1:80 trailing",
+            "user@localhost",
+            "::1",
+            "::1:8080",
+            "[::1",
+            "[::1]junk",
+            "[::1]:",
+            "[::1]:99999",
+            "[::1]:+80",
+            "[fe80::1]",
+            "[::ffff:127.0.0.1]",
+            "192.168.1.1",
+        ] {
+            assert!(!is_loopback_host_header(bad), "expected rejection for {bad:?}");
+        }
     }
 }

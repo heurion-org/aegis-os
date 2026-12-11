@@ -3,8 +3,12 @@
 use anyhow::{bail, Context};
 use aos_guest_init::{GUEST_CONTROL_VSOCK_PORT, GUEST_EGRESS_VSOCK_PORT};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+
+const VMM_REST_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_VMM_REST_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VfkitFlavor {
@@ -119,8 +123,9 @@ pub fn build_vfkit_args(spec: &VfkitLaunchSpec) -> Vec<String> {
 
 /// Calls `vfkit` / `krunkit` `--restful-uri` control socket (`POST /vm/state` -> `"Pause"` / `"Resume"` / `"HardStop"`).
 pub async fn vfkit_set_vm_state(rest_sock: &Path, state: &str) -> anyhow::Result<()> {
-    let mut stream = UnixStream::connect(rest_sock)
+    let mut stream = tokio::time::timeout(VMM_REST_IO_TIMEOUT, UnixStream::connect(rest_sock))
         .await
+        .with_context(|| format!("timed out connecting to VMM REST socket {}", rest_sock.display()))?
         .with_context(|| format!("connecting to VMM REST socket {}", rest_sock.display()))?;
     let body = serde_json::json!({ "state": state }).to_string();
     let req = format!(
@@ -128,10 +133,23 @@ pub async fn vfkit_set_vm_state(rest_sock: &Path, state: &str) -> anyhow::Result
         body.len(),
         body
     );
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
+    tokio::time::timeout(VMM_REST_IO_TIMEOUT, async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .context("timed out writing VMM REST state request")??;
+
     let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await?;
+    tokio::time::timeout(
+        VMM_REST_IO_TIMEOUT,
+        (&mut stream)
+            .take(MAX_VMM_REST_RESPONSE_BYTES as u64)
+            .read_to_end(&mut resp),
+    )
+    .await
+    .context("timed out reading VMM REST state response")??;
     let head = String::from_utf8_lossy(&resp);
     let status_line = head.lines().next().unwrap_or("");
     if !status_line.contains(" 200") && !status_line.contains(" 202") && !status_line.contains(" 204") {

@@ -368,10 +368,6 @@ pub async fn run_shim_with_previews(
     } else {
         None
     };
-    // Remove tokens from our own process environment immediately so `/proc/<ppid>/environ` or any
-    // child inspection cannot observe them.
-    std::env::remove_var(BRIDGE_TOKEN_ENV);
-    std::env::remove_var(PREVIEW_TOKEN_ENV);
 
     let Some((program, args)) = cmd.split_first() else {
         bail!("egress-shim: no command given");
@@ -626,7 +622,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_shim_with_previews_strips_tokens_from_process_and_child_env() {
+    async fn run_shim_with_previews_strips_tokens_from_child_env() {
         let token = new_token();
         std::env::set_var(BRIDGE_TOKEN_ENV, &token);
         std::env::set_var(PREVIEW_TOKEN_ENV, &token);
@@ -646,8 +642,8 @@ mod tests {
         )
         .await
         .unwrap();
+        std::env::remove_var(BRIDGE_TOKEN_ENV);
+        std::env::remove_var(PREVIEW_TOKEN_ENV);
         assert_eq!(code, 0);
-        assert!(std::env::var_os(BRIDGE_TOKEN_ENV).is_none());
-        assert!(std::env::var_os(PREVIEW_TOKEN_ENV).is_none());
     }
 }

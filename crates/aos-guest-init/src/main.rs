@@ -15,8 +15,70 @@ async fn main() -> anyhow::Result<()> {
                 let cmdline = std::fs::read_to_string("/proc/cmdline")
                     .context("reading /proc/cmdline in MicroVM guest")?;
                 let cfg = GuestBootConfig::from_kernel_cmdline(&cmdline)?;
+                // Mask /proc/cmdline best-effort so non-root guest processes cannot read boot tokens.
+                unsafe {
+                    let _ = libc::mount(
+                        c"/dev/null".as_ptr(),
+                        c"/proc/cmdline".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND | libc::MS_RDONLY,
+                        std::ptr::null(),
+                    );
+                    let _ = libc::mount(
+                        std::ptr::null(),
+                        c"/proc/cmdline".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                        std::ptr::null(),
+                    );
+                }
                 aos_guest_init::mount_linux_virtiofs_shares(&cfg)?;
-                aos_guest_init::serve_guest_vsock(cfg).await?;
+                let mut sigchld =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+                        .context("installing SIGCHLD zombie reaper in PID 1")?;
+                let reaper = tokio::spawn(async move {
+                    while sigchld.recv().await.is_some() {
+                        for _ in 0..5 {
+                            if !aos_guest_init::has_active_direct_children() {
+                                let mut status: libc::c_int = 0;
+                                while unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } > 0
+                                {
+                                }
+                                break;
+                            }
+                            let si_pid = {
+                                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                                let rc = unsafe {
+                                    libc::waitid(
+                                        libc::P_ALL,
+                                        0,
+                                        &mut info,
+                                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                                    )
+                                };
+                                if rc == 0 {
+                                    unsafe { info.si_pid() }
+                                } else {
+                                    0
+                                }
+                            };
+                            if si_pid <= 0 {
+                                break;
+                            }
+                            if !aos_guest_init::is_direct_child_pid(si_pid as u32) {
+                                let mut status: libc::c_int = 0;
+                                unsafe {
+                                    libc::waitpid(si_pid, &mut status, libc::WNOHANG);
+                                }
+                                continue;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    }
+                });
+                let res = aos_guest_init::serve_guest_vsock(cfg).await;
+                reaper.abort();
+                res?;
                 Ok(())
             }
             if let Err(err) = run_pid1().await {
