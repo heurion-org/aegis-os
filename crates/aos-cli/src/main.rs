@@ -621,12 +621,17 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 enforcement
             };
-            let via = via.or_else(|| {
-                std::env::var("AOS_VIA")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
+            let (via, via_from_env) = match via {
+                Some(v) => (Some(v), false),
+                None => {
+                    let env_via = std::env::var("AOS_VIA")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let from_env = env_via.is_some();
+                    (env_via, from_env)
+                }
+            };
             let model = model.or_else(|| {
                 std::env::var("AOS_MODEL")
                     .ok()
@@ -652,6 +657,7 @@ async fn main() -> anyhow::Result<()> {
                 detach,
                 internal_detached_host,
                 via,
+                via_from_env,
                 model,
             };
             let code = launcher::run_with_options(

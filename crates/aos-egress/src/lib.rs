@@ -153,6 +153,7 @@ pub struct AegisEgressGateway {
     local_mcp_broker_endpoint: Arc<RwLock<Option<String>>>,
     registry_engine: Arc<RwLock<Option<Arc<RegistryProxyEngine>>>>,
     claude_bridge: Arc<RwLock<Option<ClaudeBridgeConfig>>>,
+    claude_bridge_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     tls_config: Arc<ClientConfig>,
 }
 
@@ -189,6 +190,7 @@ impl AegisEgressGateway {
             local_mcp_broker_endpoint: Arc::new(RwLock::new(None)),
             registry_engine: Arc::new(RwLock::new(None)),
             claude_bridge: Arc::new(RwLock::new(None)),
+            claude_bridge_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             tls_config,
         }
     }
@@ -1815,9 +1817,21 @@ impl AegisEgressGateway {
         pseudonym_table: Option<&PseudonymSessionTable>,
     ) -> anyhow::Result<UsageReport> {
         let chat_path = claude_bridge::join_openai_chat_path(&bridge.base_path);
+        if !claude_bridge::is_safe_http_path(&chat_path) {
+            bail!("unsafe OpenAI upstream request path");
+        }
+        let host_hdr = bridge.host_header();
+        if !claude_bridge::is_safe_http_header_value(&host_hdr) {
+            bail!("unsafe OpenAI upstream Host header");
+        }
         let upstream_headers = claude_bridge::build_openai_upstream_headers(bridge);
         let mut request = format!("POST {chat_path} HTTP/1.1\r\n");
         for (key, value) in &upstream_headers {
+            if !claude_bridge::is_valid_http_header_name(key)
+                || !claude_bridge::is_safe_http_header_value(value)
+            {
+                continue;
+            }
             let lower = key.to_ascii_lowercase();
             if matches!(
                 lower.as_str(),
@@ -1832,7 +1846,7 @@ impl AegisEgressGateway {
             }
             request.push_str(&format!("{key}: {value}\r\n"));
         }
-        request.push_str(&format!("Host: {}\r\n", bridge.host_header()));
+        request.push_str(&format!("Host: {host_hdr}\r\n"));
         request.push_str("Accept-Encoding: identity\r\n");
         request.push_str(&format!("Content-Length: {}\r\n", openai_body.len()));
         request.push_str("Connection: close\r\n\r\n");
@@ -2081,6 +2095,12 @@ impl AegisEgressGateway {
                 return Ok(sse_tx.usage_report());
             }
 
+            if parsed_head.is_compressed {
+                bail!(
+                    "upstream returned compressed HTTP body despite Accept-Encoding: identity"
+                );
+            }
+
             let mut decoded_body = Vec::new();
             let mut chunk_dec = if parsed_head.is_chunked {
                 Some(breaker::HttpChunkedDecoder::new())
@@ -2168,29 +2188,94 @@ impl AegisEgressGateway {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/oauth/token"),
         };
-        let (domain, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        let default_port = if use_tls { 443 } else { 80 };
+        let (domain, addr) = if let Some(after_open) = authority.strip_prefix('[') {
+            let close_idx = after_open.find(']').ok_or_else(|| {
+                anyhow::anyhow!("invalid IPv6 authority in OAuth token URL '{raw_url}'")
+            })?;
+            let host_inner = &after_open[..close_idx];
+            if host_inner.is_empty() {
+                bail!("empty IPv6 host in OAuth token URL '{raw_url}'");
+            }
+            let trailing = &after_open[close_idx + 1..];
+            let port = if trailing.is_empty() {
+                default_port
+            } else if let Some(port_str) = trailing.strip_prefix(':') {
+                port_str.parse::<u16>()?
+            } else {
+                bail!("invalid IPv6 port suffix in OAuth token URL '{raw_url}'");
+            };
+            (host_inner.to_string(), format!("[{host_inner}]:{port}"))
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            if h.contains(':') {
+                bail!("unbracketed IPv6 host in OAuth token URL '{raw_url}'");
+            }
             let parsed = p.parse::<u16>()?;
-            (h.to_string(), parsed)
+            (h.to_string(), format!("{h}:{parsed}"))
         } else {
-            (authority.to_string(), if use_tls { 443 } else { 80 })
+            (
+                authority.to_string(),
+                format!("{authority}:{default_port}"),
+            )
         };
-        let addr = format!("{domain}:{port}");
+        if domain.is_empty()
+            || !claude_bridge::is_safe_http_header_value(&domain)
+            || !claude_bridge::is_safe_http_path(path)
+        {
+            bail!("unsafe host or path in OAuth token URL '{raw_url}'");
+        }
         Ok((domain, addr, use_tls, path.to_string()))
     }
 
     /// Refreshes the configured OAuth access token on the host when expired/near expiry (within 5
     /// minutes) or when `force == true` (e.g., after an upstream 401).
-    async fn maybe_refresh_claude_bridge_oauth(&self, force: bool) -> Option<ClaudeBridgeConfig> {
+    async fn maybe_refresh_claude_bridge_oauth(
+        &self,
+        force: bool,
+        failed_access: Option<&str>,
+    ) -> Option<ClaudeBridgeConfig> {
+        {
+            let guard = self.claude_bridge.read().await;
+            let current = guard.as_ref()?;
+            let refresh = current.oauth_refresh.as_ref()?;
+            if !force {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let needs_refresh = current
+                    .api_key
+                    .as_deref()
+                    .is_none_or(|k| k.trim().is_empty())
+                    || refresh
+                        .expires_at_ms
+                        .is_some_and(|exp| exp > 0 && exp <= now_ms + 300_000);
+                if !needs_refresh {
+                    return None;
+                }
+            }
+        }
+
+        let _refresh_guard = self.claude_bridge_refresh_lock.lock().await;
+
         let current = self.claude_bridge.read().await.clone()?;
         let refresh = current.oauth_refresh.clone()?;
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let needs_refresh = force
-            || current.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
-            || refresh
-                .expires_at_ms
-                .is_some_and(|exp| exp > 0 && exp <= now_ms + 300_000);
-        if !needs_refresh {
-            return None;
+        if !force {
+            let still_needs_refresh = current
+                .api_key
+                .as_deref()
+                .is_none_or(|k| k.trim().is_empty())
+                || refresh
+                    .expires_at_ms
+                    .is_some_and(|exp| exp > 0 && exp <= now_ms + 300_000);
+            if !still_needs_refresh {
+                return Some(current);
+            }
+        } else if current
+            .api_key
+            .as_deref()
+            .is_some_and(|cur| !cur.trim().is_empty())
+            && failed_access != current.api_key.as_deref()
+        {
+            return Some(current);
         }
 
         let (tok_domain, default_addr, default_tls, tok_path) =
@@ -2212,8 +2297,13 @@ impl AegisEgressGateway {
             Self::form_urlencode_component(&refresh.refresh_token),
             Self::form_urlencode_component(&refresh.client_id)
         );
+        let host_hdr = if tok_domain.contains(':') {
+            format!("[{tok_domain}]")
+        } else {
+            tok_domain.clone()
+        };
         let http_req = format!(
-            "POST {tok_path} HTTP/1.1\r\nHost: {tok_domain}\r\nContent-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form_body}",
+            "POST {tok_path} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form_body}",
             form_body.len()
         );
 
@@ -2242,21 +2332,27 @@ impl AegisEgressGateway {
             .ok()?;
         let _ = conn.flush().await;
 
+        const MAX_OAUTH_RESP_BYTES: usize = 1024 * 1024;
         let mut raw_resp = Vec::new();
         let mut tmp = [0u8; 8192];
+        let mut hdr_bounds: Option<(usize, usize)> = None;
         loop {
             match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, conn.read(&mut tmp)).await {
                 Ok(Ok(0)) => break,
                 Ok(Ok(n)) => {
                     raw_resp.extend_from_slice(&tmp[..n]);
-                    if raw_resp.len() >= 1024 * 1024 {
+                    if let Some(bounds) = find_http_header_end(&raw_resp) {
+                        hdr_bounds = Some(bounds);
                         break;
+                    }
+                    if raw_resp.len() > 64 * 1024 {
+                        return None;
                     }
                 }
                 _ => break,
             }
         }
-        let (hdr_end, body_start) = find_http_header_end(&raw_resp)?;
+        let (hdr_end, body_start) = hdr_bounds?;
         let parsed_head = parse_http_response_head(&raw_resp[..hdr_end]);
         let status_code = parsed_head
             .status_line
@@ -2264,16 +2360,66 @@ impl AegisEgressGateway {
             .nth(1)
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(500);
-        if !(200..300).contains(&status_code) {
+        if !(200..300).contains(&status_code) || parsed_head.is_compressed {
             return None;
         }
-        let body_slice = &raw_resp[body_start..];
-        let body_plain = if parsed_head.is_chunked {
-            let mut dec = breaker::HttpChunkedDecoder::new();
-            dec.push(body_slice).ok()?
+        let initial_body = &raw_resp[body_start..];
+        let mut body_plain = Vec::new();
+        let mut chunk_dec = if parsed_head.is_chunked {
+            Some(breaker::HttpChunkedDecoder::new())
         } else {
-            body_slice.to_vec()
+            None
         };
+        if let Some(ref mut dec) = chunk_dec {
+            if !initial_body.is_empty() {
+                let part = dec.push(initial_body).ok()?;
+                let take = part.len().min(MAX_OAUTH_RESP_BYTES);
+                body_plain.extend_from_slice(&part[..take]);
+            }
+        } else if let Some(cl) = parsed_head.content_length {
+            if cl > MAX_OAUTH_RESP_BYTES {
+                return None;
+            }
+            let take = initial_body.len().min(cl);
+            body_plain.extend_from_slice(&initial_body[..take]);
+        } else {
+            let take = initial_body.len().min(MAX_OAUTH_RESP_BYTES);
+            body_plain.extend_from_slice(&initial_body[..take]);
+        }
+        loop {
+            if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
+                break;
+            }
+            if let Some(cl) = parsed_head.content_length {
+                if body_plain.len() >= cl {
+                    break;
+                }
+            }
+            if body_plain.len() >= MAX_OAUTH_RESP_BYTES {
+                break;
+            }
+            match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, conn.read(&mut tmp)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    if let Some(ref mut dec) = chunk_dec {
+                        let part = dec.push(&tmp[..n]).ok()?;
+                        let remaining = MAX_OAUTH_RESP_BYTES.saturating_sub(body_plain.len());
+                        let take = part.len().min(remaining);
+                        body_plain.extend_from_slice(&part[..take]);
+                    } else {
+                        let limit = parsed_head
+                            .content_length
+                            .map(|cl| cl.min(MAX_OAUTH_RESP_BYTES))
+                            .unwrap_or(MAX_OAUTH_RESP_BYTES);
+                        let remaining = limit.saturating_sub(body_plain.len());
+                        let take = n.min(remaining);
+                        body_plain.extend_from_slice(&tmp[..take]);
+                    }
+                }
+                _ => break,
+            }
+        }
+
         let tok_json: serde_json::Value = serde_json::from_slice(&body_plain).ok()?;
         let new_access = tok_json
             .get("access_token")
@@ -2309,22 +2455,31 @@ impl AegisEgressGateway {
                 .and_then(claude_bridge::extract_chatgpt_account_id_from_jwt)
         });
 
-        let mut guard = self.claude_bridge.write().await;
-        let cfg = guard.as_mut()?;
-        cfg.api_key = Some(new_access.clone());
-        if let Some(ref acct) = acct_id {
-            cfg.extra_headers
-                .retain(|(k, _)| !k.eq_ignore_ascii_case("chatgpt-account-id"));
-            cfg.extra_headers
-                .push(("chatgpt-account-id".to_string(), acct.clone()));
-        }
-        if let Some(ref mut r) = cfg.oauth_refresh {
-            if let Some(ref rt) = new_refresh {
-                r.refresh_token = rt.clone();
+        let (updated_cfg, persist_refresh) = {
+            let mut guard = self.claude_bridge.write().await;
+            let cfg = guard.as_mut()?;
+            cfg.api_key = Some(new_access.clone());
+            if let Some(ref acct) = acct_id {
+                cfg.extra_headers
+                    .retain(|(k, _)| !k.eq_ignore_ascii_case("chatgpt-account-id"));
+                cfg.extra_headers
+                    .push(("chatgpt-account-id".to_string(), acct.clone()));
             }
-            if let Some(exp) = new_expires_ms {
-                r.expires_at_ms = Some(exp);
-            }
+            let persist_refresh = if let Some(ref mut r) = cfg.oauth_refresh {
+                if let Some(ref rt) = new_refresh {
+                    r.refresh_token = rt.clone();
+                }
+                if let Some(exp) = new_expires_ms {
+                    r.expires_at_ms = Some(exp);
+                }
+                Some(r.clone())
+            } else {
+                None
+            };
+            (cfg.clone(), persist_refresh)
+        };
+
+        if let Some(ref r) = persist_refresh {
             claude_bridge::persist_refreshed_oauth_tokens(
                 r,
                 &new_access,
@@ -2334,7 +2489,7 @@ impl AegisEgressGateway {
                 acct_id.as_deref(),
             );
         }
-        Some(cfg.clone())
+        Some(updated_cfg)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2351,11 +2506,14 @@ impl AegisEgressGateway {
         pseudonym_table: Option<&PseudonymSessionTable>,
     ) -> anyhow::Result<UsageReport> {
         let mut active_bridge = self
-            .maybe_refresh_claude_bridge_oauth(false)
+            .maybe_refresh_claude_bridge_oauth(false, None)
             .await
             .unwrap_or_else(|| initial_bridge.clone());
 
         let responses_path = claude_bridge::join_codex_responses_path(&active_bridge.base_path);
+        if !claude_bridge::is_safe_http_path(&responses_path) {
+            bail!("unsafe Codex upstream request path");
+        }
         let max_auth_retries = if active_bridge.oauth_refresh.is_some() {
             2
         } else {
@@ -2363,10 +2521,26 @@ impl AegisEgressGateway {
         };
         let mut last_err: Option<anyhow::Error> = None;
 
-        for auth_attempt in 0..max_auth_retries {
+        struct ConnectedUpstreamResponse {
+            stream: Box<dyn ProxyStream>,
+            resp_buf: Vec<u8>,
+            hdrs_only_end: usize,
+            body_start: usize,
+        }
+
+        'auth_loop: for auth_attempt in 0..max_auth_retries {
+            let host_hdr = active_bridge.host_header();
+            if !claude_bridge::is_safe_http_header_value(&host_hdr) {
+                bail!("unsafe Codex upstream Host header");
+            }
             let upstream_headers = claude_bridge::build_codex_responses_headers(&active_bridge);
             let mut request = format!("POST {responses_path} HTTP/1.1\r\n");
             for (key, value) in &upstream_headers {
+                if !claude_bridge::is_valid_http_header_name(key)
+                    || !claude_bridge::is_safe_http_header_value(value)
+                {
+                    continue;
+                }
                 let lower = key.to_ascii_lowercase();
                 if matches!(
                     lower.as_str(),
@@ -2381,121 +2555,164 @@ impl AegisEgressGateway {
                 }
                 request.push_str(&format!("{key}: {value}\r\n"));
             }
-            request.push_str(&format!("Host: {}\r\n", active_bridge.host_header()));
+            request.push_str(&format!("Host: {host_hdr}\r\n"));
             request.push_str("Accept-Encoding: identity\r\n");
             request.push_str(&format!("Content-Length: {}\r\n", codex_body.len()));
             request.push_str("Connection: close\r\n\r\n");
 
             let addrs = Self::resolve_upstream_addrs(upstream_addr, allow_override_local).await?;
-            let addr = addrs[0];
-            let tcp = match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-                Ok(Ok(s)) => {
-                    let _ = s.set_nodelay(true);
-                    s
-                }
-                Ok(Err(err)) => {
-                    last_err = Some(err.into());
-                    continue;
-                }
-                Err(_) => {
-                    last_err = Some(anyhow::anyhow!("upstream TCP connect to {addr} timed out"));
-                    continue;
-                }
-            };
-            let mut upstream: Box<dyn ProxyStream> = if use_tls {
-                let name =
-                    ServerName::try_from(active_bridge.upstream_domain.clone()).map_err(|err| {
-                        anyhow::anyhow!(
-                            "invalid TLS server name '{}': {err}",
-                            active_bridge.upstream_domain
-                        )
-                    })?;
-                let connector = TlsConnector::from(self.tls_config.clone());
-                match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connector.connect(name, tcp)).await {
-                    Ok(Ok(tls)) => Box::new(tls),
+            if addrs.is_empty() {
+                bail!("no permitted public socket addresses resolved for '{upstream_addr}'");
+            }
+            let max_ip_attempts = addrs.len().clamp(1, 2);
+            let mut connected_resp: Option<ConnectedUpstreamResponse> = None;
+
+            for ip_attempt in 0..max_ip_attempts {
+                let addr = addrs[ip_attempt % addrs.len()];
+                let tcp = match tokio::time::timeout(
+                    UPSTREAM_CONNECT_TIMEOUT,
+                    TcpStream::connect(addr),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => {
+                        let _ = s.set_nodelay(true);
+                        s
+                    }
                     Ok(Err(err)) => {
                         last_err = Some(err.into());
                         continue;
                     }
                     Err(_) => {
                         last_err = Some(anyhow::anyhow!(
-                            "upstream TLS handshake to {} timed out",
-                            active_bridge.upstream_domain
+                            "upstream TCP connect to {addr} timed out"
                         ));
                         continue;
                     }
-                }
-            } else {
-                Box::new(tcp)
-            };
-
-            let write_res: std::io::Result<()> = match tokio::time::timeout(
-                UPSTREAM_WRITE_TIMEOUT,
-                async {
-                    if !codex_body.is_empty() && codex_body.len() <= 256 * 1024 {
-                        let mut combined = Vec::with_capacity(request.len() + codex_body.len());
-                        combined.extend_from_slice(request.as_bytes());
-                        combined.extend_from_slice(codex_body);
-                        upstream.write_all(&combined).await?;
-                    } else {
-                        upstream.write_all(request.as_bytes()).await?;
-                        if !codex_body.is_empty() {
-                            upstream.write_all(codex_body).await?;
+                };
+                let mut upstream: Box<dyn ProxyStream> = if use_tls {
+                    let name = ServerName::try_from(active_bridge.upstream_domain.clone())
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "invalid TLS server name '{}': {err}",
+                                active_bridge.upstream_domain
+                            )
+                        })?;
+                    let connector = TlsConnector::from(self.tls_config.clone());
+                    match tokio::time::timeout(
+                        UPSTREAM_CONNECT_TIMEOUT,
+                        connector.connect(name, tcp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(tls)) => Box::new(tls),
+                        Ok(Err(err)) => {
+                            last_err = Some(err.into());
+                            continue;
+                        }
+                        Err(_) => {
+                            last_err = Some(anyhow::anyhow!(
+                                "upstream TLS handshake to {} timed out",
+                                active_bridge.upstream_domain
+                            ));
+                            continue;
                         }
                     }
-                    upstream.flush().await
-                },
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "upstream write timed out",
-                )),
-            };
+                } else {
+                    Box::new(tcp)
+                };
 
-            let mut resp_buf: Vec<u8> = Vec::new();
-            let mut tmp = [0u8; 8192];
-            let mut hdr_bounds: Option<(usize, usize)> = None;
-            let mut header_read_err: Option<std::io::Error> = None;
-            loop {
-                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
-                    Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => {
-                        resp_buf.extend_from_slice(&tmp[..n]);
-                        if let Some(bounds) = find_http_header_end(&resp_buf) {
-                            hdr_bounds = Some(bounds);
+                let write_res: std::io::Result<()> = match tokio::time::timeout(
+                    UPSTREAM_WRITE_TIMEOUT,
+                    async {
+                        if !codex_body.is_empty() && codex_body.len() <= 256 * 1024 {
+                            let mut combined = Vec::with_capacity(request.len() + codex_body.len());
+                            combined.extend_from_slice(request.as_bytes());
+                            combined.extend_from_slice(codex_body);
+                            upstream.write_all(&combined).await?;
+                        } else {
+                            upstream.write_all(request.as_bytes()).await?;
+                            if !codex_body.is_empty() {
+                                upstream.write_all(codex_body).await?;
+                            }
+                        }
+                        upstream.flush().await
+                    },
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream write timed out",
+                    )),
+                };
+
+                let mut resp_buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let mut hdr_bounds: Option<(usize, usize)> = None;
+                let mut header_read_err: Option<std::io::Error> = None;
+                loop {
+                    match tokio::time::timeout(
+                        UPSTREAM_IDLE_READ_TIMEOUT,
+                        upstream.read(&mut tmp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
+                            resp_buf.extend_from_slice(&tmp[..n]);
+                            if let Some(bounds) = find_http_header_end(&resp_buf) {
+                                hdr_bounds = Some(bounds);
+                                break;
+                            }
+                            if resp_buf.len() > 64 * 1024 {
+                                break;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            header_read_err = Some(err);
                             break;
                         }
-                        if resp_buf.len() > 64 * 1024 {
+                        Err(_) => {
+                            header_read_err = Some(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "upstream header read timed out",
+                            ));
                             break;
                         }
                     }
-                    Ok(Err(err)) => {
-                        header_read_err = Some(err);
-                        break;
-                    }
-                    Err(_) => {
-                        header_read_err = Some(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "upstream header read timed out",
-                        ));
-                        break;
-                    }
                 }
+
+                let Some((hdrs_only_end, body_start)) = hdr_bounds else {
+                    if let Some(err) = write_res.err().or(header_read_err) {
+                        last_err = Some(err.into());
+                        continue;
+                    }
+                    last_err = Some(anyhow::anyhow!(
+                        "upstream {} closed connection before sending HTTP headers",
+                        active_bridge.upstream_domain
+                    ));
+                    continue;
+                };
+
+                connected_resp = Some(ConnectedUpstreamResponse {
+                    stream: upstream,
+                    resp_buf,
+                    hdrs_only_end,
+                    body_start,
+                });
+                break;
             }
 
-            let Some((hdrs_only_end, body_start)) = hdr_bounds else {
-                if let Some(err) = write_res.err().or(header_read_err) {
-                    last_err = Some(err.into());
-                    continue;
-                }
-                last_err = Some(anyhow::anyhow!(
-                    "upstream {} closed connection before sending HTTP headers",
-                    active_bridge.upstream_domain
-                ));
-                continue;
+            let Some(ConnectedUpstreamResponse {
+                stream: mut upstream,
+                resp_buf,
+                hdrs_only_end,
+                body_start,
+            }) = connected_resp
+            else {
+                break;
             };
 
             let initial_body = &resp_buf[body_start..];
@@ -2508,12 +2725,17 @@ impl AegisEgressGateway {
                 .unwrap_or(200);
 
             if status_code == 401 && auth_attempt + 1 < max_auth_retries {
-                if let Some(refreshed) = self.maybe_refresh_claude_bridge_oauth(true).await {
+                let failed_access = active_bridge.api_key.clone();
+                if let Some(refreshed) = self
+                    .maybe_refresh_claude_bridge_oauth(true, failed_access.as_deref())
+                    .await
+                {
                     active_bridge = refreshed;
-                    continue;
+                    continue 'auth_loop;
                 }
             }
 
+            let mut tmp = [0u8; 8192];
             if !(200..300).contains(&status_code) {
                 let mut err_body = Vec::new();
                 let mut chunk_dec = if parsed_head.is_chunked {
@@ -2542,7 +2764,12 @@ impl AegisEgressGateway {
                     if err_body.len() >= MAX_PROXY_BODY_BYTES {
                         break;
                     }
-                    match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                    match tokio::time::timeout(
+                        UPSTREAM_IDLE_READ_TIMEOUT,
+                        upstream.read(&mut tmp),
+                    )
+                    .await
+                    {
                         Ok(Ok(0)) => break,
                         Ok(Ok(n)) => {
                             if let Some(ref mut dec) = chunk_dec {
@@ -2569,6 +2796,12 @@ impl AegisEgressGateway {
                 return Ok(UsageReport::default());
             }
 
+            if parsed_head.is_compressed {
+                bail!(
+                    "upstream returned compressed HTTP body despite Accept-Encoding: identity"
+                );
+            }
+
             if client_wanted_stream {
                 let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                 if client.write_all(sse_head.as_bytes()).await.is_err() {
@@ -2586,6 +2819,7 @@ impl AegisEgressGateway {
             } else {
                 None
             };
+            let mut buffered_upstream_bytes: usize = 0;
 
             if !initial_body.is_empty() {
                 let plain = if let Some(ref mut dec) = chunk_dec {
@@ -2594,6 +2828,15 @@ impl AegisEgressGateway {
                     initial_body.to_vec()
                 };
                 if !plain.is_empty() {
+                    if !client_wanted_stream {
+                        buffered_upstream_bytes = buffered_upstream_bytes.saturating_add(plain.len());
+                        if buffered_upstream_bytes > MAX_PROXY_BODY_BYTES {
+                            bail!(
+                                "Codex upstream response exceeded {} bytes limit",
+                                MAX_PROXY_BODY_BYTES
+                            );
+                        }
+                    }
                     let out = sse_tx.push_bytes(&plain);
                     if client_wanted_stream && !out.is_empty() {
                         if client.write_all(&out).await.is_err() {
@@ -2608,7 +2851,8 @@ impl AegisEgressGateway {
                 if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
                     break;
                 }
-                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await
+                {
                     Ok(Ok(0)) => break,
                     Ok(Ok(n)) => {
                         let plain = if let Some(ref mut dec) = chunk_dec {
@@ -2617,6 +2861,16 @@ impl AegisEgressGateway {
                             tmp[..n].to_vec()
                         };
                         if !plain.is_empty() {
+                            if !client_wanted_stream {
+                                buffered_upstream_bytes =
+                                    buffered_upstream_bytes.saturating_add(plain.len());
+                                if buffered_upstream_bytes > MAX_PROXY_BODY_BYTES {
+                                    bail!(
+                                        "Codex upstream response exceeded {} bytes limit",
+                                        MAX_PROXY_BODY_BYTES
+                                    );
+                                }
+                            }
                             let out = sse_tx.push_bytes(&plain);
                             if client_wanted_stream && !out.is_empty() {
                                 if client.write_all(&out).await.is_err() {
@@ -2639,15 +2893,39 @@ impl AegisEgressGateway {
                 return Ok(sse_tx.usage_report());
             }
 
-            let (anthropic_body, report) = sse_tx.into_anthropic_json_response()?;
-            let out_head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                anthropic_body.len()
-            );
-            let _ = client.write_all(out_head.as_bytes()).await;
-            let _ = client.write_all(&anthropic_body).await;
-            let _ = client.flush().await;
-            return Ok(report);
+            match sse_tx.into_anthropic_json_response() {
+                Ok((anthropic_body, report)) => {
+                    let out_head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        anthropic_body.len()
+                    );
+                    let _ = client.write_all(out_head.as_bytes()).await;
+                    let _ = client.write_all(&anthropic_body).await;
+                    let _ = client.flush().await;
+                    return Ok(report);
+                }
+                Err(err) => {
+                    let err_payload = serde_json::to_vec(&json!({
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": err.to_string(),
+                        }
+                    }))
+                    .unwrap_or_else(|_| {
+                        b"{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream error\"}}"
+                            .to_vec()
+                    });
+                    let out_head = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        err_payload.len()
+                    );
+                    let _ = client.write_all(out_head.as_bytes()).await;
+                    let _ = client.write_all(&err_payload).await;
+                    let _ = client.flush().await;
+                    return Ok(UsageReport::default());
+                }
+            }
         }
 
         Err(last_err.unwrap_or_else(|| {
@@ -7041,6 +7319,228 @@ Connection: close\r\n\r\n";
 
         proxy_handle.abort();
         auth_server.abort();
+        codex_server.abort();
+    }
+
+    #[test]
+    fn claude_bridge_parse_refresh_token_url_supports_ipv6() {
+        let (dom, addr, tls, path) =
+            AegisEgressGateway::parse_refresh_token_url("http://[::1]:8080/oauth/token").unwrap();
+        assert_eq!(dom, "::1");
+        assert_eq!(addr, "[::1]:8080");
+        assert!(!tls);
+        assert_eq!(path, "/oauth/token");
+
+        let (dom2, addr2, tls2, path2) =
+            AegisEgressGateway::parse_refresh_token_url("https://[2001:db8::1]/token").unwrap();
+        assert_eq!(dom2, "2001:db8::1");
+        assert_eq!(addr2, "[2001:db8::1]:443");
+        assert!(tls2);
+        assert_eq!(path2, "/token");
+    }
+
+    #[tokio::test]
+    async fn claude_bridge_concurrent_oauth_refresh_is_singleflight() {
+        let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_addr = auth_listener.local_addr().unwrap();
+        let auth_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let auth_hits_clone = auth_hits.clone();
+
+        let auth_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = auth_listener.accept().await else {
+                    break;
+                };
+                let hits = auth_hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    let body = json!({
+                        "access_token": "fresh-singleflight-tok",
+                        "refresh_token": "rt-2",
+                        "expires_in": 3600
+                    })
+                    .to_string();
+                    // Keep connection open briefly to also verify Content-Length bounded read stops immediately.
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let codex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let codex_addr = codex_listener.local_addr().unwrap();
+        let codex_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = codex_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let _ = sock.read(&mut buf).await;
+                    let sse = concat!(
+                        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_sf\"}}\n\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_sf\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let gw = Arc::new(AegisEgressGateway::new());
+        gw.allow_domains("acme", vec!["chatgpt.com".to_string()])
+            .await;
+        gw.set_upstream_override("auth.openai.com", &auth_addr.to_string(), false)
+            .await;
+        gw.set_upstream_override("chatgpt.com", &codex_addr.to_string(), false)
+            .await;
+        gw.set_claude_bridge(Some(ClaudeBridgeConfig {
+            provider_label: "codex".to_string(),
+            wire_protocol: ClaudeBridgeWireProtocol::OpenAiCodexResponses,
+            upstream_domain: "chatgpt.com".to_string(),
+            upstream_addr: "chatgpt.com:443".to_string(),
+            use_tls: true,
+            allow_local_upstream: false,
+            base_path: "/backend-api/codex".to_string(),
+            auth_scheme: ClaudeBridgeAuthScheme::Bearer,
+            api_key: Some("expired-tok".to_string()),
+            model_override: Some("gpt-5.1-codex".to_string()),
+            extra_headers: vec![],
+            oauth_refresh: Some(ClaudeBridgeOAuthRefresh {
+                token_url: claude_bridge::OPENAI_CODEX_OAUTH_TOKEN_URL.to_string(),
+                client_id: claude_bridge::OPENAI_CODEX_OAUTH_CLIENT_ID.to_string(),
+                refresh_token: "rt-1".to_string(),
+                expires_at_ms: Some(1),
+                persist_path: None,
+                persist_format: None,
+            }),
+        }))
+        .await;
+
+        let agent = AgentIdentity::new("acme", "claude-code", "Engineer");
+        let (proxy_addr, proxy_handle) = gw
+            .clone()
+            .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+            .await
+            .unwrap();
+
+        let send_one = || async {
+            let body = json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 64,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hi" }]
+            })
+            .to_string();
+            let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!(
+                "POST /__aegis/base/claude-bridge/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer aos-dummy\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).await.unwrap();
+            String::from_utf8_lossy(&raw).to_string()
+        };
+
+        let (r1, r2) = tokio::join!(send_one(), send_one());
+        assert!(r1.contains("200 OK") && r1.contains("\"ok\""), "{r1}");
+        assert!(r2.contains("200 OK") && r2.contains("\"ok\""), "{r2}");
+        assert_eq!(
+            auth_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "concurrent OAuth refresh should hit /oauth/token only once"
+        );
+
+        proxy_handle.abort();
+        auth_server.abort();
+        codex_server.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_bridge_codex_non_streaming_response_failed_returns_502_error_json() {
+        let codex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let codex_addr = codex_listener.local_addr().unwrap();
+        let codex_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = codex_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let _ = sock.read(&mut buf).await;
+                    let sse = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"codex rate limited\"}}}\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let gw = Arc::new(AegisEgressGateway::new());
+        gw.allow_domains("acme", vec!["chatgpt.com".to_string()])
+            .await;
+        gw.set_upstream_override("chatgpt.com", &codex_addr.to_string(), false)
+            .await;
+        gw.set_claude_bridge(Some(ClaudeBridgeConfig {
+            provider_label: "codex".to_string(),
+            wire_protocol: ClaudeBridgeWireProtocol::OpenAiCodexResponses,
+            upstream_domain: "chatgpt.com".to_string(),
+            upstream_addr: "chatgpt.com:443".to_string(),
+            use_tls: true,
+            allow_local_upstream: false,
+            base_path: "/backend-api/codex".to_string(),
+            auth_scheme: ClaudeBridgeAuthScheme::Bearer,
+            api_key: Some("tok-1".to_string()),
+            model_override: Some("gpt-5.1-codex".to_string()),
+            extra_headers: vec![],
+            oauth_refresh: None,
+        }))
+        .await;
+
+        let agent = AgentIdentity::new("acme", "claude-code", "Engineer");
+        let (proxy_addr, proxy_handle) = gw
+            .clone()
+            .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+            .await
+            .unwrap();
+
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hi" }]
+        })
+        .to_string();
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "POST /__aegis/base/claude-bridge/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer aos-dummy\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&raw).to_string();
+
+        assert!(resp_str.contains("HTTP/1.1 502 Bad Gateway"), "{resp_str}");
+        assert!(resp_str.contains("\"type\":\"error\""), "{resp_str}");
+        assert!(resp_str.contains("codex rate limited"), "{resp_str}");
+
+        proxy_handle.abort();
         codex_server.abort();
     }
 }

@@ -254,17 +254,22 @@ pub(crate) struct RunEgressOptions {
     pub detach: bool,
     pub internal_detached_host: bool,
     pub via: Option<String>,
+    pub via_from_env: bool,
     pub model: Option<String>,
 }
 
 pub(super) fn resolve_optional_claude_bridge(
     host_home: &Path,
     harvested_secrets: &std::collections::HashMap<String, String>,
+    command: &[String],
     egress_opts: &RunEgressOptions,
 ) -> anyhow::Result<Option<aos_egress::ClaudeBridgeConfig>> {
     let Some(ref via) = egress_opts.via else {
         return Ok(None);
     };
+    if egress_opts.via_from_env && !is_claude_command(command) {
+        return Ok(None);
+    }
     let cfg = claude_via::resolve_claude_bridge(
         via,
         egress_opts.model.as_deref(),
@@ -1412,6 +1417,15 @@ pub(super) async fn run_inner(
         profile.to_ascii_lowercase()
     };
 
+    if enforcement == "unsandboxed"
+        && egress_opts.via.is_some()
+        && (!egress_opts.via_from_env || is_claude_command(&command))
+    {
+        bail!(
+            "aos run: --via / AOS_VIA requires the sandbox egress proxy and cannot be combined with --unsandboxed"
+        );
+    }
+
     if enforcement == "unsandboxed" {
         let audit_dir = runtime_dir.join("audit");
         let _ = std::fs::create_dir_all(&audit_dir);
@@ -1550,8 +1564,12 @@ pub(super) async fn run_inner(
 
     let orig_command = command.clone();
     let harvested_secrets = harvest_host_secrets(host_home, &orig_command);
-    let claude_bridge =
-        resolve_optional_claude_bridge(host_home, &harvested_secrets, egress_opts)?;
+    let claude_bridge = resolve_optional_claude_bridge(
+        host_home,
+        &harvested_secrets,
+        &orig_command,
+        egress_opts,
+    )?;
     let (agent_bin_mounts, extra_path) = agent_mounts(host_home, &mut command)?;
 
     let session_id = format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
@@ -2140,8 +2158,12 @@ pub(super) async fn run_isolated_inner(
     };
 
     let harvested_secrets = harvest_host_secrets(host_home, command);
-    let claude_bridge =
-        resolve_optional_claude_bridge(host_home, &harvested_secrets, egress_opts)?;
+    let claude_bridge = resolve_optional_claude_bridge(
+        host_home,
+        &harvested_secrets,
+        command,
+        egress_opts,
+    )?;
     let session_id = format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let session_dir = runtime_dir.join("sessions").join(&session_id);
     let agent_home = session_dir.join("agent_home");
@@ -2571,8 +2593,12 @@ pub(super) async fn run_macos_inner(
     let seed_from_cow_base = egress_opts.seed_from_cow_base.as_deref();
     let tool_profile = egress_opts.tool_profile.as_deref();
     let harvested_secrets = harvest_host_secrets(host_home, command);
-    let claude_bridge =
-        resolve_optional_claude_bridge(host_home, &harvested_secrets, egress_opts)?;
+    let claude_bridge = resolve_optional_claude_bridge(
+        host_home,
+        &harvested_secrets,
+        command,
+        egress_opts,
+    )?;
     let session_id = format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let session_dir = runtime_dir.join("sessions").join(&session_id);
     let agent_home = session_dir.join("agent_home");
@@ -5051,6 +5077,149 @@ mod tests {
             !runtime_dir.join("audit/advisory.jsonl").exists(),
             "legacy audit/advisory.jsonl should not be created"
         );
+    }
+
+    #[test]
+    fn resolve_optional_claude_bridge_scopes_env_via_to_claude_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_home = tmp.path();
+        std::fs::create_dir_all(host_home.join(".local/share/opencode")).unwrap();
+        std::fs::write(
+            host_home.join(".local/share/opencode/auth.json"),
+            r#"{"opencode":{"type":"api","key":"oc-test-key"}}"#,
+        )
+        .unwrap();
+        let secrets = std::collections::HashMap::new();
+
+        let env_opts = RunEgressOptions {
+            via: Some("opencode".to_string()),
+            via_from_env: true,
+            ..Default::default()
+        };
+        assert!(
+            resolve_optional_claude_bridge(host_home, &secrets, &["codex".to_string()], &env_opts)
+                .unwrap()
+                .is_none(),
+            "AOS_VIA from env must not alter codex"
+        );
+        assert!(
+            resolve_optional_claude_bridge(
+                host_home,
+                &secrets,
+                &["opencode".to_string()],
+                &env_opts
+            )
+            .unwrap()
+            .is_none(),
+            "AOS_VIA from env must not alter opencode"
+        );
+        let claude_bridge = resolve_optional_claude_bridge(
+            host_home,
+            &secrets,
+            &["claude".to_string()],
+            &env_opts,
+        )
+        .unwrap()
+        .expect("AOS_VIA from env must apply to claude");
+        assert_eq!(claude_bridge.provider_label, "opencode");
+
+        let explicit_opts = RunEgressOptions {
+            via: Some("opencode".to_string()),
+            via_from_env: false,
+            ..Default::default()
+        };
+        let explicit_codex = resolve_optional_claude_bridge(
+            host_home,
+            &secrets,
+            &["codex".to_string()],
+            &explicit_opts,
+        )
+        .unwrap()
+        .expect("explicit --via must still resolve");
+        assert_eq!(explicit_codex.provider_label, "opencode");
+    }
+
+    #[tokio::test]
+    async fn run_inner_rejects_unsandboxed_with_via() {
+        let tmp = tempfile::tempdir().unwrap();
+        let temp_home = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = temp_home.join("project");
+        let runtime_dir = temp_home.join("runtime");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        let identity = AgentIdentity::new("org1", "claude-code", "Lead Agent");
+        let claude_cmd = vec!["claude".to_string()];
+
+        let err = run_inner(
+            &project,
+            &identity,
+            &runtime_dir,
+            "implement",
+            "code",
+            "unsandboxed",
+            &claude_cmd,
+            &temp_home,
+            &RunEgressOptions {
+                via: Some("opencode".to_string()),
+                via_from_env: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("--unsandboxed") && err.contains("--via"),
+            "expected error mentioning --unsandboxed and --via, got: {err}"
+        );
+
+        let env_claude_err = run_inner(
+            &project,
+            &identity,
+            &runtime_dir,
+            "implement",
+            "code",
+            "unsandboxed",
+            &claude_cmd,
+            &temp_home,
+            &RunEgressOptions {
+                via: Some("opencode".to_string()),
+                via_from_env: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            env_claude_err.contains("--unsandboxed") && env_claude_err.contains("--via"),
+            "expected error for AOS_VIA + --unsandboxed on claude, got: {env_claude_err}"
+        );
+
+        let non_claude_cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "true".to_string(),
+        ];
+        let ok_code = run_inner(
+            &project,
+            &identity,
+            &runtime_dir,
+            "implement",
+            "code",
+            "unsandboxed",
+            &non_claude_cmd,
+            &temp_home,
+            &RunEgressOptions {
+                via: Some("opencode".to_string()),
+                via_from_env: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("AOS_VIA from env on non-claude command should not block unsandboxed run");
+        assert_eq!(ok_code, 0);
     }
 
     #[test]

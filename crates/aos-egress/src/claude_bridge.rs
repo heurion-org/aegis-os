@@ -11,10 +11,10 @@
 //!   Anthropic Messages format.
 
 use crate::breaker::UsageReport;
-use crate::pseudonym::PseudonymSessionTable;
+use crate::pseudonym::{PseudonymSessionTable, StreamingTextRestorer};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 pub const CLAUDE_BRIDGE_PREFIX: &str = "/__aegis/base/claude-bridge";
 pub const OPENAI_CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -120,14 +120,56 @@ pub fn claude_bridge_route(raw_target: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+}
+
+pub(crate) fn is_safe_http_header_value(val: &str) -> bool {
+    !val.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
+pub(crate) fn is_safe_http_path(path: &str) -> bool {
+    !path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
+pub(crate) fn sanitize_http_path(path: &str) -> String {
+    path.chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
+}
+
 /// Cleanly joins an upstream `base_path` and incoming Anthropic `subpath`, deduplicating `/v1` when
 /// `base_path` already ends with `/v1` and `subpath` begins with `/v1/`.
 pub fn join_anthropic_path(base_path: &str, incoming_subpath: &str) -> String {
-    let (sub_path_only, query_suffix) = match incoming_subpath.split_once('?') {
+    let clean_base = sanitize_http_path(base_path);
+    let clean_sub = sanitize_http_path(incoming_subpath);
+    let (sub_path_only, query_suffix) = match clean_sub.split_once('?') {
         Some((p, q)) => (p, format!("?{q}")),
-        None => (incoming_subpath, String::new()),
+        None => (clean_sub.as_str(), String::new()),
     };
-    let base_trimmed = base_path.trim_end_matches('/');
+    let base_trimmed = clean_base.trim_end_matches('/');
     let sub_trimmed = sub_path_only.trim_start_matches('/');
     let effective_sub = if base_trimmed.ends_with("/v1") && sub_trimmed.starts_with("v1/") {
         &sub_trimmed[3..]
@@ -162,7 +204,8 @@ pub fn join_anthropic_path(base_path: &str, incoming_subpath: &str) -> String {
 /// Joins an OpenAI-compatible `base_path` with `/chat/completions`, defaulting empty/`/` to
 /// `/v1/chat/completions`.
 pub fn join_openai_chat_path(base_path: &str) -> String {
-    let trimmed = base_path.trim_end_matches('/');
+    let clean_base = sanitize_http_path(base_path);
+    let trimmed = clean_base.trim_end_matches('/');
     if trimmed.is_empty() {
         return "/v1/chat/completions".to_string();
     }
@@ -184,7 +227,7 @@ fn apply_bridge_auth_and_extra_headers(
 ) {
     if let Some(ref key) = cfg.api_key {
         let trimmed = key.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && is_safe_http_header_value(trimmed) {
             match cfg.auth_scheme {
                 ClaudeBridgeAuthScheme::Bearer => {
                     headers.insert("Authorization".to_string(), format!("Bearer {trimmed}"));
@@ -198,7 +241,7 @@ fn apply_bridge_auth_and_extra_headers(
     }
     for (k, v) in &cfg.extra_headers {
         let key = k.trim();
-        if !key.is_empty() {
+        if is_valid_http_header_name(key) && is_safe_http_header_value(v) {
             headers.insert(key.to_string(), v.clone());
         }
     }
@@ -213,7 +256,11 @@ pub fn build_anthropic_upstream_headers(
     let mut out = HashMap::new();
     let mut has_anthropic_version = false;
     for (k, v) in incoming {
-        let low = k.to_ascii_lowercase();
+        let key = k.trim();
+        if !is_valid_http_header_name(key) || !is_safe_http_header_value(v) {
+            continue;
+        }
+        let low = key.to_ascii_lowercase();
         if matches!(
             low.as_str(),
             "host"
@@ -235,14 +282,14 @@ pub fn build_anthropic_upstream_headers(
                 .filter(|tok| !tok.is_empty() && !tok.eq_ignore_ascii_case("oauth-2025-04-20"))
                 .collect();
             if !filtered.is_empty() {
-                out.insert(k.clone(), filtered.join(","));
+                out.insert(key.to_string(), filtered.join(","));
             }
             continue;
         }
         if low == "anthropic-version" {
             has_anthropic_version = true;
         }
-        out.insert(k.clone(), v.clone());
+        out.insert(key.to_string(), v.clone());
     }
     if !has_anthropic_version {
         out.insert("anthropic-version".to_string(), "2023-06-01".to_string());
@@ -266,7 +313,8 @@ pub fn build_openai_upstream_headers(cfg: &ClaudeBridgeConfig) -> HashMap<String
 /// Joins a ChatGPT/Codex backend `base_path` with `/responses`, defaulting empty/`/` to
 /// `/backend-api/codex/responses`.
 pub fn join_codex_responses_path(base_path: &str) -> String {
-    let trimmed = base_path.trim_end_matches('/');
+    let clean_base = sanitize_http_path(base_path);
+    let trimmed = clean_base.trim_end_matches('/');
     if trimmed.is_empty() {
         return "/backend-api/codex/responses".to_string();
     }
@@ -359,6 +407,25 @@ pub fn extract_jwt_exp_ms(jwt: &str) -> Option<i64> {
     exp_secs.checked_mul(1000)
 }
 
+fn update_codex_token_map(
+    map: &mut Map<String, Value>,
+    new_access: &str,
+    new_refresh: Option<&str>,
+    new_id_token: Option<&str>,
+    account_id: Option<&str>,
+) {
+    map.insert("access_token".to_string(), json!(new_access));
+    if let Some(rt) = new_refresh {
+        map.insert("refresh_token".to_string(), json!(rt));
+    }
+    if let Some(id_tok) = new_id_token {
+        map.insert("id_token".to_string(), json!(id_tok));
+    }
+    if let Some(acct) = account_id {
+        map.insert("account_id".to_string(), json!(acct));
+    }
+}
+
 /// Best-effort atomic `0600` persistence of refreshed OAuth tokens on the host (`~/.codex/auth.json`
 /// or `~/.local/share/opencode/auth.json`), refusing symlinks.
 pub fn persist_refreshed_oauth_tokens(
@@ -391,22 +458,22 @@ pub fn persist_refreshed_oauth_tokens(
 
     let updated = if fmt == "codex_auth_json" {
         if let Some(tokens) = root.get_mut("tokens").and_then(Value::as_object_mut) {
-            tokens.insert("access_token".to_string(), json!(new_access));
-            if let Some(rt) = new_refresh {
-                tokens.insert("refresh_token".to_string(), json!(rt));
-            }
-            if let Some(id_tok) = new_id_token {
-                tokens.insert("id_token".to_string(), json!(id_tok));
-            }
-            if let Some(acct) = account_id {
-                tokens.insert("account_id".to_string(), json!(acct));
-            }
+            update_codex_token_map(tokens, new_access, new_refresh, new_id_token, account_id);
             if let Some(obj) = root.as_object_mut() {
                 obj.insert(
                     "last_refresh".to_string(),
                     json!(chrono::Utc::now().to_rfc3339()),
                 );
             }
+            true
+        } else if let Some(obj) = root.as_object_mut().filter(|obj| {
+            obj.contains_key("access_token") || obj.contains_key("refresh_token")
+        }) {
+            update_codex_token_map(obj, new_access, new_refresh, new_id_token, account_id);
+            obj.insert(
+                "last_refresh".to_string(),
+                json!(chrono::Utc::now().to_rfc3339()),
+            );
             true
         } else {
             false
@@ -446,17 +513,40 @@ pub fn persist_refreshed_oauth_tokens(
         return;
     };
     serialized.push(b'\n');
-    let tmp_path = path.with_extension("json.tmp.aos");
-    if std::fs::symlink_metadata(&tmp_path).is_ok_and(|m| m.file_type().is_symlink()) {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let tmp_name = format!("{file_name}.tmp.aos.{pid}.{nanos}.{seq}");
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let Ok(mut file) = opts.open(&tmp_path) else {
+        return;
+    };
+    use std::io::Write;
+    if file.write_all(&serialized).is_err() || file.flush().is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
         return;
     }
-    if std::fs::write(&tmp_path, &serialized).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-        }
-        let _ = std::fs::rename(&tmp_path, path);
+    drop(file);
+    if std::fs::rename(&tmp_path, path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
 
@@ -768,21 +858,24 @@ pub fn translate_anthropic_request_to_openai(
     out.insert("model".to_string(), Value::String(effective_model.clone()));
     out.insert("messages".to_string(), Value::Array(messages_out));
 
+    let is_reasoning = uses_openai_max_completion_tokens(cfg, &effective_model);
     if let Some(max_tok) = obj.get("max_tokens").and_then(Value::as_u64) {
-        if uses_openai_max_completion_tokens(cfg, &effective_model) {
+        if is_reasoning {
             out.insert("max_completion_tokens".to_string(), json!(max_tok));
         } else {
             out.insert("max_tokens".to_string(), json!(max_tok));
         }
     }
-    if let Some(temp) = obj.get("temperature") {
-        if temp.is_number() {
-            out.insert("temperature".to_string(), temp.clone());
+    if !is_reasoning {
+        if let Some(temp) = obj.get("temperature") {
+            if temp.is_number() {
+                out.insert("temperature".to_string(), temp.clone());
+            }
         }
-    }
-    if let Some(top_p) = obj.get("top_p") {
-        if top_p.is_number() {
-            out.insert("top_p".to_string(), top_p.clone());
+        if let Some(top_p) = obj.get("top_p") {
+            if top_p.is_number() {
+                out.insert("top_p".to_string(), top_p.clone());
+            }
         }
     }
     if let Some(stops) = obj.get("stop_sequences").and_then(Value::as_array) {
@@ -837,7 +930,9 @@ pub fn translate_anthropic_request_to_openai(
 
     let is_stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
     out.insert("stream".to_string(), Value::Bool(is_stream));
-    if is_stream {
+    let is_mistral = cfg.provider_label.eq_ignore_ascii_case("mistral")
+        || cfg.upstream_domain.eq_ignore_ascii_case("api.mistral.ai");
+    if is_stream && !is_mistral {
         out.insert("stream_options".to_string(), json!({ "include_usage": true }));
     }
 
@@ -1036,6 +1131,46 @@ enum ActiveBlockKind {
     ToolUse { oa_index: usize },
 }
 
+#[derive(Debug, Clone)]
+struct PendingOpenAiTool {
+    id: Option<String>,
+    name: Option<String>,
+    restorer: StreamingTextRestorer,
+    buffered_args: String,
+}
+
+impl PendingOpenAiTool {
+    fn new() -> Self {
+        Self {
+            id: None,
+            name: None,
+            restorer: StreamingTextRestorer::new(true),
+            buffered_args: String::new(),
+        }
+    }
+
+    fn push_args(&mut self, partial_json: &str, pseudo_table: Option<&PseudonymSessionTable>) {
+        if partial_json.is_empty() {
+            return;
+        }
+        match pseudo_table {
+            Some(tbl) => {
+                let restored = self.restorer.push_chunk(partial_json, tbl);
+                self.buffered_args.push_str(&restored);
+            }
+            None => self.buffered_args.push_str(partial_json),
+        }
+    }
+
+    fn finish_args(&mut self, pseudo_table: Option<&PseudonymSessionTable>) -> String {
+        if let Some(tbl) = pseudo_table {
+            let tail = self.restorer.finish(tbl);
+            self.buffered_args.push_str(&tail);
+        }
+        std::mem::take(&mut self.buffered_args)
+    }
+}
+
 /// Stateful line-buffered SSE translator from OpenAI Chat Completions chunks to Anthropic
 /// Messages SSE events (`message_start`, `content_block_*`, `message_delta`, `message_stop`).
 pub struct OpenAiToAnthropicSseTranslator<'a> {
@@ -1047,7 +1182,9 @@ pub struct OpenAiToAnthropicSseTranslator<'a> {
     stopped: bool,
     next_block_index: usize,
     active_block: Option<(usize, ActiveBlockKind)>,
-    tool_block_indices: BTreeMap<usize, usize>,
+    active_restorer: Option<StreamingTextRestorer>,
+    pending_tools: BTreeMap<usize, PendingOpenAiTool>,
+    closed_tool_indices: HashSet<usize>,
     saw_tool_calls: bool,
     finish_reason: Option<String>,
     input_tokens: u64,
@@ -1066,7 +1203,9 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
             stopped: false,
             next_block_index: 0,
             active_block: None,
-            tool_block_indices: BTreeMap::new(),
+            active_restorer: None,
+            pending_tools: BTreeMap::new(),
+            closed_tool_indices: HashSet::new(),
             saw_tool_calls: false,
             finish_reason: None,
             input_tokens: 0,
@@ -1117,8 +1256,48 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         );
     }
 
+    fn restore_active_delta(&mut self, raw: &str) -> String {
+        match (self.active_restorer.as_mut(), self.pseudo_table) {
+            (Some(restorer), Some(tbl)) => restorer.push_chunk(raw, tbl),
+            _ => raw.to_string(),
+        }
+    }
+
     fn close_active_block(&mut self, out: &mut Vec<u8>) {
-        if let Some((idx, _)) = self.active_block.take() {
+        if let Some((idx, kind)) = self.active_block.take() {
+            if let Some(mut restorer) = self.active_restorer.take() {
+                if let Some(tbl) = self.pseudo_table {
+                    let tail = restorer.finish(tbl);
+                    if !tail.is_empty() {
+                        let delta = match kind {
+                            ActiveBlockKind::Thinking => json!({
+                                "type": "thinking_delta",
+                                "thinking": tail,
+                            }),
+                            ActiveBlockKind::Text => json!({
+                                "type": "text_delta",
+                                "text": tail,
+                            }),
+                            ActiveBlockKind::ToolUse { .. } => json!({
+                                "type": "input_json_delta",
+                                "partial_json": tail,
+                            }),
+                        };
+                        Self::emit_sse(
+                            out,
+                            "content_block_delta",
+                            &json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": delta,
+                            }),
+                        );
+                    }
+                }
+            }
+            if let ActiveBlockKind::ToolUse { oa_index } = kind {
+                self.closed_tool_indices.insert(oa_index);
+            }
             Self::emit_sse(
                 out,
                 "content_block_stop",
@@ -1138,6 +1317,7 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         let idx = self.next_block_index;
         self.next_block_index += 1;
         self.active_block = Some((idx, ActiveBlockKind::Thinking));
+        self.active_restorer = Some(StreamingTextRestorer::new(false));
         Self::emit_sse(
             out,
             "content_block_start",
@@ -1161,6 +1341,7 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         let idx = self.next_block_index;
         self.next_block_index += 1;
         self.active_block = Some((idx, ActiveBlockKind::Text));
+        self.active_restorer = Some(StreamingTextRestorer::new(false));
         Self::emit_sse(
             out,
             "content_block_start",
@@ -1176,27 +1357,24 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         idx
     }
 
-    fn ensure_tool_block(
+    fn open_tool_block(
         &mut self,
         out: &mut Vec<u8>,
         oa_index: usize,
         id: Option<&str>,
-        name: Option<&str>,
+        name: &str,
+        restorer: StreamingTextRestorer,
     ) -> usize {
-        if let Some(&existing_idx) = self.tool_block_indices.get(&oa_index) {
-            return existing_idx;
-        }
         self.close_active_block(out);
         let idx = self.next_block_index;
         self.next_block_index += 1;
-        self.tool_block_indices.insert(oa_index, idx);
         self.active_block = Some((idx, ActiveBlockKind::ToolUse { oa_index }));
+        self.active_restorer = Some(restorer);
         self.saw_tool_calls = true;
         let tool_id = id
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("toolu_bridge_{oa_index}"));
-        let tool_name = name.unwrap_or("");
         Self::emit_sse(
             out,
             "content_block_start",
@@ -1206,7 +1384,7 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
                 "content_block": {
                     "type": "tool_use",
                     "id": tool_id,
-                    "name": tool_name,
+                    "name": name,
                     "input": {},
                 }
             }),
@@ -1220,6 +1398,60 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         }
         self.ensure_started(out);
         self.close_active_block(out);
+        let pending = std::mem::take(&mut self.pending_tools);
+        for (oa_index, mut tool) in pending {
+            if self.closed_tool_indices.contains(&oa_index) {
+                continue;
+            }
+            let idx = self.next_block_index;
+            self.next_block_index += 1;
+            self.saw_tool_calls = true;
+            self.closed_tool_indices.insert(oa_index);
+            let tool_id = tool
+                .id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("toolu_bridge_{oa_index}"));
+            let tool_name = tool.name.as_deref().unwrap_or("");
+            Self::emit_sse(
+                out,
+                "content_block_start",
+                &json!({
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": tool_id,
+                        "name": tool_name,
+                        "input": {},
+                    }
+                }),
+            );
+            let args = tool.finish_args(self.pseudo_table);
+            if !args.is_empty() {
+                Self::emit_sse(
+                    out,
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": args,
+                        }
+                    }),
+                );
+            }
+            Self::emit_sse(
+                out,
+                "content_block_stop",
+                &json!({
+                    "type": "content_block_stop",
+                    "index": idx,
+                }),
+            );
+        }
         let mapped_stop = match self.finish_reason.as_deref() {
             Some("length") => "max_tokens",
             Some("tool_calls") | Some("function_call") => "tool_use",
@@ -1310,19 +1542,21 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
                 .filter(|s| !s.is_empty())
             {
                 let idx = self.ensure_thinking_block(out);
-                let restored = restore_str(thinking, self.pseudo_table);
-                Self::emit_sse(
-                    out,
-                    "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": {
-                            "type": "thinking_delta",
-                            "thinking": restored,
-                        }
-                    }),
-                );
+                let restored = self.restore_active_delta(thinking);
+                if !restored.is_empty() {
+                    Self::emit_sse(
+                        out,
+                        "content_block_delta",
+                        &json!({
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": {
+                                "type": "thinking_delta",
+                                "thinking": restored,
+                            }
+                        }),
+                    );
+                }
             }
 
             if let Some(text) = delta
@@ -1331,19 +1565,21 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
                 .filter(|s| !s.is_empty())
             {
                 let idx = self.ensure_text_block(out);
-                let restored = restore_str(text, self.pseudo_table);
-                Self::emit_sse(
-                    out,
-                    "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": {
-                            "type": "text_delta",
-                            "text": restored,
-                        }
-                    }),
-                );
+                let restored = self.restore_active_delta(text);
+                if !restored.is_empty() {
+                    Self::emit_sse(
+                        out,
+                        "content_block_delta",
+                        &json!({
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": {
+                                "type": "text_delta",
+                                "text": restored,
+                            }
+                        }),
+                    );
+                }
             }
 
             if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -1353,32 +1589,143 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
                         .and_then(Value::as_u64)
                         .map(|n| n as usize)
                         .unwrap_or(pos);
-                    let id = tc.get("id").and_then(Value::as_str);
-                    let name = tc.pointer("/function/name").and_then(Value::as_str);
-                    let idx = self.ensure_tool_block(out, oa_index, id, name);
-                    if let Some(partial_json) = tc
+                    if self.closed_tool_indices.contains(&oa_index) {
+                        continue;
+                    }
+                    let id = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let name = tc
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let partial_json = tc
                         .pointer("/function/arguments")
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty());
+
+                    if let Some((idx, ActiveBlockKind::ToolUse { oa_index: cur })) =
+                        self.active_block
                     {
-                        let restored = match self.pseudo_table {
-                            Some(tbl) if tbl.active_count() > 0 => {
-                                tbl.restore_all_in_str(partial_json, true)
-                            }
-                            _ => partial_json.to_string(),
-                        };
-                        Self::emit_sse(
-                            out,
-                            "content_block_delta",
-                            &json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": {
-                                    "type": "input_json_delta",
-                                    "partial_json": restored,
+                        if cur == oa_index {
+                            if let Some(pj) = partial_json {
+                                let restored = self.restore_active_delta(pj);
+                                if !restored.is_empty() {
+                                    Self::emit_sse(
+                                        out,
+                                        "content_block_delta",
+                                        &json!({
+                                            "type": "content_block_delta",
+                                            "index": idx,
+                                            "delta": {
+                                                "type": "input_json_delta",
+                                                "partial_json": restored,
+                                            }
+                                        }),
+                                    );
                                 }
-                            }),
+                            }
+                            continue;
+                        }
+                        let entry = self
+                            .pending_tools
+                            .entry(oa_index)
+                            .or_insert_with(PendingOpenAiTool::new);
+                        if let Some(tid) = id {
+                            if entry.id.is_none() {
+                                entry.id = Some(tid.to_string());
+                            }
+                        }
+                        if let Some(tname) = name {
+                            if entry.name.is_none() {
+                                entry.name = Some(tname.to_string());
+                            }
+                        }
+                        if let Some(pj) = partial_json {
+                            entry.push_args(pj, self.pseudo_table);
+                        }
+                        self.saw_tool_calls = true;
+                        continue;
+                    }
+
+                    if self.pending_tools.contains_key(&oa_index) || name.is_none() {
+                        let ready_to_open = {
+                            let entry = self
+                                .pending_tools
+                                .entry(oa_index)
+                                .or_insert_with(PendingOpenAiTool::new);
+                            if let Some(tid) = id {
+                                if entry.id.is_none() {
+                                    entry.id = Some(tid.to_string());
+                                }
+                            }
+                            if let Some(tname) = name {
+                                if entry.name.is_none() {
+                                    entry.name = Some(tname.to_string());
+                                }
+                            }
+                            if let Some(pj) = partial_json {
+                                entry.push_args(pj, self.pseudo_table);
+                            }
+                            self.saw_tool_calls = true;
+                            entry.name.is_some()
+                        };
+                        if ready_to_open {
+                            if let Some(mut pending) = self.pending_tools.remove(&oa_index) {
+                                let tool_name = pending.name.as_deref().unwrap_or("");
+                                let idx = self.open_tool_block(
+                                    out,
+                                    oa_index,
+                                    pending.id.as_deref(),
+                                    tool_name,
+                                    pending.restorer,
+                                );
+                                let buffered = std::mem::take(&mut pending.buffered_args);
+                                if !buffered.is_empty() {
+                                    Self::emit_sse(
+                                        out,
+                                        "content_block_delta",
+                                        &json!({
+                                            "type": "content_block_delta",
+                                            "index": idx,
+                                            "delta": {
+                                                "type": "input_json_delta",
+                                                "partial_json": buffered,
+                                            }
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        let tool_name = name.unwrap_or("");
+                        let idx = self.open_tool_block(
+                            out,
+                            oa_index,
+                            id,
+                            tool_name,
+                            StreamingTextRestorer::new(true),
                         );
+                        if let Some(pj) = partial_json {
+                            let restored = self.restore_active_delta(pj);
+                            if !restored.is_empty() {
+                                Self::emit_sse(
+                                    out,
+                                    "content_block_delta",
+                                    &json!({
+                                        "type": "content_block_delta",
+                                        "index": idx,
+                                        "delta": {
+                                            "type": "input_json_delta",
+                                            "partial_json": restored,
+                                        }
+                                    }),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1651,6 +1998,24 @@ pub fn translate_anthropic_request_to_codex_responses(
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CodexActiveBlockKind {
+    Thinking,
+    Text,
+    ToolUse { item_key: String },
+}
+
+#[derive(Debug, Clone)]
+struct BufferedCodexTool {
+    item_key: String,
+    call_id: String,
+    name: String,
+    raw_args: String,
+    saw_delta: bool,
+    done: bool,
+    done_fallback_args: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 enum CodexAccBlock {
     Thinking(String),
@@ -1673,10 +2038,16 @@ pub struct CodexResponsesToAnthropicSseTranslator<'a> {
     started: bool,
     stopped: bool,
     next_block_index: usize,
-    active_block: Option<(usize, ActiveBlockKind)>,
+    active_block: Option<(usize, CodexActiveBlockKind)>,
+    active_restorer: Option<StreamingTextRestorer>,
     item_to_block: HashMap<String, usize>,
+    closed_items: HashSet<String>,
+    buffered_tool_order: VecDeque<String>,
+    buffered_tools: HashMap<String, BufferedCodexTool>,
     accumulated_blocks: BTreeMap<usize, CodexAccBlock>,
     saw_tool_calls: bool,
+    saw_text_delta_in_block: bool,
+    upstream_error: Option<String>,
     stop_reason: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
@@ -1694,9 +2065,15 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
             stopped: false,
             next_block_index: 0,
             active_block: None,
+            active_restorer: None,
             item_to_block: HashMap::new(),
+            closed_items: HashSet::new(),
+            buffered_tool_order: VecDeque::new(),
+            buffered_tools: HashMap::new(),
             accumulated_blocks: BTreeMap::new(),
             saw_tool_calls: false,
+            saw_text_delta_in_block: false,
+            upstream_error: None,
             stop_reason: None,
             input_tokens: 0,
             output_tokens: 0,
@@ -1746,8 +2123,151 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
         );
     }
 
+    fn restore_active_delta(&mut self, raw: &str) -> String {
+        match (self.active_restorer.as_mut(), self.pseudo_table) {
+            (Some(restorer), Some(tbl)) => restorer.push_chunk(raw, tbl),
+            _ => raw.to_string(),
+        }
+    }
+
+    fn push_thinking_delta(&mut self, out: &mut Vec<u8>, idx: usize, delta: &str) {
+        let restored = self.restore_active_delta(delta);
+        if restored.is_empty() {
+            return;
+        }
+        if let Some(CodexAccBlock::Thinking(buf)) = self.accumulated_blocks.get_mut(&idx) {
+            buf.push_str(&restored);
+        }
+        Self::emit_sse(
+            out,
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": idx,
+                "delta": {
+                    "type": "thinking_delta",
+                    "thinking": restored,
+                }
+            }),
+        );
+    }
+
+    fn push_text_delta(&mut self, out: &mut Vec<u8>, idx: usize, delta: &str) {
+        let restored = self.restore_active_delta(delta);
+        if restored.is_empty() {
+            return;
+        }
+        if let Some(CodexAccBlock::Text(buf)) = self.accumulated_blocks.get_mut(&idx) {
+            buf.push_str(&restored);
+        }
+        Self::emit_sse(
+            out,
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": idx,
+                "delta": {
+                    "type": "text_delta",
+                    "text": restored,
+                }
+            }),
+        );
+    }
+
+    fn push_tool_delta(&mut self, out: &mut Vec<u8>, idx: usize, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        if let Some(CodexAccBlock::ToolUse { saw_delta, .. }) =
+            self.accumulated_blocks.get_mut(&idx)
+        {
+            *saw_delta = true;
+        }
+        let restored = self.restore_active_delta(delta);
+        if restored.is_empty() {
+            return;
+        }
+        if let Some(CodexAccBlock::ToolUse { args, .. }) = self.accumulated_blocks.get_mut(&idx) {
+            args.push_str(&restored);
+        }
+        Self::emit_sse(
+            out,
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": idx,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": restored,
+                }
+            }),
+        );
+    }
+
     fn close_active_block(&mut self, out: &mut Vec<u8>) {
-        if let Some((idx, _)) = self.active_block.take() {
+        if let Some((idx, kind)) = self.active_block.take() {
+            if let Some(mut restorer) = self.active_restorer.take() {
+                if let Some(tbl) = self.pseudo_table {
+                    let tail = restorer.finish(tbl);
+                    if !tail.is_empty() {
+                        let delta_json = match kind {
+                            CodexActiveBlockKind::Thinking => {
+                                if let Some(CodexAccBlock::Thinking(buf)) =
+                                    self.accumulated_blocks.get_mut(&idx)
+                                {
+                                    buf.push_str(&tail);
+                                }
+                                json!({
+                                    "type": "thinking_delta",
+                                    "thinking": tail,
+                                })
+                            }
+                            CodexActiveBlockKind::Text => {
+                                if let Some(CodexAccBlock::Text(buf)) =
+                                    self.accumulated_blocks.get_mut(&idx)
+                                {
+                                    buf.push_str(&tail);
+                                }
+                                json!({
+                                    "type": "text_delta",
+                                    "text": tail,
+                                })
+                            }
+                            CodexActiveBlockKind::ToolUse { .. } => {
+                                if let Some(CodexAccBlock::ToolUse {
+                                    args, saw_delta, ..
+                                }) = self.accumulated_blocks.get_mut(&idx)
+                                {
+                                    args.push_str(&tail);
+                                    *saw_delta = true;
+                                }
+                                json!({
+                                    "type": "input_json_delta",
+                                    "partial_json": tail,
+                                })
+                            }
+                        };
+                        Self::emit_sse(
+                            out,
+                            "content_block_delta",
+                            &json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": delta_json,
+                            }),
+                        );
+                    }
+                }
+            }
+            match kind {
+                CodexActiveBlockKind::Text => {
+                    self.saw_text_delta_in_block = false;
+                }
+                CodexActiveBlockKind::ToolUse { item_key } => {
+                    self.closed_items.insert(item_key);
+                }
+                CodexActiveBlockKind::Thinking => {}
+            }
             Self::emit_sse(
                 out,
                 "content_block_stop",
@@ -1760,13 +2280,14 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
     }
 
     fn ensure_thinking_block(&mut self, out: &mut Vec<u8>) -> usize {
-        if let Some((idx, ActiveBlockKind::Thinking)) = self.active_block {
+        if let Some((idx, CodexActiveBlockKind::Thinking)) = self.active_block {
             return idx;
         }
         self.close_active_block(out);
         let idx = self.next_block_index;
         self.next_block_index += 1;
-        self.active_block = Some((idx, ActiveBlockKind::Thinking));
+        self.active_block = Some((idx, CodexActiveBlockKind::Thinking));
+        self.active_restorer = Some(StreamingTextRestorer::new(false));
         self.accumulated_blocks
             .insert(idx, CodexAccBlock::Thinking(String::new()));
         Self::emit_sse(
@@ -1785,13 +2306,15 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
     }
 
     fn ensure_text_block(&mut self, out: &mut Vec<u8>) -> usize {
-        if let Some((idx, ActiveBlockKind::Text)) = self.active_block {
+        if let Some((idx, CodexActiveBlockKind::Text)) = self.active_block {
             return idx;
         }
         self.close_active_block(out);
         let idx = self.next_block_index;
         self.next_block_index += 1;
-        self.active_block = Some((idx, ActiveBlockKind::Text));
+        self.active_block = Some((idx, CodexActiveBlockKind::Text));
+        self.active_restorer = Some(StreamingTextRestorer::new(false));
+        self.saw_text_delta_in_block = false;
         self.accumulated_blocks
             .insert(idx, CodexAccBlock::Text(String::new()));
         Self::emit_sse(
@@ -1823,7 +2346,13 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
         let idx = self.next_block_index;
         self.next_block_index += 1;
         self.item_to_block.insert(item_key.to_string(), idx);
-        self.active_block = Some((idx, ActiveBlockKind::ToolUse { oa_index: idx }));
+        self.active_block = Some((
+            idx,
+            CodexActiveBlockKind::ToolUse {
+                item_key: item_key.to_string(),
+            },
+        ));
+        self.active_restorer = Some(StreamingTextRestorer::new(true));
         self.saw_tool_calls = true;
         self.accumulated_blocks.insert(
             idx,
@@ -1851,6 +2380,27 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
         idx
     }
 
+    fn drain_buffered_tools(&mut self, out: &mut Vec<u8>, force_close_incomplete: bool) {
+        while let Some(next_key) = self.buffered_tool_order.pop_front() {
+            let Some(buf) = self.buffered_tools.remove(&next_key) else {
+                continue;
+            };
+            let idx = self.open_tool_block(out, &buf.item_key, &buf.call_id, &buf.name);
+            if !buf.raw_args.is_empty() {
+                self.push_tool_delta(out, idx, &buf.raw_args);
+            } else if !buf.saw_delta {
+                if let Some(ref fa) = buf.done_fallback_args {
+                    self.push_tool_delta(out, idx, fa);
+                }
+            }
+            if buf.done || force_close_incomplete {
+                self.close_active_block(out);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn resolved_stop_reason(&self) -> &str {
         if let Some(ref explicit) = self.stop_reason {
             if explicit == "max_tokens" {
@@ -1874,6 +2424,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
         }
         self.ensure_started(out);
         self.close_active_block(out);
+        self.drain_buffered_tools(out, true);
         let stop_reason = self.resolved_stop_reason().to_string();
         Self::emit_sse(
             out,
@@ -1954,23 +2505,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                 {
                     self.ensure_started(out);
                     let idx = self.ensure_thinking_block(out);
-                    let restored = restore_str(delta, self.pseudo_table);
-                    if let Some(CodexAccBlock::Thinking(buf)) = self.accumulated_blocks.get_mut(&idx)
-                    {
-                        buf.push_str(&restored);
-                    }
-                    Self::emit_sse(
-                        out,
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": {
-                                "type": "thinking_delta",
-                                "thinking": restored,
-                            }
-                        }),
-                    );
+                    self.push_thinking_delta(out, idx, delta);
                 }
             }
             "response.output_text.delta" => {
@@ -1978,22 +2513,20 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                 {
                     self.ensure_started(out);
                     let idx = self.ensure_text_block(out);
-                    let restored = restore_str(delta, self.pseudo_table);
-                    if let Some(CodexAccBlock::Text(buf)) = self.accumulated_blocks.get_mut(&idx) {
-                        buf.push_str(&restored);
+                    self.saw_text_delta_in_block = true;
+                    self.push_text_delta(out, idx, delta);
+                }
+            }
+            "response.output_text.done" => {
+                if !self.saw_text_delta_in_block {
+                    if let Some(full_text) =
+                        ev.get("text").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    {
+                        self.ensure_started(out);
+                        let idx = self.ensure_text_block(out);
+                        self.saw_text_delta_in_block = true;
+                        self.push_text_delta(out, idx, full_text);
                     }
-                    Self::emit_sse(
-                        out,
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": {
-                                "type": "text_delta",
-                                "text": restored,
-                            }
-                        }),
-                    );
                 }
             }
             "response.output_item.added" => {
@@ -2011,37 +2544,39 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                             .and_then(Value::as_str)
                             .unwrap_or(item_id);
                         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                        let idx = self.open_tool_block(out, item_id, call_id, name);
-                        if let Some(init_args) = item
+                        if self.item_to_block.contains_key(item_id)
+                            || self.buffered_tools.contains_key(item_id)
+                            || self.closed_items.contains(item_id)
+                        {
+                            return;
+                        }
+                        let init_args = item
                             .get("arguments")
                             .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let restored = match self.pseudo_table {
-                                Some(tbl) if tbl.active_count() > 0 => {
-                                    tbl.restore_all_in_str(init_args, true)
-                                }
-                                _ => init_args.to_string(),
-                            };
-                            if let Some(CodexAccBlock::ToolUse {
-                                args, saw_delta, ..
-                            }) = self.accumulated_blocks.get_mut(&idx)
-                            {
-                                args.push_str(&restored);
-                                *saw_delta = true;
-                            }
-                            Self::emit_sse(
-                                out,
-                                "content_block_delta",
-                                &json!({
-                                    "type": "content_block_delta",
-                                    "index": idx,
-                                    "delta": {
-                                        "type": "input_json_delta",
-                                        "partial_json": restored,
-                                    }
-                                }),
+                            .filter(|s| !s.is_empty());
+                        if matches!(
+                            self.active_block,
+                            Some((_, CodexActiveBlockKind::ToolUse { .. }))
+                        ) {
+                            self.saw_tool_calls = true;
+                            self.buffered_tool_order.push_back(item_id.to_string());
+                            self.buffered_tools.insert(
+                                item_id.to_string(),
+                                BufferedCodexTool {
+                                    item_key: item_id.to_string(),
+                                    call_id: call_id.to_string(),
+                                    name: name.to_string(),
+                                    raw_args: init_args.unwrap_or("").to_string(),
+                                    saw_delta: init_args.is_some(),
+                                    done: false,
+                                    done_fallback_args: None,
+                                },
                             );
+                        } else {
+                            let idx = self.open_tool_block(out, item_id, call_id, name);
+                            if let Some(args) = init_args {
+                                self.push_tool_delta(out, idx, args);
+                            }
                         }
                     }
                 }
@@ -2054,38 +2589,28 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                         .get("item_id")
                         .or_else(|| ev.get("call_id"))
                         .and_then(Value::as_str);
-                    let idx_opt = item_id
-                        .and_then(|k| self.item_to_block.get(k).copied())
-                        .or(match self.active_block {
-                            Some((i, ActiveBlockKind::ToolUse { .. })) => Some(i),
-                            _ => None,
-                        });
-                    if let Some(idx) = idx_opt {
-                        let restored = match self.pseudo_table {
-                            Some(tbl) if tbl.active_count() > 0 => {
-                                tbl.restore_all_in_str(delta, true)
-                            }
-                            _ => delta.to_string(),
-                        };
-                        if let Some(CodexAccBlock::ToolUse {
-                            args, saw_delta, ..
-                        }) = self.accumulated_blocks.get_mut(&idx)
-                        {
-                            args.push_str(&restored);
-                            *saw_delta = true;
+                    if let Some(k) = item_id {
+                        if let Some(buf) = self.buffered_tools.get_mut(k) {
+                            buf.raw_args.push_str(delta);
+                            buf.saw_delta = true;
+                            return;
                         }
-                        Self::emit_sse(
-                            out,
-                            "content_block_delta",
-                            &json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": {
-                                    "type": "input_json_delta",
-                                    "partial_json": restored,
-                                }
-                            }),
-                        );
+                        if self.closed_items.contains(k) {
+                            return;
+                        }
+                    }
+                    let active_match = match &self.active_block {
+                        Some((idx, CodexActiveBlockKind::ToolUse { item_key })) => {
+                            if item_id.is_none() || item_id == Some(item_key.as_str()) {
+                                Some(*idx)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(idx) = active_match {
+                        self.push_tool_delta(out, idx, delta);
                     }
                 }
             }
@@ -2104,49 +2629,62 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                             .and_then(Value::as_str)
                             .unwrap_or(item_id);
                         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                        let idx = self.open_tool_block(out, item_id, call_id, name);
-                        let already_saw_delta = matches!(
-                            self.accumulated_blocks.get(&idx),
-                            Some(CodexAccBlock::ToolUse { saw_delta: true, .. })
-                        );
-                        if !already_saw_delta {
-                            if let Some(full_args) = item
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
-                                let restored = match self.pseudo_table {
-                                    Some(tbl) if tbl.active_count() > 0 => {
-                                        tbl.restore_all_in_str(full_args, true)
-                                    }
-                                    _ => full_args.to_string(),
-                                };
-                                if let Some(CodexAccBlock::ToolUse {
-                                    args, saw_delta, ..
-                                }) = self.accumulated_blocks.get_mut(&idx)
-                                {
-                                    args.push_str(&restored);
-                                    *saw_delta = true;
-                                }
-                                Self::emit_sse(
-                                    out,
-                                    "content_block_delta",
-                                    &json!({
-                                        "type": "content_block_delta",
-                                        "index": idx,
-                                        "delta": {
-                                            "type": "input_json_delta",
-                                            "partial_json": restored,
-                                        }
-                                    }),
-                                );
+                        let full_args = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+
+                        if let Some(buf) = self.buffered_tools.get_mut(item_id) {
+                            buf.done = true;
+                            if buf.name.is_empty() && !name.is_empty() {
+                                buf.name = name.to_string();
                             }
+                            if !buf.saw_delta {
+                                buf.done_fallback_args = full_args.map(str::to_string);
+                            }
+                            return;
                         }
-                        if matches!(self.active_block, Some((active_i, _)) if active_i == idx) {
+
+                        if self.closed_items.contains(item_id) {
+                            return;
+                        }
+
+                        let active_match = match &self.active_block {
+                            Some((idx, CodexActiveBlockKind::ToolUse { item_key }))
+                                if item_key == item_id =>
+                            {
+                                Some(*idx)
+                            }
+                            _ => None,
+                        };
+                        if let Some(idx) = active_match {
+                            let already_saw_delta = matches!(
+                                self.accumulated_blocks.get(&idx),
+                                Some(CodexAccBlock::ToolUse {
+                                    saw_delta: true,
+                                    ..
+                                })
+                            );
+                            if !already_saw_delta {
+                                if let Some(fa) = full_args {
+                                    self.push_tool_delta(out, idx, fa);
+                                }
+                            }
                             self.close_active_block(out);
+                            self.drain_buffered_tools(out, false);
+                        } else if !matches!(
+                            self.active_block,
+                            Some((_, CodexActiveBlockKind::ToolUse { .. }))
+                        ) {
+                            let idx = self.open_tool_block(out, item_id, call_id, name);
+                            if let Some(fa) = full_args {
+                                self.push_tool_delta(out, idx, fa);
+                            }
+                            self.close_active_block(out);
+                            self.drain_buffered_tools(out, false);
                         }
                     } else if item.get("type").and_then(Value::as_str) == Some("message")
-                        && matches!(self.active_block, Some((_, ActiveBlockKind::Text)))
+                        && matches!(self.active_block, Some((_, CodexActiveBlockKind::Text)))
                     {
                         self.close_active_block(out);
                     }
@@ -2171,6 +2709,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                     .or_else(|| ev.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("Codex upstream error");
+                self.upstream_error = Some(msg.to_string());
                 Self::emit_sse(
                     out,
                     "error",
@@ -2213,6 +2752,9 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
     /// consuming the upstream Codex Responses SSE stream.
     pub fn into_anthropic_json_response(mut self) -> anyhow::Result<(Vec<u8>, UsageReport)> {
         let _ = self.finish();
+        if let Some(err_msg) = self.upstream_error {
+            anyhow::bail!("{err_msg}");
+        }
         let mut content: Vec<Value> = Vec::new();
         for block in self.accumulated_blocks.values() {
             match block {
@@ -2712,5 +3254,337 @@ mod tests {
         assert_eq!(report.input_tokens, 90);
         assert_eq!(report.output_tokens, 25);
         assert_eq!(report.cached_input_tokens, 40);
+    }
+
+    fn parse_sse_events(raw: &[u8]) -> Vec<(String, Value)> {
+        let text = String::from_utf8_lossy(raw);
+        let mut events = Vec::new();
+        for block in text.split("\n\n") {
+            let trimmed = block.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut ev_name = String::new();
+            let mut data_str = String::new();
+            for line in trimmed.lines() {
+                if let Some(ev) = line.strip_prefix("event:") {
+                    ev_name = ev.trim().to_string();
+                } else if let Some(d) = line.strip_prefix("data:") {
+                    data_str = d.trim().to_string();
+                }
+            }
+            if !data_str.is_empty() {
+                let val = serde_json::from_str::<Value>(&data_str).unwrap();
+                events.push((ev_name, val));
+            }
+        }
+        events
+    }
+
+    fn assert_strictly_sequential_anthropic_sse(events: &[(String, Value)]) {
+        let mut open_idx: Option<u64> = None;
+        let mut closed = HashSet::<u64>::new();
+        for (ev_name, val) in events {
+            match ev_name.as_str() {
+                "content_block_start" => {
+                    assert!(
+                        open_idx.is_none(),
+                        "content_block_start while block {:?} still open: {val}",
+                        open_idx
+                    );
+                    let idx = val["index"].as_u64().unwrap();
+                    assert!(
+                        !closed.contains(&idx),
+                        "re-opened closed block {idx}: {val}"
+                    );
+                    open_idx = Some(idx);
+                }
+                "content_block_delta" => {
+                    let idx = val["index"].as_u64().unwrap();
+                    assert!(
+                        !closed.contains(&idx),
+                        "content_block_delta emitted after content_block_stop for {idx}: {val}"
+                    );
+                    assert_eq!(
+                        open_idx,
+                        Some(idx),
+                        "content_block_delta for {idx} while open block is {:?}",
+                        open_idx
+                    );
+                }
+                "content_block_stop" => {
+                    let idx = val["index"].as_u64().unwrap();
+                    assert_eq!(
+                        open_idx,
+                        Some(idx),
+                        "content_block_stop for {idx} while open block is {:?}",
+                        open_idx
+                    );
+                    open_idx = None;
+                    closed.insert(idx);
+                }
+                "message_delta" => {
+                    assert!(
+                        open_idx.is_none(),
+                        "message_delta emitted while block {:?} still open",
+                        open_idx
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(open_idx.is_none(), "unclosed block {:?}", open_idx);
+    }
+
+    #[test]
+    fn openai_sse_interleaved_tools_and_split_id_name_stay_sequential() {
+        let mut tx = OpenAiToAnthropicSseTranslator::new("gpt-4.1".to_string(), None);
+        let chunks = concat!(
+            // Split id and empty name first for index 0
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_first\",\"type\":\"function\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}\n\n",
+            // Partial args arrive before name for index 0
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n",
+            // Now name arrives for index 0
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"tool_one\",\"arguments\":\"1\"}}]}}]}\n\n",
+            // Interleaved tool index 1 arrives while index 0 is open
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_second\",\"type\":\"function\",\"function\":{\"name\":\"tool_two\",\"arguments\":\"{\\\"b\\\":\"}}]}}]}\n\n",
+            // More args for index 0!
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]}}]}\n\n",
+            // More args for index 1!
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"2}\"}}]}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut out = tx.push_bytes(chunks.as_bytes());
+        out.extend_from_slice(&tx.finish());
+
+        let events = parse_sse_events(&out);
+        assert_strictly_sequential_anthropic_sse(&events);
+
+        let starts: Vec<&Value> = events
+            .iter()
+            .filter(|(n, _)| n == "content_block_start")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0]["content_block"]["id"], "call_first");
+        assert_eq!(starts[0]["content_block"]["name"], "tool_one");
+        assert_eq!(starts[1]["content_block"]["id"], "call_second");
+        assert_eq!(starts[1]["content_block"]["name"], "tool_two");
+
+        let mut args_by_idx: BTreeMap<u64, String> = BTreeMap::new();
+        for (ev, v) in &events {
+            if ev == "content_block_delta" && v["delta"]["type"] == "input_json_delta" {
+                let idx = v["index"].as_u64().unwrap();
+                args_by_idx
+                    .entry(idx)
+                    .or_default()
+                    .push_str(v["delta"]["partial_json"].as_str().unwrap());
+            }
+        }
+        assert_eq!(args_by_idx.get(&0).map(String::as_str), Some("{\"a\":1}"));
+        assert_eq!(args_by_idx.get(&1).map(String::as_str), Some("{\"b\":2}"));
+    }
+
+    #[test]
+    fn codex_sse_interleaved_tools_stay_sequential_even_when_second_finishes_first() {
+        let mut tx =
+            CodexResponsesToAnthropicSseTranslator::new("gpt-5.1-codex".to_string(), None);
+        let chunks = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_i\"}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"first_fn\",\"arguments\":\"\"}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"second_fn\",\"arguments\":\"\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"x\\\":\"}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_2\",\"delta\":\"{\\\"y\\\":9}\"}\n\n",
+            // fc_2 finishes BEFORE fc_1!
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"second_fn\",\"arguments\":\"{\\\"y\\\":9}\"}}\n\n",
+            // fc_1 still gets another delta and then finishes!
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"4}\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"first_fn\",\"arguments\":\"{\\\"x\\\":4}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_i\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n"
+        );
+        let mut out = tx.push_bytes(chunks.as_bytes());
+        out.extend_from_slice(&tx.finish());
+
+        let events = parse_sse_events(&out);
+        assert_strictly_sequential_anthropic_sse(&events);
+
+        let (json_bytes, _) = tx.into_anthropic_json_response().unwrap();
+        let ant: Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(ant["content"][0]["name"], "first_fn");
+        assert_eq!(ant["content"][0]["input"]["x"], 4);
+        assert_eq!(ant["content"][1]["name"], "second_fn");
+        assert_eq!(ant["content"][1]["input"]["y"], 9);
+    }
+
+    #[test]
+    fn pseudonym_split_across_sse_chunks_is_restored_in_openai_and_codex() {
+        let tbl = PseudonymSessionTable::new();
+        let pseudo = tbl.get_or_insert("email", "alice@internal.corp");
+        let split_at = pseudo.len() / 2;
+        let (p1, p2) = pseudo.split_at(split_at);
+
+        // 1. OpenAI SSE translator (both text and tool input_json_delta)
+        let mut oa_tx = OpenAiToAnthropicSseTranslator::new("gpt-4.1".to_string(), Some(&tbl));
+        let oa_stream = format!(
+            "data: {{\"id\":\"c1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Hi {p1}\"}}}}]}}\n\n\
+             data: {{\"id\":\"c1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{p2}!\"}}}}]}}\n\n\
+             data: {{\"id\":\"c1\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{{\"name\":\"send\",\"arguments\":\"{{\\\"to\\\":\\\"{p1}\"}}}}]}}}}]}}\n\n\
+             data: {{\"id\":\"c1\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"{p2}\\\"}}\"}}}}]}}}}]}}\n\n\
+             data: [DONE]\n\n"
+        );
+        let mut oa_out = oa_tx.push_bytes(oa_stream.as_bytes());
+        oa_out.extend_from_slice(&oa_tx.finish());
+        let oa_events = parse_sse_events(&oa_out);
+        assert_strictly_sequential_anthropic_sse(&oa_events);
+        let oa_text: String = oa_events
+            .iter()
+            .filter(|(n, v)| n == "content_block_delta" && v["delta"]["type"] == "text_delta")
+            .map(|(_, v)| v["delta"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(oa_text, "Hi alice@internal.corp!");
+        let oa_args: String = oa_events
+            .iter()
+            .filter(|(n, v)| n == "content_block_delta" && v["delta"]["type"] == "input_json_delta")
+            .map(|(_, v)| v["delta"]["partial_json"].as_str().unwrap())
+            .collect();
+        assert_eq!(oa_args, "{\"to\":\"alice@internal.corp\"}");
+
+        // 2. Codex SSE translator
+        let mut cx_tx =
+            CodexResponsesToAnthropicSseTranslator::new("gpt-5.1-codex".to_string(), Some(&tbl));
+        let cx_stream = format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"Mail: {p1}\"}}\n\n\
+             data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{p2}\"}}\n\n\
+             data: {{\"type\":\"response.output_item.added\",\"item\":{{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"send\",\"arguments\":\"\"}}}}\n\n\
+             data: {{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{{\\\"to\\\":\\\"{p1}\"}}\n\n\
+             data: {{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{p2}\\\"}}\"}}\n\n\
+             data: {{\"type\":\"response.output_item.done\",\"item\":{{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"send\",\"arguments\":\"{{\\\"to\\\":\\\"{pseudo}\\\"}}\"}}}}\n\n\
+             data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\"}}}}\n\n"
+        );
+        let mut cx_out = cx_tx.push_bytes(cx_stream.as_bytes());
+        cx_out.extend_from_slice(&cx_tx.finish());
+        let cx_events = parse_sse_events(&cx_out);
+        assert_strictly_sequential_anthropic_sse(&cx_events);
+        let (cx_json, _) = cx_tx.into_anthropic_json_response().unwrap();
+        let ant: Value = serde_json::from_slice(&cx_json).unwrap();
+        assert_eq!(ant["content"][0]["text"], "Mail: alice@internal.corp");
+        assert_eq!(ant["content"][1]["input"]["to"], "alice@internal.corp");
+    }
+
+    #[test]
+    fn codex_output_text_done_fallback_and_response_failed_error() {
+        let mut ok_tx =
+            CodexResponsesToAnthropicSseTranslator::new("gpt-5.1-codex".to_string(), None);
+        let ok_sse = concat!(
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"Fallback text\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_ok\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+        );
+        ok_tx.push_bytes(ok_sse.as_bytes());
+        let (bytes, _) = ok_tx.into_anthropic_json_response().unwrap();
+        let ant: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(ant["content"][0]["text"], "Fallback text");
+
+        let mut err_tx =
+            CodexResponsesToAnthropicSseTranslator::new("gpt-5.1-codex".to_string(), None);
+        let err_sse = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"upstream boom\"}}}\n\n";
+        err_tx.push_bytes(err_sse.as_bytes());
+        let err = err_tx.into_anthropic_json_response().unwrap_err();
+        assert!(err.to_string().contains("upstream boom"), "{err}");
+    }
+
+    #[test]
+    fn openai_compat_mistral_reasoning_and_crlf_sanitization() {
+        let mut mistral_cfg = sample_openai_cfg();
+        mistral_cfg.provider_label = "mistral".to_string();
+        mistral_cfg.upstream_domain = "api.mistral.ai".to_string();
+        mistral_cfg.model_override = Some("mistral-large-latest".to_string());
+        let req = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "temperature": 0.4,
+            "top_p": 0.9,
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let (m_bytes, _, _) =
+            translate_anthropic_request_to_openai(&serde_json::to_vec(&req).unwrap(), &mistral_cfg)
+                .unwrap();
+        let m_val: Value = serde_json::from_slice(&m_bytes).unwrap();
+        assert!(m_val.get("stream_options").is_none());
+        assert_eq!(m_val["temperature"], 0.4);
+
+        let mut o3_cfg = sample_openai_cfg();
+        o3_cfg.model_override = Some("o3-mini".to_string());
+        let (o3_bytes, _, _) =
+            translate_anthropic_request_to_openai(&serde_json::to_vec(&req).unwrap(), &o3_cfg)
+                .unwrap();
+        let o3_val: Value = serde_json::from_slice(&o3_bytes).unwrap();
+        assert_eq!(o3_val["max_completion_tokens"], 256);
+        assert!(o3_val.get("temperature").is_none());
+        assert!(o3_val.get("top_p").is_none());
+        assert_eq!(o3_val["stream_options"]["include_usage"], true);
+
+        let mut crlf_cfg = sample_openai_cfg();
+        crlf_cfg.base_path = "/v1\r\nX-Injected: bad".to_string();
+        crlf_cfg.extra_headers = vec![
+            ("X-Good".to_string(), "ok".to_string()),
+            ("X-Bad-Val".to_string(), "v\r\nEvil: 1".to_string()),
+            ("X-Bad\r\nName".to_string(), "v".to_string()),
+        ];
+        assert!(!join_openai_chat_path(&crlf_cfg.base_path).contains('\r'));
+        let hdrs = build_openai_upstream_headers(&crlf_cfg);
+        assert_eq!(hdrs.get("X-Good").map(String::as_str), Some("ok"));
+        assert!(!hdrs.contains_key("X-Bad-Val"));
+        assert!(!hdrs.keys().any(|k| k.contains("Bad")));
+    }
+
+    #[test]
+    fn persist_refreshed_oauth_tokens_supports_flat_codex_auth_json_and_0600_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "aos-egress-codex-auth-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        std::fs::write(
+            &auth_path,
+            r#"{"access_token":"old-acc","refresh_token":"old-rt"}"#,
+        )
+        .unwrap();
+
+        let refresh = ClaudeBridgeOAuthRefresh {
+            token_url: OPENAI_CODEX_OAUTH_TOKEN_URL.to_string(),
+            client_id: OPENAI_CODEX_OAUTH_CLIENT_ID.to_string(),
+            refresh_token: "old-rt".to_string(),
+            expires_at_ms: Some(1),
+            persist_path: Some(auth_path.to_string_lossy().to_string()),
+            persist_format: Some("codex_auth_json".to_string()),
+        };
+        persist_refreshed_oauth_tokens(
+            &refresh,
+            "new-acc",
+            Some("new-rt"),
+            Some("new-id"),
+            Some(999_999),
+            Some("acct-flat-1"),
+        );
+
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(saved["access_token"], "new-acc");
+        assert_eq!(saved["refresh_token"], "new-rt");
+        assert_eq!(saved["id_token"], "new-id");
+        assert_eq!(saved["account_id"], "acct-flat-1");
+        assert!(saved["last_refresh"].as_str().is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 mode, got {mode:o}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

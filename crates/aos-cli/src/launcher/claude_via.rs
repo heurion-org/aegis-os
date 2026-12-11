@@ -88,13 +88,94 @@ fn expand_opencode_env_expr(
     Some(trimmed.to_string())
 }
 
+fn has_control_or_nul(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\r' | '\n' | '\0') || c.is_control())
+}
+
+fn is_safe_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                    | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            )
+        })
+}
+
+fn is_blocked_upstream_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_unspecified()
+        || o[0] == 0 // 0.0.0.0/8 ("this" network)
+        || v4.is_link_local() // 169.254.0.0/16 (includes cloud metadata 169.254.169.254)
+        || v4.is_broadcast() // 255.255.255.255
+        || v4.is_multicast() // 224.0.0.0/4
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 (CGNAT / Alibaba IMDS)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 (IETF protocol assignments)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // 192.0.2.0/24 (TEST-NET-1 documentation)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 (benchmarking)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 (TEST-NET-2 documentation)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 (TEST-NET-3 documentation)
+        || o[0] >= 240 // 240.0.0.0/4 (reserved / limited broadcast)
+}
+
+fn is_blocked_upstream_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_upstream_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_upstream_ipv4(v4);
+            }
+            if v6.is_loopback() {
+                return false;
+            }
+            let segs = v6.segments();
+            // Cloud IPv6 metadata endpoint (`fd00:ec2::254`, inside ULA `fc00::/7`).
+            let is_cloud_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local() // fe80::/10
+                || is_cloud_imds_v6
+                || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 (deprecated site-local)
+                || segs[..6] == [0, 0, 0, 0, 0, 0] // ::/96 (deprecated IPv4-compatible, excluding ::1)
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 discard
+                || (segs[0] == 0x2001 && segs[1] == 0x0000) // 2001::/32 Teredo
+                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000) // 2001:2::/48 benchmarking
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 documentation
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0]) // 64:ff9b::/96 NAT64
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001) // 64:ff9b:1::/48 local NAT64
+                || segs[0] == 0x2002 // 2002::/16 6to4
+        }
+    }
+}
+
+fn is_allowed_local_or_private_ip(ip: IpAddr) -> bool {
+    if is_blocked_upstream_ip(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4.is_private();
+            }
+            v6.is_loopback() || v6.is_unique_local()
+        }
+    }
+}
+
 fn is_local_or_private_host(host: &str) -> bool {
-    let low = host.trim().to_ascii_lowercase();
+    let low = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if low == "localhost" || low.ends_with(".localhost") || low.ends_with(".local") {
         return true;
     }
-    if let Ok(ip) = low.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
-        return aos_egress::is_forbidden_outbound_ip(ip);
+    if let Ok(ip) = low.parse::<IpAddr>() {
+        return is_allowed_local_or_private_ip(ip);
     }
     false
 }
@@ -108,40 +189,61 @@ struct ParsedUrlEndpoint {
 }
 
 fn parse_http_url_endpoint(raw_url: &str) -> anyhow::Result<ParsedUrlEndpoint> {
-    let trimmed = raw_url.trim();
-    let (use_tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+    if raw_url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("invalid upstream URL: contains control characters or whitespace");
+    }
+    let (use_tls, rest) = if let Some(r) = raw_url.strip_prefix("https://") {
         (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
+    } else if let Some(r) = raw_url.strip_prefix("http://") {
         (false, r)
     } else {
         bail!("invalid upstream URL '{raw_url}': expected http:// or https://");
     };
 
-    let (authority, path_part) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
+    let (authority, path_part) = match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            if tail.starts_with('/') {
+                (&rest[..idx], tail)
+            } else {
+                (&rest[..idx], "/")
+            }
+        }
         None => (rest, "/"),
     };
-    if authority.trim().is_empty() {
+    if authority.is_empty() {
         bail!("invalid upstream URL '{raw_url}': missing host");
     }
-    let authority = authority.trim();
+    if authority.contains('@') {
+        bail!("invalid upstream URL '{raw_url}': userinfo in authority is not supported");
+    }
     let (domain, port) = if authority.starts_with('[') {
         if let Some(end_bracket) = authority.find(']') {
             let host = &authority[..=end_bracket];
+            if host.contains('%') {
+                bail!("invalid upstream URL '{raw_url}': IPv6 zone IDs are not supported");
+            }
             let port_part = &authority[end_bracket + 1..];
             let port = if let Some(p) = port_part.strip_prefix(':') {
                 p.parse::<u16>()
                     .with_context(|| format!("invalid port in URL '{raw_url}'"))?
-            } else if use_tls {
-                443
+            } else if port_part.is_empty() {
+                if use_tls {
+                    443
+                } else {
+                    80
+                }
             } else {
-                80
+                bail!("invalid IPv6 host in URL '{raw_url}'");
             };
             (host.to_string(), port)
         } else {
             bail!("invalid IPv6 host in URL '{raw_url}'");
         }
     } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            bail!("invalid IPv6 host in URL '{raw_url}': IPv6 literals must be bracketed");
+        }
         let port = p
             .parse::<u16>()
             .with_context(|| format!("invalid port in URL '{raw_url}'"))?;
@@ -150,20 +252,34 @@ fn parse_http_url_endpoint(raw_url: &str) -> anyhow::Result<ParsedUrlEndpoint> {
         (authority.to_string(), if use_tls { 443 } else { 80 })
     };
 
-    if domain.is_empty() {
-        bail!("invalid upstream URL '{raw_url}': empty host");
-    }
     let bare_domain = domain
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
+    if bare_domain.is_empty() {
+        bail!("invalid upstream URL '{raw_url}': empty host");
+    }
+    if let Ok(ip) = bare_domain.parse::<IpAddr>() {
+        if is_blocked_upstream_ip(ip) {
+            bail!(
+                "blocked upstream IP '{ip}' in URL '{raw_url}': link-local, metadata, unspecified, multicast, broadcast, or non-routable addresses are not permitted"
+            );
+        }
+    }
     let addr = format!("{domain}:{port}");
-    let clean_path = path_part.split('?').next().unwrap_or("/").trim_end_matches('/');
+    let clean_path = path_part
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/")
+        .trim_end_matches('/');
     let base_path = if clean_path.is_empty() {
         "/".to_string()
     } else {
         clean_path.to_string()
     };
+    if has_control_or_nul(&base_path) {
+        bail!("invalid upstream base_path: contains control characters");
+    }
     let allow_local_upstream = is_local_or_private_host(&bare_domain);
     Ok(ParsedUrlEndpoint {
         domain: bare_domain,
@@ -774,7 +890,7 @@ fn resolve_builtin_provider(
                 upstream_domain: ep.domain,
                 upstream_addr: ep.addr,
                 use_tls: ep.use_tls,
-                allow_local_upstream: true,
+                allow_local_upstream: ep.allow_local_upstream,
                 base_path,
                 auth_scheme,
                 api_key: key,
@@ -902,10 +1018,18 @@ fn resolve_via_opencode(
                 .and_then(Value::as_object)
             {
                 for (hk, hv) in hdr_map {
-                    if let Some(s) = hv.as_str().and_then(|raw| {
-                        expand_opencode_env_expr(raw, harvested_secrets, env_lookup)
-                    }) {
-                        extra_headers.push((hk.clone(), s));
+                    if !is_safe_header_name(hk) {
+                        continue;
+                    }
+                    if let Some(raw) = hv.as_str() {
+                        if has_control_or_nul(raw) {
+                            continue;
+                        }
+                        if let Some(s) = expand_opencode_env_expr(raw, harvested_secrets, env_lookup) {
+                            if !has_control_or_nul(&s) {
+                                extra_headers.push((hk.clone(), s));
+                            }
+                        }
                     }
                 }
             }
@@ -1465,5 +1589,166 @@ mod tests {
             .to_string();
         assert!(err.contains("codex login"), "{err}");
         assert!(err.contains("opencode auth login"), "{err}");
+    }
+
+    #[test]
+    fn rejects_metadata_and_non_routable_ips_and_allows_local_private_upstreams() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        for blocked_url in [
+            "http://169.254.169.254/v1",
+            "http://[::ffff:169.254.169.254]/v1",
+            "http://[fe80::1]/v1",
+            "http://0.0.0.0/v1",
+            "http://[::]/v1",
+            "http://[::ffff:0.0.0.0]/v1",
+            "http://224.0.0.1/v1",
+            "http://255.255.255.255/v1",
+            "http://192.0.2.1/v1",
+            "http://198.18.0.1/v1",
+            "http://[2001:db8::1]/v1",
+            "http://[fd00:ec2::254]/v1",
+            "https://example.com/v1\r\nX-Injected: 1",
+            "https://example.com/v1\0",
+        ] {
+            let err = resolve_claude_bridge_with_env(
+                blocked_url,
+                None,
+                home,
+                &HashMap::new(),
+                &|_| None,
+            )
+            .unwrap_err();
+            assert!(
+                !err.to_string().is_empty(),
+                "expected error for blocked URL {blocked_url}"
+            );
+        }
+
+        for local_url in [
+            "http://127.0.0.1:8080/v1",
+            "http://10.0.0.5/v1",
+            "http://172.16.0.1/v1",
+            "http://192.168.1.5/v1",
+            "http://[::1]:8080/v1",
+            "http://[::ffff:127.0.0.1]:8080/v1",
+            "http://[::ffff:10.0.0.5]/v1",
+            "http://[fd12:3456::1]:8080/v1",
+            "http://localhost:8080/v1",
+            "http://mybox.local/v1",
+        ] {
+            let cfg = resolve_claude_bridge_with_env(
+                local_url,
+                None,
+                home,
+                &HashMap::new(),
+                &|_| None,
+            )
+            .unwrap_or_else(|e| panic!("expected {local_url} to succeed: {e}"));
+            assert!(
+                cfg.allow_local_upstream,
+                "expected allow_local_upstream == true for {local_url}"
+            );
+        }
+
+        for public_url in ["https://api.example.com/v1", "https://8.8.8.8/v1"] {
+            let cfg = resolve_claude_bridge_with_env(
+                public_url,
+                None,
+                home,
+                &HashMap::new(),
+                &|_| None,
+            )
+            .unwrap();
+            assert!(
+                !cfg.allow_local_upstream,
+                "expected allow_local_upstream == false for {public_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn ollama_allow_local_upstream_follows_ollama_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        let remote = resolve_claude_bridge_with_env(
+            "ollama",
+            Some("qwen3:32b"),
+            home,
+            &HashMap::new(),
+            &|k| (k == "OLLAMA_HOST").then(|| "https://ollama.example.com".to_string()),
+        )
+        .unwrap();
+        assert!(!remote.allow_local_upstream);
+        assert!(remote.use_tls);
+        assert_eq!(remote.upstream_domain, "ollama.example.com");
+
+        let local = resolve_claude_bridge_with_env(
+            "ollama",
+            Some("qwen3:32b"),
+            home,
+            &HashMap::new(),
+            &|k| (k == "OLLAMA_HOST").then(|| "127.0.0.1:11434".to_string()),
+        )
+        .unwrap();
+        assert!(local.allow_local_upstream);
+        assert!(!local.use_tls);
+        assert_eq!(local.upstream_addr, "127.0.0.1:11434");
+
+        let metadata_err = resolve_claude_bridge_with_env(
+            "ollama",
+            Some("qwen3:32b"),
+            home,
+            &HashMap::new(),
+            &|k| (k == "OLLAMA_HOST").then(|| "http://169.254.169.254".to_string()),
+        )
+        .unwrap_err();
+        assert!(
+            metadata_err.to_string().contains("blocked upstream IP"),
+            "{metadata_err}"
+        );
+    }
+
+    #[test]
+    fn opencode_extra_headers_drops_crlf_and_nul_injections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        std::fs::write(
+            home.join(".config/opencode/opencode.json"),
+            serde_json::json!({
+                "provider": {
+                    "custom": {
+                        "options": {
+                            "baseURL": "https://llm.example.com/v1",
+                            "headers": {
+                                "X-Safe": "ok",
+                                "X-Literal-Crlf": "val\r\nX-Injected: evil",
+                                "X-Env-Crlf": "{env:EVIL_HDR}",
+                                "X-Nul": "val\0tail",
+                                "Bad:Name": "nope"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = resolve_claude_bridge_with_env(
+            "opencode",
+            Some("custom/model-a"),
+            home,
+            &HashMap::new(),
+            &|k| (k == "EVIL_HDR").then(|| "a\r\nX-Bypass: 1".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.extra_headers,
+            vec![("X-Safe".to_string(), "ok".to_string())]
+        );
     }
 }
