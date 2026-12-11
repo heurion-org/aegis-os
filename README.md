@@ -85,6 +85,15 @@ aegis-os audit-me --share    # Export a Markdown badge card
 aegis-os run -- claude --dangerously-skip-permissions
 # Also works with: codex --full-auto | opencode | agy | hermes
 
+# Run Claude Code backed by OpenCode (Zen / Go), ChatGPT Plus/Codex OAuth, or another model provider (keys stay on host)
+aegis-os run --via opencode -- claude
+aegis-os run --via opencode-go --model glm-5 -- claude
+aegis-os run --via codex -- claude
+aegis-os run --via openrouter --model google/gemini-2.5-pro -- claude
+aegis-os run --via ollama --model qwen3-coder:32b -- claude
+# Or with installed PATH shims:
+AOS_VIA=opencode claude
+
 # Review changes with VT100/Bidi spoofing stripped and promote via SHA-256 TOCTOU gate
 aegis-os diff --json
 aegis-os commit --expected-diff-hash <sha256>

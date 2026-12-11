@@ -1820,7 +1820,12 @@ mod install_tests {
         super::install_enforced_shims_with_options(&home, false, Some(fake_bin.as_os_str()), true)
             .unwrap();
         assert!(home.join(".gemini/config/mcp_config.json").is_file());
-        assert!(home.join(".aegis/bin/claude").is_file());
+        let shim_path = home.join(".aegis/bin/claude");
+        assert!(shim_path.is_file());
+        let shim_content = std::fs::read_to_string(&shim_path).unwrap();
+        assert!(shim_content.contains("AOS_UNSANDBOXED"));
+        assert!(shim_content.contains("unsandboxed"));
+        assert!(!shim_content.contains("advisory"));
         assert!(std::fs::read_to_string(home.join(".zshrc"))
             .unwrap()
             .contains(PATH_BLOCK_START));

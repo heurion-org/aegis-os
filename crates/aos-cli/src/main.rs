@@ -584,6 +584,8 @@ async fn main() -> anyhow::Result<()> {
             local_only,
             detach,
             internal_detached_host,
+            via,
+            model,
             cmd,
         } => {
             if isolated && unsandboxed {
@@ -619,6 +621,18 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 enforcement
             };
+            let via = via.or_else(|| {
+                std::env::var("AOS_VIA")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            let model = model.or_else(|| {
+                std::env::var("AOS_MODEL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
             let egress_opts = launcher::RunEgressOptions {
                 dlp_mode,
                 dlp_config,
@@ -637,6 +651,8 @@ async fn main() -> anyhow::Result<()> {
                 local_only,
                 detach,
                 internal_detached_host,
+                via,
+                model,
             };
             let code = launcher::run_with_options(
                 &workspace,

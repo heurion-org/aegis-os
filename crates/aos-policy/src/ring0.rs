@@ -92,7 +92,8 @@ pub const RUNTIME_STATE_MARKERS: &[&str] = &[
     "/human.token",
     "/agent.token",
     "/approval.json",
-    "/advisory.jsonl",
+    "/unsandboxed.jsonl",
+    "/advisory.jsonl", // legacy audit log
     "/pending_escalations.jsonl",
     "/effects.jsonl",
     "/policy_state.json",
@@ -147,6 +148,9 @@ mod tests {
         ));
         assert!(contains_runtime_state_marker(
             "/tmp/AEGIS-OS-RUNTIME/policy.json"
+        ));
+        assert!(contains_runtime_state_marker(
+            "/Users/alice/.aegis/audit/UNSANDBOXED.JSONL"
         ));
 
         assert!(!contains_credential_marker("/Users/alice/repo/src/main.rs"));

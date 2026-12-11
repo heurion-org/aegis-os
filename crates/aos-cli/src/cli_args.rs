@@ -300,6 +300,12 @@ pub(crate) enum Commands {
         /// Internal flag used by `--detach` child process
         #[arg(long, hide = true, default_value_t = false)]
         internal_detached_host: bool,
+        /// Route Claude Code / Anthropic API traffic via an alternative provider or OpenCode config (`opencode`, `opencode-go`, `codex`, `chatgpt`, `openrouter`, `deepseek`, `openai`, `gemini`, `groq`, `mistral`, `xai`, `ollama`, or `http(s)://...`)
+        #[arg(long)]
+        via: Option<String>,
+        /// Override target model for `--via` (e.g. `deepseek/deepseek-chat`, `google/gemini-2.5-pro`, `qwen3-coder:32b`)
+        #[arg(long)]
+        model: Option<String>,
         /// Agent command and arguments, after `--`
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
@@ -1419,6 +1425,38 @@ mod tests {
                             unsandboxed: true,
                             ..
                         }
+                    ));
+
+                    let run_via_opencode =
+                        Cli::try_parse_from(["aegis-os", "run", "--via", "opencode", "--", "claude"])
+                            .unwrap();
+                    assert!(matches!(
+                        run_via_opencode.command,
+                        Commands::Run {
+                            via: Some(ref v),
+                            model: None,
+                            ..
+                        } if v == "opencode"
+                    ));
+
+                    let run_via_model = Cli::try_parse_from([
+                        "aegis-os",
+                        "run",
+                        "--via",
+                        "openrouter",
+                        "--model",
+                        "google/gemini-2.5-pro",
+                        "--",
+                        "claude",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        run_via_model.command,
+                        Commands::Run {
+                            via: Some(ref v),
+                            model: Some(ref m),
+                            ..
+                        } if v == "openrouter" && m == "google/gemini-2.5-pro"
                     ));
                 }
             })

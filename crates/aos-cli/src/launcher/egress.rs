@@ -714,6 +714,7 @@ pub(super) async fn start_egress(
     pricing_overrides: &std::collections::HashMap<String, ModelRate>,
     registry_mode: aos_egress::RegistryMode,
     registry_allow: &[String],
+    claude_bridge: Option<&aos_egress::ClaudeBridgeConfig>,
 ) -> anyhow::Result<(EgressGuard, String, String)> {
     let gateway = Arc::new(AegisEgressGateway::new());
     if !pricing_overrides.is_empty() {
@@ -741,11 +742,18 @@ pub(super) async fn start_egress(
     if reg_engine.is_some() {
         gateway.set_registry_engine(reg_engine).await;
     }
+    let mut allowed_domains = default_egress_allow_domains_with_registry(registry_enabled);
+    if let Some(bridge) = claude_bridge {
+        if !allowed_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&bridge.upstream_domain))
+        {
+            allowed_domains.push(bridge.upstream_domain.clone());
+        }
+        gateway.set_claude_bridge(Some(bridge.clone())).await;
+    }
     gateway
-        .allow_domains(
-            &identity.org_id,
-            default_egress_allow_domains_with_registry(registry_enabled),
-        )
+        .allow_domains(&identity.org_id, allowed_domains)
         .await;
     register_boundary_secrets(&gateway, identity, harvested_secrets).await;
     let watch_enabled = is_claude_command(command)

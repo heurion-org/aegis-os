@@ -59,7 +59,7 @@ pub(crate) fn install_enforced_shims_with_options(
         };
         let script = format!(
             "#!/bin/sh\n\
-             if [ \"${{AOS_UNSANDBOXED:-}}\" = \"1\" ] || [ \"${{AOS_ENFORCEMENT:-}}\" = \"unsandboxed\" ] || [ \"${{AOS_ENFORCEMENT:-}}\" = \"advisory\" ]; then\n\
+             if [ \"${{AOS_UNSANDBOXED:-}}\" = \"1\" ] || [ \"${{AOS_ENFORCEMENT:-}}\" = \"unsandboxed\" ]; then\n\
                exec \"{}\" \"$@\"\n\
              fi\n\
              exec \"{}\" --workspace \"$PWD\" run -- \"{}\" \"$@\"\n",

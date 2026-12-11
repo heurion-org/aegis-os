@@ -1267,7 +1267,7 @@ mod audit_me_tests {
         assert!(share_md.contains("aegis-os audit-me"));
         assert!(!share_md.contains("DO_NOT_READ_PRIVATE_KEY"));
 
-        // 2. Configured advisory + enforced shim + repo rules -> Grade S
+        // 2. Configured MCP + enforced shim + repo rules -> Grade S
         std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
         std::fs::write(
             home.join(".gemini/config/mcp_config.json"),

@@ -11,6 +11,7 @@
 //! provider over TLS while streaming the provider response back to the agent.
 
 pub mod breaker;
+pub mod claude_bridge;
 pub mod lockfile;
 pub mod pricing;
 pub mod pseudonym;
@@ -19,6 +20,9 @@ pub mod registry;
 pub use breaker::{
     BudgetPolicy, CircuitTripReason, EgressGuardEvent, PreFlightReservation, SessionBreakerState,
     SharedBudgetPool, UsageReport, UsageSnapshot,
+};
+pub use claude_bridge::{
+    ClaudeBridgeAuthScheme, ClaudeBridgeConfig, ClaudeBridgeOAuthRefresh, ClaudeBridgeWireProtocol,
 };
 pub use lockfile::LockfileAllowlist;
 pub use pricing::{ModelPricingTable, ModelRate};
@@ -148,6 +152,7 @@ pub struct AegisEgressGateway {
     event_sink: Arc<RwLock<Option<EgressEventSink>>>,
     local_mcp_broker_endpoint: Arc<RwLock<Option<String>>>,
     registry_engine: Arc<RwLock<Option<Arc<RegistryProxyEngine>>>>,
+    claude_bridge: Arc<RwLock<Option<ClaudeBridgeConfig>>>,
     tls_config: Arc<ClientConfig>,
 }
 
@@ -183,8 +188,18 @@ impl AegisEgressGateway {
             event_sink: Arc::new(RwLock::new(None)),
             local_mcp_broker_endpoint: Arc::new(RwLock::new(None)),
             registry_engine: Arc::new(RwLock::new(None)),
+            claude_bridge: Arc::new(RwLock::new(None)),
             tls_config,
         }
+    }
+
+    /// Attaches or clears the Claude Harness model bridge configuration (`/__aegis/base/claude-bridge/...`).
+    pub async fn set_claude_bridge(&self, cfg: Option<ClaudeBridgeConfig>) {
+        *self.claude_bridge.write().await = cfg;
+    }
+
+    pub async fn claude_bridge(&self) -> Option<ClaudeBridgeConfig> {
+        self.claude_bridge.read().await.clone()
     }
 
     /// Attaches or clears the Plane 3 Zero-MITM Read-Only Registry & Artifact Proxy engine
@@ -1787,6 +1802,859 @@ impl AegisEgressGateway {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("upstream request to {domain} failed")))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_claude_bridge_openai(
+        &self,
+        client: &mut TcpStream,
+        bridge: &ClaudeBridgeConfig,
+        upstream_addr: &str,
+        allow_override_local: bool,
+        use_tls: bool,
+        openai_body: &[u8],
+        fallback_model: &str,
+        pseudonym_table: Option<&PseudonymSessionTable>,
+    ) -> anyhow::Result<UsageReport> {
+        let chat_path = claude_bridge::join_openai_chat_path(&bridge.base_path);
+        let upstream_headers = claude_bridge::build_openai_upstream_headers(bridge);
+        let mut request = format!("POST {chat_path} HTTP/1.1\r\n");
+        for (key, value) in &upstream_headers {
+            let lower = key.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "host"
+                    | "connection"
+                    | "proxy-connection"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "accept-encoding"
+            ) {
+                continue;
+            }
+            request.push_str(&format!("{key}: {value}\r\n"));
+        }
+        request.push_str(&format!("Host: {}\r\n", bridge.host_header()));
+        request.push_str("Accept-Encoding: identity\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", openai_body.len()));
+        request.push_str("Connection: close\r\n\r\n");
+
+        let addrs = Self::resolve_upstream_addrs(upstream_addr, allow_override_local).await?;
+        let max_attempts = addrs.len().clamp(1, 2);
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for attempt in 0..max_attempts {
+            let addr = addrs[attempt % addrs.len()];
+            let tcp = match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => {
+                    let _ = s.set_nodelay(true);
+                    s
+                }
+                Ok(Err(err)) => {
+                    last_err = Some(err.into());
+                    continue;
+                }
+                Err(_) => {
+                    last_err = Some(anyhow::anyhow!("upstream TCP connect to {addr} timed out"));
+                    continue;
+                }
+            };
+            let mut upstream: Box<dyn ProxyStream> = if use_tls {
+                let name = ServerName::try_from(bridge.upstream_domain.clone()).map_err(|err| {
+                    anyhow::anyhow!("invalid TLS server name '{}': {err}", bridge.upstream_domain)
+                })?;
+                let connector = TlsConnector::from(self.tls_config.clone());
+                match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connector.connect(name, tcp)).await {
+                    Ok(Ok(tls)) => Box::new(tls),
+                    Ok(Err(err)) => {
+                        last_err = Some(err.into());
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = Some(anyhow::anyhow!(
+                            "upstream TLS handshake to {} timed out",
+                            bridge.upstream_domain
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                Box::new(tcp)
+            };
+
+            let write_res: std::io::Result<()> = match tokio::time::timeout(
+                UPSTREAM_WRITE_TIMEOUT,
+                async {
+                    if !openai_body.is_empty() && openai_body.len() <= 256 * 1024 {
+                        let mut combined = Vec::with_capacity(request.len() + openai_body.len());
+                        combined.extend_from_slice(request.as_bytes());
+                        combined.extend_from_slice(openai_body);
+                        upstream.write_all(&combined).await?;
+                    } else {
+                        upstream.write_all(request.as_bytes()).await?;
+                        if !openai_body.is_empty() {
+                            upstream.write_all(openai_body).await?;
+                        }
+                    }
+                    upstream.flush().await
+                },
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream write timed out",
+                )),
+            };
+
+            let mut resp_buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let mut hdr_bounds: Option<(usize, usize)> = None;
+            let mut header_read_err: Option<std::io::Error> = None;
+            loop {
+                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        resp_buf.extend_from_slice(&tmp[..n]);
+                        if let Some(bounds) = find_http_header_end(&resp_buf) {
+                            hdr_bounds = Some(bounds);
+                            break;
+                        }
+                        if resp_buf.len() > 64 * 1024 {
+                            break;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        header_read_err = Some(err);
+                        break;
+                    }
+                    Err(_) => {
+                        header_read_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream header read timed out",
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            let Some((hdrs_only_end, body_start)) = hdr_bounds else {
+                if let Some(err) = write_res.err().or(header_read_err) {
+                    last_err = Some(err.into());
+                    continue;
+                }
+                last_err = Some(anyhow::anyhow!(
+                    "upstream {} closed connection before sending HTTP headers",
+                    bridge.upstream_domain
+                ));
+                continue;
+            };
+
+            let initial_body = &resp_buf[body_start..];
+            let parsed_head = parse_http_response_head(&resp_buf[..hdrs_only_end]);
+            let status_code = parsed_head
+                .status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(200);
+
+            if !(200..300).contains(&status_code) {
+                let mut err_body = Vec::new();
+                let mut chunk_dec = if parsed_head.is_chunked {
+                    Some(breaker::HttpChunkedDecoder::new())
+                } else {
+                    None
+                };
+                if let Some(ref mut dec) = chunk_dec {
+                    if !initial_body.is_empty() {
+                        if let Ok(part) = dec.push(initial_body) {
+                            err_body.extend_from_slice(&part);
+                        }
+                    }
+                } else {
+                    err_body.extend_from_slice(initial_body);
+                }
+                loop {
+                    if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
+                        break;
+                    }
+                    if let Some(cl) = parsed_head.content_length {
+                        if err_body.len() >= cl {
+                            break;
+                        }
+                    }
+                    if err_body.len() >= MAX_PROXY_BODY_BYTES {
+                        break;
+                    }
+                    match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
+                            if let Some(ref mut dec) = chunk_dec {
+                                if let Ok(part) = dec.push(&tmp[..n]) {
+                                    err_body.extend_from_slice(&part);
+                                }
+                            } else {
+                                err_body.extend_from_slice(&tmp[..n]);
+                            }
+                        }
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                let translated =
+                    claude_bridge::translate_openai_error_to_anthropic(status_code, &err_body);
+                let out_head = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    parsed_head.status_line,
+                    translated.len()
+                );
+                let _ = client.write_all(out_head.as_bytes()).await;
+                let _ = client.write_all(&translated).await;
+                let _ = client.flush().await;
+                return Ok(UsageReport::default());
+            }
+
+            if parsed_head.is_sse && !parsed_head.is_compressed {
+                let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                if client.write_all(sse_head.as_bytes()).await.is_err() {
+                    return Ok(UsageReport::default());
+                }
+                let _ = client.flush().await;
+
+                let mut sse_tx = claude_bridge::OpenAiToAnthropicSseTranslator::new(
+                    fallback_model.to_string(),
+                    pseudonym_table,
+                );
+                let mut chunk_dec = if parsed_head.is_chunked {
+                    Some(breaker::HttpChunkedDecoder::new())
+                } else {
+                    None
+                };
+
+                if !initial_body.is_empty() {
+                    let plain = if let Some(ref mut dec) = chunk_dec {
+                        dec.push(initial_body).unwrap_or_default()
+                    } else {
+                        initial_body.to_vec()
+                    };
+                    if !plain.is_empty() {
+                        let out = sse_tx.push_bytes(&plain);
+                        if !out.is_empty() {
+                            if client.write_all(&out).await.is_err() {
+                                return Ok(sse_tx.usage_report());
+                            }
+                            let _ = client.flush().await;
+                        }
+                    }
+                }
+
+                loop {
+                    if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
+                        break;
+                    }
+                    match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
+                            let plain = if let Some(ref mut dec) = chunk_dec {
+                                dec.push(&tmp[..n]).unwrap_or_default()
+                            } else {
+                                tmp[..n].to_vec()
+                            };
+                            if !plain.is_empty() {
+                                let out = sse_tx.push_bytes(&plain);
+                                if !out.is_empty() {
+                                    if client.write_all(&out).await.is_err() {
+                                        return Ok(sse_tx.usage_report());
+                                    }
+                                    let _ = client.flush().await;
+                                }
+                            }
+                        }
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+
+                let tail = sse_tx.finish();
+                if !tail.is_empty() {
+                    let _ = client.write_all(&tail).await;
+                    let _ = client.flush().await;
+                }
+                return Ok(sse_tx.usage_report());
+            }
+
+            let mut decoded_body = Vec::new();
+            let mut chunk_dec = if parsed_head.is_chunked {
+                Some(breaker::HttpChunkedDecoder::new())
+            } else {
+                None
+            };
+            if let Some(ref mut dec) = chunk_dec {
+                if !initial_body.is_empty() {
+                    if let Ok(part) = dec.push(initial_body) {
+                        decoded_body.extend_from_slice(&part);
+                    }
+                }
+            } else {
+                decoded_body.extend_from_slice(initial_body);
+            }
+            loop {
+                if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
+                    break;
+                }
+                if let Some(cl) = parsed_head.content_length {
+                    if decoded_body.len() >= cl {
+                        break;
+                    }
+                }
+                if decoded_body.len() >= MAX_PROXY_BODY_BYTES {
+                    break;
+                }
+                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        if let Some(ref mut dec) = chunk_dec {
+                            if let Ok(part) = dec.push(&tmp[..n]) {
+                                decoded_body.extend_from_slice(&part);
+                            }
+                        } else {
+                            decoded_body.extend_from_slice(&tmp[..n]);
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+
+            let (anthropic_body, report) = claude_bridge::translate_openai_response_to_anthropic(
+                &decoded_body,
+                fallback_model,
+                pseudonym_table,
+            )?;
+            let out_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                anthropic_body.len()
+            );
+            let _ = client.write_all(out_head.as_bytes()).await;
+            let _ = client.write_all(&anthropic_body).await;
+            let _ = client.flush().await;
+            return Ok(report);
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            anyhow::anyhow!("upstream request to {} failed", bridge.upstream_domain)
+        }))
+    }
+
+    fn form_urlencode_component(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for b in input.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn parse_refresh_token_url(raw_url: &str) -> anyhow::Result<(String, String, bool, String)> {
+        let trimmed = raw_url.trim();
+        let (use_tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r)
+        } else {
+            bail!("invalid OAuth token URL '{raw_url}'");
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/oauth/token"),
+        };
+        let (domain, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+            let parsed = p.parse::<u16>()?;
+            (h.to_string(), parsed)
+        } else {
+            (authority.to_string(), if use_tls { 443 } else { 80 })
+        };
+        let addr = format!("{domain}:{port}");
+        Ok((domain, addr, use_tls, path.to_string()))
+    }
+
+    /// Refreshes the configured OAuth access token on the host when expired/near expiry (within 5
+    /// minutes) or when `force == true` (e.g., after an upstream 401).
+    async fn maybe_refresh_claude_bridge_oauth(&self, force: bool) -> Option<ClaudeBridgeConfig> {
+        let current = self.claude_bridge.read().await.clone()?;
+        let refresh = current.oauth_refresh.clone()?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let needs_refresh = force
+            || current.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
+            || refresh
+                .expires_at_ms
+                .is_some_and(|exp| exp > 0 && exp <= now_ms + 300_000);
+        if !needs_refresh {
+            return None;
+        }
+
+        let (tok_domain, default_addr, default_tls, tok_path) =
+            Self::parse_refresh_token_url(&refresh.token_url).ok()?;
+        let override_entry = self
+            .upstream_overrides
+            .read()
+            .await
+            .get(&tok_domain)
+            .cloned();
+        let (dial_addr, use_tls, allow_local) = if let Some((addr, tls)) = override_entry {
+            (addr, tls, true)
+        } else {
+            (default_addr, default_tls, false)
+        };
+
+        let form_body = format!(
+            "grant_type=refresh_token&refresh_token={}&client_id={}",
+            Self::form_urlencode_component(&refresh.refresh_token),
+            Self::form_urlencode_component(&refresh.client_id)
+        );
+        let http_req = format!(
+            "POST {tok_path} HTTP/1.1\r\nHost: {tok_domain}\r\nContent-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form_body}",
+            form_body.len()
+        );
+
+        let addrs = Self::resolve_upstream_addrs(&dial_addr, allow_local).await.ok()?;
+        let addr = *addrs.first()?;
+        let tcp = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .ok()?
+            .ok()?;
+        let _ = tcp.set_nodelay(true);
+        let mut conn: Box<dyn ProxyStream> = if use_tls {
+            let sni = ServerName::try_from(tok_domain.clone()).ok()?;
+            let connector = TlsConnector::from(self.tls_config.clone());
+            let tls = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connector.connect(sni, tcp))
+                .await
+                .ok()?
+                .ok()?;
+            Box::new(tls)
+        } else {
+            Box::new(tcp)
+        };
+
+        tokio::time::timeout(UPSTREAM_WRITE_TIMEOUT, conn.write_all(http_req.as_bytes()))
+            .await
+            .ok()?
+            .ok()?;
+        let _ = conn.flush().await;
+
+        let mut raw_resp = Vec::new();
+        let mut tmp = [0u8; 8192];
+        loop {
+            match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, conn.read(&mut tmp)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    raw_resp.extend_from_slice(&tmp[..n]);
+                    if raw_resp.len() >= 1024 * 1024 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let (hdr_end, body_start) = find_http_header_end(&raw_resp)?;
+        let parsed_head = parse_http_response_head(&raw_resp[..hdr_end]);
+        let status_code = parsed_head
+            .status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(500);
+        if !(200..300).contains(&status_code) {
+            return None;
+        }
+        let body_slice = &raw_resp[body_start..];
+        let body_plain = if parsed_head.is_chunked {
+            let mut dec = breaker::HttpChunkedDecoder::new();
+            dec.push(body_slice).ok()?
+        } else {
+            body_slice.to_vec()
+        };
+        let tok_json: serde_json::Value = serde_json::from_slice(&body_plain).ok()?;
+        let new_access = tok_json
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let new_refresh = tok_json
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let new_id_token = tok_json
+            .get("id_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let new_expires_ms = tok_json
+            .get("expires_in")
+            .and_then(|v| v.as_i64())
+            .map(|secs| chrono::Utc::now().timestamp_millis() + secs.saturating_mul(1000))
+            .or_else(|| claude_bridge::extract_jwt_exp_ms(&new_access))
+            .or_else(|| {
+                new_id_token
+                    .as_deref()
+                    .and_then(claude_bridge::extract_jwt_exp_ms)
+            });
+        let acct_id = claude_bridge::extract_chatgpt_account_id_from_jwt(&new_access).or_else(|| {
+            new_id_token
+                .as_deref()
+                .and_then(claude_bridge::extract_chatgpt_account_id_from_jwt)
+        });
+
+        let mut guard = self.claude_bridge.write().await;
+        let cfg = guard.as_mut()?;
+        cfg.api_key = Some(new_access.clone());
+        if let Some(ref acct) = acct_id {
+            cfg.extra_headers
+                .retain(|(k, _)| !k.eq_ignore_ascii_case("chatgpt-account-id"));
+            cfg.extra_headers
+                .push(("chatgpt-account-id".to_string(), acct.clone()));
+        }
+        if let Some(ref mut r) = cfg.oauth_refresh {
+            if let Some(ref rt) = new_refresh {
+                r.refresh_token = rt.clone();
+            }
+            if let Some(exp) = new_expires_ms {
+                r.expires_at_ms = Some(exp);
+            }
+            claude_bridge::persist_refreshed_oauth_tokens(
+                r,
+                &new_access,
+                new_refresh.as_deref(),
+                new_id_token.as_deref(),
+                new_expires_ms,
+                acct_id.as_deref(),
+            );
+        }
+        Some(cfg.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_claude_bridge_codex_responses(
+        &self,
+        client: &mut TcpStream,
+        initial_bridge: &ClaudeBridgeConfig,
+        upstream_addr: &str,
+        allow_override_local: bool,
+        use_tls: bool,
+        codex_body: &[u8],
+        fallback_model: &str,
+        client_wanted_stream: bool,
+        pseudonym_table: Option<&PseudonymSessionTable>,
+    ) -> anyhow::Result<UsageReport> {
+        let mut active_bridge = self
+            .maybe_refresh_claude_bridge_oauth(false)
+            .await
+            .unwrap_or_else(|| initial_bridge.clone());
+
+        let responses_path = claude_bridge::join_codex_responses_path(&active_bridge.base_path);
+        let max_auth_retries = if active_bridge.oauth_refresh.is_some() {
+            2
+        } else {
+            1
+        };
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for auth_attempt in 0..max_auth_retries {
+            let upstream_headers = claude_bridge::build_codex_responses_headers(&active_bridge);
+            let mut request = format!("POST {responses_path} HTTP/1.1\r\n");
+            for (key, value) in &upstream_headers {
+                let lower = key.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "host"
+                        | "connection"
+                        | "proxy-connection"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "accept-encoding"
+                ) {
+                    continue;
+                }
+                request.push_str(&format!("{key}: {value}\r\n"));
+            }
+            request.push_str(&format!("Host: {}\r\n", active_bridge.host_header()));
+            request.push_str("Accept-Encoding: identity\r\n");
+            request.push_str(&format!("Content-Length: {}\r\n", codex_body.len()));
+            request.push_str("Connection: close\r\n\r\n");
+
+            let addrs = Self::resolve_upstream_addrs(upstream_addr, allow_override_local).await?;
+            let addr = addrs[0];
+            let tcp = match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => {
+                    let _ = s.set_nodelay(true);
+                    s
+                }
+                Ok(Err(err)) => {
+                    last_err = Some(err.into());
+                    continue;
+                }
+                Err(_) => {
+                    last_err = Some(anyhow::anyhow!("upstream TCP connect to {addr} timed out"));
+                    continue;
+                }
+            };
+            let mut upstream: Box<dyn ProxyStream> = if use_tls {
+                let name =
+                    ServerName::try_from(active_bridge.upstream_domain.clone()).map_err(|err| {
+                        anyhow::anyhow!(
+                            "invalid TLS server name '{}': {err}",
+                            active_bridge.upstream_domain
+                        )
+                    })?;
+                let connector = TlsConnector::from(self.tls_config.clone());
+                match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connector.connect(name, tcp)).await {
+                    Ok(Ok(tls)) => Box::new(tls),
+                    Ok(Err(err)) => {
+                        last_err = Some(err.into());
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = Some(anyhow::anyhow!(
+                            "upstream TLS handshake to {} timed out",
+                            active_bridge.upstream_domain
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                Box::new(tcp)
+            };
+
+            let write_res: std::io::Result<()> = match tokio::time::timeout(
+                UPSTREAM_WRITE_TIMEOUT,
+                async {
+                    if !codex_body.is_empty() && codex_body.len() <= 256 * 1024 {
+                        let mut combined = Vec::with_capacity(request.len() + codex_body.len());
+                        combined.extend_from_slice(request.as_bytes());
+                        combined.extend_from_slice(codex_body);
+                        upstream.write_all(&combined).await?;
+                    } else {
+                        upstream.write_all(request.as_bytes()).await?;
+                        if !codex_body.is_empty() {
+                            upstream.write_all(codex_body).await?;
+                        }
+                    }
+                    upstream.flush().await
+                },
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream write timed out",
+                )),
+            };
+
+            let mut resp_buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let mut hdr_bounds: Option<(usize, usize)> = None;
+            let mut header_read_err: Option<std::io::Error> = None;
+            loop {
+                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        resp_buf.extend_from_slice(&tmp[..n]);
+                        if let Some(bounds) = find_http_header_end(&resp_buf) {
+                            hdr_bounds = Some(bounds);
+                            break;
+                        }
+                        if resp_buf.len() > 64 * 1024 {
+                            break;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        header_read_err = Some(err);
+                        break;
+                    }
+                    Err(_) => {
+                        header_read_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream header read timed out",
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            let Some((hdrs_only_end, body_start)) = hdr_bounds else {
+                if let Some(err) = write_res.err().or(header_read_err) {
+                    last_err = Some(err.into());
+                    continue;
+                }
+                last_err = Some(anyhow::anyhow!(
+                    "upstream {} closed connection before sending HTTP headers",
+                    active_bridge.upstream_domain
+                ));
+                continue;
+            };
+
+            let initial_body = &resp_buf[body_start..];
+            let parsed_head = parse_http_response_head(&resp_buf[..hdrs_only_end]);
+            let status_code = parsed_head
+                .status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(200);
+
+            if status_code == 401 && auth_attempt + 1 < max_auth_retries {
+                if let Some(refreshed) = self.maybe_refresh_claude_bridge_oauth(true).await {
+                    active_bridge = refreshed;
+                    continue;
+                }
+            }
+
+            if !(200..300).contains(&status_code) {
+                let mut err_body = Vec::new();
+                let mut chunk_dec = if parsed_head.is_chunked {
+                    Some(breaker::HttpChunkedDecoder::new())
+                } else {
+                    None
+                };
+                if let Some(ref mut dec) = chunk_dec {
+                    if !initial_body.is_empty() {
+                        if let Ok(part) = dec.push(initial_body) {
+                            err_body.extend_from_slice(&part);
+                        }
+                    }
+                } else {
+                    err_body.extend_from_slice(initial_body);
+                }
+                loop {
+                    if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
+                        break;
+                    }
+                    if let Some(cl) = parsed_head.content_length {
+                        if err_body.len() >= cl {
+                            break;
+                        }
+                    }
+                    if err_body.len() >= MAX_PROXY_BODY_BYTES {
+                        break;
+                    }
+                    match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
+                            if let Some(ref mut dec) = chunk_dec {
+                                if let Ok(part) = dec.push(&tmp[..n]) {
+                                    err_body.extend_from_slice(&part);
+                                }
+                            } else {
+                                err_body.extend_from_slice(&tmp[..n]);
+                            }
+                        }
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                let translated =
+                    claude_bridge::translate_openai_error_to_anthropic(status_code, &err_body);
+                let out_head = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    parsed_head.status_line,
+                    translated.len()
+                );
+                let _ = client.write_all(out_head.as_bytes()).await;
+                let _ = client.write_all(&translated).await;
+                let _ = client.flush().await;
+                return Ok(UsageReport::default());
+            }
+
+            if client_wanted_stream {
+                let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                if client.write_all(sse_head.as_bytes()).await.is_err() {
+                    return Ok(UsageReport::default());
+                }
+                let _ = client.flush().await;
+            }
+
+            let mut sse_tx = claude_bridge::CodexResponsesToAnthropicSseTranslator::new(
+                fallback_model.to_string(),
+                pseudonym_table,
+            );
+            let mut chunk_dec = if parsed_head.is_chunked {
+                Some(breaker::HttpChunkedDecoder::new())
+            } else {
+                None
+            };
+
+            if !initial_body.is_empty() {
+                let plain = if let Some(ref mut dec) = chunk_dec {
+                    dec.push(initial_body).unwrap_or_default()
+                } else {
+                    initial_body.to_vec()
+                };
+                if !plain.is_empty() {
+                    let out = sse_tx.push_bytes(&plain);
+                    if client_wanted_stream && !out.is_empty() {
+                        if client.write_all(&out).await.is_err() {
+                            return Ok(sse_tx.usage_report());
+                        }
+                        let _ = client.flush().await;
+                    }
+                }
+            }
+
+            loop {
+                if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
+                    break;
+                }
+                match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, upstream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        let plain = if let Some(ref mut dec) = chunk_dec {
+                            dec.push(&tmp[..n]).unwrap_or_default()
+                        } else {
+                            tmp[..n].to_vec()
+                        };
+                        if !plain.is_empty() {
+                            let out = sse_tx.push_bytes(&plain);
+                            if client_wanted_stream && !out.is_empty() {
+                                if client.write_all(&out).await.is_err() {
+                                    return Ok(sse_tx.usage_report());
+                                }
+                                let _ = client.flush().await;
+                            }
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+
+            if client_wanted_stream {
+                let tail = sse_tx.finish();
+                if !tail.is_empty() {
+                    let _ = client.write_all(&tail).await;
+                    let _ = client.flush().await;
+                }
+                return Ok(sse_tx.usage_report());
+            }
+
+            let (anthropic_body, report) = sse_tx.into_anthropic_json_response()?;
+            let out_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                anthropic_body.len()
+            );
+            let _ = client.write_all(out_head.as_bytes()).await;
+            let _ = client.write_all(&anthropic_body).await;
+            let _ = client.flush().await;
+            return Ok(report);
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            anyhow::anyhow!("upstream request to {} failed", active_bridge.upstream_domain)
+        }))
+    }
+
     /// Starts a lightweight local HTTP Egress Proxy listener (`127.0.0.1:port`) that inspects
     /// outbound requests from Agent sandboxes, enforces domain allowlists, and injects boundary secrets.
     pub async fn start_local_proxy(
@@ -2477,6 +3345,464 @@ impl AegisEgressGateway {
                                 b.len()
                             );
                             let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        return;
+                    }
+
+                    // Claude Harness model bridge (`/__aegis/base/claude-bridge/...`).
+                    // Supports Tier 1 (native Anthropic `/v1/messages`) and Tier 2 (full
+                    // Anthropic <-> OpenAI `/v1/chat/completions` JSON + SSE streaming translation).
+                    if let Some(sub_path) = claude_bridge::claude_bridge_route(&raw_target) {
+                        let Some(bridge_cfg) = gw_conn.claude_bridge().await else {
+                            let body = json!({
+                                "error": "claude-bridge is not configured for this session"
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        };
+
+                        if matches!(
+                            bridge_cfg.wire_protocol,
+                            ClaudeBridgeWireProtocol::OpenAiChatCompletions
+                                | ClaudeBridgeWireProtocol::OpenAiCodexResponses
+                        ) {
+                            if let Some((status, aux_body)) =
+                                claude_bridge::maybe_handle_auxiliary_endpoint(
+                                    &method,
+                                    &sub_path,
+                                    &req_body,
+                                    &bridge_cfg,
+                                )
+                            {
+                                let reason_phrase = if status == 200 { "OK" } else { "Error" };
+                                let resp = format!(
+                                    "HTTP/1.1 {status} {reason_phrase}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{aux_body}",
+                                    aux_body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                        }
+
+                        let mut route_headers = headers.clone();
+                        route_headers.retain(|k, _| !k.eq_ignore_ascii_case("host"));
+                        let spec_path = match bridge_cfg.wire_protocol {
+                            ClaudeBridgeWireProtocol::AnthropicNative => {
+                                claude_bridge::join_anthropic_path(&bridge_cfg.base_path, &sub_path)
+                            }
+                            ClaudeBridgeWireProtocol::OpenAiChatCompletions => {
+                                claude_bridge::join_openai_chat_path(&bridge_cfg.base_path)
+                            }
+                            ClaudeBridgeWireProtocol::OpenAiCodexResponses => {
+                                claude_bridge::join_codex_responses_path(&bridge_cfg.base_path)
+                            }
+                        };
+                        let spec = OutboundRequestSpec {
+                            target_domain: bridge_cfg.upstream_domain.clone(),
+                            method: method.clone(),
+                            path: spec_path.clone(),
+                            headers: route_headers,
+                        };
+                        let (effective_req_body, redacted_event) =
+                            if let Some(sanitized) = gw_conn
+                                .maybe_sanitize_llm_tool_history_body(&identity.org_id, &req_body)
+                                .await
+                            {
+                                (
+                                    Cow::Owned(sanitized.bytes),
+                                    Some((sanitized.labels, sanitized.redacted_fields)),
+                                )
+                            } else {
+                                (Cow::Borrowed(req_body.as_slice()), None)
+                            };
+                        let inspect_body_text = String::from_utf8_lossy(effective_req_body.as_ref());
+                        match gw_conn
+                            .inspect_and_inject_with_body(
+                                &identity,
+                                &spec,
+                                Some(inspect_body_text.as_ref()),
+                            )
+                            .await
+                        {
+                            Ok(EgressVerdict::AllowedAndSanitized { .. }) => {
+                                if let Some((labels, redacted_fields)) = redacted_event {
+                                    gw_conn
+                                        .emit_guard_event(EgressGuardEvent::DlpRedacted {
+                                            org_id: identity.org_id.clone(),
+                                            agent_id: identity.agent_id.clone(),
+                                            domain: bridge_cfg.upstream_domain.clone(),
+                                            path: Self::normalize_request_path(&spec_path),
+                                            labels,
+                                            redacted_fields,
+                                        })
+                                        .await;
+                                }
+                                let (dlp_cfg, pseudo_table, breaker) =
+                                    gw_conn.resolve_agent_stage1_handles(&identity).await;
+                                let pricing_snapshot = gw_conn.pricing.read().await.clone();
+
+                                let pre_flight = if let Some(ref b) = breaker {
+                                    match b.pre_flight_check_and_reserve(
+                                        effective_req_body.as_ref(),
+                                        &pricing_snapshot,
+                                    ) {
+                                        Ok(res) => Some(res),
+                                        Err(boxed) => {
+                                            let (reason, maybe_ev) = *boxed;
+                                            if let Some(ev) = maybe_ev {
+                                                gw_conn.emit_guard_event(ev).await;
+                                            }
+                                            let resp = breaker::format_tripwire_http_429(&reason);
+                                            let _ = stream.write_all(resp.as_bytes()).await;
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                let mut effective_body: Cow<'_, [u8]> = effective_req_body;
+                                if dlp_cfg
+                                    .as_ref()
+                                    .is_some_and(|c| c.pseudonym_mode == PseudonymMode::Pseudonymize)
+                                {
+                                    if let Some(ref tbl) = pseudo_table {
+                                        let custom_rules = dlp_cfg
+                                            .as_ref()
+                                            .map(|c| c.custom_patterns.as_slice())
+                                            .unwrap_or(&[]);
+                                        if let Some(masked) = tbl.pseudonymize_json_request_body(
+                                            effective_body.as_ref(),
+                                            custom_rules,
+                                        ) {
+                                            effective_body = Cow::Owned(masked);
+                                        }
+                                    }
+                                }
+
+                                let override_entry = gw_conn
+                                    .upstream_overrides
+                                    .read()
+                                    .await
+                                    .get(&bridge_cfg.upstream_domain)
+                                    .cloned();
+                                let (up_addr, use_tls, allow_override_local) =
+                                    if let Some((addr, tls)) = override_entry {
+                                        (addr, tls, true)
+                                    } else {
+                                        (
+                                            bridge_cfg.upstream_addr.clone(),
+                                            bridge_cfg.use_tls,
+                                            bridge_cfg.allow_local_upstream,
+                                        )
+                                    };
+
+                                match bridge_cfg.wire_protocol {
+                                    ClaudeBridgeWireProtocol::AnthropicNative => {
+                                        if let Some(rewritten) =
+                                            claude_bridge::rewrite_anthropic_model_in_body(
+                                                effective_body.as_ref(),
+                                                bridge_cfg.model_override.as_deref(),
+                                            )
+                                        {
+                                            effective_body = Cow::Owned(rewritten);
+                                        }
+                                        let upstream_headers =
+                                            claude_bridge::build_anthropic_upstream_headers(
+                                                &headers,
+                                                &bridge_cfg,
+                                            );
+                                        let host_hdr = bridge_cfg.host_header();
+                                        if pseudo_table.is_none() && breaker.is_none() {
+                                            if let Err(err) = gw_conn
+                                                .forward_reverse_proxy(
+                                                    &mut stream,
+                                                    &up_addr,
+                                                    allow_override_local,
+                                                    use_tls,
+                                                    &bridge_cfg.upstream_domain,
+                                                    &host_hdr,
+                                                    &method,
+                                                    &spec_path,
+                                                    &upstream_headers,
+                                                    effective_body.as_ref(),
+                                                )
+                                                .await
+                                            {
+                                                let body = json!({
+                                                    "egress": "upstream_io_error",
+                                                    "target": bridge_cfg.upstream_domain,
+                                                    "error": err.to_string()
+                                                })
+                                                .to_string();
+                                                let resp = format!(
+                                                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                                    body.len()
+                                                );
+                                                let _ = stream.write_all(resp.as_bytes()).await;
+                                            }
+                                        } else {
+                                            match gw_conn
+                                                .forward_l7_model_proxy(
+                                                    &mut stream,
+                                                    &up_addr,
+                                                    allow_override_local,
+                                                    use_tls,
+                                                    &bridge_cfg.upstream_domain,
+                                                    &host_hdr,
+                                                    &method,
+                                                    &spec_path,
+                                                    &upstream_headers,
+                                                    effective_body.as_ref(),
+                                                    pseudo_table.as_deref(),
+                                                )
+                                                .await
+                                            {
+                                                Ok(report) => {
+                                                    if let (Some(ref b), Some(res)) =
+                                                        (&breaker, pre_flight)
+                                                    {
+                                                        if let Some(ev) = b.settle_reservation(
+                                                            res,
+                                                            &report,
+                                                            &pricing_snapshot,
+                                                        ) {
+                                                            gw_conn.emit_guard_event(ev).await;
+                                                        }
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    if let (Some(ref b), Some(res)) =
+                                                        (&breaker, pre_flight)
+                                                    {
+                                                        b.cancel_reservation(res);
+                                                    }
+                                                    let body = json!({
+                                                        "egress": "upstream_io_error",
+                                                        "target": bridge_cfg.upstream_domain,
+                                                        "error": err.to_string()
+                                                    })
+                                                    .to_string();
+                                                    let resp = format!(
+                                                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                                        body.len()
+                                                    );
+                                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ClaudeBridgeWireProtocol::OpenAiChatCompletions => {
+                                        let (oa_body, eff_model, _is_stream) =
+                                            match claude_bridge::translate_anthropic_request_to_openai(
+                                                effective_body.as_ref(),
+                                                &bridge_cfg,
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(err) => {
+                                                    if let (Some(ref b), Some(res)) =
+                                                        (&breaker, pre_flight)
+                                                    {
+                                                        b.cancel_reservation(res);
+                                                    }
+                                                    let body = json!({
+                                                        "type": "error",
+                                                        "error": {
+                                                            "type": "invalid_request_error",
+                                                            "message": err.to_string(),
+                                                        }
+                                                    })
+                                                    .to_string();
+                                                    let resp = format!(
+                                                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                                        body.len()
+                                                    );
+                                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                                    return;
+                                                }
+                                            };
+                                        match gw_conn
+                                            .forward_claude_bridge_openai(
+                                                &mut stream,
+                                                &bridge_cfg,
+                                                &up_addr,
+                                                allow_override_local,
+                                                use_tls,
+                                                &oa_body,
+                                                &eff_model,
+                                                pseudo_table.as_deref(),
+                                            )
+                                            .await
+                                        {
+                                            Ok(report) => {
+                                                if let (Some(ref b), Some(res)) =
+                                                    (&breaker, pre_flight)
+                                                {
+                                                    if let Some(ev) = b.settle_reservation(
+                                                        res,
+                                                        &report,
+                                                        &pricing_snapshot,
+                                                    ) {
+                                                        gw_conn.emit_guard_event(ev).await;
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                if let (Some(ref b), Some(res)) =
+                                                    (&breaker, pre_flight)
+                                                {
+                                                    b.cancel_reservation(res);
+                                                }
+                                                let body = json!({
+                                                    "egress": "upstream_io_error",
+                                                    "target": bridge_cfg.upstream_domain,
+                                                    "error": err.to_string()
+                                                })
+                                                .to_string();
+                                                let resp = format!(
+                                                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                                    body.len()
+                                                );
+                                                let _ = stream.write_all(resp.as_bytes()).await;
+                                            }
+                                        }
+                                    }
+                                    ClaudeBridgeWireProtocol::OpenAiCodexResponses => {
+                                        let (codex_body, eff_model, client_wanted_stream) =
+                                            match claude_bridge::translate_anthropic_request_to_codex_responses(
+                                                effective_body.as_ref(),
+                                                &bridge_cfg,
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(err) => {
+                                                    if let (Some(ref b), Some(res)) =
+                                                        (&breaker, pre_flight)
+                                                    {
+                                                        b.cancel_reservation(res);
+                                                    }
+                                                    let body = json!({
+                                                        "type": "error",
+                                                        "error": {
+                                                            "type": "invalid_request_error",
+                                                            "message": err.to_string(),
+                                                        }
+                                                    })
+                                                    .to_string();
+                                                    let resp = format!(
+                                                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                                        body.len()
+                                                    );
+                                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                                    return;
+                                                }
+                                            };
+                                        match gw_conn
+                                            .forward_claude_bridge_codex_responses(
+                                                &mut stream,
+                                                &bridge_cfg,
+                                                &up_addr,
+                                                allow_override_local,
+                                                use_tls,
+                                                &codex_body,
+                                                &eff_model,
+                                                client_wanted_stream,
+                                                pseudo_table.as_deref(),
+                                            )
+                                            .await
+                                        {
+                                            Ok(report) => {
+                                                if let (Some(ref b), Some(res)) =
+                                                    (&breaker, pre_flight)
+                                                {
+                                                    if let Some(ev) = b.settle_reservation(
+                                                        res,
+                                                        &report,
+                                                        &pricing_snapshot,
+                                                    ) {
+                                                        gw_conn.emit_guard_event(ev).await;
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                if let (Some(ref b), Some(res)) =
+                                                    (&breaker, pre_flight)
+                                                {
+                                                    b.cancel_reservation(res);
+                                                }
+                                                let body = json!({
+                                                    "egress": "upstream_io_error",
+                                                    "target": bridge_cfg.upstream_domain,
+                                                    "error": err.to_string()
+                                                })
+                                                .to_string();
+                                                let resp = format!(
+                                                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                                    body.len()
+                                                );
+                                                let _ = stream.write_all(resp.as_bytes()).await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(EgressVerdict::RequiresEscalation { domain, reason }) => {
+                                let body = json!({
+                                    "egress": "escalation_required",
+                                    "domain": domain,
+                                    "reason": reason
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                            Ok(EgressVerdict::BlockedSecretExfiltration {
+                                placeholder,
+                                unauthorized_domain,
+                            }) => {
+                                let (_, _, breaker) =
+                                    gw_conn.resolve_agent_stage1_handles(&identity).await;
+                                if let Some(b) = breaker {
+                                    b.record_dlp_block();
+                                }
+                                gw_conn
+                                    .emit_guard_event(EgressGuardEvent::DlpBlocked {
+                                        org_id: identity.org_id.clone(),
+                                        agent_id: identity.agent_id.clone(),
+                                        domain: unauthorized_domain.clone(),
+                                        placeholder: placeholder.clone(),
+                                    })
+                                    .await;
+                                let body = json!({
+                                    "egress": "blocked_exfiltration",
+                                    "placeholder": placeholder,
+                                    "unauthorized_domain": unauthorized_domain,
+                                    "message": format!(
+                                        "Blocked by local Aegis OS outbound DLP proxy [{placeholder} on {unauthorized_domain}]"
+                                    )
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                            Err(err) => {
+                                let body = json!({ "error": err.to_string() }).to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
                         }
                         return;
                     }
@@ -5323,5 +6649,398 @@ Connection: close\r\n\r\n";
         handle.abort();
         // Neither 403 request may reach upstream.
         assert_eq!(captured.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn claude_bridge_end_to_end_openai_sse_proxy_translates_and_injects_host_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let captured_requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = captured_requests.clone();
+
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = captured_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    cap.lock().unwrap().push(raw_req);
+
+                    let sse_body = concat!(
+                        "data: {\"id\":\"chatcmpl-mock-1\",\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Checking \"}}]}\n\n",
+                        "data: {\"id\":\"chatcmpl-mock-1\",\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_42\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}]}\n\n",
+                        "data: {\"id\":\"chatcmpl-mock-1\",\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: {\"id\":\"chatcmpl-mock-1\",\"model\":\"gpt-4.1\",\"choices\":[],\"usage\":{\"prompt_tokens\":77,\"completion_tokens\":19}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse_body}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let gw = Arc::new(AegisEgressGateway::new());
+        gw.allow_domains("acme", vec!["api.openai.com".to_string()])
+            .await;
+        gw.set_upstream_override("api.openai.com", &mock_addr.to_string(), false)
+            .await;
+        gw.set_claude_bridge(Some(ClaudeBridgeConfig {
+            provider_label: "openai".to_string(),
+            wire_protocol: ClaudeBridgeWireProtocol::OpenAiChatCompletions,
+            upstream_domain: "api.openai.com".to_string(),
+            upstream_addr: "api.openai.com:443".to_string(),
+            use_tls: true,
+            allow_local_upstream: false,
+            base_path: "/v1".to_string(),
+            auth_scheme: ClaudeBridgeAuthScheme::Bearer,
+            api_key: Some("sk-proj-host-only-secret-999".to_string()),
+            model_override: Some("gpt-4.1".to_string()),
+            extra_headers: vec![],
+            oauth_refresh: None,
+        }))
+        .await;
+
+        let agent = AgentIdentity::new("acme", "claude-code", "Engineer");
+        gw.set_dlp_config_for_agent(
+            &agent,
+            DlpGatewayConfig {
+                pseudonym_mode: PseudonymMode::Block,
+                custom_patterns: vec![],
+                budget: Some(BudgetPolicy {
+                    max_tokens: Some(100_000),
+                    max_cost_micro_usd: None,
+                    max_requests: None,
+                    max_identical_loop_streak: 4,
+                }),
+            },
+            None,
+            None,
+        )
+        .await;
+
+        let (proxy_addr, proxy_handle) = gw
+            .clone()
+            .start_local_proxy_abortable("127.0.0.1:0", Some(agent.clone()))
+            .await
+            .unwrap();
+
+        let anthropic_req = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": [
+                {
+                    "name": "read_file",
+                    "description": "Read a workspace file",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } },
+                        "required": ["path"]
+                    }
+                }
+            ],
+            "messages": [
+                { "role": "user", "content": "Read README.md" }
+            ]
+        });
+        let raw_body = anthropic_req.to_string();
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let wire_req = format!(
+            "POST /__aegis/base/claude-bridge/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer aos-claude-bridge-session\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw_body}",
+            raw_body.len()
+        );
+        client.write_all(wire_req.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        client.read_to_end(&mut raw_resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&raw_resp).to_string();
+
+        assert!(resp_str.contains("200 OK"), "{resp_str}");
+        assert!(resp_str.contains("event: message_start"), "{resp_str}");
+        assert!(resp_str.contains("\"type\":\"text_delta\""), "{resp_str}");
+        assert!(resp_str.contains("Checking "), "{resp_str}");
+        assert!(resp_str.contains("\"name\":\"read_file\""), "{resp_str}");
+        assert!(resp_str.contains("\"type\":\"input_json_delta\""), "{resp_str}");
+        assert!(resp_str.contains("README.md"), "{resp_str}");
+        assert!(resp_str.contains("\"stop_reason\":\"tool_use\""), "{resp_str}");
+        assert!(resp_str.contains("event: message_stop"), "{resp_str}");
+
+        {
+            let captured = captured_requests.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            let upstream_req = &captured[0];
+            assert!(
+                upstream_req.starts_with("POST /v1/chat/completions HTTP/1.1"),
+                "{upstream_req}"
+            );
+            assert!(
+                upstream_req.contains("Authorization: Bearer sk-proj-host-only-secret-999")
+                    || upstream_req.contains("authorization: Bearer sk-proj-host-only-secret-999"),
+                "host auth missing: {upstream_req}"
+            );
+            assert!(
+                !upstream_req.contains("aos-claude-bridge-session"),
+                "dummy sandbox token leaked to upstream: {upstream_req}"
+            );
+            assert!(upstream_req.contains("\"model\":\"gpt-4.1\""), "{upstream_req}");
+        }
+
+        let snap = gw.usage_snapshot(&agent).await;
+        assert_eq!(snap.input_tokens, 77);
+        assert_eq!(snap.output_tokens, 19);
+
+        proxy_handle.abort();
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_bridge_end_to_end_codex_responses_oauth_refresh_and_sse_translation() {
+        fn b64url_encode(data: &[u8]) -> String {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            for chunk in data.chunks(3) {
+                let b0 = chunk[0] as usize;
+                let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+                let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+                out.push(TBL[(b0 >> 2) & 0x3f] as char);
+                out.push(TBL[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+                if chunk.len() > 1 {
+                    out.push(TBL[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+                }
+                if chunk.len() > 2 {
+                    out.push(TBL[b2 & 0x3f] as char);
+                }
+            }
+            out
+        }
+
+        let refreshed_claims = json!({
+            "exp": 2_000_000_000i64,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-refreshed-99"
+            }
+        });
+        let refreshed_jwt = format!(
+            "{}.{}.sig",
+            b64url_encode(b"{\"alg\":\"RS256\"}"),
+            b64url_encode(refreshed_claims.to_string().as_bytes())
+        );
+
+        let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_addr = auth_listener.local_addr().unwrap();
+        let auth_captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let auth_cap_clone = auth_captured.clone();
+        let jwt_for_auth = refreshed_jwt.clone();
+
+        let auth_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = auth_listener.accept().await else {
+                    break;
+                };
+                let cap = auth_cap_clone.clone();
+                let tok = jwt_for_auth.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    cap.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let body = json!({
+                        "access_token": tok,
+                        "refresh_token": "rt-rotated-2",
+                        "expires_in": 3600
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let codex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let codex_addr = codex_listener.local_addr().unwrap();
+        let codex_captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let codex_cap_clone = codex_captured.clone();
+
+        let codex_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = codex_listener.accept().await else {
+                    break;
+                };
+                let cap = codex_cap_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    cap.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let sse_body = concat!(
+                        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_codex_1\",\"model\":\"gpt-5.1-codex\"}}\n\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Running \"}\n\n",
+                        "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_codex_7\",\"name\":\"proc_exec\",\"arguments\":\"\"}}\n\n",
+                        "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"command\\\":\\\"ls\\\"}\"}\n\n",
+                        "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_codex_7\",\"name\":\"proc_exec\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_codex_1\",\"usage\":{\"input_tokens\":111,\"output_tokens\":29}}}\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_body}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let gw = Arc::new(AegisEgressGateway::new());
+        gw.allow_domains("acme", vec!["chatgpt.com".to_string()])
+            .await;
+        gw.set_upstream_override("auth.openai.com", &auth_addr.to_string(), false)
+            .await;
+        gw.set_upstream_override("chatgpt.com", &codex_addr.to_string(), false)
+            .await;
+        gw.set_claude_bridge(Some(ClaudeBridgeConfig {
+            provider_label: "codex".to_string(),
+            wire_protocol: ClaudeBridgeWireProtocol::OpenAiCodexResponses,
+            upstream_domain: "chatgpt.com".to_string(),
+            upstream_addr: "chatgpt.com:443".to_string(),
+            use_tls: true,
+            allow_local_upstream: false,
+            base_path: "/backend-api/codex".to_string(),
+            auth_scheme: ClaudeBridgeAuthScheme::Bearer,
+            api_key: Some("expired-access-token".to_string()),
+            model_override: Some("gpt-5.1-codex".to_string()),
+            extra_headers: vec![("chatgpt-account-id".to_string(), "acct-old".to_string())],
+            oauth_refresh: Some(ClaudeBridgeOAuthRefresh {
+                token_url: claude_bridge::OPENAI_CODEX_OAUTH_TOKEN_URL.to_string(),
+                client_id: claude_bridge::OPENAI_CODEX_OAUTH_CLIENT_ID.to_string(),
+                refresh_token: "rt-old-1".to_string(),
+                expires_at_ms: Some(1),
+                persist_path: None,
+                persist_format: None,
+            }),
+        }))
+        .await;
+
+        let agent = AgentIdentity::new("acme", "claude-code", "Engineer");
+        gw.set_dlp_config_for_agent(
+            &agent,
+            DlpGatewayConfig {
+                pseudonym_mode: PseudonymMode::Block,
+                custom_patterns: vec![],
+                budget: Some(BudgetPolicy {
+                    max_tokens: Some(100_000),
+                    max_cost_micro_usd: None,
+                    max_requests: None,
+                    max_identical_loop_streak: 4,
+                }),
+            },
+            None,
+            None,
+        )
+        .await;
+
+        let (proxy_addr, proxy_handle) = gw
+            .clone()
+            .start_local_proxy_abortable("127.0.0.1:0", Some(agent.clone()))
+            .await
+            .unwrap();
+
+        let anthropic_req = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "stream": true,
+            "system": "Use tools.",
+            "tools": [
+                {
+                    "name": "proc_exec",
+                    "description": "Run command",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": { "command": { "type": "string" } }
+                    }
+                }
+            ],
+            "messages": [
+                { "role": "user", "content": "List files" }
+            ]
+        });
+        let raw_body = anthropic_req.to_string();
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let wire_req = format!(
+            "POST /__aegis/base/claude-bridge/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer aos-claude-bridge-session\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw_body}",
+            raw_body.len()
+        );
+        client.write_all(wire_req.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        client.read_to_end(&mut raw_resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&raw_resp).to_string();
+
+        assert!(resp_str.contains("200 OK"), "{resp_str}");
+        assert!(resp_str.contains("event: message_start"), "{resp_str}");
+        assert!(resp_str.contains("\"type\":\"text_delta\""), "{resp_str}");
+        assert!(resp_str.contains("Running "), "{resp_str}");
+        assert!(resp_str.contains("\"name\":\"proc_exec\""), "{resp_str}");
+        assert!(resp_str.contains("\"type\":\"input_json_delta\""), "{resp_str}");
+        assert!(resp_str.contains("\"stop_reason\":\"tool_use\""), "{resp_str}");
+        assert!(resp_str.contains("event: message_stop"), "{resp_str}");
+
+        {
+            let auth_reqs = auth_captured.lock().unwrap();
+            assert_eq!(auth_reqs.len(), 1);
+            assert!(auth_reqs[0].starts_with("POST /oauth/token HTTP/1.1"), "{}", auth_reqs[0]);
+            assert!(auth_reqs[0].contains("refresh_token=rt-old-1"), "{}", auth_reqs[0]);
+        }
+        {
+            let codex_reqs = codex_captured.lock().unwrap();
+            assert_eq!(codex_reqs.len(), 1);
+            let req = &codex_reqs[0];
+            assert!(
+                req.starts_with("POST /backend-api/codex/responses HTTP/1.1"),
+                "{req}"
+            );
+            assert!(
+                req.contains(&format!("Authorization: Bearer {refreshed_jwt}"))
+                    || req.contains(&format!("authorization: Bearer {refreshed_jwt}")),
+                "missing refreshed token: {req}"
+            );
+            assert!(
+                req.contains("originator: codex_cli_rs"),
+                "missing originator header: {req}"
+            );
+            assert!(
+                req.contains("chatgpt-account-id: acct-refreshed-99"),
+                "missing updated chatgpt-account-id: {req}"
+            );
+            assert!(req.contains("\"store\":false"), "{req}");
+            assert!(req.contains("\"instructions\":\"Use tools.\""), "{req}");
+        }
+
+        let snap = gw.usage_snapshot(&agent).await;
+        assert_eq!(snap.input_tokens, 111);
+        assert_eq!(snap.output_tokens, 29);
+
+        proxy_handle.abort();
+        auth_server.abort();
+        codex_server.abort();
     }
 }

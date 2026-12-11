@@ -49,6 +49,7 @@ use tokio::process::Command;
 
 mod approvals;
 mod artifacts;
+mod claude_via;
 mod credentials;
 mod egress;
 mod lifecycle;
@@ -252,6 +253,33 @@ pub(crate) struct RunEgressOptions {
     pub local_only: bool,
     pub detach: bool,
     pub internal_detached_host: bool,
+    pub via: Option<String>,
+    pub model: Option<String>,
+}
+
+pub(super) fn resolve_optional_claude_bridge(
+    host_home: &Path,
+    harvested_secrets: &std::collections::HashMap<String, String>,
+    egress_opts: &RunEgressOptions,
+) -> anyhow::Result<Option<aos_egress::ClaudeBridgeConfig>> {
+    let Some(ref via) = egress_opts.via else {
+        return Ok(None);
+    };
+    let cfg = claude_via::resolve_claude_bridge(
+        via,
+        egress_opts.model.as_deref(),
+        host_home,
+        harvested_secrets,
+    )?;
+    Ok(Some(cfg))
+}
+
+pub(super) fn format_claude_bridge_banner_line(cfg: &aos_egress::ClaudeBridgeConfig) -> String {
+    let model_disp = cfg.model_override.as_deref().unwrap_or("<request-model>");
+    format!(
+        "  model-via: {} -> {} ({:?} via /__aegis/base/claude-bridge)",
+        cfg.provider_label, model_disp, cfg.wire_protocol
+    )
 }
 
 pub(super) async fn stage_registry_for_gateway(
@@ -1212,12 +1240,21 @@ pub(crate) fn append_credential_and_tls_envs(
     proxy: Option<&str>,
     harvested_secrets: &std::collections::HashMap<String, String>,
     command: &[String],
+    claude_bridge: Option<&aos_egress::ClaudeBridgeConfig>,
 ) {
     let vault_active = proxy.is_some() && !aos_core::ablated("secret_vault");
+    let bridge_active = vault_active && claude_bridge.is_some();
     if let Some(proxy_addr) = proxy {
         if vault_active {
             for (key, value) in l7_base_url_envs(proxy_addr) {
-                envs.push((key.to_string(), value));
+                if bridge_active && key == "ANTHROPIC_BASE_URL" {
+                    envs.push((
+                        key.to_string(),
+                        format!("http://{proxy_addr}/__aegis/base/claude-bridge"),
+                    ));
+                } else {
+                    envs.push((key.to_string(), value));
+                }
             }
             if is_opencode_command(command) {
                 let existing = std::env::var("OPENCODE_CONFIG_CONTENT").ok();
@@ -1229,6 +1266,14 @@ pub(crate) fn append_credential_and_tls_envs(
         }
     }
     for &(env_key, placeholder, _, _) in BOUNDARY_SECRET_SPECS {
+        if bridge_active
+            && matches!(
+                env_key,
+                "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN" | "CLAUDE_CODE_OAUTH_TOKEN"
+            )
+        {
+            continue;
+        }
         if let Some(real_val) = harvested_secrets.get(env_key) {
             if !real_val.trim().is_empty() {
                 let exposed = if vault_active {
@@ -1237,6 +1282,30 @@ pub(crate) fn append_credential_and_tls_envs(
                     real_val.clone()
                 };
                 envs.push((env_key.to_string(), exposed));
+            }
+        }
+    }
+    if let Some(bridge) = claude_bridge.filter(|_| vault_active) {
+        envs.push((
+            "ANTHROPIC_AUTH_TOKEN".to_string(),
+            "aos-claude-bridge-session".to_string(),
+        ));
+        envs.push((
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+            "1".to_string(),
+        ));
+        if let Some(ref model) = bridge.model_override {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                for var in [
+                    "ANTHROPIC_MODEL",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                    "CLAUDE_CODE_SUBAGENT_MODEL",
+                ] {
+                    envs.push((var.to_string(), trimmed.to_string()));
+                }
             }
         }
     }
@@ -1293,15 +1362,12 @@ pub(super) async fn run_inner(
     ) {
         bail!("aos run: unknown profile '{profile}'");
     }
-    let raw_enforcement = enforcement.to_ascii_lowercase();
-    let enforcement = if raw_enforcement == "advisory" {
-        eprintln!(
-            "Warning: `--enforcement advisory` is deprecated; use `--unsandboxed` or `AOS_UNSANDBOXED=1` for break-glass bypass."
+    let enforcement = enforcement.to_ascii_lowercase();
+    if enforcement == "advisory" {
+        bail!(
+            "aos run: enforcement 'advisory' has been removed; use 'enforced', 'isolated', or '--unsandboxed' / 'AOS_UNSANDBOXED=1' for break-glass bypass"
         );
-        "unsandboxed".to_string()
-    } else {
-        raw_enforcement
-    };
+    }
     let is_isolated = egress_opts.isolated || enforcement == "isolated";
     if !matches!(enforcement.as_str(), "unsandboxed" | "enforced" | "isolated") {
         bail!(
@@ -1352,7 +1418,7 @@ pub(super) async fn run_inner(
         let _ = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(audit_dir.join("advisory.jsonl"))
+            .open(audit_dir.join("unsandboxed.jsonl"))
             .and_then(|mut file| {
                 writeln!(
                     file,
@@ -1484,6 +1550,8 @@ pub(super) async fn run_inner(
 
     let orig_command = command.clone();
     let harvested_secrets = harvest_host_secrets(host_home, &orig_command);
+    let claude_bridge =
+        resolve_optional_claude_bridge(host_home, &harvested_secrets, egress_opts)?;
     let (agent_bin_mounts, extra_path) = agent_mounts(host_home, &mut command)?;
 
     let session_id = format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
@@ -1497,7 +1565,11 @@ pub(super) async fn run_inner(
     let _ = std::fs::set_permissions(&agent_home, std::fs::Permissions::from_mode(0o700));
     seed_agent_home(host_home, &agent_home)?;
     restore_native_oauth_store_for_agent(host_home, &agent_home, &orig_command, &harvested_secrets);
-    restore_or_seed_claude_oauth_cache(runtime_dir, &agent_home, &orig_command, &harvested_secrets);
+    if claude_bridge.is_some() {
+        let _ = std::fs::remove_file(agent_home.join(".claude/.credentials.json"));
+    } else {
+        restore_or_seed_claude_oauth_cache(runtime_dir, &agent_home, &orig_command, &harvested_secrets);
+    }
     restore_or_seed_agy_oauth_cache(runtime_dir, host_home, &agent_home, &orig_command);
     for rel in [".run", ".cache", ".local/share", ".local/state", ".cargo/registry", ".cargo/git", ".rustup/toolchains"] {
         std::fs::create_dir_all(agent_home.join(rel))?;
@@ -1541,6 +1613,7 @@ pub(super) async fn run_inner(
             &pricing_overrides,
             egress_opts.registry_mode,
             &egress_opts.registry_allow,
+            claude_bridge.as_ref(),
         )
         .await?;
         let staged_reg = stage_registry_for_gateway(&guard.gateway, &agent_home, &proxy).await;
@@ -1806,6 +1879,9 @@ pub(super) async fn run_inner(
     } else {
         eprintln!("  network: egress allowlist (CONNECT for general traffic; model API Base URL L7 DLP)");
     }
+    if let Some(ref bridge) = claude_bridge {
+        eprintln!("{}", format_claude_bridge_banner_line(bridge));
+    }
     if let Some((reg_mode, _)) = staged_reg {
         eprintln!(
             "{}",
@@ -1875,6 +1951,7 @@ pub(super) async fn run_inner(
         proxy.as_deref(),
         &harvested_secrets,
         &orig_command,
+        claude_bridge.as_ref(),
     );
     if let (Some(ref p), Some((reg_mode, _))) = (&proxy, &staged_reg) {
         let sandbox_git_cfg = PathBuf::from(format!("{AGENT_STAGE}/.aegis/git-ro.gitconfig"));
@@ -2063,6 +2140,8 @@ pub(super) async fn run_isolated_inner(
     };
 
     let harvested_secrets = harvest_host_secrets(host_home, command);
+    let claude_bridge =
+        resolve_optional_claude_bridge(host_home, &harvested_secrets, egress_opts)?;
     let session_id = format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let session_dir = runtime_dir.join("sessions").join(&session_id);
     let agent_home = session_dir.join("agent_home");
@@ -2074,7 +2153,11 @@ pub(super) async fn run_isolated_inner(
     let _ = std::fs::set_permissions(&agent_home, std::fs::Permissions::from_mode(0o700));
     seed_agent_home(host_home, &agent_home)?;
     restore_native_oauth_store_for_agent(host_home, &agent_home, command, &harvested_secrets);
-    restore_or_seed_claude_oauth_cache(runtime_dir, &agent_home, command, &harvested_secrets);
+    if claude_bridge.is_some() {
+        let _ = std::fs::remove_file(agent_home.join(".claude/.credentials.json"));
+    } else {
+        restore_or_seed_claude_oauth_cache(runtime_dir, &agent_home, command, &harvested_secrets);
+    }
     restore_or_seed_agy_oauth_cache(runtime_dir, host_home, &agent_home, command);
     for rel in [".run", ".cache", ".local/share", ".local/state", "tmp"] {
         std::fs::create_dir_all(agent_home.join(rel))?;
@@ -2102,6 +2185,7 @@ pub(super) async fn run_isolated_inner(
         pricing_overrides,
         egress_opts.registry_mode,
         &egress_opts.registry_allow,
+        claude_bridge.as_ref(),
     )
     .await?;
     let exit_telemetry = ExitTelemetryContext {
@@ -2196,7 +2280,13 @@ pub(super) async fn run_isolated_inner(
 
     let mut env = std::collections::HashMap::new();
     let mut cred_envs = Vec::new();
-    append_credential_and_tls_envs(&mut cred_envs, Some(&guest_proxy), &harvested_secrets, command);
+    append_credential_and_tls_envs(
+        &mut cred_envs,
+        Some(&guest_proxy),
+        &harvested_secrets,
+        command,
+        claude_bridge.as_ref(),
+    );
     for (k, v) in cred_envs {
         env.insert(k, v);
     }
@@ -2281,6 +2371,9 @@ pub(super) async fn run_isolated_inner(
     eprintln!("  session: {session_id}");
     eprintln!("  shadow:  {}", shadow.display());
     eprintln!("  network: zero-NIC virtio-vsock -> Stage 1 egress + L7 DLP gateway");
+    if let Some(ref bridge) = claude_bridge {
+        eprintln!("{}", format_claude_bridge_banner_line(bridge));
+    }
     if let Some((reg_mode, _)) = staged_reg {
         eprintln!(
             "{}",
@@ -2478,6 +2571,8 @@ pub(super) async fn run_macos_inner(
     let seed_from_cow_base = egress_opts.seed_from_cow_base.as_deref();
     let tool_profile = egress_opts.tool_profile.as_deref();
     let harvested_secrets = harvest_host_secrets(host_home, command);
+    let claude_bridge =
+        resolve_optional_claude_bridge(host_home, &harvested_secrets, egress_opts)?;
     let session_id = format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let session_dir = runtime_dir.join("sessions").join(&session_id);
     let agent_home = session_dir.join("agent_home");
@@ -2489,7 +2584,11 @@ pub(super) async fn run_macos_inner(
     let _ = std::fs::set_permissions(&agent_home, std::fs::Permissions::from_mode(0o700));
     seed_agent_home(host_home, &agent_home)?;
     restore_native_oauth_store_for_agent(host_home, &agent_home, command, &harvested_secrets);
-    restore_or_seed_claude_oauth_cache(runtime_dir, &agent_home, command, &harvested_secrets);
+    if claude_bridge.is_some() {
+        let _ = std::fs::remove_file(agent_home.join(".claude/.credentials.json"));
+    } else {
+        restore_or_seed_claude_oauth_cache(runtime_dir, &agent_home, command, &harvested_secrets);
+    }
     restore_or_seed_agy_oauth_cache(runtime_dir, host_home, &agent_home, command);
     stage_agy_conversation_for_resume(runtime_dir, host_home, &agent_home, command);
     for rel in [".run", ".cache", ".local/share", ".local/state", "tmp"] {
@@ -2546,6 +2645,7 @@ pub(super) async fn run_macos_inner(
         pricing_overrides,
         egress_opts.registry_mode,
         &egress_opts.registry_allow,
+        claude_bridge.as_ref(),
     )
     .await?;
     let exit_telemetry = ExitTelemetryContext {
@@ -2835,7 +2935,13 @@ pub(super) async fn run_macos_inner(
     }
     push(&mut envs, "NO_PROXY", "127.0.0.1,localhost".to_string());
     push(&mut envs, "no_proxy", "127.0.0.1,localhost".to_string());
-    append_credential_and_tls_envs(&mut envs, Some(&proxy), &harvested_secrets, command);
+    append_credential_and_tls_envs(
+        &mut envs,
+        Some(&proxy),
+        &harvested_secrets,
+        command,
+        claude_bridge.as_ref(),
+    );
     if let Some((reg_mode, ref git_cfg)) = staged_reg {
         envs.retain(|(k, _)| k != "GIT_CONFIG_GLOBAL");
         for (k, v) in aos_egress::build_registry_proxy_envs(
@@ -2888,6 +2994,9 @@ pub(super) async fn run_macos_inner(
     eprintln!("  host:    {} (read-only; use AOS_HOST_ROOT)", project.display());
     eprintln!("  git:     {}", if host_git.is_dir() { "host .git read-only + session index" } else { "unavailable" });
     eprintln!("  network: egress allowlist (CONNECT + model API Base URL L7)");
+    if let Some(ref bridge) = claude_bridge {
+        eprintln!("{}", format_claude_bridge_banner_line(bridge));
+    }
     if let Some((reg_mode, _)) = staged_reg {
         eprintln!(
             "{}",
@@ -3191,6 +3300,86 @@ mod tests {
             envs.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
             Some("http://127.0.0.1:54123/__aegis/base/gemini")
         );
+    }
+
+    #[test]
+    fn append_credential_and_tls_envs_bridges_claude_without_leaking_key() {
+        let mut harvested = std::collections::HashMap::new();
+        harvested.insert(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-ant-real-should-be-omitted".to_string(),
+        );
+        harvested.insert(
+            "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+            "sk-ant-oat01-real-should-be-omitted".to_string(),
+        );
+        harvested.insert("OPENAI_API_KEY".to_string(), "sk-proj-real-key".to_string());
+
+        let bridge = aos_egress::ClaudeBridgeConfig {
+            provider_label: "opencode:openai".to_string(),
+            wire_protocol: aos_egress::ClaudeBridgeWireProtocol::OpenAiChatCompletions,
+            upstream_domain: "api.openai.com".to_string(),
+            upstream_addr: "api.openai.com:443".to_string(),
+            use_tls: true,
+            allow_local_upstream: false,
+            base_path: "/v1".to_string(),
+            auth_scheme: aos_egress::ClaudeBridgeAuthScheme::Bearer,
+            api_key: Some("sk-proj-host-secret-must-never-leak".to_string()),
+            model_override: Some("gpt-4.1".to_string()),
+            extra_headers: vec![],
+            oauth_refresh: None,
+        };
+
+        let mut env_vec = Vec::new();
+        let cmd = vec!["claude".to_string()];
+        append_credential_and_tls_envs(
+            &mut env_vec,
+            Some("127.0.0.1:54123"),
+            &harvested,
+            &cmd,
+            Some(&bridge),
+        );
+
+        let env_map: std::collections::HashMap<_, _> = env_vec.into_iter().collect();
+        assert_eq!(
+            env_map.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:54123/__aegis/base/claude-bridge")
+        );
+        assert_eq!(
+            env_map.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str),
+            Some("aos-claude-bridge-session")
+        );
+        assert_eq!(
+            env_map
+                .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!env_map.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!env_map.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+        for var in [
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+        ] {
+            assert_eq!(
+                env_map.get(var).map(String::as_str),
+                Some("gpt-4.1"),
+                "missing/mismatched {var}"
+            );
+        }
+        for (k, v) in &env_map {
+            assert!(
+                !v.contains("sk-proj-host-secret-must-never-leak"),
+                "bridge secret leaked into {k}"
+            );
+            assert!(
+                !v.contains("sk-ant-real-should-be-omitted"),
+                "anthropic key leaked into {k}"
+            );
+        }
     }
 
     #[test]
@@ -4797,6 +4986,71 @@ mod tests {
                 "audit log missing {client}:\n{audit_text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn run_inner_rejects_removed_advisory_and_audits_unsandboxed_jsonl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let temp_home = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = temp_home.join("project");
+        let runtime_dir = temp_home.join("runtime");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        let identity = AgentIdentity::new("org1", "agy-agent", "Lead Agent");
+        let cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "true".to_string(),
+        ];
+
+        let advisory_err = run_inner(
+            &project,
+            &identity,
+            &runtime_dir,
+            "implement",
+            "code",
+            "advisory",
+            &cmd,
+            &temp_home,
+            &RunEgressOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            advisory_err.contains("advisory")
+                && advisory_err.contains("removed")
+                && advisory_err.contains("--unsandboxed"),
+            "unexpected error for removed advisory mode: {advisory_err}"
+        );
+
+        let unsandboxed_code = run_inner(
+            &project,
+            &identity,
+            &runtime_dir,
+            "implement",
+            "code",
+            "unsandboxed",
+            &cmd,
+            &temp_home,
+            &RunEgressOptions::default(),
+        )
+        .await
+        .expect("unsandboxed run should succeed");
+        assert_eq!(unsandboxed_code, 0);
+
+        let audit_path = runtime_dir.join("audit/unsandboxed.jsonl");
+        let audit_text = std::fs::read_to_string(&audit_path)
+            .unwrap_or_else(|e| panic!("missing {}: {e}", audit_path.display()));
+        assert!(
+            audit_text.contains("\"enforcement\":\"unsandboxed\""),
+            "unexpected unsandboxed audit log:\n{audit_text}"
+        );
+        assert!(
+            !runtime_dir.join("audit/advisory.jsonl").exists(),
+            "legacy audit/advisory.jsonl should not be created"
+        );
     }
 
     #[test]

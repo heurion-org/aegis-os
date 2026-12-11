@@ -8290,7 +8290,7 @@ Path("reports/out.json").write_text(json.dumps({"helper": "v1-ok", "leaked": lea
             )
             .await;
 
-        // 1. Without HostExecBrokerConfig (Advisory mode), `host_exec` must be refused.
+        // 1. Without HostExecBrokerConfig (outside an enforced SessionBroker), `host_exec` must be refused.
         let non_broker_err = kernel
             .call_tool(
                 &agent,

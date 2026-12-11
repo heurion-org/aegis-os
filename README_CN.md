@@ -85,6 +85,15 @@ aegis-os audit-me --share    # 导出可分享的 Markdown 评分卡
 aegis-os run -- claude --dangerously-skip-permissions
 # 同样适用于: codex --full-auto | opencode | agy | hermes
 
+# 让 Claude Code 复用 OpenCode（Zen / Go）、ChatGPT Plus/Codex OAuth 或第三方模型后端运行（真实密钥全程留在宿主机）
+aegis-os run --via opencode -- claude
+aegis-os run --via opencode-go --model glm-5 -- claude
+aegis-os run --via codex -- claude
+aegis-os run --via openrouter --model google/gemini-2.5-pro -- claude
+aegis-os run --via ollama --model qwen3-coder:32b -- claude
+# 配合全局 PATH 垫片也可直接切换：
+AOS_VIA=opencode claude
+
 # 查看已转义 VT100/Bidi 欺骗字符的 Diff，并通过 SHA-256 锚定落盘到宿主机
 aegis-os diff --json
 aegis-os commit --expected-diff-hash <sha256>
@@ -97,14 +106,14 @@ aegis-os commit --expected-diff-hash <sha256>
 ```
 
 <details>
-<summary><strong>更多安装方式：透明 PATH 垫片、Advisory 模式、源码编译、升级与卸载</strong></summary>
+<summary><strong>更多安装方式：透明 PATH 垫片、--no-shim、源码编译、升级与卸载</strong></summary>
 
 ```bash
-# 创建 ~/.aegis/bin 垫片，此后直接运行 `claude` / `codex` / `opencode` / `agy` / `hermes` 自动进入内核沙箱
-aegis-os install --enforce
-
-# Advisory 兼容模式（仅 Hook / MCP / 规则；缓解弹窗疲劳，不作为安全边界）
+# 默认全局安装：客户端 Hook/MCP + ~/.aegis/bin 透明 PATH 垫片（自动进入内核沙箱）
 aegis-os install
+
+# 仅安装客户端 Hook/MCP，不建 PATH 垫片（需手动用 `aegis-os run -- <agent>` 启动沙箱）
+aegis-os install --no-shim
 
 # 源码编译安装
 git clone https://github.com/heurion-org/aegis-os.git && cd aegis-os
@@ -147,9 +156,10 @@ aegis-os uninstall           # 或彻底清理: aegis-os uninstall --workspace-c
 
 | 模式 | 启动方式 | 是否为安全边界？ | 防护范围 | 状态 |
 |---|---|---|---|---|
-| **Advisory** | `aegis-os install` | **否**（仅兼容辅助） | 诚实 Agent 误操作、减少确认弹窗疲劳 | 可用 |
-| **Enforced** | `aegis-os run -- <agent>` / `install --enforce` | **是（OS 内核）** | Prompt 注入脚本（`V1`–`V6`）、宿主越界写入、`.ssh`/Keychain/密钥窃取、配置与 `.git/config` RCE、TOCTOU 提交掉包 | 已在 Linux `bwrap` 与 macOS Seatbelt 完整实测 |
+| **Enforced** | `aegis-os run -- <agent>` / `aegis-os install` | **是（OS 内核）** | Prompt 注入脚本（`V1`–`V6`）、宿主越界写入、`.ssh`/Keychain/密钥窃取、配置与 `.git/config` RCE、TOCTOU 提交掉包 | 已在 Linux `bwrap` 与 macOS Seatbelt 完整实测 |
 | **Isolated** | `aegis-os run --isolated -- <agent>` / Cloud | **是（硬件虚拟化）** | 不可信仓库、多租户团队、宿主级隔离 | 64GB 云端可用；本地 microVM 在 Phase 4 |
+
+> **Break-glass 逃生开关（非安全边界）：** 在 `$HOME` 根目录或临时排障需要绕过沙箱直跑宿主机时，可向 `aegis-os run` 传入 `--unsandboxed`，或在调用 PATH 垫片前设置 `AOS_UNSANDBOXED=1`。
 
 **当前 Enforced 运行时限制（严格 fail-closed，绝不静默降级）：**
 - **macOS `cwd` 与 Linux 路径重映射差异**：Linux `bwrap --bind-fd` 可将 CoW 影子原位挂载到原宿主路径；macOS Seatbelt 将影子目录作为 `cwd` 并将宿主仓库只读挂载（macOS 完整 FUSE/NFSv3 路径重映射在 Phase 4）。

@@ -2,15 +2,15 @@
 
 ## Scope & Security Boundaries
 
-Aegis OS has three distinct execution modes. Please understand which modes constitute a security boundary before reporting a bypass:
+Aegis OS has two security-boundary execution modes (plus explicit break-glass bypass). Please understand which modes constitute a security boundary before reporting a bypass:
 
 | Mode | Security Boundary? | Scope |
 |---|---|---|
-| **Enforced** (`aegis-os run -- <agent>`, `aegis-os install --enforce`) | **Yes** | Parent-process kernel sandbox (Linux `bwrap --bind-fd` / macOS Seatbelt), CoW shadow workspace, split `.git` view, read-only agent/hook config mounts, L4/L7 boundary proxy (`$AOS_SECRET_*` injection + DLP), and dual-token `SessionBroker` with SHA-256 frozen-stage commit gate. |
+| **Enforced** (`aegis-os run -- <agent>`, `aegis-os install`) | **Yes** | Parent-process kernel sandbox (Linux `bwrap --bind-fd` / macOS Seatbelt), CoW shadow workspace, split `.git` view, read-only agent/hook config mounts, L4/L7 boundary proxy (`$AOS_SECRET_*` injection + DLP), and dual-token `SessionBroker` with SHA-256 frozen-stage commit gate. |
 | **Isolated** (`aegis-os run --isolated -- <agent>` / Aegis Cloud) | **Yes** | Hardware-virtualized zero-NIC MicroVM (`vfkit` / `cloud-hypervisor`) or isolated cloud worker. |
-| **Advisory** (`aegis-os install` without `--enforce`) | **No (Compatibility Only)** | In-process hooks, MCP guidance, and rules reduce prompt fatigue and catch honest mistakes, **not** a compromised or prompt-injected agent under the user's ambient UNIX UID. |
+| **Unconfined / Break-glass** (`aegis-os run --unsandboxed`, `AOS_UNSANDBOXED=1`, or `aegis-os install --no-shim` launched without `aegis-os run`) | **No (Not a Security Boundary)** | Running directly under the user's ambient UNIX UID without the OS sandbox (even if hooks or MCP guidance are configured) is **not** a security boundary against a compromised or prompt-injected agent. |
 
-A bypass in **Advisory** mode alone is expected and out of scope for security advisories. **Any escape, secret exfiltration, config tampering, `.git` RCE, or commit TOCTOU bypass in `Enforced` or `Isolated` mode is strictly in scope and treated as high priority.**
+A bypass while running unconfined/break-glass is expected and out of scope for security advisories. **Any escape, secret exfiltration, config tampering, `.git` RCE, or commit TOCTOU bypass in `Enforced` or `Isolated` mode is strictly in scope and treated as high priority.**
 
 ## Supported Versions
 

@@ -879,6 +879,7 @@ async fn run_single_path(
         Some(&proxy),
         &harvested_secrets,
         &logical_command,
+        None,
     );
     for (k, v) in cred_envs {
         env.insert(k, v);

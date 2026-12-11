@@ -19,10 +19,6 @@ pub enum RoutingMode {
 }
 
 impl RoutingMode {
-    pub fn from_env() -> Self {
-        Self::from_str_opt(std::env::var("AOS_ROUTING").ok().as_deref())
-    }
-
     pub fn from_str_opt(val: Option<&str>) -> Self {
         match val.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
             "advise" | "warn" => RoutingMode::Advise,

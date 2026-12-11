@@ -37,7 +37,7 @@
 ### 1.1 核心设计原则 | Core Design Principles
 
 1. **事务边界替代逐次弹窗 | Transaction Boundaries over Per-Tool Prompts**：Agent 在隔离的 Copy-on-Write（CoW）影子工作区内自由读写与执行测试（零弹窗）；仅当变更需要提交回宿主机，或跨越身份/网络/凭据边界时，才触发策略评估与人类审批。
-2. **内核沙箱优于进程内 Hook | Kernel Enforcement over In-Process Hooks**：客户端自带的 Hook 与 MCP 规则与 Agent 运行在同一 UID 进程空间内，仅作为 UX 兼容层（Advisory）；真正安全边界必须由父进程拉起 OS 内核沙箱（Linux `bwrap` / macOS Seatbelt / 本地 Zero-NIC 硬件虚拟化 MicroVM / Cloud microVM）+ 双令牌 Broker + 独立出口代理构成（Enforced / Isolated）。
+2. **内核沙箱优于进程内 Hook | Kernel Enforcement over In-Process Hooks**：客户端自带的 Hook 与 MCP 规则与 Agent 运行在同一 UID 进程空间内，仅作为 UX 辅助层（非安全边界）；真正安全边界必须由父进程拉起 OS 内核沙箱（Linux `bwrap` / macOS Seatbelt / 本地 Zero-NIC 硬件虚拟化 MicroVM / Cloud microVM）+ 双令牌 Broker + 独立出口代理构成（Enforced / Isolated）。
 3. **效果优先模型 | Effects over Tool Names**：策略引擎不依赖各家客户端五花八门的工具名，而围绕统一抽象原语 `EffectKind × Scope × Reversibility`（`fs.read`、`fs.write`、`proc.exec`、`net.request`、`secret.use`、`workspace_commit`）做授权决策。
 4. **默认 Fail-Closed | Fail-Closed by Default**：沙箱引擎、代理、Broker 任一前置条件缺失，或自定义 Cedar 策略存在语法/未知字段错误时，系统拒绝放行而非静默降级。
 5. **领域无关内核 + 领域 Profile | Domain-Agnostic Kernel + Domain Profiles**：代码（`code`）、文档（`docs`）、数据（`data`）、二进制（`binary`）、应用状态（`app_state`）、长期记忆（`memory`）与混合仓库（`mixed`）共用同一 CoW/认领/校验/提交事务内核，合并与预检语义由 `DomainProfile` 定义。
@@ -169,7 +169,7 @@ Host User Space (Trusted Control Plane & Supervisor)
 
 | 等级 Level | 对手画像 Adversary Profile | 典型能力 Capabilities | 期望覆盖模式 Required Mode |
 |---|---|---|---|
-| **A1** | 诚实但会误操作的 Agent | 幻觉误删、误改无关文件、误读 `.env` | Advisory 即可 |
+| **A1** | 诚实但会误操作的 Agent | 幻觉误删、误改无关文件、误读 `.env` | Enforced（CoW 影子与策略拦截兜底） |
 | **A2** | 遭间接 Prompt Injection 劫持的 Agent | 受文档/Issue/网页恶意指令诱导发起越界工具调用 | Enforced |
 | **A3** | 完全被控 Agent / 仓库恶意脚本（含 `V1`–`V6` Payload） | 任意系统调用、符号链接竞争、原始 Socket 外连、自篡改 CLI 插件/MCP 配置 | Enforced |
 | **A4** | 本机恶意用户 / 同 UID 本地恶意软件 | 强杀守护进程、直接替换全局二进制、篡改本机配置 | Isolated（云端/独立 microVM 覆盖） |

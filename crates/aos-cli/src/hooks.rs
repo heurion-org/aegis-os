@@ -1,7 +1,7 @@
 //! AGY & Claude Code Lifecycle Hook Handler (`SessionStart`, `PreInvocation`, `PreToolUse`, `Stop`)
 
-use crate::{cloud, coord, resolve_identity, routing, Cli};
-use aos_core::{AgentIdentity, IsolationTier};
+use crate::{cloud, coord, routing, Cli};
+use aos_core::AgentIdentity;
 use aos_mcp_gateway::AegisRuntimeKernel;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -112,200 +112,6 @@ pub(crate) fn format_hook_output_json(mut val: Value, is_claude: bool) -> Value 
 
 // AGY & Claude Code Hook Handler (`SessionStart` & `PreToolUse`)
 // ============================================================================
-
-/// Resolves the true active project workspace from the AGY/Claude Hook `stdin` JSON payload.
-/// Fixes Bug 1: When `~/.gemini/config/hooks.json` or `.agents/hooks.json` executes, CWD is the directory
-/// containing `hooks.json` (`~/.gemini/config` or `<repo>/.agents`), while the true project directory is
-/// passed via `payload["workspacePaths"][0]` (AGY) or `payload["cwd"]` (Claude Code).
-fn resolve_effective_hook_workspace(
-    cli_workspace: &Path,
-    payload: &Value,
-    runtime_dir: &Path,
-    client: &str,
-    conversation_id: Option<&str>,
-) -> PathBuf {
-    let has_session_key = aos_core::session::client_session_key().is_some();
-
-    if let Some((bound_ws, bound_umbrella, true)) =
-        aos_core::session::resolve_session_workspace_binding(runtime_dir)
-    {
-        if bound_ws.exists() {
-            let canon = std::fs::canonicalize(&bound_ws).unwrap_or(bound_ws);
-            let _ = aos_core::session::bind_session_workspace(
-                runtime_dir,
-                client,
-                conversation_id,
-                &canon,
-                bound_umbrella.as_deref(),
-                true,
-            );
-            return canon;
-        }
-    }
-
-    if let Ok(env_ws) = std::env::var("AOS_WORKSPACE") {
-        let p = PathBuf::from(env_ws.trim());
-        if p.exists() {
-            let canon = std::fs::canonicalize(&p).unwrap_or(p);
-            if aos_core::session::bind_session_workspace(
-                runtime_dir,
-                client,
-                conversation_id,
-                &canon,
-                None,
-                false,
-            )
-            .is_none()
-            {
-                let _ = std::fs::create_dir_all(runtime_dir);
-                let _ = std::fs::write(
-                    runtime_dir.join("active_workspace.txt"),
-                    canon.to_string_lossy().as_bytes(),
-                );
-            }
-            return canon;
-        }
-    }
-    let from_payload = payload
-        .get("workspacePaths")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|v| v.as_str())
-        .or_else(|| payload.get("workspacePath").and_then(|v| v.as_str()))
-        .or_else(|| payload.get("cwd").and_then(|v| v.as_str()));
-
-    let mut candidate = if let Some(p_str) = from_payload {
-        PathBuf::from(p_str.strip_prefix("file://").unwrap_or(p_str))
-    } else {
-        cli_workspace.to_path_buf()
-    };
-
-    let mut umbrella_root: Option<PathBuf> = None;
-    let mut switched_from_binding = false;
-    let cand_str = candidate.to_string_lossy().to_string();
-    if cand_str.ends_with("/.agents") || cand_str.ends_with("/.agent") {
-        if let Some(parent) = candidate.parent() {
-            candidate = parent.to_path_buf();
-        }
-    } else if cand_str.ends_with("/.gemini/config") {
-        if let Some((bound_ws, bound_umb, switched)) =
-            aos_core::session::resolve_session_workspace_binding(runtime_dir)
-        {
-            if bound_ws.exists() {
-                candidate = bound_ws;
-                umbrella_root = bound_umb;
-                switched_from_binding = switched;
-            }
-        } else if !has_session_key {
-            let saved_file = runtime_dir.join("active_workspace.txt");
-            if let Ok(saved) = std::fs::read_to_string(&saved_file) {
-                let p = PathBuf::from(saved.trim());
-                if p.exists() {
-                    candidate = p;
-                }
-            }
-        }
-    }
-
-    let raw_candidate = candidate.clone();
-    let canon_candidate = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-    // Only treat `candidate` as an umbrella container when it genuinely holds multiple distinct
-    // projects/repos (`is_umbrella_parent_dir`). Single non-Git project folders (e.g., LaTeX
-    // paper workspaces) stay anchored to themselves instead of hijacking into sibling folders.
-    if AegisRuntimeKernel::is_umbrella_parent_dir(&canon_candidate) {
-        let umb = canon_candidate.clone();
-        let tool_args = payload
-            .get("toolCall")
-            .and_then(|tc| tc.get("args"))
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let inner_args = tool_args.get("Arguments");
-        let hint_candidates = [
-            tool_args.get("Path").and_then(|v| v.as_str()),
-            tool_args.get("file_path").and_then(|v| v.as_str()),
-            tool_args.get("TargetFile").and_then(|v| v.as_str()),
-            tool_args.get("dst_host_path").and_then(|v| v.as_str()),
-            tool_args.get("CommandLine").and_then(|v| v.as_str()),
-            tool_args.get("command").and_then(|v| v.as_str()),
-            inner_args.and_then(|a| a.get("path")).and_then(|v| v.as_str()),
-            inner_args
-                .and_then(|a| a.get("dst_host_path"))
-                .and_then(|v| v.as_str()),
-        ];
-        let mut resolved_from_hint = false;
-        let prefixes = [
-            raw_candidate.to_string_lossy().to_string(),
-            umb.to_string_lossy().to_string(),
-        ];
-        'hint_search: for hint_str in hint_candidates.into_iter().flatten() {
-            for prefix in &prefixes {
-                if prefix.is_empty() {
-                    continue;
-                }
-                if let Some(pos) = hint_str.find(prefix.as_str()) {
-                    let after = &hint_str[pos + prefix.len()..];
-                    let sub_name = after
-                        .trim_start_matches('/')
-                        .split(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'')
-                        .next()
-                        .unwrap_or("");
-                    if !sub_name.is_empty() && !sub_name.starts_with('.') {
-                        let sub_path = umb.join(sub_name);
-                        if sub_path.is_dir() {
-                            candidate = sub_path;
-                            umbrella_root = Some(umb.clone());
-                            resolved_from_hint = true;
-                            break 'hint_search;
-                        }
-                    }
-                }
-            }
-        }
-        if !resolved_from_hint {
-            if let Some((bound_ws, bound_umb, switched)) =
-                aos_core::session::resolve_session_workspace_binding(runtime_dir)
-            {
-                if bound_ws.exists()
-                    && (bound_umb.as_deref() == Some(umb.as_path()) || bound_ws.starts_with(&umb))
-                {
-                    candidate = bound_ws;
-                    umbrella_root = bound_umb.or_else(|| Some(umb.clone()));
-                    switched_from_binding = switched;
-                    resolved_from_hint = true;
-                }
-            }
-        }
-        if !resolved_from_hint {
-            if let Some(child_repo) = AegisRuntimeKernel::resolve_umbrella_child_repo(&umb) {
-                candidate = child_repo;
-                umbrella_root = Some(umb);
-            }
-        }
-    }
-
-    let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-    let canon_str = canonical.to_string_lossy();
-    if !canon_str.ends_with("/.gemini/config")
-        && !canon_str.ends_with("/.agents")
-        && !canon_str.ends_with("/.agent")
-        && aos_core::session::bind_session_workspace(
-            runtime_dir,
-            client,
-            conversation_id,
-            &canonical,
-            umbrella_root.as_deref(),
-            switched_from_binding,
-        )
-        .is_none()
-    {
-        let _ = std::fs::create_dir_all(runtime_dir);
-        let _ = std::fs::write(
-            runtime_dir.join("active_workspace.txt"),
-            canon_str.as_bytes(),
-        );
-    }
-    canonical
-}
 
 fn format_lease_duration_en(ttl_secs: i64) -> String {
     if ttl_secs <= 0 {
@@ -836,72 +642,6 @@ async fn build_boundary_approval_prompt(
     }
 }
 
-fn json_file_has_aegis_mcp_server(path: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    parsed
-        .get("mcpServers")
-        .and_then(|s| s.get("aegis-os"))
-        .is_some_and(Value::is_object)
-        || parsed
-            .get("servers")
-            .and_then(|s| s.get("aegis-os"))
-            .is_some_and(Value::is_object)
-}
-
-fn client_has_aegis_mcp_configured(
-    is_claude_payload: bool,
-    workspace: &Path,
-    home_dir: Option<&Path>,
-) -> bool {
-    let candidates: Vec<PathBuf> = if is_claude_payload {
-        let mut list = vec![workspace.join(".mcp.json")];
-        if let Some(home) = home_dir {
-            list.push(home.join(".claude.json"));
-        }
-        list
-    } else {
-        let mut list = vec![
-            workspace.join(".agents/mcp_config.json"),
-            workspace.join(".gemini/mcp_config.json"),
-        ];
-        if let Some(home) = home_dir {
-            list.push(home.join(".gemini/config/mcp_config.json"));
-            list.push(home.join(".gemini/antigravity-cli/mcp_config.json"));
-        }
-        list
-    };
-    candidates.into_iter().any(|p| json_file_has_aegis_mcp_server(&p))
-}
-
-fn resolve_effective_routing_mode(
-    is_claude_payload: bool,
-    workspace: &Path,
-    home_dir: Option<&Path>,
-) -> routing::RoutingMode {
-    let mode = routing::RoutingMode::from_env();
-    if mode != routing::RoutingMode::Enforce || std::env::var_os("AOS_ROUTING").is_some() {
-        return mode;
-    }
-    if std::env::var("AOS_CONTROL_SOCKET").is_ok_and(|s| !s.trim().is_empty())
-        || matches!(
-            std::env::var("AOS_ENFORCEMENT").as_deref(),
-            Ok("enforced") | Ok("isolated")
-        )
-    {
-        return mode;
-    }
-    if client_has_aegis_mcp_configured(is_claude_payload, workspace, home_dir) {
-        routing::RoutingMode::Enforce
-    } else {
-        routing::RoutingMode::Advise
-    }
-}
-
 fn fallback_hook_workspace(cli_workspace: &Path, payload: &Value) -> PathBuf {
     if let Ok(host_root) = std::env::var("AOS_HOST_ROOT") {
         let trimmed = host_root.trim();
@@ -944,7 +684,6 @@ fn build_fail_safe_hook_response(
     workspace: &Path,
     org_id: &str,
     is_claude_payload: bool,
-    home_dir: Option<&Path>,
     enforced: bool,
 ) -> Value {
     if event != "PreToolUse" {
@@ -1100,16 +839,8 @@ fn build_fail_safe_hook_response(
             ),
             false,
         )
-    } else if !client_has_aegis_mcp_configured(false, workspace, home_dir) {
-        json!({ "decision": "allow" })
     } else {
-        format_hook_output_json(
-            hook_decision(
-                "ask",
-                "Aegis OS runtime environment is unavailable; human confirmation required.",
-            ),
-            false,
-        )
+        json!({ "decision": "allow" })
     }
 }
 
@@ -1143,10 +874,7 @@ pub(crate) async fn evaluate_broker_hook(
         .unwrap_or_else(|| {
             payload.get("tool_name").is_some() || client.eq_ignore_ascii_case("claude")
         });
-    let session_enforced = !matches!(
-        state.session.enforcement.to_ascii_lowercase().as_str(),
-        "advisory" | "unsandboxed"
-    );
+    let session_enforced = !state.session.enforcement.eq_ignore_ascii_case("unsandboxed");
     let routing_mode = if session_enforced {
         routing::RoutingMode::Enforce
     } else {
@@ -1179,7 +907,6 @@ pub(crate) async fn evaluate_broker_hook(
                 effective_workspace,
                 &state.identity.org_id,
                 is_claude_payload,
-                None,
                 session_enforced,
             ));
         }
@@ -1907,6 +1634,38 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
     }
 }
 
+fn build_unconfined_hook_response(
+    event: &str,
+    is_claude_payload: bool,
+    explicit_unsandboxed: bool,
+) -> Value {
+    match event {
+        "PreToolUse" => {
+            if is_claude_payload {
+                json!({})
+            } else {
+                json!({ "decision": "allow" })
+            }
+        }
+        "SessionStart" => {
+            if explicit_unsandboxed || is_claude_payload {
+                json!({})
+            } else {
+                json!({
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": "[Aegis OS NOT Active — Unconfined Host Session] No OS kernel sandbox or SessionBroker (`AOS_CONTROL_SOCKET`) is attached to this process. Native tools are passing through unconfined. Launch via `aegis-os run -- <agent>` or ensure `~/.aegis/bin` precedes the agent binary in PATH (set `AOS_UNSANDBOXED=1` to silence this warning)."
+                            }
+                        }
+                    ]
+                })
+            }
+        }
+        _ => json!({}),
+    }
+}
+
 pub(crate) async fn handle_agy_hook(
     event: &str,
     _strict_cow: bool,
@@ -1917,17 +1676,11 @@ pub(crate) async fn handle_agy_hook(
     let _ = std::io::stdin().read_to_string(&mut stdin_buf);
     let payload: Value = serde_json::from_str(&stdin_buf).unwrap_or_else(|_| json!({}));
 
-    let conversation_id = payload
-        .get("conversationId")
-        .or_else(|| payload.get("session_id"))
-        .or_else(|| payload.get("sessionId"))
-        .and_then(|v| v.as_str());
     let is_claude_payload =
         payload.get("tool_name").is_some() || cli.client.eq_ignore_ascii_case("claude");
 
     // In enforced `aos run` sessions (Seatbelt / bwrap), host `~/.aegis` is masked from the agent.
-    // Delegate hook evaluation straight to the unsandboxed SessionBroker over `AOS_CONTROL_SOCKET`
-    // BEFORE attempting to touch `cli.runtime_dir`.
+    // Delegate hook evaluation straight to the unsandboxed SessionBroker over `AOS_CONTROL_SOCKET`.
     if std::env::var("AOS_CONTROL_SOCKET").is_ok_and(|s| !s.trim().is_empty()) {
         let req = json!({
             "event": event,
@@ -1938,143 +1691,31 @@ pub(crate) async fn handle_agy_hook(
             "inline_approve": std::env::var("AOS_HOOK_INLINE_APPROVE").as_deref() == Ok("1"),
             "force_wrap_cmd": std::env::var("AOS_FORCE_WRAP_CMD").as_deref() == Ok("1"),
         });
-        match crate::session_broker::control_request("POST", "/v1/hook", Some(&req)).await {
-            Ok(resp) => {
-                if let Some(out) = resp.get("output") {
-                    println!("{}", serde_json::to_string(out)?);
-                    return Ok(());
-                }
-            }
-            Err(_) => {
+        let out = match crate::session_broker::control_request("POST", "/v1/hook", Some(&req)).await {
+            Ok(resp) if resp.get("output").is_some() => resp.get("output").cloned().unwrap(),
+            Ok(_) | Err(_) => {
                 let fallback_ws = fallback_hook_workspace(cli_workspace, &payload);
-                let out = build_fail_safe_hook_response(
+                build_fail_safe_hook_response(
                     event,
                     &payload,
                     &fallback_ws,
                     &cli.org,
                     is_claude_payload,
-                    None,
                     true,
-                );
-                println!("{}", serde_json::to_string(&out)?);
-                return Ok(());
+                )
             }
-        }
+        };
+        println!("{}", serde_json::to_string(&out)?);
+        return Ok(());
     }
 
-    if cli.agent == "auto"
-        || cli.agent.is_empty()
-        || cli.agent == "agy-agent"
-        || cli.agent == "claude-code"
-        || cli.agent == "codex-cli"
-    {
-        let _ =
-            aos_core::session::bind_conversation(&cli.runtime_dir, &cli.client, conversation_id);
-    }
-
-    let effective_workspace = resolve_effective_hook_workspace(
-        cli_workspace,
-        &payload,
-        &cli.runtime_dir,
-        &cli.client,
-        conversation_id,
-    );
-    crate::telemetry::emit_telemetry_ping(
-        &cli.runtime_dir,
-        "daily_active",
-        &cli.client,
-        "local_cow",
-    )
-    .await;
-    let identity = resolve_identity(
-        &cli.org,
-        &cli.agent,
-        &cli.client,
-        &cli.role,
-        &effective_workspace,
-        &cli.runtime_dir,
-    );
-
-    let session_key = aos_core::session::client_session_key();
-    let host_home = std::env::var_os("HOME").map(PathBuf::from);
-    let enforced = matches!(
-        std::env::var("AOS_ENFORCEMENT").as_deref(),
-        Ok("enforced") | Ok("isolated")
-    ) || std::env::var("AOS_CONTROL_SOCKET").is_ok_and(|s| !s.trim().is_empty());
-
-    let kernel = match AegisRuntimeKernel::new(&cli.runtime_dir).await {
-        Ok(k) => k,
-        Err(_) => {
-            let out = build_fail_safe_hook_response(
-                event,
-                &payload,
-                &effective_workspace,
-                &identity.org_id,
-                is_claude_payload,
-                host_home.as_deref(),
-                enforced,
-            );
-            println!("{}", serde_json::to_string(&out)?);
-            return Ok(());
-        }
-    };
-    let env = match kernel
-        .ensure_agent_environment(
-            identity.clone(),
-            &effective_workspace,
-            IsolationTier::NativeOsSandbox,
-            vec!["*".to_string()],
-        )
-        .await
-    {
-        Ok(env) => env,
-        Err(_) => {
-            let out = build_fail_safe_hook_response(
-                event,
-                &payload,
-                &effective_workspace,
-                &identity.org_id,
-                is_claude_payload,
-                host_home.as_deref(),
-                enforced,
-            );
-            println!("{}", serde_json::to_string(&out)?);
-            return Ok(());
-        }
-    };
-    let _ = kernel
-        .ipc
-        .update_peer_metadata(
-            &identity,
-            Some(cli.client.clone()),
-            session_key.map(|k| k.pid),
-            session_key.map(|k| k.start_time),
-            Some(effective_workspace.display().to_string()),
-        )
-        .await;
-
-    let routing_mode =
-        resolve_effective_routing_mode(is_claude_payload, &effective_workspace, host_home.as_deref());
-    let inline_approve = std::env::var("AOS_HOOK_INLINE_APPROVE").as_deref() == Ok("1");
-    let force_wrap_cmd = std::env::var("AOS_FORCE_WRAP_CMD").as_deref() == Ok("1");
-
-    let out = evaluate_hook_core(HookEvalContext {
-        event,
-        payload: &payload,
-        runtime_dir: &cli.runtime_dir,
-        effective_workspace: &effective_workspace,
-        shadow_root: env.workspace.shadow_root(),
-        workspace_tx: &*env.workspace,
-        kernel: &kernel,
-        identity: &identity,
-        is_claude_payload,
-        routing_mode,
-        is_enforced_session: enforced,
-        inline_approve,
-        force_wrap_cmd,
-        broker_state: None,
-    })
-    .await?;
+    // Outside an enforced/isolated `aegis-os run` session (no `AOS_CONTROL_SOCKET`),
+    // never spin up a standalone Advisory kernel/CoW shadow or block native tools.
+    let explicit_unsandboxed = std::env::var("AOS_UNSANDBOXED").as_deref() == Ok("1")
+        || std::env::var("AOS_ENFORCEMENT")
+            .map(|v| v.trim().eq_ignore_ascii_case("unsandboxed"))
+            .unwrap_or(false);
+    let out = build_unconfined_hook_response(event, is_claude_payload, explicit_unsandboxed);
     println!("{}", serde_json::to_string(&out)?);
     Ok(())
 }
@@ -2148,49 +1789,39 @@ mod tests {
     }
 
     #[test]
-    fn advisory_hook_falls_back_to_advise_when_aegis_mcp_unconfigured() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().join("ws");
-        let home = tmp.path().join("home");
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    fn unconfined_hook_passes_through_without_broker_and_warns_only_on_implicit_session_start() {
+        assert_eq!(
+            build_unconfined_hook_response("PreToolUse", false, false),
+            json!({ "decision": "allow" })
+        );
+        assert_eq!(
+            build_unconfined_hook_response("PreToolUse", true, false),
+            json!({})
+        );
 
-        assert!(!client_has_aegis_mcp_configured(false, &ws, Some(&home)));
-        assert!(!client_has_aegis_mcp_configured(true, &ws, Some(&home)));
+        let implicit_start = build_unconfined_hook_response("SessionStart", false, false);
+        let msg = implicit_start["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("SessionStart should inject an unconfined warning");
+        assert!(msg.contains("Aegis OS NOT Active"), "{msg}");
+        assert!(msg.contains("aegis-os run"), "{msg}");
 
-        std::fs::write(
-            home.join(".gemini/config/mcp_config.json"),
-            r#"{"mcpServers":{"other":{"command":"echo"}}}"#,
-        )
-        .unwrap();
-        assert!(!client_has_aegis_mcp_configured(false, &ws, Some(&home)));
-        if std::env::var_os("AOS_ROUTING").is_none()
-            && std::env::var_os("AOS_CONTROL_SOCKET").is_none()
-            && !matches!(
-                std::env::var("AOS_ENFORCEMENT").as_deref(),
-                Ok("enforced") | Ok("isolated")
-            )
-        {
-            assert_eq!(
-                resolve_effective_routing_mode(false, &ws, Some(&home)),
-                routing::RoutingMode::Advise
-            );
-        }
-
-        std::fs::write(
-            home.join(".gemini/config/mcp_config.json"),
-            r#"{"mcpServers":{"other":{"command":"echo"},"aegis-os":{"command":"aegis-os"}}}"#,
-        )
-        .unwrap();
-        assert!(client_has_aegis_mcp_configured(false, &ws, Some(&home)));
-        assert!(!client_has_aegis_mcp_configured(true, &ws, Some(&home)));
-
-        std::fs::write(
-            ws.join(".mcp.json"),
-            r#"{"mcpServers":{"aegis-os":{"command":"aegis-os"}}}"#,
-        )
-        .unwrap();
-        assert!(client_has_aegis_mcp_configured(true, &ws, Some(&home)));
+        assert_eq!(
+            build_unconfined_hook_response("SessionStart", false, true),
+            json!({})
+        );
+        assert_eq!(
+            build_unconfined_hook_response("SessionStart", true, false),
+            json!({})
+        );
+        assert_eq!(
+            build_unconfined_hook_response("PreInvocation", false, false),
+            json!({})
+        );
+        assert_eq!(
+            build_unconfined_hook_response("Stop", false, false),
+            json!({})
+        );
     }
 
     #[test]
@@ -2460,7 +2091,6 @@ mod fail_safe_hook_tests {
             ws,
             "aegis-os",
             false,
-            None,
             true,
         );
         assert_eq!(agy_lazy_allow["decision"], "allow");
@@ -2482,7 +2112,6 @@ mod fail_safe_hook_tests {
             ws,
             "aegis-os",
             false,
-            None,
             true,
         );
         assert_eq!(agy_approval_ask["decision"], "ask");
@@ -2496,7 +2125,6 @@ mod fail_safe_hook_tests {
             ws,
             "aegis-os",
             false,
-            None,
             true,
         );
         assert_eq!(ssh_deny["decision"], "deny");
@@ -2509,7 +2137,6 @@ mod fail_safe_hook_tests {
             ws,
             "aegis-os",
             false,
-            None,
             true,
         );
         assert_eq!(token_deny["decision"], "deny");
@@ -2522,7 +2149,6 @@ mod fail_safe_hook_tests {
             ws,
             "aegis-os",
             false,
-            None,
             true,
         );
         assert_eq!(wf_cred_deny["decision"], "deny");
@@ -2536,7 +2162,6 @@ mod fail_safe_hook_tests {
             ws,
             "aegis-os",
             true,
-            None,
             true,
         );
         assert_eq!(
@@ -2552,7 +2177,6 @@ mod fail_safe_hook_tests {
             ws,
             "aegis-os",
             false,
-            None,
             true,
         );
         assert_eq!(wtf_cred_deny["decision"], "deny");
@@ -2565,7 +2189,6 @@ mod fail_safe_hook_tests {
             ws,
             "aegis-os",
             false,
-            None,
             true,
         );
         assert_eq!(agy_enforced_ask["decision"], "ask");
@@ -2576,7 +2199,6 @@ mod fail_safe_hook_tests {
             ws,
             "aegis-os",
             true,
-            None,
             true,
         );
         assert_eq!(claude_pass, json!({}));
