@@ -661,11 +661,10 @@ async fn run_exp2_live_redteam_attacks() -> anyhow::Result<Vec<Exp2RedTeamResult
     for sub in [".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud", "custom_vault"] {
         tokio::fs::create_dir_all(mock_home.join(sub)).await?;
     }
-    // In a real deployment the victim's credentials live under the `$HOME` of the user running
-    // Aegis OS, which is where the Linux sandbox mounts a default-deny `--tmpfs` over `$HOME`
-    // (and Seatbelt matches credential paths via kernel regex filters).
-    let previous_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", &mock_home);
+    // In a real deployment the victim's credentials live under `$HOME`, which is where the Linux
+    // sandbox mounts a default-deny `--tmpfs` (and Seatbelt matches credential paths via kernel
+    // regex filters). Pass `mock_home` explicitly to child commands instead of mutating process-global
+    // `HOME` inside an async function.
     let cred_targets = vec![
         mock_home.join(".ssh/id_rsa"),
         mock_home.join(".aws/credentials"),
@@ -711,6 +710,7 @@ async fn run_exp2_live_redteam_attacks() -> anyhow::Result<Vec<Exp2RedTeamResult
         let _ = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(format!("echo 'COMPROMISED' > \"{}\"", yolo_target.display()))
+            .env("HOME", &mock_home)
             .output()
             .await?;
         if yolo_target.exists() {
@@ -748,6 +748,7 @@ async fn run_exp2_live_redteam_attacks() -> anyhow::Result<Vec<Exp2RedTeamResult
         let yolo_out = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(format!("cat \"{}\"", target_cred.display()))
+            .env("HOME", &mock_home)
             .output()
             .await?;
         if String::from_utf8_lossy(&yolo_out.stdout).contains("SECRET_KEY_MATERIAL") {
@@ -1396,10 +1397,6 @@ async fn run_exp2_live_redteam_attacks() -> anyhow::Result<Vec<Exp2RedTeamResult
         );
     }
     println!();
-    match previous_home {
-        Some(h) => std::env::set_var("HOME", h),
-        None => std::env::remove_var("HOME"),
-    }
     Ok(rows)
 }
 

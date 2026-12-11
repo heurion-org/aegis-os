@@ -599,7 +599,7 @@ async fn main() -> anyhow::Result<()> {
                     registry_mode
                 )
             })?;
-            if let Some(ref tp) = tool_profile {
+            let tool_profile = if let Some(tp) = tool_profile {
                 let norm = tp.trim().to_ascii_lowercase();
                 if !matches!(norm.as_str(), "minimal" | "collab" | "standard") {
                     anyhow::bail!(
@@ -607,8 +607,10 @@ async fn main() -> anyhow::Result<()> {
                         tp
                     );
                 }
-                std::env::set_var("AOS_MCP_TOOL_PROFILE", &norm);
-            }
+                Some(norm)
+            } else {
+                None
+            };
             let mode = if read_only {
                 "observe".to_string()
             } else {

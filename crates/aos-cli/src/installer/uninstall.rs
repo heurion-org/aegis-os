@@ -171,7 +171,9 @@ pub(super) fn remove_shell_path_block(home_dir: &Path, dry_run: bool) -> anyhow:
     let mut modified = Vec::new();
     for name in [
         ".zshrc",
+        ".zprofile",
         ".bashrc",
+        ".bash_profile",
         ".profile",
         ".config/fish/config.fish",
     ] {
@@ -183,7 +185,7 @@ pub(super) fn remove_shell_path_block(home_dir: &Path, dry_run: bool) -> anyhow:
             continue;
         };
         if !dry_run {
-            std::fs::write(&path, updated)?;
+            aos_core::session::write_bytes_atomic_synced(&path, updated.as_bytes())?;
         }
         modified.push(path);
     }
@@ -617,7 +619,85 @@ pub(super) fn delete_os_keychain_keks(dry_run: bool) -> Vec<String> {
     actions
 }
 
-pub(super) fn purge_runtime_root(runtime_root: &Path, dry_run: bool, label: &str) -> anyhow::Result<Vec<String>> {
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut remaining = Vec::new();
+    let mut cur = path;
+    let mut base = None;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            base = Some(canon);
+            break;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                remaining.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut out = base.unwrap_or_else(|| {
+        if path.is_absolute() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::new()
+        }
+    });
+    for seg in remaining.into_iter().rev() {
+        if seg == "." {
+            continue;
+        } else if seg == ".." {
+            out.pop();
+        } else {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+pub(super) fn validate_purge_target(runtime_root: &Path, home_dir: &Path) -> anyhow::Result<()> {
+    let canon_runtime = canonicalize_or_normalize(runtime_root);
+    let canon_home = canonicalize_or_normalize(home_dir);
+    if canon_runtime == Path::new("/") {
+        anyhow::bail!(
+            "Refusing to purge unsafe runtime root `{}` (resolved to `/`)",
+            runtime_root.display()
+        );
+    }
+    if canon_runtime == canon_home {
+        anyhow::bail!(
+            "Refusing to purge runtime root `{}` because it resolves to home directory `{}`",
+            runtime_root.display(),
+            canon_home.display()
+        );
+    }
+    if canon_home.starts_with(&canon_runtime) {
+        anyhow::bail!(
+            "Refusing to purge runtime root `{}` because it is an ancestor of home directory `{}`",
+            runtime_root.display(),
+            canon_home.display()
+        );
+    }
+    if canon_runtime.components().count() < 3 {
+        anyhow::bail!(
+            "Refusing to purge shallow runtime root `{}` (resolved to `{}`)",
+            runtime_root.display(),
+            canon_runtime.display()
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn purge_runtime_root(
+    runtime_root: &Path,
+    home_dir: &Path,
+    dry_run: bool,
+    label: &str,
+) -> anyhow::Result<Vec<String>> {
+    validate_purge_target(runtime_root, home_dir)?;
     let mut logs = Vec::new();
     let vault_mgr = aos_vfs::vault::OrgVaultManager::new(runtime_root);
     let statuses = vault_mgr.list_org_statuses().unwrap_or_default();
@@ -703,6 +783,9 @@ pub(crate) async fn run_uninstall(opts: UninstallOptions<'_>) -> anyhow::Result<
     let vault_mgr = aos_vfs::vault::OrgVaultManager::new(opts.runtime_dir);
     let vault_statuses = vault_mgr.list_org_statuses().unwrap_or_default();
     let home_aegis = opts.home_dir.join(".aegis");
+    if opts.purge {
+        validate_purge_target(opts.runtime_dir, opts.home_dir)?;
+    }
     if opts.purge
         && !opts.dry_run
         && !opts.yes
@@ -789,9 +872,15 @@ pub(crate) async fn run_uninstall(opts: UninstallOptions<'_>) -> anyhow::Result<
     // 4. Optional full runtime, OrgVault, and KEK purge (`--purge`).
     if opts.purge {
         println!("\n[4/4] Runtime state, OrgVaults & KEK purge:");
-        let mut purge_logs = purge_runtime_root(opts.runtime_dir, opts.dry_run, "runtime_dir")?;
+        let mut purge_logs =
+            purge_runtime_root(opts.runtime_dir, opts.home_dir, opts.dry_run, "runtime_dir")?;
         if home_aegis != opts.runtime_dir && home_aegis.exists() {
-            purge_logs.extend(purge_runtime_root(&home_aegis, opts.dry_run, "home .aegis")?);
+            purge_logs.extend(purge_runtime_root(
+                &home_aegis,
+                opts.home_dir,
+                opts.dry_run,
+                "home .aegis",
+            )?);
         }
 
         let local_kek = opts.home_dir.join(".config/aegis-os/master.kek");
@@ -825,6 +914,7 @@ pub(crate) async fn run_uninstall(opts: UninstallOptions<'_>) -> anyhow::Result<
                     if owned_by_user {
                         purge_logs.extend(purge_runtime_root(
                             tmp_path,
+                            opts.home_dir,
                             opts.dry_run,
                             "legacy tmp runtime",
                         )?);

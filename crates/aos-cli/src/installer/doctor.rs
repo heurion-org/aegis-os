@@ -28,6 +28,24 @@ pub(crate) fn install_enforced_shims_with_path(
     install_enforced_shims_with_options(home_dir, dry_run, path_override, false)
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub(crate) fn install_enforced_shims_with_options(
     home_dir: &Path,
     dry_run: bool,
@@ -48,7 +66,7 @@ pub(crate) fn install_enforced_shims_with_options(
                     continue;
                 }
                 let candidate = dir.join(agent);
-                if candidate.is_file() {
+                if is_executable_file(&candidate) {
                     real = Some(candidate);
                     break;
                 }
@@ -57,15 +75,14 @@ pub(crate) fn install_enforced_shims_with_options(
         let Some(real) = real else {
             continue;
         };
+        let real_q = shell_single_quote(&real.to_string_lossy());
+        let aegis_q = shell_single_quote(&aegis.to_string_lossy());
         let script = format!(
             "#!/bin/sh\n\
              if [ \"${{AOS_UNSANDBOXED:-}}\" = \"1\" ] || [ \"${{AOS_ENFORCEMENT:-}}\" = \"unsandboxed\" ]; then\n\
-               exec \"{}\" \"$@\"\n\
+               exec {real_q} \"$@\"\n\
              fi\n\
-             exec \"{}\" --workspace \"$PWD\" run -- \"{}\" \"$@\"\n",
-            real.display(),
-            aegis.display(),
-            real.display()
+             exec {aegis_q} --workspace \"$PWD\" run -- {real_q} \"$@\"\n",
         );
         let path = shim_dir.join(agent);
         if dry_run {
@@ -74,7 +91,7 @@ pub(crate) fn install_enforced_shims_with_options(
             }
         } else {
             std::fs::create_dir_all(&shim_dir)?;
-            std::fs::write(&path, script)?;
+            aos_core::session::write_bytes_atomic_synced(&path, script.as_bytes())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -105,8 +122,8 @@ pub(crate) fn install_enforced_shims_with_options(
                 }
             } else {
                 println!(
-                    "  Add this to your shell profile: export PATH=\"{}:$PATH\"",
-                    shim_dir.display()
+                    "  Add this to your shell profile: export PATH={}:$PATH",
+                    shell_single_quote(&shim_dir.to_string_lossy())
                 );
             }
         }
@@ -141,7 +158,7 @@ pub(super) fn find_executable_on_path(bin: &str, path_env: Option<&std::ffi::OsS
     let path_env = path_env?;
     for dir in std::env::split_paths(path_env) {
         let cand = dir.join(bin);
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return Some(cand);
         }
     }

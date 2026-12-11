@@ -95,25 +95,99 @@ fn replace_or_append_aegis_block(existing: &str, block: &str) -> String {
     )
 }
 
-async fn merge_json_file(path: &Path, patch_fn: impl FnOnce(&mut Value), dry_run: bool) -> anyhow::Result<()> {
+pub(super) fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn strip_jsonc_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            let _ = chars.next();
+            for nc in chars.by_ref() {
+                if nc == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            let _ = chars.next();
+            while let Some(nc) = chars.next() {
+                if nc == '*' && chars.peek() == Some(&'/') {
+                    let _ = chars.next();
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+async fn merge_json_file(
+    path: &Path,
+    patch_fn: impl FnOnce(&mut Value),
+    dry_run: bool,
+) -> anyhow::Result<()> {
     let mut root: Value = if path.exists() {
-        let content = tokio::fs::read_to_string(path).await.unwrap_or_default();
-        serde_json::from_str(&content).unwrap_or_else(|_| json!({}))
+        let content = tokio::fs::read_to_string(path)
+            .await
+            .with_context(|| format!("reading JSON config at {}", path.display()))?;
+        if content.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str::<Value>(&content) {
+                Ok(v) => v,
+                Err(err) => {
+                    let stripped = strip_jsonc_comments(&content);
+                    if stripped.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str::<Value>(&stripped).map_err(|_| {
+                            anyhow::anyhow!(
+                                "Refusing to overwrite malformed JSON config at {}: {}",
+                                path.display(),
+                                err
+                            )
+                        })?
+                    }
+                }
+            }
+        }
     } else {
         json!({})
     };
 
     if !root.is_object() {
-        root = json!({});
+        anyhow::bail!(
+            "Refusing to overwrite non-object JSON config at {}",
+            path.display()
+        );
     }
 
     patch_fn(&mut root);
 
     if !dry_run {
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::write(path, serde_json::to_string_pretty(&root)?).await?;
+        let serialized = serde_json::to_string_pretty(&root)?;
+        aos_core::session::write_bytes_atomic_synced_async(path, serialized.into_bytes()).await?;
     }
     Ok(())
 }
@@ -841,17 +915,15 @@ fn install_shell_path_block_with_options(
 ) -> anyhow::Result<bool> {
     use std::fmt::Write as _;
 
+    let quoted_shim = shell_single_quote(&shim_dir.to_string_lossy());
+    let posix_block = format!(
+        "{PATH_BLOCK_START}\nexport PATH={quoted_shim}:$PATH\n{PATH_BLOCK_END}\n"
+    );
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-    for name in [".zshrc", ".bashrc", ".profile"] {
+    for name in [".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".profile"] {
         let path = home_dir.join(name);
         if path.is_file() {
-            candidates.push((
-                path,
-                format!(
-                    "{PATH_BLOCK_START}\nexport PATH=\"{}:$PATH\"\n{PATH_BLOCK_END}\n",
-                    shim_dir.display()
-                ),
-            ));
+            candidates.push((path, posix_block.clone()));
         }
     }
     let fish = home_dir.join(".config/fish/config.fish");
@@ -859,8 +931,7 @@ fn install_shell_path_block_with_options(
         candidates.push((
             fish,
             format!(
-                "{PATH_BLOCK_START}\nset -gx PATH \"{}\" $PATH\n{PATH_BLOCK_END}\n",
-                shim_dir.display()
+                "{PATH_BLOCK_START}\nset -gx PATH {quoted_shim} $PATH\n{PATH_BLOCK_END}\n"
             ),
         ));
     }
@@ -870,7 +941,8 @@ fn install_shell_path_block_with_options(
 
     let mut updated_any = false;
     for (path, block) in candidates {
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let existing = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading shell RC file {}", path.display()))?;
         if existing.contains(PATH_BLOCK_START) {
             updated_any = true;
             continue;
@@ -887,7 +959,8 @@ fn install_shell_path_block_with_options(
             updated.push('\n');
         }
         let _ = writeln!(updated, "{block}");
-        std::fs::write(&path, updated)?;
+        aos_core::session::write_bytes_atomic_synced(&path, updated.as_bytes())
+            .with_context(|| format!("updating shell RC file {}", path.display()))?;
         if !quiet {
             println!("  - appended PATH block to {}", path.display());
         }
@@ -1981,6 +2054,193 @@ mod install_tests {
                     && warn_status.contains("rustup toolchain install stable --force"),
                 "{warn_status}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_json_file_refuses_malformed_and_preserves_jsonc() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let malformed_path = tmp.path().join("malformed.json");
+        let malformed_raw = "{ \"keep\": 1, broken";
+        std::fs::write(&malformed_path, malformed_raw).unwrap();
+        let err = super::merge_json_file(
+            &malformed_path,
+            |v| {
+                v.as_object_mut()
+                    .unwrap()
+                    .insert("added".to_string(), json!(true));
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Refusing to overwrite malformed JSON config"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&malformed_path).unwrap(), malformed_raw);
+
+        let array_path = tmp.path().join("array.json");
+        let array_raw = "[1, 2, 3]";
+        std::fs::write(&array_path, array_raw).unwrap();
+        let err = super::merge_json_file(&array_path, |_| {}, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Refusing to overwrite non-object JSON config"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&array_path).unwrap(), array_raw);
+
+        let jsonc_path = tmp.path().join("settings.jsonc");
+        std::fs::write(
+            &jsonc_path,
+            "// leading comment\n{\n  /* inline block comment */\n  \"existing\": \"// kept inside string\"\n}\n",
+        )
+        .unwrap();
+        super::merge_json_file(
+            &jsonc_path,
+            |v| {
+                v.as_object_mut()
+                    .unwrap()
+                    .insert("added".to_string(), json!("ok"));
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&jsonc_path).unwrap()).unwrap();
+        assert_eq!(parsed["existing"], "// kept inside string");
+        assert_eq!(parsed["added"], "ok");
+
+        let empty_path = tmp.path().join("empty.json");
+        std::fs::write(&empty_path, "   \n\t").unwrap();
+        super::merge_json_file(
+            &empty_path,
+            |v| {
+                v.as_object_mut()
+                    .unwrap()
+                    .insert("fresh".to_string(), json!(42));
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let parsed_empty: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&empty_path).unwrap()).unwrap();
+        assert_eq!(parsed_empty["fresh"], 42);
+    }
+
+    #[test]
+    fn purge_runtime_root_refuses_root_home_ancestor_and_shallow_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("user_home");
+        std::fs::create_dir_all(&home).unwrap();
+        let sentinel = home.join("keep_me.txt");
+        std::fs::write(&sentinel, "important").unwrap();
+
+        let err_root =
+            super::purge_runtime_root(Path::new("/"), &home, false, "test").unwrap_err();
+        assert!(err_root.to_string().contains("Refusing to purge"), "{err_root}");
+
+        let err_home = super::purge_runtime_root(&home, &home, false, "test").unwrap_err();
+        assert!(err_home.to_string().contains("home directory"), "{err_home}");
+
+        let err_ancestor =
+            super::purge_runtime_root(tmp.path(), &home, false, "test").unwrap_err();
+        assert!(
+            err_ancestor.to_string().contains("ancestor of home directory"),
+            "{err_ancestor}"
+        );
+
+        let err_shallow =
+            super::purge_runtime_root(Path::new("/tmp"), &home, false, "test").unwrap_err();
+        assert!(err_shallow.to_string().contains("shallow"), "{err_shallow}");
+
+        assert!(sentinel.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_enforced_shims_escapes_paths_and_skips_non_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home $HOME 'quoted'");
+        std::fs::create_dir_all(&home).unwrap();
+        for rc in [".zshrc", ".zprofile", ".bashrc", ".bash_profile"] {
+            let p = home.join(rc);
+            std::fs::write(&p, "export EDITOR=vim\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let tricky_bin = tmp.path().join("bin $HOME 'dir'");
+        std::fs::create_dir_all(&tricky_bin).unwrap();
+
+        let real_claude = tricky_bin.join("claude");
+        std::fs::write(&real_claude, "#!/bin/sh\nprintf 'ok:%s' \"$1\"\n").unwrap();
+        std::fs::set_permissions(&real_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exec_codex = tricky_bin.join("codex");
+        std::fs::write(&non_exec_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&non_exec_codex, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        super::install_enforced_shims_with_options(
+            &home,
+            false,
+            Some(tricky_bin.as_os_str()),
+            true,
+        )
+        .unwrap();
+
+        let shim_dir = home.join(".aegis/bin");
+        assert!(
+            !shim_dir.join("codex").exists(),
+            "non-executable file on PATH must not be shimmed"
+        );
+        let claude_shim = shim_dir.join("claude");
+        assert!(claude_shim.is_file());
+
+        let script = std::fs::read_to_string(&claude_shim).unwrap();
+        let quoted_real = super::shell_single_quote(&real_claude.to_string_lossy());
+        assert!(
+            script.contains(&format!("exec {quoted_real} \"$@\"")),
+            "expected single-quoted exec in shim:\n{script}"
+        );
+
+        let out = std::process::Command::new("/bin/sh")
+            .arg(&claude_shim)
+            .arg("arg1")
+            .env("AOS_UNSANDBOXED", "1")
+            .env("HOME", "/wrong/home")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "shim failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok:arg1");
+
+        let quoted_shim_dir = super::shell_single_quote(&shim_dir.to_string_lossy());
+        for rc in [".zshrc", ".zprofile", ".bashrc", ".bash_profile"] {
+            let p = home.join(rc);
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640, "mode should be preserved on {rc}");
+            let text = std::fs::read_to_string(&p).unwrap();
+            assert!(
+                text.contains(&format!("export PATH={quoted_shim_dir}:$PATH")),
+                "expected single-quoted PATH export in {rc}:\n{text}"
+            );
+        }
+
+        let removed = super::remove_shell_path_block(&home, false).unwrap();
+        assert_eq!(removed.len(), 4);
+        for rc in [".zshrc", ".zprofile", ".bashrc", ".bash_profile"] {
+            let text = std::fs::read_to_string(home.join(rc)).unwrap();
+            assert!(!text.contains(PATH_BLOCK_START), "{rc} still contains PATH block");
         }
     }
 
