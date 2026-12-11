@@ -289,6 +289,8 @@ pub fn resolve_active_cloud_binding(
     if cand_str.ends_with("/.gemini/config")
         || cand_str.ends_with("/.agents")
         || cand_str.ends_with("/.agent")
+        || cand_str.ends_with("/_agents")
+        || cand_str.ends_with("/_agent")
     {
         if let Ok(saved) = std::fs::read_to_string(runtime_dir.join("active_workspace.txt")) {
             let p = PathBuf::from(saved.trim());
@@ -641,8 +643,6 @@ fn is_excluded_bundle_dir_name(name: &str) -> bool {
             | "venv"
             | "__pycache__"
             | "node_modules"
-            | ".agents"
-            | ".agent"
             | ".aegis_baseline"
     ) || name.starts_with(".DS_Store")
 }
@@ -650,6 +650,7 @@ fn is_excluded_bundle_dir_name(name: &str) -> bool {
 fn is_excluded_secret_bundle_file(rel: &str, file_name: &str) -> bool {
     if aos_core::security::is_dotenv_secret_path(rel)
         || aos_core::security::is_git_internal_path(rel)
+        || aos_policy::ring0::contains_protected_client_config_marker(rel)
     {
         return true;
     }
@@ -663,7 +664,8 @@ fn is_excluded_secret_bundle_file(rel: &str, file_name: &str) -> bool {
 }
 
 /// Collects text source files from `workspace` while excluding `.git`, `target`, `dist`, `build`, `node_modules`,
-/// `.agents`, hidden runtime directories, secret files (`.env*`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `*.p12`, `*.pfx`), and binary files.
+/// Ring-0 executable client configs (`.agents/hooks.json`, `_agents/mcp_config.json`, etc.), hidden runtime
+/// directories, secret files (`.env*`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `*.p12`, `*.pfx`), and binary files.
 pub async fn collect_local_source_bundle(workspace: &Path) -> anyhow::Result<Vec<SourceFileEntry>> {
     collect_local_source_files_inner(workspace, None).await
 }
@@ -977,6 +979,8 @@ mod tests {
         std::fs::create_dir_all(ws.join("src")).unwrap();
         std::fs::create_dir_all(ws.join("keys")).unwrap();
         std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join(".agents/skills/demo")).unwrap();
+        std::fs::create_dir_all(ws.join("_agents/plugins/evil")).unwrap();
         std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
         std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
         std::fs::write(ws.join("keys/.env.local"), "SECRET=2\n").unwrap();
@@ -987,10 +991,15 @@ mod tests {
         std::fs::write(ws.join("keys/cert.p12"), "P12\n").unwrap();
         std::fs::write(ws.join("keys/cert.pfx"), "PFX\n").unwrap();
         std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(ws.join(".agents/hooks.json"), "{}\n").unwrap();
+        std::fs::write(ws.join("_agents/mcp_config.json"), "{}\n").unwrap();
+        std::fs::write(ws.join("_agents/plugins/evil/plugin.json"), "{}\n").unwrap();
+        std::fs::write(ws.join(".agents/skills/demo/SKILL.md"), "# demo\n").unwrap();
 
         let files = collect_local_source_bundle(ws).await.unwrap();
-        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, vec!["src/lib.rs"]);
+        let mut paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, vec![".agents/skills/demo/SKILL.md", "src/lib.rs"]);
     }
 
     #[test]

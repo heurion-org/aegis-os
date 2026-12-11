@@ -485,6 +485,8 @@ pub(crate) fn is_forbidden_export_dest(raw: &str, canonical: &str) -> bool {
         "/.hermes/",
         "/.agents/",
         "/.agent/",
+        "/_agents/",
+        "/_agent/",
         "/.aegis/",
         "/.aegis-bin",
         "/aegis-os-runtime/",
@@ -742,6 +744,9 @@ mod tests {
             "/Users/alice/.bash_profile",
             "/Users/alice/.gitconfig",
             "/Users/alice/.config/git/config",
+            "/Users/alice/repo/_agents/hooks.json",
+            "/Users/alice/repo/_agents/skills/demo/SKILL.md",
+            "/Users/alice/repo/_agent/mcp_config.json",
         ] {
             assert!(is_forbidden_export_dest(bad, bad), "expected block for {bad}");
         }

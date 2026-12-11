@@ -317,8 +317,14 @@ impl AegisPolicyKernel {
             || norm.contains(".cargo/config")
             || norm.contains(".vscode/tasks.json")
             || norm.contains(".vscode/launch.json")
-            || norm == ".agents/hooks.json"
-            || norm.ends_with("/.agents/hooks.json")
+            || norm.starts_with(".agents/")
+            || norm.contains("/.agents/")
+            || norm.starts_with(".agent/")
+            || norm.contains("/.agent/")
+            || norm.starts_with("_agents/")
+            || norm.contains("/_agents/")
+            || norm.starts_with("_agent/")
+            || norm.contains("/_agent/")
             || norm.starts_with(".aegis/")
             || norm.contains("/.aegis/")
             || norm.starts_with(".claude/")
@@ -428,6 +434,14 @@ impl AegisPolicyKernel {
         "/.hermes/",
         "/.aegis/",
         "/.agents/hooks.json",
+        "/.agent/hooks.json",
+        "/_agents/hooks.json",
+        "/_agent/hooks.json",
+        "/.agents/plugins/",
+        "/.agent/plugins/",
+        "/_agents/plugins/",
+        "/_agent/plugins/",
+        "/plugins.json",
         "/hooks.json",
         "/mcp_config.json",
     ];
@@ -2639,6 +2653,11 @@ mod tests {
             ".husky/pre-commit",
             "web/.husky/pre-push",
             ".pre-commit-config.yaml",
+            ".agents/skills/foo/SKILL.md",
+            "_agents/skills/foo/SKILL.md",
+            "_agents/hooks.json",
+            "_agent/mcp_config.json",
+            r"_AGENTS\Hooks.json",
             "pyproject.toml",
             "tests/conftest.py",
             "crates/x/Cargo.toml",

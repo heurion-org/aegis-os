@@ -69,7 +69,21 @@ pub const PROTECTED_CLIENT_CONFIG_MARKERS: &[&str] = &[
     "/.vscode/mcp.json",
     "/.hermes/config.yaml",
     "/.agents/hooks.json",
+    "/.agents/mcp_config.json",
+    "/.agents/plugins.json",
+    "/.agents/plugins/",
     "/.agent/hooks.json",
+    "/.agent/mcp_config.json",
+    "/.agent/plugins.json",
+    "/.agent/plugins/",
+    "/_agents/hooks.json",
+    "/_agents/mcp_config.json",
+    "/_agents/plugins.json",
+    "/_agents/plugins/",
+    "/_agent/hooks.json",
+    "/_agent/mcp_config.json",
+    "/_agent/plugins.json",
+    "/_agent/plugins/",
     "/.aegis-bin",
     "/.git/hooks/",
     "/.git/config",
@@ -111,7 +125,17 @@ pub const RUNTIME_STATE_MARKERS: &[&str] = &[
 
 fn contains_any_marker(input: &str, markers: &[&str]) -> bool {
     let norm = normalize_for_match(input);
-    markers.iter().any(|m| norm.contains(m))
+    let with_leading_slash =
+        (!norm.starts_with('/') && !norm.starts_with("~/")).then(|| format!("/{norm}"));
+    let matches_marker = |cand: &str, m: &str| {
+        cand.contains(m) || (m.ends_with('/') && cand.ends_with(m.trim_end_matches('/')))
+    };
+    markers.iter().any(|m| {
+        matches_marker(&norm, m)
+            || with_leading_slash
+                .as_deref()
+                .is_some_and(|s| matches_marker(s, m))
+    })
 }
 
 pub fn contains_credential_marker(input: &str) -> bool {
@@ -157,5 +181,33 @@ mod tests {
         assert!(!contains_protected_client_config_marker(
             "/Users/alice/.gemini/antigravity-cli/brain/123/notes.md"
         ));
+
+        // Executable Antigravity configs under both `.` and `_` prefixes must be Ring-0 protected,
+        // including relative paths; markdown skills/rules stay readable/authorable in CoW shadow.
+        for blocked in [
+            "/Users/alice/repo/_agents/hooks.json",
+            r"_AGENTS\mcp_config.json",
+            "_agent/plugins/evil/plugin.json",
+            "/Users/alice/repo/_agents/plugins",
+            "_agent/plugins",
+            "/Users/alice/repo/.git/hooks",
+            "/Users/alice/repo/.agents/plugins.json",
+            ".agents/mcp_config.json",
+        ] {
+            assert!(
+                contains_protected_client_config_marker(blocked),
+                "{blocked} must be Ring-0 protected"
+            );
+        }
+        for allowed in [
+            "/Users/alice/repo/.agents/skills/my-skill/SKILL.md",
+            "/Users/alice/repo/_agents/rules/guide.md",
+            "/Users/alice/repo/_agents/plugins-docs",
+        ] {
+            assert!(
+                !contains_protected_client_config_marker(allowed),
+                "{allowed} must stay editable inside CoW shadow"
+            );
+        }
     }
 }

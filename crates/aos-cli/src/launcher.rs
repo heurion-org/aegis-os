@@ -138,6 +138,27 @@ pub(super) const PROJECT_PROTECTED_CONFIGS: &[&str] = &[
     ".gemini/settings.json",
     ".cursor/mcp.json",
     ".aegis/registries.json",
+    ".agents/hooks.json",
+    ".agents/mcp_config.json",
+    ".agents/plugins.json",
+    ".agent/hooks.json",
+    ".agent/mcp_config.json",
+    ".agent/plugins.json",
+    "_agents/hooks.json",
+    "_agents/mcp_config.json",
+    "_agents/plugins.json",
+    "_agent/hooks.json",
+    "_agent/mcp_config.json",
+    "_agent/plugins.json",
+];
+
+/// Project-relative executable plugin subdirectories protected from in-session self-modification.
+/// Skills (`skills/`) and rules (`rules/`) remain writable inside the CoW shadow and gated by R0b.
+pub(super) const PROJECT_PROTECTED_SUBDIRS: &[&str] = &[
+    ".agents/plugins",
+    ".agent/plugins",
+    "_agents/plugins",
+    "_agent/plugins",
 ];
 
 /// Agent state/config roots seeded from the host home into the session home. Writes stay in the
@@ -2828,6 +2849,12 @@ pub(super) async fn run_macos_inner(
             seatbelt.push_str(&format!(
                 "(deny file-write* (literal \"{}\"))\n",
                 sbpl_quote(&shadow.join(rel))
+            ));
+        }
+        for rel_dir in PROJECT_PROTECTED_SUBDIRS {
+            seatbelt.push_str(&format!(
+                "(deny file-write* (subpath \"{}\"))\n",
+                sbpl_quote(&shadow.join(rel_dir))
             ));
         }
         for rel_dir in [".claude", ".gemini", ".codex", ".cursor", ".opencode"] {
@@ -6563,5 +6590,54 @@ env = { SECRET_KEY = "tok_inline_secret" }
                 .unwrap();
         assert_eq!(meta["status"], "committed");
         assert_eq!(meta["compacted"], true);
+    }
+
+    #[test]
+    fn collect_project_configs_protects_dot_and_underscore_agents_exec_configs_but_not_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let shadow = tmp.path().join("shadow");
+        std::fs::create_dir_all(shadow.join(".agents/skills/demo")).unwrap();
+        std::fs::create_dir_all(shadow.join("_agents/plugins/evil")).unwrap();
+        std::fs::write(shadow.join(".agents/hooks.json"), "{}\n").unwrap();
+        std::fs::write(shadow.join("_agents/hooks.json"), "{}\n").unwrap();
+        std::fs::write(shadow.join("_agents/mcp_config.json"), "{}\n").unwrap();
+        std::fs::write(shadow.join(".agents/skills/demo/SKILL.md"), "# skill\n").unwrap();
+        #[cfg(unix)]
+        {
+            let outside_secret = tmp.path().join("outside_secret.json");
+            std::fs::write(&outside_secret, "{}\n").unwrap();
+            std::fs::create_dir_all(shadow.join("_agent")).unwrap();
+            std::os::unix::fs::symlink(&outside_secret, shadow.join("_agent/hooks.json")).unwrap();
+        }
+
+        let mounts = staging::collect_project_configs(&project, &shadow).unwrap();
+        let ro_dests: std::collections::HashSet<PathBuf> = mounts
+            .into_iter()
+            .filter(|m| m.readonly)
+            .map(|m| m.dest)
+            .collect();
+
+        for protected in [
+            ".agents/hooks.json",
+            "_agents/hooks.json",
+            "_agents/mcp_config.json",
+            "_agents/plugins",
+        ] {
+            assert!(
+                ro_dests.contains(&project.join(protected)),
+                "expected RO mount for {protected}, got {ro_dests:?}"
+            );
+        }
+        assert!(
+            !ro_dests.contains(&project.join("_agent/hooks.json")),
+            "symlinks must not be mounted by collect_project_configs: {ro_dests:?}"
+        );
+        assert!(
+            !ro_dests.contains(&project.join(".agents/skills"))
+                && !ro_dests.contains(&project.join(".agents"))
+                && !ro_dests.contains(&project.join("_agents")),
+            "skills/rules directories must stay writable inside CoW shadow: {ro_dests:?}"
+        );
     }
 }

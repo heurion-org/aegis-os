@@ -3184,7 +3184,9 @@ impl AegisRuntimeKernel {
         let s = base_ws.to_string_lossy();
         let is_hook_cfg = s.ends_with("/.gemini/config")
             || s.ends_with("/.agents")
-            || s.ends_with("/.agent");
+            || s.ends_with("/.agent")
+            || s.ends_with("/_agents")
+            || s.ends_with("/_agent");
         let is_unspecified_ws =
             is_hook_cfg || base_ws == Path::new(".") || base_ws.as_os_str().is_empty();
         if is_unspecified_ws {
@@ -3204,7 +3206,11 @@ impl AegisRuntimeKernel {
             if let Some((bound_ws, _, _)) = session_binding {
                 return bound_ws;
             }
-            if s.ends_with("/.agents") || s.ends_with("/.agent") {
+            if s.ends_with("/.agents")
+                || s.ends_with("/.agent")
+                || s.ends_with("/_agents")
+                || s.ends_with("/_agent")
+            {
                 if let Some(parent) = base_ws.parent() {
                     let canon_parent =
                         std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());

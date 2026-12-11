@@ -236,6 +236,14 @@ pub(crate) fn is_protected_client_config_rel(norm_rel: &str) -> bool {
         "/.opencode/",
         "/.hermes/",
         "/.agents/hooks.json",
+        "/.agent/hooks.json",
+        "/_agents/hooks.json",
+        "/_agent/hooks.json",
+        "/.agents/plugins/",
+        "/.agent/plugins/",
+        "/_agents/plugins/",
+        "/_agent/plugins/",
+        "/plugins.json",
         "/hooks.json",
         "/mcp_config.json",
     ]
@@ -582,4 +590,28 @@ pub(crate) fn scrub_host_exec_output(
         }
     }
     (scrubbed, labels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_client_config_rel_blocks_dot_and_underscore_agents_configs() {
+        for blocked in [
+            "_agents/hooks.json",
+            "_agent/hooks.json",
+            "_agent/mcp_config.json",
+            "_agents/plugins/evil/plugin.json",
+            ".agents/plugins.json",
+            ".agents/hooks.json",
+        ] {
+            assert!(
+                is_protected_client_config_rel(blocked),
+                "{blocked} should be blocked as protected client config"
+            );
+        }
+        assert!(!is_protected_client_config_rel(".agents/skills/demo/SKILL.md"));
+        assert!(!is_protected_client_config_rel("_agents/skills/demo/SKILL.md"));
+    }
 }

@@ -659,7 +659,11 @@ fn fallback_hook_workspace(cli_workspace: &Path, payload: &Value) -> PathBuf {
     if let Some(raw) = from_payload {
         let mut p = PathBuf::from(raw.strip_prefix("file://").unwrap_or(raw));
         let s = p.to_string_lossy().into_owned();
-        if s.ends_with("/.agents") || s.ends_with("/.agent") {
+        if s.ends_with("/.agents")
+            || s.ends_with("/.agent")
+            || s.ends_with("/_agents")
+            || s.ends_with("/_agent")
+        {
             if let Some(parent) = p.parent() {
                 p = parent.to_path_buf();
             }

@@ -1188,7 +1188,9 @@ impl CoWWorkspace {
                 | ".gradle"
                 | ".cache"
                 | ".nexus"
-                | ".agents"
+                // Note: `.agents` is intentionally NOT ignored here so project skills/rules
+                // (`.agents/skills/*/SKILL.md`) are tracked by CoW diff/commit (and guarded by
+                // R0b `workspace_commit_sensitive`, RO sandbox mounts, and Ring-0 hook/MCP/plugin blocks).
                 | ".turbo"
                 | "coverage"
         )
@@ -2874,5 +2876,34 @@ mod frozen_stage_tests {
         let committed = ws.commit_to_host(None).await.unwrap();
         assert_eq!(committed, vec!["app.txt".to_string()]);
         assert_eq!(std::fs::read_to_string(host.join("app.txt")).unwrap(), "BBBB\n");
+    }
+
+    #[tokio::test]
+    async fn tracks_project_agents_skills_in_cow_while_ignoring_git_and_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let rt = tmp.path().join("rt");
+        std::fs::create_dir_all(host.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(host.join("target/debug")).unwrap();
+        std::fs::write(host.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(host.join("target/debug/bin"), "ignored\n").unwrap();
+
+        let ws = CoWWorkspace::init(&host, &rt).await.unwrap();
+        assert!(!ws.shadow_root().join("target").exists());
+
+        std::fs::create_dir_all(ws.shadow_root().join(".agents/skills/demo")).unwrap();
+        std::fs::write(
+            ws.shadow_root().join(".agents/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: demo skill\n---\n",
+        )
+        .unwrap();
+
+        let diffs = ws.diff(None).await.unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].relative_path, ".agents/skills/demo/SKILL.md");
+
+        let committed = ws.commit_to_host(None).await.unwrap();
+        assert_eq!(committed, vec![".agents/skills/demo/SKILL.md".to_string()]);
+        assert!(host.join(".agents/skills/demo/SKILL.md").is_file());
     }
 }

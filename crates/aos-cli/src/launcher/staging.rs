@@ -1208,19 +1208,34 @@ pub(super) fn collect_project_configs(project: &Path, shadow: &Path) -> anyhow::
     if aos_core::ablated("config_overmount") {
         return Ok(Vec::new());
     }
+    const RO_PROJECT_CONFIG_DIRS: &[&str] = &[".claude", ".gemini", ".codex", ".cursor", ".opencode"];
     let mut mounts = Vec::new();
-    for rel_dir in [".claude", ".gemini", ".codex", ".cursor", ".opencode"] {
+    for rel_dir in RO_PROJECT_CONFIG_DIRS {
         let staged_dir = shadow.join(rel_dir);
         std::fs::create_dir_all(&staged_dir)?;
         mounts.push(fd_mount(&staged_dir, project.join(rel_dir), true)?);
     }
     for rel in PROJECT_PROTECTED_CONFIGS {
-        if rel.contains('/') {
+        if rel
+            .split('/')
+            .next()
+            .is_some_and(|top| RO_PROJECT_CONFIG_DIRS.contains(&top))
+        {
             continue;
         }
         let staged = shadow.join(rel);
-        if staged.is_file() {
+        if std::fs::symlink_metadata(&staged)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+        {
             mounts.push(fd_mount(&staged, project.join(rel), true)?);
+        }
+    }
+    for rel_dir in PROJECT_PROTECTED_SUBDIRS {
+        let staged_dir = shadow.join(rel_dir);
+        if std::fs::symlink_metadata(&staged_dir)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+        {
+            mounts.push(fd_mount(&staged_dir, project.join(rel_dir), true)?);
         }
     }
     Ok(mounts)
