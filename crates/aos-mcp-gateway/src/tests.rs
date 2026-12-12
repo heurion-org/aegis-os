@@ -9912,7 +9912,7 @@ async fn p1_fs_transfer_atomic_create_new_when_no_overwrite() {
     assert!(err_export.to_string().contains("overwrite=false"));
     assert_eq!(std::fs::read(&dst).unwrap(), b"FIRST");
 
-    let import_root = tmp.path().join("import_root");
+    let import_root = root.join("import_root");
     std::fs::create_dir_all(&import_root).unwrap();
     fs_transfer::write_imported_file_under_root(
         import_root.clone(),

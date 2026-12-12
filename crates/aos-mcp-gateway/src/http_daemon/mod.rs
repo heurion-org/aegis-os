@@ -889,10 +889,23 @@ mod tests {
             oversized_json.len(),
             oversized_json
         );
-        // On macOS, the server may close the connection right after writing 413 before `write_all` finishes.
+        // On macOS, the server may close the connection right after writing 413 before `write_all`
+        // finishes, and draining the unread request buffer triggers ECONNRESET after the 413 bytes.
         let _ = stream2.write_all(req2.as_bytes()).await;
         let mut resp2 = Vec::new();
-        stream2.read_to_end(&mut resp2).await.unwrap();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream2.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => resp2.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ConnectionReset && !resp2.is_empty() =>
+                {
+                    break
+                }
+                Err(e) => panic!("unexpected read error on >2 MiB body: {e}"),
+            }
+        }
         assert!(
             String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 413"),
             "expected 413 for >2 MiB body"
