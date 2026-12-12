@@ -145,6 +145,7 @@ fn signal_process_group(pgid: u32, sig: libc::c_int) {
     }
     let pid = pid as libc::pid_t;
     // Signal both the process group (-pgid) and the leader PID (in case bwrap --new-session moved children).
+    // SAFETY: `pid > 0` is verified above, so `kill(-pid, sig)` and `kill(pid, sig)` target a valid PID/process group.
     unsafe {
         libc::kill(-pid, sig);
         libc::kill(pid, sig);
@@ -1727,6 +1728,7 @@ unsafe extern "C" {
 fn current_process_is_macos_sandboxed() -> bool {
     #[cfg(target_os = "macos")]
     {
+        // SAFETY: `sandbox_check` is a macOS libsystem symbol; passing NULL operation and 0 flags is valid.
         unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) > 0 }
     }
     #[cfg(not(target_os = "macos"))]
@@ -1755,6 +1757,7 @@ impl PreparedBgJobLogs {
         let bg_dir = agent_home.join("bg_jobs");
         let c_home = CString::new(agent_home.as_os_str().as_bytes())
             .map_err(|_| anyhow::anyhow!("agent_home_dir contains interior NUL byte"))?;
+        // SAFETY: `c_home` is a valid NUL-terminated path string.
         let home_raw = unsafe {
             libc::open(
                 c_home.as_ptr(),
@@ -1764,13 +1767,16 @@ impl PreparedBgJobLogs {
         if home_raw < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        // SAFETY: `home_raw` is a newly opened valid directory fd.
         let home_fd = unsafe { OwnedFd::from_raw_fd(home_raw) };
 
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `home_fd` is a valid directory fd and `c"bg_jobs"` is a NUL-terminated literal.
         let mut bg_raw = unsafe { libc::openat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), flags) };
         if bg_raw < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ENOENT) {
+                // SAFETY: `home_fd` is a valid directory fd and `c"bg_jobs"` is a NUL-terminated literal.
                 let mk = unsafe { libc::mkdirat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), 0o700) };
                 if mk < 0 {
                     let mk_err = std::io::Error::last_os_error();
@@ -1778,6 +1784,7 @@ impl PreparedBgJobLogs {
                         return Err(mk_err.into());
                     }
                 }
+                // SAFETY: `home_fd` is a valid directory fd and `c"bg_jobs"` is a NUL-terminated literal.
                 bg_raw = unsafe { libc::openat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), flags) };
             }
         }
@@ -1792,6 +1799,7 @@ impl PreparedBgJobLogs {
             }
             return Err(err.into());
         }
+        // SAFETY: `bg_raw` is a newly opened valid directory fd.
         let bg_dir_fd = unsafe { OwnedFd::from_raw_fd(bg_raw) };
 
         let tmp_out_name = format!("job-{tag}.stdout.log");
@@ -1801,19 +1809,24 @@ impl PreparedBgJobLogs {
         let open_flags =
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         let mode: libc::c_uint = 0o600;
+        // SAFETY: `bg_dir_fd` is valid, `c_out` is NUL-terminated, and `mode` is `libc::c_uint` for C varargs.
         let out_raw = unsafe { libc::openat(bg_dir_fd.as_raw_fd(), c_out.as_ptr(), open_flags, mode) };
         if out_raw < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        // SAFETY: `out_raw` is a newly created valid file descriptor.
         let out_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(out_raw) });
+        // SAFETY: `bg_dir_fd` is valid, `c_err` is NUL-terminated, and `mode` is `libc::c_uint` for C varargs.
         let err_raw = unsafe { libc::openat(bg_dir_fd.as_raw_fd(), c_err.as_ptr(), open_flags, mode) };
         if err_raw < 0 {
             let err = std::io::Error::last_os_error();
+            // SAFETY: best-effort cleanup of the staged stdout temp file inside `bg_dir_fd`.
             unsafe {
                 libc::unlinkat(bg_dir_fd.as_raw_fd(), c_out.as_ptr(), 0);
             }
             return Err(err.into());
         }
+        // SAFETY: `err_raw` is a newly created valid file descriptor.
         let err_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(err_raw) });
         Ok(Self {
             out_file,
@@ -1875,7 +1888,9 @@ impl PreparedBgJobLogs {
                     CString::new(tmp_name.as_bytes()),
                     CString::new(dst_name.as_bytes()),
                 ) {
+                    // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
                     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    // SAFETY: `self.bg_dir_fd` is valid, `c_dst` is NUL-terminated, and `&mut st` is writable.
                     let rc = unsafe {
                         libc::fstatat(
                             self.bg_dir_fd.as_raw_fd(),
@@ -1886,6 +1901,7 @@ impl PreparedBgJobLogs {
                     };
                     let safe_dst = rc != 0 || (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
                     if safe_dst {
+                        // SAFETY: `self.bg_dir_fd` is valid and both `c_tmp` and `c_dst` are NUL-terminated.
                         let r_rc = unsafe {
                             libc::renameat(
                                 self.bg_dir_fd.as_raw_fd(),
@@ -1898,6 +1914,7 @@ impl PreparedBgJobLogs {
                             continue;
                         }
                     }
+                    // SAFETY: best-effort cleanup of temp log inside `self.bg_dir_fd`.
                     unsafe {
                         libc::unlinkat(self.bg_dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
                     }
@@ -1930,6 +1947,7 @@ impl PreparedBgJobLogs {
             use std::os::fd::AsRawFd;
             for tmp_name in [&self.tmp_out_name, &self.tmp_err_name] {
                 if let Ok(c_tmp) = CString::new(tmp_name.as_bytes()) {
+                    // SAFETY: `self.bg_dir_fd` is valid and `c_tmp` is NUL-terminated.
                     unsafe {
                         libc::unlinkat(self.bg_dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
                     }

@@ -58,6 +58,7 @@
         let mount = fd_mount(Path::new("/"), "/tmp/mount-test", true).unwrap();
         let raw = mount.file.as_raw_fd();
         assert!(raw >= 3);
+        // SAFETY: `raw` is an open file descriptor held by `mount`.
         let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
         assert_ne!(flags, -1);
         assert_ne!(flags & libc::FD_CLOEXEC, 0, "fd_mount must set FD_CLOEXEC");
@@ -1219,6 +1220,7 @@
     fn raw_terminal_guard_disables_canonical_echo_and_restores_on_drop() {
         let mut master: libc::c_int = -1;
         let mut slave: libc::c_int = -1;
+        // SAFETY: `&mut master` and `&mut slave` are valid aligned pointers; NULL args are allowed by `openpty`.
         let rc = unsafe {
             libc::openpty(
                 &mut master,
@@ -1235,20 +1237,27 @@
             return;
         }
         assert_eq!(rc, 0);
+        // SAFETY: `libc::termios` is a C POD struct valid when zero-initialized.
         let mut before: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `slave` is an open PTY fd and `&mut before` is a valid `termios` buffer.
         assert_eq!(unsafe { libc::tcgetattr(slave, &mut before) }, 0);
         assert_ne!(before.c_lflag & (libc::ICANON | libc::ECHO), 0);
 
         {
             let _guard = super::RawTerminalGuard::enter(slave);
+            // SAFETY: `libc::termios` is a C POD struct valid when zero-initialized.
             let mut raw: libc::termios = unsafe { std::mem::zeroed() };
+            // SAFETY: `slave` is an open PTY fd and `&mut raw` is a valid `termios` buffer.
             assert_eq!(unsafe { libc::tcgetattr(slave, &mut raw) }, 0);
             assert_eq!(raw.c_lflag & (libc::ICANON | libc::ECHO), 0);
         }
 
+        // SAFETY: `libc::termios` is a C POD struct valid when zero-initialized.
         let mut after: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `slave` is an open PTY fd and `&mut after` is a valid `termios` buffer.
         assert_eq!(unsafe { libc::tcgetattr(slave, &mut after) }, 0);
         assert_eq!(after.c_lflag & (libc::ICANON | libc::ECHO), before.c_lflag & (libc::ICANON | libc::ECHO));
+        // SAFETY: `slave` and `master` are open PTY descriptors owned by this test.
         unsafe {
             libc::close(slave);
             libc::close(master);
@@ -3245,11 +3254,15 @@ env = { SECRET_KEY = "tok_inline_secret" }
     #[test]
     fn pty_cloexec_flag_is_set() {
         let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds.as_mut_ptr()` points to a writable 2-element `c_int` array.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         set_fd_cloexec(fds[0]);
         set_fd_cloexec(fds[1]);
+        // SAFETY: `fds[0]` is an open pipe descriptor.
         let f0 = unsafe { libc::fcntl(fds[0], libc::F_GETFD) };
+        // SAFETY: `fds[1]` is an open pipe descriptor.
         let f1 = unsafe { libc::fcntl(fds[1], libc::F_GETFD) };
+        // SAFETY: `fds[0]` and `fds[1]` are open pipe descriptors owned by this test.
         unsafe {
             libc::close(fds[0]);
             libc::close(fds[1]);

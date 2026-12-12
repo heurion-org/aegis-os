@@ -78,11 +78,12 @@ pub(crate) use artifacts::{artifacts_fetch, artifacts_list, publish, verify};
 pub(crate) use session_ops::{
     agent_doctor, agent_list, approval_evidence, cmd_sessions_compact, cmd_sessions_rm,
     commit_with_expected_hash, commit_with_options, compact_session_dir, detect_profile, diff,
-    discard, find_in_path, inspect_session_disk, last, list_sessions_for_workspace,
-    load_session_by_id, relax_session_readonly_shims, remove_session_vault_cow,
-    resolved_verify_command, sanitize_terminal_line, session_running_liveness, status, why,
-    workspace_profile_name, SessionDiskInfo,
+    discard, find_in_path, inspect_session_disk, last, relax_session_readonly_shims,
+    remove_session_vault_cow, resolved_verify_command, sanitize_terminal_line,
+    session_running_liveness, status, why, workspace_profile_name, SessionDiskInfo,
 };
+#[cfg(feature = "desktop-daemon")]
+pub(crate) use session_ops::{list_sessions_for_workspace, load_session_by_id};
 
 fn current_launcher_process_info() -> (u32, Option<u64>) {
     let pid = std::process::id();
@@ -633,11 +634,13 @@ pub(super) fn fd_mount(path: &Path, dest: impl Into<PathBuf>, readonly: bool) ->
     // interpret the mount fd as the agent's stdin. Use F_DUPFD_CLOEXEC so unrelated child
     // processes never inherit mount descriptors; the bwrap pre_exec hook clears FD_CLOEXEC
     // exclusively inside the bwrap child before exec.
+    // SAFETY: `raw` is an open `File` descriptor; `F_DUPFD_CLOEXEC` duplicates it atomically with `FD_CLOEXEC`.
     let dup = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3) };
     if dup < 0 {
         bail!("duplicating fd {raw} for {} failed", path.display());
     }
     drop(file);
+    // SAFETY: `dup` is a newly created, uniquely owned file descriptor (`>= 3`).
     let file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(dup) };
     Ok(FdMount {
         file,
@@ -1019,6 +1022,7 @@ pub(super) async fn init_cow_workspace_with_progress(
 }
 
 pub(super) fn set_fd_cloexec(fd: libc::c_int) {
+    // SAFETY: `fd` is a newly opened descriptor; `fcntl` returns `-1` if invalid.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
         if flags != -1 {
@@ -1337,6 +1341,7 @@ async fn spawn_detached_run_host(runtime_dir: &Path) -> anyhow::Result<i32> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
+    // SAFETY: `pre_exec` only calls async-signal-safe `libc::setsid()`.
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -2213,6 +2218,7 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
     for (key, value) in &envs {
         cmd.env(key, value);
     }
+    // SAFETY: `mount_fds` is moved before fork and `pre_exec` only calls async-signal-safe `libc::fcntl`.
     unsafe {
         cmd.pre_exec(move || {
             for &fd in &mount_fds {
@@ -2259,6 +2265,7 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
                     first_interrupt = false;
                     // bwrap is PID 1 in its namespace; forward the first Ctrl-C so the agent can
                     // cancel a turn. A second Ctrl-C force-kills the session.
+                    // SAFETY: `pid > 0` is verified and `child` has not been reaped yet.
                     unsafe {
                         libc::kill(pid as libc::pid_t, sig);
                     }
@@ -2268,6 +2275,7 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
                 // bwrap runs in a new session, so the kernel does not deliver terminal resize
                 // events to the agent's process group. Forward them explicitly.
                 if pid > 0 {
+                    // SAFETY: `pid > 0` is verified and `child` has not been reaped yet.
                     unsafe {
                         libc::kill(pid as libc::pid_t, libc::SIGWINCH);
                     }
@@ -2275,6 +2283,7 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
             }
             _ = sigterm.recv() => {
                 if pid > 0 {
+                    // SAFETY: `pid > 0` is verified and `child` has not been reaped yet.
                     unsafe {
                         libc::kill(pid as libc::pid_t, libc::SIGTERM);
                     }
@@ -2285,7 +2294,9 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
 }
 
 pub(super) fn terminal_size() -> libc::winsize {
+    // SAFETY: `libc::winsize` is a C POD struct valid when zero-initialized.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `STDIN_FILENO` is standard FD 0 and `&mut ws` is a valid `libc::winsize` buffer.
     let ok = unsafe {
         libc::ioctl(
             libc::STDIN_FILENO,

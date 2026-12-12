@@ -425,9 +425,9 @@ pub fn tls_acceptor(
 ) -> anyhow::Result<TlsAcceptor> {
     let certs = load_certs(cert_path)?;
     let key = load_private_key(key_path)?;
-    // `ureq` enables rustls/ring while `tokio-rustls` enables rustls/aws-lc-rs. Selecting the
-    // provider explicitly keeps `cargo test --workspace` (and release builds) deterministic.
-    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    // Both `ureq` and `tokio-rustls` use `rustls/ring`. Selecting the provider explicitly keeps
+    // `cargo test --workspace` (and release builds) deterministic.
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])?;
     let config = if let Some(ca_path) = client_ca_path {

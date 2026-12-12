@@ -69,6 +69,7 @@ pub(crate) fn load_cloud_auth(runtime_dir: &Path) -> Option<CloudAuthConfig> {
         .filter(|a| !a.endpoint.trim().is_empty() && !a.api_key.trim().is_empty())
 }
 
+#[cfg(feature = "relay")]
 pub(crate) fn cloud_ws_url(endpoint: &str, ws_path: &str) -> anyhow::Result<String> {
     let base = api_base(endpoint);
     let ws_base = if let Some(rest) = base.strip_prefix("https://") {
@@ -86,6 +87,7 @@ pub(crate) fn cloud_ws_url(endpoint: &str, ws_path: &str) -> anyhow::Result<Stri
     Ok(format!("{}{}", ws_base.trim_end_matches('/'), path))
 }
 
+#[cfg(any(feature = "desktop-daemon", feature = "relay"))]
 pub(crate) async fn cloud_http_json_checked(
     method: &str,
     endpoint: &str,

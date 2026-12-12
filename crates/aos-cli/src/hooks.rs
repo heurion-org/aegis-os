@@ -950,7 +950,9 @@ pub(crate) fn fs_disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
         if p.exists() {
             use std::os::unix::ffi::OsStrExt;
             let c_path = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+            // SAFETY: `libc::statvfs` is a C POD struct valid when zero-initialized.
             let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `c_path` is NUL-terminated and `&mut st` is a valid `libc::statvfs` buffer.
             if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } == 0 {
                 #[allow(clippy::unnecessary_cast)]
                 let (frsize, bsize, avail_blocks, total_blocks) = (

@@ -2,6 +2,7 @@
 name = "aos-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -9,13 +10,14 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { version = "1.40", default-features = false, features = ["rt", "sync"] }
 uuid.workspace = true
 chrono.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { version = "1.40", default-features = false, features = ["rt-multi-thread", "macros"] }
 
 [features]
 # TEST-ONLY. Lets the benchmark suite switch individual safety components off via `AOS_ABLATE`
@@ -25,3 +27,6 @@ tempfile.workspace = true
 ablation = []
 # TEST-ONLY. Enables `strip_nested_test_tmpdir` when running `cargo test` inside an Aegis sandbox.
 nested-test-sandbox = []
+
+[lints]
+workspace = true

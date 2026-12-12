@@ -536,6 +536,7 @@ pub(super) fn is_tty_stdin() -> bool {
     }
     #[cfg(all(unix, not(test)))]
     {
+        // SAFETY: `isatty(STDIN_FILENO)` is safe on standard FD 0 with no pointer arguments.
         unsafe { libc::isatty(libc::STDIN_FILENO) == 1 }
     }
     #[cfg(all(not(unix), not(test)))]
@@ -906,6 +907,7 @@ pub(crate) async fn run_uninstall(opts: UninstallOptions<'_>) -> anyhow::Result<
                     let owned_by_user = {
                         use std::os::unix::fs::MetadataExt;
                         std::fs::symlink_metadata(tmp_path)
+                            // SAFETY: `geteuid()` is a thread-safe syscall with no pointer arguments.
                             .map(|m| m.uid() == unsafe { libc::geteuid() })
                             .unwrap_or(false)
                     };

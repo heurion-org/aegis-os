@@ -81,8 +81,10 @@ pub fn find_client_ancestor(
 
 #[cfg(target_os = "macos")]
 pub fn proc_info(pid: u32) -> Option<ProcInfo> {
+    // SAFETY: `libc::proc_bsdinfo` is a C POD struct valid when zero-initialized.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `&mut info` is a valid writable `libc::proc_bsdinfo` buffer of `size` bytes.
     let n = unsafe {
         libc::proc_pidinfo(
             pid as libc::c_int,
@@ -346,6 +348,7 @@ pub fn acquire_file_lock_sync(path: &Path) -> anyhow::Result<std::fs::File> {
         use std::os::unix::io::AsRawFd;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
+            // SAFETY: `file` is an open file whose descriptor remains valid during `flock`.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
                 break;

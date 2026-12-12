@@ -2,6 +2,7 @@
 name = "aos-memory-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
@@ -23,9 +24,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { version = "1.40", default-features = false, features = ["net", "rt", "time"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { version = "1.40", default-features = false, features = ["rt-multi-thread", "macros"] }
 ureq = { workspace = true }
+
+[lints]
+workspace = true

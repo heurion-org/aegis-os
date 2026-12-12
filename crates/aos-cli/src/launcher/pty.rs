@@ -71,6 +71,7 @@ pub(super) async fn run_plain_command(ctx: CommandLaunchContext<'_>) -> anyhow::
                     break wait.await?;
                 }
                 if pid > 0 {
+                    // SAFETY: `pid > 0` is verified and `child` has not been reaped yet.
                     unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT); }
                 }
             }
@@ -99,11 +100,14 @@ pub(crate) struct RawTerminalGuard {
 
 impl RawTerminalGuard {
     pub(crate) fn enter(fd: libc::c_int) -> Self {
+        // SAFETY: `libc::termios` is a C POD struct valid when zero-initialized.
         let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `&mut orig` is a valid `libc::termios` buffer; `tcgetattr` fails cleanly if `fd` is not a TTY.
         if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
             return Self { fd, orig: None };
         }
         let mut raw = orig;
+        // SAFETY: `fd` was verified as a TTY by `tcgetattr` and `raw` is a valid initialized `termios`.
         unsafe {
             libc::cfmakeraw(&mut raw);
             let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw);
@@ -118,6 +122,7 @@ impl RawTerminalGuard {
 impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
         if let Some(ref orig) = self.orig.take() {
+            // SAFETY: `self.fd` was a valid TTY when `orig` was captured by `tcgetattr`.
             unsafe {
                 let _ = libc::tcsetattr(self.fd, libc::TCSADRAIN, orig);
             }

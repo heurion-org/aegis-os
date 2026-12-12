@@ -107,6 +107,7 @@ fn lock_at_path(path: &Path) -> Result<StoreLockGuard> {
         use std::os::unix::io::AsRawFd;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
+            // SAFETY: `file` is an open file whose descriptor remains valid during `flock`.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
                 break;
@@ -568,6 +569,7 @@ mod tests {
             .write(true)
             .open(store.lock_path())
             .unwrap();
+        // SAFETY: `lock_file` is an open file whose descriptor remains valid during `flock`.
         let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_ne!(rc, 0, "second non-blocking flock must fail while guard is held");
         assert_eq!(
@@ -577,6 +579,7 @@ mod tests {
 
         drop(guard);
         let rc_after =
+            // SAFETY: `lock_file` is still open and valid for the non-blocking `flock` check.
             unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(rc_after, 0, "flock must succeed after guard drops");
     }

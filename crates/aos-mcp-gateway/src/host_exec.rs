@@ -64,6 +64,7 @@ impl Drop for ProcessGroupReaper {
     fn drop(&mut self) {
         if let Some(pgid) = self.0.take() {
             if pgid > 0 {
+                // SAFETY: `pgid > 0` is verified above, so `killpg` targets a valid process group.
                 unsafe {
                     let _ = libc::killpg(pgid, libc::SIGKILL);
                 }

@@ -889,6 +889,7 @@ impl CoWWorkspace {
                 CString::new(src.as_os_str().as_bytes()),
                 CString::new(dst.as_os_str().as_bytes()),
             ) {
+                // SAFETY: `c_src` and `c_dst` are valid NUL-terminated path strings.
                 if unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
                     return Ok(());
                 }
@@ -1113,6 +1114,7 @@ impl CoWWorkspace {
                     CString::new(target.as_os_str().as_bytes()),
                 ) {
                     const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
+                    // SAFETY: `c_src` and `c_target` are valid NUL-terminated path strings.
                     let rc = unsafe {
                         libc::clonefile(c_src.as_ptr(), c_target.as_ptr(), CLONE_NOFOLLOW)
                     };
@@ -1179,6 +1181,7 @@ impl CoWWorkspace {
                     if known_unavailable {
                         *allow_reflink = false;
                     } else {
+                        // SAFETY: `dst_file` and `src_file` are open `File` fds valid for the `FICLONE` ioctl.
                         let rc = unsafe {
                             libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd())
                         };
@@ -1334,6 +1337,7 @@ impl CoWWorkspace {
                     else {
                         return false;
                     };
+                    // SAFETY: `dst_file` and `src_file` are open `File` fds valid for the `FICLONE` ioctl.
                     let rc =
                         unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
                     drop(dst_file);
@@ -1367,7 +1371,9 @@ impl CoWWorkspace {
             let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
                 return false;
             };
+            // SAFETY: `libc::statfs` is a C POD struct valid when zero-initialized.
             let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `c_src` is NUL-terminated and `&mut st` is a valid `libc::statfs` buffer.
             if unsafe { libc::statfs(c_src.as_ptr(), &mut st) } != 0 {
                 return false;
             }
@@ -1406,10 +1412,13 @@ impl CoWWorkspace {
             let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
                 return false;
             };
+            // SAFETY: `libc::statfs` is a C POD struct valid when zero-initialized.
             let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `c_src` is NUL-terminated and `&mut st` is a valid `libc::statfs` buffer.
             if unsafe { libc::statfs(c_src.as_ptr(), &mut st) } != 0 {
                 return false;
             }
+            // SAFETY: `statfs` succeeded and macOS populates `f_fstypename` as a NUL-terminated C string.
             let fs_name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) };
             fs_name.to_str().is_ok_and(|s| s == "apfs")
         }
@@ -1529,6 +1538,7 @@ impl CoWWorkspace {
             name: [0u8; 4088],
         };
         args.name[..name_bytes.len()].copy_from_slice(name_bytes);
+        // SAFETY: `parent_file` is an open directory fd and `&args` points to a valid `BtrfsIoctlVolArgs`.
         unsafe { libc::ioctl(parent_file.as_raw_fd(), BTRFS_IOC_SNAP_DESTROY, &args as *const _) == 0 }
     }
 
@@ -1558,6 +1568,7 @@ impl CoWWorkspace {
             name: [0u8; 4040],
         };
         args.name[..name_bytes.len()].copy_from_slice(name_bytes);
+        // SAFETY: `parent_file` is an open directory fd and `&args` points to a valid `BtrfsIoctlVolArgsV2`.
         unsafe { libc::ioctl(parent_file.as_raw_fd(), req, &args as *const _) == 0 }
     }
 
@@ -1707,6 +1718,7 @@ impl CoWWorkspace {
                 CString::new(src.as_os_str().as_bytes()),
                 CString::new(dst.as_os_str().as_bytes()),
             ) {
+                // SAFETY: `c_src` and `c_dst` are valid NUL-terminated path strings.
                 let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
                 if rc == 0 {
                     if let Some(p) = progress {
@@ -1768,6 +1780,7 @@ impl CoWWorkspace {
                             CString::new(entry_src.as_os_str().as_bytes()),
                             CString::new(entry_dst.as_os_str().as_bytes()),
                         ) {
+                            // SAFETY: `c_src` and `c_dst` are valid NUL-terminated path strings.
                             if unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
                                 if let Some(p) = progress {
                                     if let Ok(files) = Self::collect_files_blocking(&entry_dst) {
@@ -1835,6 +1848,7 @@ impl CoWWorkspace {
                 CString::new(src.as_os_str().as_bytes()),
                 CString::new(dst.as_os_str().as_bytes()),
             ) {
+                // SAFETY: `c_src` and `c_dst` are valid NUL-terminated path strings.
                 let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
                 if rc == 0 {
                     let count = Self::collect_files_blocking(dst)?.len();

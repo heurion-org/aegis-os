@@ -1899,6 +1899,7 @@ impl AegisRuntimeKernel {
                     #[cfg(unix)]
                     let running = recorded_exit.is_none()
                         && has_bg_marker
+                        // SAFETY: `pid` is validated in `1..=i32::MAX`; `kill(pid, 0)` probes liveness without sending a signal.
                         && unsafe { libc::kill(pid as i32, 0) == 0 };
                     #[cfg(not(unix))]
                     let running = recorded_exit.is_none() && has_bg_marker;

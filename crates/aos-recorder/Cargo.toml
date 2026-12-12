@@ -2,6 +2,7 @@
 name = "aos-recorder"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -10,6 +11,12 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { version = "1.40", default-features = false, features = ["fs", "io-util", "rt", "sync"] }
 uuid.workspace = true
 chrono.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1.40", default-features = false, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

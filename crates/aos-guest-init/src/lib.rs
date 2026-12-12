@@ -77,6 +77,7 @@ where
 }
 
 fn set_fd_cloexec(fd: libc::c_int) {
+    // SAFETY: `fd` is a newly opened descriptor; `fcntl` returns `-1` if invalid.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
         if flags != -1 {
@@ -340,6 +341,7 @@ fn signal_pgid(pgid: u32, sig: libc::c_int) {
         return;
     }
     let pid = pid as libc::pid_t;
+    // SAFETY: `pid > 0` is verified above, so `kill(-pid, sig)` and `kill(pid, sig)` target a valid PID/process group.
     unsafe {
         libc::kill(-pid, sig);
         libc::kill(pid, sig);
@@ -630,6 +632,7 @@ impl GuestRuntimeState {
         #[cfg(unix)]
         cmd.process_group(0);
         #[cfg(target_os = "linux")]
+        // SAFETY: `drop_linux_root_privileges_in_pre_exec` only invokes async-signal-safe syscalls.
         unsafe {
             cmd.pre_exec(|| drop_linux_root_privileges_in_pre_exec());
         }
@@ -873,6 +876,7 @@ async fn handle_exec_pty_session<R, W>(
         ws_ypixel: 0,
     };
     #[allow(clippy::unnecessary_mut_passed)]
+    // SAFETY: `&mut master_fd`, `&mut slave_fd`, and `&mut winsize` are valid aligned pointers; NULL name/termios are allowed by `openpty`.
     let openpty_rc = unsafe {
         libc::openpty(
             &mut master_fd,
@@ -897,7 +901,9 @@ async fn handle_exec_pty_session<R, W>(
     set_fd_cloexec(master_fd);
     set_fd_cloexec(slave_fd);
 
+    // SAFETY: `openpty` succeeded and returned newly opened, uniquely owned `master_fd` and `slave_fd`.
     let master_file = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    // SAFETY: `slave_fd` is newly opened by `openpty` and owned exclusively here.
     let slave_file = unsafe { std::fs::File::from_raw_fd(slave_fd) };
     let Ok((master_reader_f, master_writer_f)) =
         master_file.try_clone().and_then(|r| Ok((r, master_file.try_clone()?)))
@@ -941,6 +947,7 @@ async fn handle_exec_pty_session<R, W>(
     for (k, v) in state.build_guest_env(env, Some("xterm-256color")) {
         cmd.env(k, v);
     }
+    // SAFETY: `pre_exec` closure only calls async-signal-safe functions (`setsid`, `ioctl`, `signal`, and privilege-drop syscalls).
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -1022,6 +1029,7 @@ async fn handle_exec_pty_session<R, W>(
                         ws_xpixel: 0,
                         ws_ypixel: 0,
                     };
+                    // SAFETY: `w` is an open PTY master fd and `&ws` is a valid `libc::winsize` struct.
                     unsafe {
                         libc::ioctl(w.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
                     }
@@ -1369,6 +1377,7 @@ fn mount_ignore_ebusy(
     let c_src = CString::new(source)?;
     let c_tgt = CString::new(target.to_string_lossy().as_bytes())?;
     let c_fs = CString::new(fstype)?;
+    // SAFETY: `c_src`, `c_tgt`, and `c_fs` are valid NUL-terminated strings; NULL mount data is valid.
     let rc = unsafe {
         libc::mount(
             c_src.as_ptr(),
@@ -1404,6 +1413,7 @@ fn load_kernel_modules_early() {
         ko_paths.sort();
         for path in ko_paths {
             if let Ok(file) = std::fs::File::open(&path) {
+                // SAFETY: `file` is an open `.ko` fd and `c""` is a static NUL-terminated string.
                 let rc = unsafe {
                     libc::syscall(
                         libc::SYS_finit_module,
@@ -1487,6 +1497,7 @@ pub fn bootstrap_linux_pid1(cfg: &GuestBootConfig) -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn bring_up_loopback() -> anyhow::Result<()> {
+    // SAFETY: `socket(AF_INET, SOCK_DGRAM, 0)` has no pointer arguments.
     let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
     if sock < 0 {
         anyhow::bail!(
@@ -1494,21 +1505,27 @@ fn bring_up_loopback() -> anyhow::Result<()> {
             std::io::Error::last_os_error()
         );
     }
+    // SAFETY: `libc::ifreq` is a C union/POD struct valid when zero-initialized.
     let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
     ifr.ifr_name[0] = b'l' as libc::c_char;
     ifr.ifr_name[1] = b'o' as libc::c_char;
+    // SAFETY: `sock` is an open socket fd and `&mut ifr` is a valid `libc::ifreq` buffer.
     let rc_get = unsafe { libc::ioctl(sock, 0x8913 as _, &mut ifr) }; // SIOCGIFFLAGS
     if rc_get == 0 {
+        // SAFETY: `SIOCGIFFLAGS` initialized the `ifru_flags` union field on success.
         unsafe {
             ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
         }
+        // SAFETY: `sock` is an open socket fd and `&mut ifr` holds the updated flags.
         let rc_set = unsafe { libc::ioctl(sock, 0x8914 as _, &mut ifr) }; // SIOCSIFFLAGS
         if rc_set != 0 {
             let err = std::io::Error::last_os_error();
+            // SAFETY: `sock` is an open file descriptor owned exclusively by this function.
             unsafe { libc::close(sock) };
             anyhow::bail!("bringing up loopback interface `lo` failed: {err}");
         }
     }
+    // SAFETY: `sock` is an open file descriptor owned exclusively by this function.
     unsafe { libc::close(sock) };
     Ok(())
 }
@@ -1534,6 +1551,7 @@ mod vsock_io {
         }
 
         pub async fn connect_host(port: u32) -> io::Result<Self> {
+            // SAFETY: `socket(AF_VSOCK, ...)` takes only integer flags.
             let raw = unsafe {
                 libc::socket(
                     libc::AF_VSOCK,
@@ -1544,11 +1562,14 @@ mod vsock_io {
             if raw < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `raw` is a newly created valid socket descriptor.
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            // SAFETY: `libc::sockaddr_vm` is a C POD struct valid when zero-initialized.
             let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
             addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
             addr.svm_cid = VMADDR_CID_HOST;
             addr.svm_port = port;
+            // SAFETY: `fd` is a valid socket fd and `&addr` points to `size_of::<sockaddr_vm>()` bytes.
             let rc = unsafe {
                 libc::connect(
                     fd.as_raw_fd(),
@@ -1572,6 +1593,7 @@ mod vsock_io {
                 // will not re-emit EPOLLOUT unless a subsequent write hits EWOULDBLOCK.
                 let mut so_err: libc::c_int = 0;
                 let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: `stream.inner` is a valid socket fd and `so_err`/`len` match `c_int`.
                 let g_rc = unsafe {
                     libc::getsockopt(
                         stream.inner.as_raw_fd(),
@@ -1605,6 +1627,7 @@ mod vsock_io {
                     Poll::Pending => return Poll::Pending,
                 };
                 let dst = buf.initialize_unfilled();
+                // SAFETY: `self.inner` is an open socket fd and `dst` is a valid mutable slice of `dst.len()` bytes.
                 let res = unsafe {
                     libc::read(
                         self.inner.as_raw_fd(),
@@ -1638,6 +1661,7 @@ mod vsock_io {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => return Poll::Pending,
                 };
+                // SAFETY: `self.inner` is an open socket fd and `buf` is a valid readable slice of `buf.len()` bytes.
                 let res = unsafe {
                     libc::write(self.inner.as_raw_fd(), buf.as_ptr().cast(), buf.len())
                 };
@@ -1658,6 +1682,7 @@ mod vsock_io {
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            // SAFETY: `self.inner` is an open socket fd valid for `shutdown`.
             let rc = unsafe { libc::shutdown(self.inner.as_raw_fd(), libc::SHUT_WR) };
             if rc != 0 {
                 let err = io::Error::last_os_error();
@@ -1675,6 +1700,7 @@ mod vsock_io {
 
     impl VsockListener {
         pub fn bind_any(port: u32) -> io::Result<Self> {
+            // SAFETY: `socket(AF_VSOCK, ...)` takes only integer flags.
             let raw = unsafe {
                 libc::socket(
                     libc::AF_VSOCK,
@@ -1685,11 +1711,14 @@ mod vsock_io {
             if raw < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `raw` is a newly created valid socket descriptor.
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            // SAFETY: `libc::sockaddr_vm` is a C POD struct valid when zero-initialized.
             let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
             addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
             addr.svm_cid = libc::VMADDR_CID_ANY;
             addr.svm_port = port;
+            // SAFETY: `fd` is a valid socket fd and `&addr` points to `size_of::<sockaddr_vm>()` bytes.
             let rc = unsafe {
                 libc::bind(
                     fd.as_raw_fd(),
@@ -1700,6 +1729,7 @@ mod vsock_io {
             if rc != 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `fd` is a valid bound socket descriptor.
             let l_rc = unsafe { libc::listen(fd.as_raw_fd(), 64) };
             if l_rc != 0 {
                 return Err(io::Error::last_os_error());
@@ -1712,8 +1742,10 @@ mod vsock_io {
         pub async fn accept(&self) -> io::Result<VsockStream> {
             loop {
                 let mut guard = self.inner.readable().await?;
+                // SAFETY: `libc::sockaddr_vm` is a C POD struct valid when zero-initialized.
                 let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
                 let mut peer_len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+                // SAFETY: `self.inner` is a listening socket fd and `peer`/`peer_len` match `sockaddr_vm`.
                 let conn_raw = unsafe {
                     libc::accept4(
                         self.inner.as_raw_fd(),
@@ -1723,6 +1755,7 @@ mod vsock_io {
                     )
                 };
                 if conn_raw >= 0 {
+                    // SAFETY: `conn_raw` is a newly accepted valid socket descriptor.
                     let fd = unsafe { OwnedFd::from_raw_fd(conn_raw) };
                     if peer.svm_family != libc::AF_VSOCK as libc::sa_family_t
                         || peer.svm_cid != VMADDR_CID_HOST

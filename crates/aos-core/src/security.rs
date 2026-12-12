@@ -438,8 +438,9 @@ mod unix_anchored {
         drop(file);
 
         // Re-check destination before rename so a concurrent swap to a symlink is refused.
-        // SAFETY: `parent_fd` is valid and `c_leaf` is NUL-terminated.
+        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
         let mut st_after: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `parent_fd` is a valid directory FD and `c_leaf` is NUL-terminated.
         let after_rc = unsafe {
             libc::fstatat(
                 parent_fd.as_raw_fd(),
@@ -517,8 +518,9 @@ mod unix_anchored {
         }
         // SAFETY: `raw` is a newly opened valid file descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        // SAFETY: `fd` is valid.
+        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is a valid open file descriptor and `&mut st` is a valid `stat` buffer.
         if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -543,8 +545,9 @@ mod unix_anchored {
         };
         let c_leaf = to_cstring(leaf[0])?;
 
-        // SAFETY: `parent_fd` is valid and `c_leaf` is NUL-terminated.
+        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `parent_fd` is valid, `c_leaf` is NUL-terminated, and `&mut st` is writable.
         let stat_rc = unsafe {
             libc::fstatat(
                 parent_fd.as_raw_fd(),
@@ -935,6 +938,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let fifo_path = root.join("pipe.fifo");
         let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string in the temp directory.
         let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
         assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
 

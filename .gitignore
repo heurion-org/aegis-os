@@ -5,13 +5,28 @@
 /target/
 /dist/
 
-# LaTeX build intermediates
-paper/*.aux
-paper/*.log
-paper/*.out
-paper/*.blg
-paper/*.synctex*
-paper/tmp_arxiv/
+# LaTeX build intermediates & submission archives
+paper/**/*.aux
+paper/**/*.log
+paper/**/*.out
+paper/**/*.blg
+paper/**/*.synctex*
+paper/**/tmp_arxiv/
+paper2/**/*.aux
+paper2/**/*.log
+paper2/**/*.out
+paper2/**/*.blg
+paper2/**/*.synctex*
+paper2/**/tmp_arxiv/
+paper/**/arxiv_submission.tar.gz
+paper/**/ax.tar
+paper/**/tosem_submission_source.tar.gz
+paper/**/tosem_submission_source.zip
+paper/main.pdf
+paper2/**/arxiv_submission.tar.gz
+paper2/**/aegis_os_paper2_arxiv_submission.tar.gz
+paper2/**/ax.tar
+paper2/main.pdf
 
 # macOS metadata
 .DS_Store

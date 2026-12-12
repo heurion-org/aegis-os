@@ -88,9 +88,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackStream<'_, S> {
 /// Builds the unified `rustls` client configuration backed by `webpki-roots`.
 pub(crate) fn make_tls_client_config() -> Arc<ClientConfig> {
     // rustls 0.23 requires a process-level CryptoProvider when `ClientConfig::builder()` is
-    // used without an explicit provider. Install the AWS-LC provider once; subsequent calls
+    // used without an explicit provider. Install the `ring` provider once; subsequent calls
     // are harmless and other components may already have installed one.
-    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     Arc::new(

@@ -2,6 +2,7 @@
 name = "aos-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -39,7 +40,7 @@ hex.workspace = true
 ring.workspace = true
 qrcode.workspace = true
 zeroize.workspace = true
-flate2 = "1"
+flate2.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 
@@ -53,3 +54,6 @@ desktop-daemon = []
 relay = []
 # Test-only benchmark ablations (see `aos-core`). Never enable in release builds.
 ablation = ["aos-core/ablation"]
+
+[lints]
+workspace = true

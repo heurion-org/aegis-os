@@ -54,12 +54,15 @@ fn read_secret_line(prompt: &str) -> anyhow::Result<String> {
         }
     }
 
-    // SAFETY: `isatty` and `tcgetattr`/`tcsetattr` operate on open stdin fd with zero-initialized termios buffer.
+    // SAFETY: `isatty` is safe on open stdin `fd`.
     let _guard = if unsafe { libc::isatty(fd) } == 1 {
+        // SAFETY: `libc::termios` is a C POD struct valid when zero-initialized.
         let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is a TTY and `&mut orig` is a valid `libc::termios` buffer.
         if unsafe { libc::tcgetattr(fd, &mut orig) } == 0 {
             let mut noecho = orig;
             noecho.c_lflag &= !libc::ECHO;
+            // SAFETY: `fd` is a TTY and `&noecho` is a valid `libc::termios` struct derived from `tcgetattr`.
             let active = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &noecho) } == 0;
             Some(EchoGuard { fd, orig, active })
         } else {

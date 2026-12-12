@@ -16,6 +16,7 @@ async fn main() -> anyhow::Result<()> {
                     .context("reading /proc/cmdline in MicroVM guest")?;
                 let cfg = GuestBootConfig::from_kernel_cmdline(&cmdline)?;
                 // Mask /proc/cmdline best-effort so non-root guest processes cannot read boot tokens.
+                // SAFETY: `/dev/null` and `/proc/cmdline` are static NUL-terminated strings; NULL fstype/data are valid for bind mounts.
                 unsafe {
                     let _ = libc::mount(
                         c"/dev/null".as_ptr(),
@@ -41,13 +42,16 @@ async fn main() -> anyhow::Result<()> {
                         for _ in 0..5 {
                             if !aos_guest_init::has_active_direct_children() {
                                 let mut status: libc::c_int = 0;
+                                // SAFETY: `&mut status` is a valid `c_int` out-pointer for non-blocking zombie reaping.
                                 while unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } > 0
                                 {
                                 }
                                 break;
                             }
                             let si_pid = {
+                                // SAFETY: `libc::siginfo_t` is a C POD struct valid when zero-initialized.
                                 let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                                // SAFETY: `&mut info` is a valid writable `siginfo_t` buffer.
                                 let rc = unsafe {
                                     libc::waitid(
                                         libc::P_ALL,
@@ -57,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
                                     )
                                 };
                                 if rc == 0 {
+                                    // SAFETY: `waitid` succeeded and populated `info.si_pid()`.
                                     unsafe { info.si_pid() }
                                 } else {
                                     0
@@ -67,6 +72,7 @@ async fn main() -> anyhow::Result<()> {
                             }
                             if !aos_guest_init::is_direct_child_pid(si_pid as u32) {
                                 let mut status: libc::c_int = 0;
+                                // SAFETY: `si_pid > 0` and `&mut status` is a valid `c_int` out-pointer.
                                 unsafe {
                                     libc::waitpid(si_pid, &mut status, libc::WNOHANG);
                                 }
@@ -84,6 +90,7 @@ async fn main() -> anyhow::Result<()> {
             if let Err(err) = run_pid1().await {
                 eprintln!("aegis-guest-init PID 1 fatal: {err:#}");
             }
+            // SAFETY: running as PID 1 inside MicroVM; `sync` and `reboot(RB_POWER_OFF)` cleanly power down the guest.
             unsafe {
                 libc::sync();
                 libc::reboot(libc::RB_POWER_OFF);

@@ -2,6 +2,7 @@
 name = "aos-egress"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -14,7 +15,13 @@ rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tokio = { version = "1.40", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
-webpki-roots = "0.26"
+webpki-roots.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1.40", default-features = false, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

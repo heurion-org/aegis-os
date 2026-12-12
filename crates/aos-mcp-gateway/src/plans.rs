@@ -2298,6 +2298,7 @@ impl AegisRuntimeKernel {
                 #[cfg(unix)]
                 if let Some(p) = pgid {
                     if p > 0 {
+                        // SAFETY: `p > 0` is verified above, so `killpg` targets a valid process group.
                         unsafe {
                             let _ = libc::killpg(p, libc::SIGKILL);
                         }
@@ -2315,6 +2316,7 @@ impl AegisRuntimeKernel {
         {
             if let Some(p) = pgid {
                 if p > 0 {
+                    // SAFETY: `p > 0` is verified above, so `killpg` targets a valid process group.
                     unsafe {
                         let _ = libc::killpg(p, libc::SIGKILL);
                     }

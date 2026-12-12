@@ -329,7 +329,7 @@ pub async fn resolve_and_validate_mcp_endpoint(
 }
 
 fn build_tls_connector() -> anyhow::Result<TlsConnector> {
-    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let cfg = ClientConfig::builder()

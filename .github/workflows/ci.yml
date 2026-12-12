@@ -22,7 +22,9 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
-          rustup component add clippy
+          rustup component add clippy rustfmt
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Install bubblewrap & configure AppArmor userns (Linux)
         if: runner.os == 'Linux'
@@ -32,6 +34,13 @@ jobs:
             printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap >/dev/null
             sudo apparmor_parser -r /etc/apparmor.d/bwrap || true
           fi
+
+      - name: Format check (non-blocking while pre-existing drift is resolved)
+        run: cargo fmt --all -- --check
+        continue-on-error: true
+
+      - name: Check optional features (aos-cli --no-default-features)
+        run: cargo check -p aos-cli --no-default-features --locked
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

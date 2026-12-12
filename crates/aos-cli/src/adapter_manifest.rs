@@ -221,6 +221,7 @@ pub async fn test_agent(runtime_dir: &Path, home: &Path, id: &str) -> Result<()>
     Ok(())
 }
 
+#[cfg(feature = "desktop-daemon")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterInstallRecipe {
     pub macos: Vec<String>,
@@ -229,6 +230,7 @@ pub struct AdapterInstallRecipe {
     pub notes: String,
 }
 
+#[cfg(feature = "desktop-daemon")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopAgentSpec {
     pub id: String,
@@ -243,6 +245,7 @@ pub struct DesktopAgentSpec {
     pub install_recipe: AdapterInstallRecipe,
 }
 
+#[cfg(feature = "desktop-daemon")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopAgentStatus {
     pub id: String,
@@ -258,6 +261,7 @@ pub struct DesktopAgentStatus {
     pub install_recipe: AdapterInstallRecipe,
 }
 
+#[cfg(feature = "desktop-daemon")]
 /// Built-in first-class local coding & writing agents supported by Aegis Desktop:
 /// `claude`, `opencode`, `codex`, and `agy`.
 pub fn builtin_desktop_agents() -> Vec<DesktopAgentSpec> {
@@ -405,6 +409,7 @@ pub fn builtin_desktop_agents() -> Vec<DesktopAgentSpec> {
     ]
 }
 
+#[cfg(feature = "desktop-daemon")]
 fn expand_tilde(home: &Path, raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         home.join(rest)
@@ -413,6 +418,7 @@ fn expand_tilde(home: &Path, raw: &str) -> PathBuf {
     }
 }
 
+#[cfg(feature = "desktop-daemon")]
 pub fn probe_desktop_agents_with(home: &Path, probe_versions: bool) -> Vec<DesktopAgentStatus> {
     builtin_desktop_agents()
         .into_iter()
@@ -458,6 +464,7 @@ pub fn probe_desktop_agents_with(home: &Path, probe_versions: bool) -> Vec<Deskt
         .collect()
 }
 
+#[cfg(feature = "desktop-daemon")]
 pub fn resolve_agent_for_role(
     role: &str,
     preferred_agent: Option<&str>,
@@ -546,6 +553,7 @@ mod tests {
         assert!(manifest.validate().is_err());
     }
 
+    #[cfg(feature = "desktop-daemon")]
     #[test]
     fn builtin_desktop_agents_include_opencode_claude_and_agy_and_route_roles() {
         let specs = builtin_desktop_agents();

@@ -2,6 +2,7 @@
 name = "aos-memory-gateway"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
@@ -14,10 +15,14 @@ ed25519-dalek = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { version = "1.40", default-features = false, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 tokio-rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 
 [dev-dependencies]
-rcgen = "0.13"
+rcgen = { workspace = true }
 tempfile = { workspace = true }
+tokio = { version = "1.40", default-features = false, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

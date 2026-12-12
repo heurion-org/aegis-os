@@ -260,6 +260,7 @@ fn read_regular_file_nofollow(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
         use std::os::unix::ffi::OsStrExt;
         let c_path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| anyhow::anyhow!("path '{}' contains interior NUL byte", path.display()))?;
+        // SAFETY: `c_path` is a NUL-terminated path string; O_NOFOLLOW refuses leaf symlinks.
         let raw = unsafe {
             libc::open(
                 c_path.as_ptr(),
@@ -273,8 +274,11 @@ fn read_regular_file_nofollow(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>>
             }
             return Err(err.into());
         }
+        // SAFETY: `raw` is a newly opened valid file descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is an open file descriptor and `&mut st` is a valid `stat` buffer.
         if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -308,6 +312,7 @@ fn read_key_file_0600_nofollow(path: &Path) -> anyhow::Result<Zeroizing<String>>
         use std::os::unix::ffi::OsStrExt;
         let c_path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| anyhow::anyhow!("key path '{}' contains interior NUL", path.display()))?;
+        // SAFETY: `c_path` is a NUL-terminated path string; O_NOFOLLOW refuses leaf symlinks.
         let raw = unsafe {
             libc::open(
                 c_path.as_ptr(),
@@ -321,8 +326,11 @@ fn read_key_file_0600_nofollow(path: &Path) -> anyhow::Result<Zeroizing<String>>
             }
             return Err(err.into());
         }
+        // SAFETY: `raw` is a newly opened valid file descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is an open file descriptor and `&mut st` is a valid `stat` buffer.
         if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -1332,6 +1340,7 @@ impl OsVolumeMounter {
 
     #[cfg(target_os = "linux")]
     fn is_root() -> bool {
+        // SAFETY: `geteuid()` is a thread-safe syscall with no pointer arguments.
         unsafe { libc::geteuid() == 0 }
     }
 

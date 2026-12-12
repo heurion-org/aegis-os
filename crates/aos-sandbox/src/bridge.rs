@@ -428,6 +428,7 @@ pub async fn run_shim_with_previews(
     }
 
     #[cfg(target_os = "linux")]
+    // SAFETY: `prctl(PR_SET_DUMPABLE, 0, ...)` is a process-scoped syscall with integer arguments.
     unsafe {
         // Prevent the untrusted child from reading `/proc/<ppid>/environ` or `/proc/<ppid>/mem`.
         let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);

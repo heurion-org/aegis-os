@@ -178,6 +178,7 @@ impl PtyHub {
         let mut ws = initial_winsize;
         #[cfg(not(target_os = "macos"))]
         let ws = initial_winsize;
+        // SAFETY: `&mut master`, `&mut slave`, and `&ws` are valid pointers; NULL name/termios are allowed by `openpty`.
         if unsafe {
             libc::openpty(
                 &mut master,
@@ -196,12 +197,17 @@ impl PtyHub {
         super::set_fd_cloexec(master);
         super::set_fd_cloexec(slave);
 
+        // SAFETY: `libc::termios` is a C POD struct valid when zero-initialized.
         let mut term: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `STDIN_FILENO` is standard FD 0 and `&mut term` is a valid `libc::termios` buffer.
         if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut term) } == 0 {
+            // SAFETY: `slave` is an open PTY slave fd and `&term` was initialized by `tcgetattr`.
             let _ = unsafe { libc::tcsetattr(slave, libc::TCSANOW, &term) };
         }
 
+        // SAFETY: `openpty` succeeded and returned newly opened, uniquely owned `master` and `slave` fds.
         let master_file = Arc::new(unsafe { File::from_raw_fd(master) });
+        // SAFETY: `slave` is newly opened by `openpty` and owned exclusively here.
         let slave_file = unsafe { File::from_raw_fd(slave) };
         let mut reader = master_file.try_clone()?;
         let mut writer = master_file.try_clone()?;
@@ -220,6 +226,7 @@ impl PtyHub {
             cmd.env(key, value);
         }
         let fds_to_inherit = inherit_fds.to_vec();
+        // SAFETY: `pre_exec` closure only calls async-signal-safe functions (`setsid`, `ioctl`, `signal`, `fcntl`).
         unsafe {
             cmd.pre_exec(move || {
                 if libc::setsid() == -1 {
@@ -361,6 +368,7 @@ impl PtyHub {
                             ws_xpixel: 0,
                             ws_ypixel: 0,
                         };
+                        // SAFETY: `master_for_resize` is an open PTY master fd and `&ws` is a valid `libc::winsize`.
                         unsafe {
                             libc::ioctl(
                                 master_for_resize.as_raw_fd(),
@@ -566,6 +574,7 @@ impl PtyHub {
         if guard.is_none() || self.pid <= 0 {
             return;
         }
+        // SAFETY: `self.pid > 0` and `guard` still holds the unreaped `Child`.
         unsafe {
             libc::kill(self.pid, sig);
         }
@@ -574,7 +583,9 @@ impl PtyHub {
     fn wait_and_reap(&self) -> std::io::Result<ExitStatus> {
         if self.pid > 0 {
             loop {
+                // SAFETY: `libc::siginfo_t` is a C POD struct valid when zero-initialized.
                 let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: `self.pid > 0` and `&mut info` is a valid writable `siginfo_t` buffer.
                 let rc = unsafe {
                     libc::waitid(
                         libc::P_PID,
@@ -680,6 +691,7 @@ impl PtyHub {
             *guard = (ws.ws_col, ws.ws_row);
         }
         if let Some(ref master) = self.master_file {
+            // SAFETY: `master` is an open PTY master fd and `&ws` is a valid `libc::winsize`.
             unsafe {
                 libc::ioctl(
                     master.as_raw_fd(),
@@ -705,6 +717,7 @@ impl PtyHub {
                 }
                 _ => {
                     if self.pid > 0 {
+                        // SAFETY: `self.pid > 0` and `child` has not been reaped yet.
                         unsafe {
                             libc::kill(self.pid, libc::SIGTERM);
                         }

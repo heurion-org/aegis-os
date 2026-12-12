@@ -4847,6 +4847,7 @@ time.sleep(60)
         let child_pid: i32 = pid_str.trim().parse().unwrap();
         let mut terminated = false;
         for _ in 0..15 {
+            // SAFETY: `kill(child_pid, 0)` only probes process existence without delivering a signal.
             let alive = unsafe { libc::kill(child_pid, 0) } == 0;
             let linux_zombie = std::fs::read_to_string(format!("/proc/{child_pid}/stat"))
                 .map(|s| s.contains(") Z "))

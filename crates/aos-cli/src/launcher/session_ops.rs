@@ -600,6 +600,7 @@ pub(super) fn find_session(runtime_dir: &Path, session_id: Option<&str>) -> anyh
     Ok(found)
 }
 
+#[cfg(feature = "desktop-daemon")]
 pub(crate) fn load_session_by_id(
     runtime_dir: &Path,
     session_id: &str,
@@ -615,6 +616,7 @@ pub(crate) fn load_session_by_id(
     find_session(runtime_dir, Some(clean))
 }
 
+#[cfg(feature = "desktop-daemon")]
 pub(crate) fn list_sessions_for_workspace(
     runtime_dir: &Path,
     workspace: &Path,
