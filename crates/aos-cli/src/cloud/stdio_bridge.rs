@@ -769,7 +769,7 @@ pub async fn serve_unified_stdio(
             let mut response = json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": AegisRuntimeKernel::mcp_tools_schema_for_profile(tool_profile)
+                "result": kernel.mcp_tools_schema_for_context(&identity, tool_profile, true).await
             });
             if let Some(newer_bin) = find_newer_installed_aegis_binary(startup_bin_mtime, None) {
                 if let Ok(delegated) = delegate_mcp_rpc_to_binary(
@@ -1217,10 +1217,7 @@ pub async fn serve_unified_stdio(
                             | "fs_export_file"
                             | "fs_import_file"
                             | "workspace_git"
-                            | "github_ci_rerun"
-                            | "github_pr_create"
-                            | "github_comment_create"
-                            | "github_pr_merge"
+                            | "github_mutate"
                             | "pkg_install"
                     )
                         && consume_hook_commit_ticket(

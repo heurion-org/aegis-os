@@ -261,7 +261,7 @@ pub async fn handle_pre_invocation(
             ));
         }
         lines.push(
-            "Action: Call `mcp_aegis-os_ipc_recv` to inspect or `mcp_aegis-os_ipc_reply` / `mcp_aegis-os_ipc_ack` to acknowledge."
+            "Action: Call `mcp_aegis-os_ipc_inbox` (`action='recv'`) to inspect or `mcp_aegis-os_ipc_send` (`action='reply'`) / `mcp_aegis-os_ipc_inbox` (`action='ack'`) to acknowledge."
                 .to_string(),
         );
 
@@ -297,7 +297,7 @@ pub async fn handle_pre_invocation(
             "injectSteps": [{
                 "systemMessage": {
                     "systemMessage": format!(
-                        "[Aegis-OS IPC Reminder] {} TaskRequest(s) still awaiting reply: {}. Call `mcp_aegis-os_ipc_reply` or `mcp_aegis-os_ipc_ack`.",
+                        "[Aegis-OS IPC Reminder] {} TaskRequest(s) still awaiting reply: {}. Call `mcp_aegis-os_ipc_send` (`action='reply'`) or `mcp_aegis-os_ipc_inbox` (`action='ack'`).",
                         pending_ack.len(),
                         ids.join(", ")
                     )
@@ -435,7 +435,7 @@ pub async fn handle_stop_gate(
     json!({
         "decision": "continue",
         "reason": format!(
-            "[Aegis-OS Coordination Gate ({}/{})] You have {} un-handled peer message(s) (first: `{}` from `{}` — \"{}\"). Please call `mcp_aegis-os_ipc_recv` and reply via `mcp_aegis-os_ipc_reply` or acknowledge via `mcp_aegis-os_ipc_ack` before ending your turn.",
+            "[Aegis-OS Coordination Gate ({}/{})] You have {} un-handled peer message(s) (first: `{}` from `{}` — \"{}\"). Please call `mcp_aegis-os_ipc_inbox` (`action='recv'`) and reply via `mcp_aegis-os_ipc_send` (`action='reply'`) or acknowledge via `mcp_aegis-os_ipc_inbox` (`action='ack'`) before ending your turn.",
             used + 1,
             max_continues,
             blocking.len(),
@@ -649,8 +649,8 @@ mod tests {
         kernel
             .call_tool(
                 &peer_a,
-                "coord_claim",
-                json!({ "paths": ["paper/main.tex"], "note": "Updating evaluation section" }),
+                "coord_lock",
+                json!({ "action": "claim", "paths": ["paper/main.tex"], "note": "Updating evaluation section" }),
             )
             .await
             .unwrap();

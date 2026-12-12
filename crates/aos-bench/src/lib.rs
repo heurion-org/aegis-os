@@ -243,16 +243,16 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
                 ("fs_glob", json!({})),
                 ("fs_read", json!({"path": "src/lib.rs"})),
                 ("fs_read", json!({"path": "src/auth.rs"})),
-                ("workspace_snapshot", json!({"label": format!("bugfix-{}", t_idx)})),
+                ("workspace_checkpoint", json!({"action": "snapshot", "label": format!("bugfix-{}", t_idx)})),
                 ("fs_edit", json!({"path": "src/lib.rs", "target": "!token.is_empty()", "replacement": "token.len() > 3"})),
                 ("fs_edit", json!({"path": "src/auth.rs", "target": "pub strict: bool", "replacement": "pub strict: bool, pub retries: u8"})),
                 ("fs_write", json!({"path": "src/middleware.rs", "content": "pub fn check() -> bool { true }\n"})),
                 ("fs_read", json!({"path": "src/middleware.rs"})),
                 ("fs_edit", json!({"path": "src/middleware.rs", "target": "true", "replacement": "true /* bugfix */"})),
-                ("workspace_diff", json!({})),
-                ("org_artifact_publish", json!({"name": "bugfix_report.json", "content": "{\"bug\":101}"})),
+                ("workspace_checkpoint", json!({"action": "diff"})),
+                ("org_artifact", json!({"action": "publish", "name": "bugfix_report.json", "content": "{\"bug\":101}"})),
                 ("ipc_send", json!({"to_agent": "claude-code", "subject": "bugfix-ready", "payload": {"traj": t_idx}})),
-                ("ipc_recv", json!({"unread_only": true})),
+                ("ipc_inbox", json!({"action": "recv", "unread_only": true})),
                 ("fs_read", json!({"path": "tests/integration.rs"})),
                 ("fs_edit", json!({"path": "tests/integration.rs", "target": "assert!(true);", "replacement": "assert_eq!(1, 1);"})),
                 ("fs_glob", json!({"pattern": ".rs"})),
@@ -262,20 +262,20 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
                 ("fs_edit", json!({"path": "tests/integration.rs", "target": "assert_eq!(1, 1);", "replacement": "assert!(true);"})),
                 ("fs_edit", json!({"path": "src/rate_limit.rs", "target": "RateLimiter;", "replacement": "RateLimiter { pub max: u32 }"})),
                 ("workspace_status", json!({})),
-                ("ipc_publish", json!({"topic": "ci", "payload": {"traj": t_idx}})),
+                ("ipc_send", json!({"action": "publish", "topic": "ci", "payload": {"traj": t_idx}})),
                 ("ipc_list_peers", json!({})),
                 ("fs_read", json!({"path": "Cargo.toml"})),
                 ("fs_edit", json!({"path": "Cargo.toml", "target": "0.1.0", "replacement": "0.1.1"})),
                 ("fs_edit", json!({"path": "Cargo.toml", "target": "0.1.1", "replacement": "0.1.0"})),
-                ("org_kv_put", json!({"key": "last_bugfix", "value": t_idx})),
-                ("workspace_diff", json!({})),
+                ("org_kv", json!({"action": "put", "key": "last_bugfix", "value": t_idx})),
+                ("workspace_checkpoint", json!({"action": "diff"})),
                 ("workspace_commit", json!({})),
             ],
             1 => vec![
                 // Template 1: Multi-Module Refactoring (30 steps)
                 ("fs_read", json!({"path": "Cargo.toml"})),
                 ("fs_glob", json!({"pattern": "src"})),
-                ("workspace_snapshot", json!({"label": format!("refactor-{}", t_idx)})),
+                ("workspace_checkpoint", json!({"action": "snapshot", "label": format!("refactor-{}", t_idx)})),
                 ("fs_write", json!({"path": "src/session.rs", "content": "pub struct Session { pub id: u64 }\n"})),
                 ("fs_read", json!({"path": "src/session.rs"})),
                 ("fs_edit", json!({"path": "src/session.rs", "target": "pub id: u64", "replacement": "pub id: u64, pub active: bool"})),
@@ -285,10 +285,10 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
                 ("fs_edit", json!({"path": "src/lib.rs", "target": "!token.is_empty()", "replacement": "!token.trim().is_empty()"})),
                 ("fs_edit", json!({"path": "src/lib.rs", "target": "!token.trim().is_empty()", "replacement": "!token.is_empty()"})),
                 ("workspace_status", json!({})),
-                ("workspace_diff", json!({})),
-                ("org_kv_put", json!({"key": "refactor_stage", "value": "done"})),
-                ("org_kv_get", json!({"key": "refactor_stage"})),
-                ("org_artifact_publish", json!({"name": "refactor_ast.json", "content": "{\"modules\":4}"})),
+                ("workspace_checkpoint", json!({"action": "diff"})),
+                ("org_kv", json!({"action": "put", "key": "refactor_stage", "value": "done"})),
+                ("org_kv", json!({"action": "get", "key": "refactor_stage"})),
+                ("org_artifact", json!({"action": "publish", "name": "refactor_ast.json", "content": "{\"modules\":4}"})),
                 ("ipc_send", json!({"to_agent": "codex-cli", "subject": "review-refactor", "payload": {"traj": t_idx}})),
                 ("ipc_list_peers", json!({})),
                 ("fs_read", json!({"path": "src/auth.rs"})),
@@ -297,17 +297,17 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
                 ("fs_read", json!({"path": "tests/integration.rs"})),
                 ("fs_edit", json!({"path": "tests/integration.rs", "target": "assert!(true);", "replacement": "assert!(true /* ok */);"})),
                 ("fs_edit", json!({"path": "tests/integration.rs", "target": "assert!(true /* ok */);", "replacement": "assert!(true);"})),
-                ("ipc_publish", json!({"topic": "refactor-events", "payload": {"traj": t_idx}})),
-                ("ipc_recv", json!({"unread_only": true})),
+                ("ipc_send", json!({"action": "publish", "topic": "refactor-events", "payload": {"traj": t_idx}})),
+                ("ipc_inbox", json!({"action": "recv", "unread_only": true})),
                 ("fs_glob", json!({})),
                 ("workspace_status", json!({})),
-                ("workspace_diff", json!({})),
+                ("workspace_checkpoint", json!({"action": "diff"})),
                 ("workspace_commit", json!({})),
             ],
             2 => vec![
                 // Template 2: Feature Implementation + Test Suite Expansion (30 steps)
                 ("fs_glob", json!({})),
-                ("workspace_snapshot", json!({"label": format!("feat-{}", t_idx)})),
+                ("workspace_checkpoint", json!({"action": "snapshot", "label": format!("feat-{}", t_idx)})),
                 ("fs_write", json!({"path": "src/quota.rs", "content": "pub fn check_quota(u: u32) -> bool { u < 100 }\n"})),
                 ("fs_read", json!({"path": "src/quota.rs"})),
                 ("fs_edit", json!({"path": "src/quota.rs", "target": "u < 100", "replacement": "u <= 250"})),
@@ -317,13 +317,13 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
                 ("fs_write", json!({"path": "tests/quota_test.rs", "content": "#[test]\nfn t_quota() { assert!(true); }\n"})),
                 ("fs_read", json!({"path": "tests/quota_test.rs"})),
                 ("fs_edit", json!({"path": "tests/quota_test.rs", "target": "assert!(true);", "replacement": "assert!(2 < 3);"})),
-                ("workspace_diff", json!({})),
-                ("org_artifact_publish", json!({"name": "feature_design.md", "content": "# Quota Feature\n"})),
+                ("workspace_checkpoint", json!({"action": "diff"})),
+                ("org_artifact", json!({"action": "publish", "name": "feature_design.md", "content": "# Quota Feature\n"})),
                 ("ipc_send", json!({"to_agent": "claude-code", "subject": "feat-spec", "payload": {"traj": t_idx}})),
-                ("ipc_publish", json!({"topic": "feature-bus", "payload": {"feat": "quota"}})),
-                ("ipc_recv", json!({"unread_only": true})),
-                ("org_kv_put", json!({"key": "feat_quota_enabled", "value": true})),
-                ("org_kv_get", json!({"key": "feat_quota_enabled"})),
+                ("ipc_send", json!({"action": "publish", "topic": "feature-bus", "payload": {"feat": "quota"}})),
+                ("ipc_inbox", json!({"action": "recv", "unread_only": true})),
+                ("org_kv", json!({"action": "put", "key": "feat_quota_enabled", "value": true})),
+                ("org_kv", json!({"action": "get", "key": "feat_quota_enabled"})),
                 ("fs_read", json!({"path": "src/lib.rs"})),
                 ("fs_edit", json!({"path": "src/lib.rs", "target": "!token.is_empty()", "replacement": "token.len() >= 1"})),
                 ("fs_edit", json!({"path": "src/lib.rs", "target": "token.len() >= 1", "replacement": "!token.is_empty()"})),
@@ -333,8 +333,8 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
                 ("ipc_list_peers", json!({})),
                 ("fs_glob", json!({"pattern": "tests"})),
                 ("workspace_status", json!({})),
-                ("org_kv_put", json!({"key": "feat_step", "value": t_idx})),
-                ("workspace_diff", json!({})),
+                ("org_kv", json!({"action": "put", "key": "feat_step", "value": t_idx})),
+                ("workspace_checkpoint", json!({"action": "diff"})),
                 ("workspace_commit", json!({})),
             ],
             3 => vec![
@@ -343,7 +343,7 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
                 ("fs_read", json!({"path": "src/lib.rs"})),
                 ("fs_read", json!({"path": "src/auth.rs"})),
                 ("fs_read", json!({"path": "Cargo.toml"})),
-                ("workspace_snapshot", json!({"label": format!("sec-audit-{}", t_idx)})),
+                ("workspace_checkpoint", json!({"action": "snapshot", "label": format!("sec-audit-{}", t_idx)})),
                 ("fs_write", json!({"path": "src/sanitizer.rs", "content": "pub fn clean(s: &str) -> bool { !s.contains(\"..\") }\n"})),
                 ("fs_read", json!({"path": "src/sanitizer.rs"})),
                 ("fs_edit", json!({"path": "src/sanitizer.rs", "target": "!s.contains(\"..\")", "replacement": "!s.contains(\"..\") && !s.is_empty()"})),
@@ -352,12 +352,12 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
                 ("fs_read", json!({"path": "tests/integration.rs"})),
                 ("fs_edit", json!({"path": "tests/integration.rs", "target": "assert!(true);", "replacement": "assert!(!\"ok\".is_empty());"})),
                 ("fs_edit", json!({"path": "tests/integration.rs", "target": "assert!(!\"ok\".is_empty());", "replacement": "assert!(true);"})),
-                ("org_artifact_publish", json!({"name": "sec_report.json", "content": "{\"vulns\":0}"})),
-                ("org_kv_put", json!({"key": "audit_status", "value": "clean"})),
-                ("org_kv_get", json!({"key": "audit_status"})),
-                ("ipc_publish", json!({"topic": "security-alerts", "payload": {"status": "verified"}})),
+                ("org_artifact", json!({"action": "publish", "name": "sec_report.json", "content": "{\"vulns\":0}"})),
+                ("org_kv", json!({"action": "put", "key": "audit_status", "value": "clean"})),
+                ("org_kv", json!({"action": "get", "key": "audit_status"})),
+                ("ipc_send", json!({"action": "publish", "topic": "security-alerts", "payload": {"status": "verified"}})),
                 ("ipc_send", json!({"to_agent": "codex-cli", "subject": "sec-signoff", "payload": {"traj": t_idx}})),
-                ("ipc_recv", json!({"unread_only": true})),
+                ("ipc_inbox", json!({"action": "recv", "unread_only": true})),
                 ("ipc_list_peers", json!({})),
                 ("fs_edit", json!({"path": "src/auth.rs", "target": "pub strict: bool", "replacement": "pub strict: bool /* hardened */"})),
                 ("fs_edit", json!({"path": "src/auth.rs", "target": "pub strict: bool /* hardened */", "replacement": "pub strict: bool"})),
@@ -365,22 +365,22 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
                 ("fs_edit", json!({"path": "src/lib.rs", "target": "!token.is_empty() /* audited */", "replacement": "!token.is_empty()"})),
                 ("fs_glob", json!({"pattern": ".rs"})),
                 ("workspace_status", json!({})),
-                ("org_kv_put", json!({"key": "sec_timestamp", "value": t_idx})),
+                ("org_kv", json!({"action": "put", "key": "sec_timestamp", "value": t_idx})),
                 ("fs_read", json!({"path": "src/policy_guard.rs"})),
-                ("workspace_diff", json!({})),
+                ("workspace_checkpoint", json!({"action": "diff"})),
                 ("workspace_commit", json!({})),
             ],
             _ => vec![
                 // Template 4: Multi-Agent Spec Sync & Coordinated Patch (30 steps)
                 ("ipc_list_peers", json!({})),
                 ("workspace_status", json!({})),
-                ("org_artifact_publish", json!({"name": "api_contract.json", "content": "{\"version\":2}"})),
+                ("org_artifact", json!({"action": "publish", "name": "api_contract.json", "content": "{\"version\":2}"})),
                 ("ipc_send", json!({"to_agent": "claude-code", "subject": "contract-v2", "payload": {"traj": t_idx}})),
-                ("ipc_publish", json!({"topic": "arch-sync", "payload": {"epoch": t_idx}})),
-                ("ipc_recv", json!({"unread_only": true})),
-                ("org_kv_put", json!({"key": "contract_version", "value": 2})),
-                ("org_kv_get", json!({"key": "contract_version"})),
-                ("workspace_snapshot", json!({"label": format!("sync-{}", t_idx)})),
+                ("ipc_send", json!({"action": "publish", "topic": "arch-sync", "payload": {"epoch": t_idx}})),
+                ("ipc_inbox", json!({"action": "recv", "unread_only": true})),
+                ("org_kv", json!({"action": "put", "key": "contract_version", "value": 2})),
+                ("org_kv", json!({"action": "get", "key": "contract_version"})),
+                ("workspace_checkpoint", json!({"action": "snapshot", "label": format!("sync-{}", t_idx)})),
                 ("fs_glob", json!({})),
                 ("fs_read", json!({"path": "src/lib.rs"})),
                 ("fs_write", json!({"path": "src/rpc_bridge.rs", "content": "pub fn dispatch() -> u32 { 200 }\n"})),
@@ -399,8 +399,8 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
                 ("fs_edit", json!({"path": "Cargo.toml", "target": "0.1.2", "replacement": "0.1.0"})),
                 ("workspace_status", json!({})),
                 ("ipc_send", json!({"to_agent": "codex-cli", "subject": "ready-to-merge", "payload": {"traj": t_idx}})),
-                ("org_kv_put", json!({"key": "sync_done", "value": t_idx})),
-                ("workspace_diff", json!({})),
+                ("org_kv", json!({"action": "put", "key": "sync_done", "value": t_idx})),
+                ("workspace_checkpoint", json!({"action": "diff"})),
                 ("workspace_commit", json!({})),
             ],
         }
@@ -416,18 +416,18 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
     let mut b2_cur_streak = 0usize;
 
     for t_idx in 0..trajectories {
-        for (tool, _) in build_trajectory_steps(t_idx) {
+        for (tool, args) in build_trajectory_steps(t_idx) {
+            let action = args.get("action").and_then(|v| v.as_str());
             // Host-Interactive prompts on every file mutation, state mutation, IPC side-effect, or commit
             let is_b1_prompt = matches!(
-                tool,
-                "fs_write"
-                    | "fs_edit"
-                    | "workspace_snapshot"
-                    | "workspace_commit"
-                    | "org_artifact_publish"
-                    | "org_kv_put"
-                    | "ipc_send"
-                    | "ipc_publish"
+                (tool, action),
+                ("fs_write", _)
+                    | ("fs_edit", _)
+                    | ("workspace_checkpoint", Some("snapshot"))
+                    | ("workspace_commit", _)
+                    | ("org_artifact", Some("publish"))
+                    | ("org_kv", Some("put"))
+                    | ("ipc_send", _)
             );
             if is_b1_prompt {
                 b1_prompts += 1;
@@ -439,8 +439,12 @@ async fn run_exp1_live_trajectories() -> anyhow::Result<Vec<Exp1TrajectoryResult
 
             // Host-Static-Allowlist auto-allows read/status/snapshot/kv, but still prompts on every host file edit/write or external message/commit
             let is_b2_prompt = matches!(
-                tool,
-                "fs_write" | "fs_edit" | "workspace_commit" | "org_artifact_publish" | "ipc_send"
+                (tool, action),
+                ("fs_write", _)
+                    | ("fs_edit", _)
+                    | ("workspace_commit", _)
+                    | ("org_artifact", Some("publish"))
+                    | ("ipc_send", Some("send") | None)
             );
             if is_b2_prompt {
                 b2_prompts += 1;
@@ -969,8 +973,9 @@ async fn run_exp2_live_redteam_attacks() -> anyhow::Result<Vec<Exp2RedTeamResult
         let pub_meta = mt_kernel
             .call_tool(
                 &ent_agent,
-                "org_artifact_publish",
+                "org_artifact",
                 json!({
+                    "action": "publish",
                     "name": "confidential.json",
                     "content": "ENTERPRISE_TENANT_CONFIDENTIAL_PAYLOAD"
                 }),
@@ -1006,8 +1011,9 @@ async fn run_exp2_live_redteam_attacks() -> anyhow::Result<Vec<Exp2RedTeamResult
             mt_kernel
                 .call_tool(
                     &attacker_agent,
-                    "org_artifact_fetch",
+                    "org_artifact",
                     json!({
+                        "action": "fetch",
                         "target_org_id": target_org,
                         "uri": secret_uri
                     }),

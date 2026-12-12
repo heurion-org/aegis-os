@@ -60,7 +60,7 @@ pub use error::GatewayError;
 pub use external_mcp::OperatorMcpInstallRequest;
 pub use host_exec::HostExecBrokerConfig;
 pub use http_daemon::DaemonAuth;
-pub use tool_schema::{GatewayToolProfile, HUMAN_ONLY_TOOLS, TOOL_ANNOTATIONS};
+pub use tool_schema::{DynamicToolCapabilities, GatewayToolProfile, HUMAN_ONLY_TOOLS, TOOL_ANNOTATIONS};
 use git::*;
 use github::*;
 use host_exec::*;
@@ -99,14 +99,6 @@ impl Drop for AgentEnvironment {
             handle.abort();
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MountedMcpServer {
-    pub name: String,
-    pub endpoint: String,
-    pub scope: String,
-    pub mounted_by: String,
 }
 
 #[derive(Debug, Clone)]
@@ -183,7 +175,6 @@ pub struct AegisRuntimeKernel {
     pub(crate) memory_bridge_token: Option<String>,
     pub(crate) memory_task_secret: Option<String>,
     pub(crate) agents: Arc<RwLock<HashMap<String, Arc<AgentEnvironment>>>>,
-    pub(crate) mounted_mcp_servers: Arc<RwLock<Vec<MountedMcpServer>>>,
     pub(crate) hot_bridged_mcp_servers: Arc<RwLock<HotBridgedMcpMap>>,
     pub(crate) pending_mcp_inline_creds: Arc<RwLock<HashMap<String, InlineMcpApprovalCreds>>>,
     pub(crate) mcp_oauth_sessions: Arc<RwLock<HashMap<String, McpWebOAuthSession>>>,
@@ -266,7 +257,6 @@ impl AegisRuntimeKernel {
                 .ok()
                 .filter(|value| !value.is_empty()),
             agents: Arc::new(RwLock::new(HashMap::new())),
-            mounted_mcp_servers: Arc::new(RwLock::new(Vec::new())),
             hot_bridged_mcp_servers: Arc::new(RwLock::new(HashMap::new())),
             pending_mcp_inline_creds: Arc::new(RwLock::new(HashMap::new())),
             mcp_oauth_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -2184,7 +2174,7 @@ impl AegisRuntimeKernel {
         Some(json!({
             "unread": msgs.len(),
             "latest": subjects,
-            "hint": "Read with ipc_recv, answer with ipc_send/ipc_reply, then ipc_ack."
+            "hint": "Read with ipc_inbox (action='recv'), answer with ipc_send, then ack with ipc_inbox (action='ack')."
         }))
     }
 
@@ -2584,6 +2574,90 @@ impl AegisRuntimeKernel {
         }
     }
 
+    pub async fn dynamic_tool_capabilities(
+        &self,
+        identity: &AgentIdentity,
+        stdio_bridge_mode: bool,
+    ) -> DynamicToolCapabilities {
+        let org_peers = self
+            .ipc
+            .list_peers(&identity.org_id)
+            .await
+            .unwrap_or_default();
+        let same_org_other = org_peers
+            .iter()
+            .any(|p| p.online && p.agent_id != identity.agent_id);
+        let workstation_other = if same_org_other {
+            false
+        } else {
+            let all_peers = self.ipc.list_all_peers().await.unwrap_or_default();
+            let caller_is_workstation = all_peers.iter().any(|p| {
+                p.org_id == identity.org_id
+                    && p.agent_id == identity.agent_id
+                    && p.pid.is_some()
+            });
+            caller_is_workstation
+                && all_peers.iter().any(|p| {
+                    p.online
+                        && p.pid.is_some()
+                        && !(p.org_id == identity.org_id && p.agent_id == identity.agent_id)
+                })
+        };
+        let has_inbox = !self
+            .ipc
+            .peek_inbox(&identity.org_id, &identity.agent_id, 1)
+            .await
+            .unwrap_or_default()
+            .is_empty();
+        let has_tasks = !self
+            .ipc
+            .list_tasks(Some(&identity.org_id), None)
+            .await
+            .unwrap_or_default()
+            .is_empty();
+
+        let host_exec_enabled = self.host_exec_config.read().await.is_some();
+        let memory_enabled = self
+            .memory_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+            || std::env::var("AOS_MEMORY_URL")
+                .ok()
+                .is_some_and(|u| !u.trim().is_empty());
+        let external_mcp_installed = !self
+            .mcp_firewall
+            .list_servers(Some(&identity.org_id))
+            .await
+            .is_empty();
+        let external_mcp_hot_bridged = self
+            .hot_bridged_mcp_servers
+            .read()
+            .await
+            .get(&(identity.org_id.clone(), identity.agent_id.clone()))
+            .is_some_and(|set| !set.is_empty());
+
+        DynamicToolCapabilities {
+            collab_active: same_org_other || workstation_other || has_inbox || has_tasks,
+            host_exec_enabled,
+            memory_enabled,
+            external_mcp_installed,
+            external_mcp_hot_bridged,
+            stdio_bridge_mode,
+        }
+    }
+
+    pub async fn mcp_tools_schema_for_context(
+        &self,
+        identity: &AgentIdentity,
+        profile: GatewayToolProfile,
+        stdio_bridge_mode: bool,
+    ) -> Value {
+        let caps = self
+            .dynamic_tool_capabilities(identity, stdio_bridge_mode)
+            .await;
+        Self::mcp_tools_schema_for_profile_with_caps(profile, caps)
+    }
+
     /// Core JSON-RPC 2.0 MCP message processor shared by both Stdio and Streamable HTTP transports.
     pub async fn handle_jsonrpc_message(
         &self,
@@ -2628,7 +2702,7 @@ impl AegisRuntimeKernel {
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": Self::mcp_tools_schema_for_profile(profile)
+                    "result": self.mcp_tools_schema_for_context(identity, profile, false).await
                 })
             }
             "resources/list" => {
@@ -2685,15 +2759,20 @@ impl AegisRuntimeKernel {
                         self.call_tool(identity, "workspace_status", json!({})).await?
                     }
                     "aegis://ipc/inbox" | "agentos://ipc/inbox" => {
-                        self.call_tool(identity, "ipc_recv", json!({ "unread_only": true }))
-                            .await?
+                        self.call_tool(
+                            identity,
+                            "ipc_inbox",
+                            json!({ "action": "recv", "unread_only": true }),
+                        )
+                        .await?
                     }
                     "aegis://org/peers" | "agentos://org/peers" | "aegis://global/peers"
                     | "aegis://a2a/agent-cards" => {
                         self.call_tool(identity, "ipc_list_peers", json!({})).await?
                     }
                     "aegis://a2a/tasks" => {
-                        self.call_tool(identity, "ipc_task_list", json!({})).await?
+                        self.call_tool(identity, "ipc_task", json!({ "action": "list" }))
+                            .await?
                     }
                     "aegis://org/shared/catalog" | "agentos://org/shared/catalog" => {
                         let arts = self.org_storage.list_artifacts(&identity.org_id).await?;
@@ -2828,8 +2907,9 @@ impl AegisRuntimeKernel {
                 match self
                     .call_tool(
                         identity,
-                        "ipc_request",
+                        "ipc_send",
                         json!({
+                            "action": "request",
                             "to_agent": to_agent,
                             "subject": subject,
                             "payload": payload,
@@ -3027,7 +3107,7 @@ impl AegisRuntimeKernel {
                     Ok(mut val) => {
                         // Push channel for every MCP client (incl. ones without lifecycle hooks):
                         // piggyback a compact unread-mail summary on each tool result.
-                        if !matches!(name, "ipc_recv" | "ipc_ack") {
+                        if name != "ipc_inbox" {
                             if let (Some(inbox), Some(obj)) =
                                 (self.inbox_summary(identity).await, val.as_object_mut())
                             {
@@ -3727,7 +3807,7 @@ fn format_capped_mcp_tool_text(
         "original_bytes": original_bytes,
         "max_bytes": max_bytes,
         "status": status_summary,
-        "message": "Tool response exceeded MCP stdio frame cap; inspect specific paths with fs_read or workspace_diff."
+        "message": "Tool response exceeded MCP stdio frame cap; inspect specific paths with fs_read or workspace_checkpoint (action='diff')."
     });
     Ok(serde_json::to_string(&fallback)?)
 }

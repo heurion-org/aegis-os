@@ -20,46 +20,26 @@ pub const TOOL_ANNOTATIONS: &[(&str, bool, bool, bool, bool)] = &[
     // Auto-rebases the shadow onto the host before reporting.
     ("workspace_status", false, false, true, false),
     ("workspace_sync", false, false, true, false),
-    ("workspace_snapshot", false, false, false, false),
-    ("workspace_diff", false, false, true, false),
-    ("workspace_rollback", false, true, true, false),
+    ("workspace_checkpoint", false, true, false, false),
     ("workspace_commit", false, true, false, false),
-    ("workspace_export_pr", false, false, false, false),
     ("workspace_switch", false, false, true, false),
     ("workspace_git_inspect", true, false, true, false),
     ("workspace_git", false, true, false, true),
-    ("github_ci_inspect", true, false, true, true),
-    ("github_ci_rerun", false, false, false, true),
-    ("github_pr_inspect", true, false, true, true),
-    ("github_issue_inspect", true, false, true, true),
-    ("github_pr_create", false, false, false, true),
-    ("github_comment_create", false, false, false, true),
-    ("github_pr_merge", false, true, false, true),
+    ("github_inspect", true, false, true, true),
+    ("github_mutate", false, true, false, true),
     // Arbitrary sandboxed commands; network policy depends on the sandbox profile.
     ("proc_exec", false, true, false, true),
     ("pkg_install", false, false, false, true),
     ("host_exec", false, false, false, true),
-    ("org_artifact_publish", false, false, true, false),
-    ("org_artifact_fetch", true, false, true, false),
-    ("org_kv_put", false, false, false, false),
-    ("org_kv_get", true, false, true, false),
+    ("org_artifact", false, false, true, false),
+    ("org_kv", false, false, false, false),
     ("ipc_list_peers", true, false, true, false),
-    ("ipc_update_card", false, false, true, false),
-    ("ipc_task_update", false, false, false, false),
-    ("ipc_task_get", true, false, true, false),
-    ("ipc_task_list", true, false, true, false),
+    ("ipc_task", false, false, false, false),
     ("ipc_send", false, false, false, false),
-    ("ipc_request", false, false, false, false),
-    ("ipc_reply", false, false, false, false),
-    ("ipc_recv", true, false, true, false),
-    ("ipc_publish", false, false, false, false),
-    ("ipc_subscribe", false, false, true, false),
-    ("ipc_ack", false, false, true, false),
-    ("ipc_wait", false, false, true, false),
+    ("ipc_inbox", false, false, true, false),
     // Inspects and rewrites the request at the boundary; it does not forward it (yet).
     ("egress_http_request", false, false, false, true),
-    ("coord_claim", false, false, true, false),
-    ("coord_release", false, false, true, false),
+    ("coord_lock", false, false, true, false),
     ("policy_list_escalations", true, false, true, false),
     ("memory_policy_evaluate", true, false, true, false),
     ("runtime_configure_mode", false, false, true, true),
@@ -70,93 +50,188 @@ pub const TOOL_ANNOTATIONS: &[(&str, bool, bool, bool, bool)] = &[
     ("mcp_hot_call_tool", false, false, false, true),
 ];
 
+/// Runtime capability flags used for dynamic `tools/list` capability unlocking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DynamicToolCapabilities {
+    pub collab_active: bool,
+    pub host_exec_enabled: bool,
+    pub memory_enabled: bool,
+    pub external_mcp_installed: bool,
+    pub external_mcp_hot_bridged: bool,
+    pub stdio_bridge_mode: bool,
+}
+
 /// Controls how many built-in Aegis runtime MCP tools are advertised via `tools/list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GatewayToolProfile {
-    /// Core 10 transactional CoW / execution / egress / escalation inspection tools.
+    /// Slim coding-only core (`fs_*`, `proc_exec`, `egress_http_request`, workspace core, escalation list).
     Minimal,
-    /// Core 10 + 17 multi-agent coordination / IPC / Org CAS / Git PR collaboration tools (27 tools).
-    Collab,
-    /// Default profile: all active runtime tools (50 tools).
+    /// Default profile: Core essential tools + dynamic capability unlocking.
     #[default]
-    Standard,
+    Core,
+    /// Core + multi-agent coordination / IPC / OrgCAS / GitHub collaboration tools.
+    Collab,
+    /// Full profile: all active runtime tools.
+    Full,
 }
 
 impl GatewayToolProfile {
+    #[allow(non_upper_case_globals)]
+    pub const Standard: Self = Self::Full;
+
     pub fn from_str_or_env(explicit: Option<&str>) -> Self {
         let env_val = std::env::var("AOS_MCP_TOOL_PROFILE").ok();
         let raw = explicit
             .or(env_val.as_deref())
-            .unwrap_or("standard")
-            .trim()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("core")
             .to_ascii_lowercase();
         match raw.as_str() {
             "minimal" => Self::Minimal,
             "collab" => Self::Collab,
-            _ => Self::Standard,
+            "full" | "standard" => Self::Full,
+            _ => Self::Core,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Minimal => "minimal",
+            Self::Core => "core",
             Self::Collab => "collab",
-            Self::Standard => "standard",
+            Self::Full => "full",
         }
     }
 
     pub fn allows_tool(self, name: &str) -> bool {
         const MINIMAL_TOOLS: &[&str] = &[
-            "workspace_status",
-            "workspace_diff",
-            "workspace_sync",
-            "workspace_commit",
-            "workspace_rollback",
-            "proc_exec",
-            "egress_http_request",
-            "policy_list_escalations",
+            "fs_read",
+            "fs_write",
+            "fs_edit",
+            "fs_delete",
+            "fs_glob",
+            "fs_grep",
             "fs_export_file",
             "fs_import_file",
+            "proc_exec",
+            "egress_http_request",
+            "workspace_status",
+            "workspace_checkpoint",
+            "workspace_commit",
+            "policy_list_escalations",
         ];
-        const COLLAB_EXTRA_TOOLS: &[&str] = &[
-            "coord_claim",
-            "coord_release",
-            "ipc_send",
-            "ipc_recv",
-            "ipc_request",
-            "ipc_reply",
-            "ipc_list_peers",
-            "ipc_task_update",
-            "ipc_task_get",
-            "ipc_task_list",
-            "org_artifact_publish",
-            "org_artifact_fetch",
-            "org_kv_put",
-            "org_kv_get",
+        const CORE_TOOLS: &[&str] = &[
+            "fs_read",
+            "fs_write",
+            "fs_edit",
+            "fs_delete",
+            "fs_glob",
+            "fs_grep",
+            "fs_export_file",
+            "fs_import_file",
+            "proc_exec",
+            "egress_http_request",
+            "pkg_install",
+            "workspace_status",
+            "workspace_checkpoint",
+            "workspace_commit",
             "workspace_git_inspect",
             "workspace_git",
-            "github_pr_create",
+            "policy_list_escalations",
+        ];
+        const COLLAB_EXTRA_TOOLS: &[&str] = &[
+            "workspace_sync",
+            "coord_lock",
+            "ipc_list_peers",
+            "ipc_send",
+            "ipc_inbox",
+            "ipc_task",
+            "org_artifact",
+            "org_kv",
+            "github_inspect",
+            "github_mutate",
         ];
 
         match self {
             Self::Minimal => MINIMAL_TOOLS.contains(&name),
-            Self::Collab => MINIMAL_TOOLS.contains(&name) || COLLAB_EXTRA_TOOLS.contains(&name),
-            Self::Standard => true,
+            Self::Core => CORE_TOOLS.contains(&name),
+            Self::Collab => CORE_TOOLS.contains(&name) || COLLAB_EXTRA_TOOLS.contains(&name),
+            Self::Full => true,
+        }
+    }
+
+    pub fn allows_tool_with_caps(self, name: &str, caps: DynamicToolCapabilities) -> bool {
+        const COLLAB_DYNAMIC_TOOLS: &[&str] = &[
+            "workspace_sync",
+            "coord_lock",
+            "ipc_list_peers",
+            "ipc_send",
+            "ipc_inbox",
+            "ipc_task",
+            "org_artifact",
+            "org_kv",
+        ];
+
+        match self {
+            Self::Minimal => self.allows_tool(name),
+            Self::Core => {
+                self.allows_tool(name)
+                    || (caps.collab_active && COLLAB_DYNAMIC_TOOLS.contains(&name))
+                    || (caps.host_exec_enabled && name == "host_exec")
+                    || (caps.memory_enabled && name == "memory_policy_evaluate")
+                    || ((caps.external_mcp_installed || caps.external_mcp_hot_bridged)
+                        && matches!(
+                            name,
+                            "mcp_list_installed" | "mcp_discover" | "mcp_request_install"
+                        ))
+                    || (caps.external_mcp_hot_bridged
+                        && matches!(name, "mcp_hot_list_tools" | "mcp_hot_call_tool"))
+                    || (caps.stdio_bridge_mode && name == "runtime_configure_mode")
+                    || (caps.stdio_bridge_mode
+                        && std::env::var_os("AOS_SESSION_ID").is_none()
+                        && name == "workspace_switch")
+            }
+            Self::Collab => {
+                self.allows_tool(name)
+                    || (caps.host_exec_enabled && name == "host_exec")
+                    || (caps.memory_enabled && name == "memory_policy_evaluate")
+                    || ((caps.external_mcp_installed || caps.external_mcp_hot_bridged)
+                        && matches!(
+                            name,
+                            "mcp_list_installed" | "mcp_discover" | "mcp_request_install"
+                        ))
+                    || (caps.external_mcp_hot_bridged
+                        && matches!(name, "mcp_hot_list_tools" | "mcp_hot_call_tool"))
+                    || (caps.stdio_bridge_mode && name == "runtime_configure_mode")
+            }
+            Self::Full => name != "runtime_configure_mode" || caps.stdio_bridge_mode,
         }
     }
 }
 
 impl AegisRuntimeKernel {
     pub fn mcp_tools_schema() -> Value {
-        Self::mcp_tools_schema_for_profile(GatewayToolProfile::Standard)
+        Self::mcp_tools_schema_for_profile(GatewayToolProfile::Full)
     }
 
     pub fn mcp_tools_schema_for_profile(profile: GatewayToolProfile) -> Value {
+        Self::filter_and_annotate_tools(|name| profile.allows_tool(name))
+    }
+
+    pub fn mcp_tools_schema_for_profile_with_caps(
+        profile: GatewayToolProfile,
+        caps: DynamicToolCapabilities,
+    ) -> Value {
+        Self::filter_and_annotate_tools(|name| profile.allows_tool_with_caps(name, caps))
+    }
+
+    fn filter_and_annotate_tools(predicate: impl Fn(&str) -> bool) -> Value {
         let mut schema = Self::mcp_tools_schema_unannotated();
         if let Some(tools) = schema["tools"].as_array_mut() {
             tools.retain(|tool| {
                 let name = tool["name"].as_str().unwrap_or_default();
-                profile.allows_tool(name)
+                predicate(name)
             });
             for tool in tools {
                 let name = tool["name"].as_str().unwrap_or_default();
@@ -206,7 +281,7 @@ impl AegisRuntimeKernel {
                 },
                 {
                     "name": "fs_write",
-                    "description": "[Zero-Prompt] Create or overwrite a file in the Agent's CoW shadow workspace or `$TMPDIR/...` scratch dir without modifying the host (files under `$TMPDIR/` are excluded from workspace_diff/commit).",
+                    "description": "[Zero-Prompt] Create or overwrite a file in the Agent's CoW shadow workspace or `$TMPDIR/...` scratch dir without modifying the host (files under `$TMPDIR/` are excluded from workspace_checkpoint diff/commit).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -382,28 +457,26 @@ impl AegisRuntimeKernel {
                     }
                 },
                 {
-                    "name": "workspace_snapshot",
-                    "description": "[Zero-Prompt] Create an instant point-in-time CoW snapshot of the shadow workspace.",
+                    "name": "workspace_checkpoint",
+                    "description": "[Zero-Prompt] Manage CoW shadow workspace checkpoints: create a point-in-time snapshot (`action: 'snapshot'`), auto-rebase and diff uncommitted changes relative to host or a snapshot (`action: 'diff'`), or revert the shadow workspace to a previous snapshot (`action: 'rollback'`).",
                     "inputSchema": {
                         "type": "object",
-                        "properties": { "label": { "type": "string" } }
-                    }
-                },
-                {
-                    "name": "workspace_diff",
-                    "description": "[Zero-Prompt] Auto-rebase against host and inspect all uncommitted file changes in the shadow workspace relative to the host or a snapshot.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": { "snapshot_id": { "type": "string" } }
-                    }
-                },
-                {
-                    "name": "workspace_rollback",
-                    "description": "[Zero-Prompt] Instantly revert the shadow workspace to a previous snapshot.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": { "snapshot_id": { "type": "string" } },
-                        "required": ["snapshot_id"]
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["snapshot", "diff", "rollback"],
+                                "description": "Checkpoint operation to perform."
+                            },
+                            "label": {
+                                "type": "string",
+                                "description": "Optional descriptive label when `action: 'snapshot'` (default: 'manual-checkpoint')."
+                            },
+                            "snapshot_id": {
+                                "type": "string",
+                                "description": "Snapshot ID (optional base for `action: 'diff'`; required target for `action: 'rollback'`)."
+                            }
+                        },
+                        "required": ["action"]
                     }
                 },
                 {
@@ -440,23 +513,6 @@ impl AegisRuntimeKernel {
                             "totp": {
                                 "type": "string",
                                 "description": "Optional 6-digit TOTP authenticator code provided by the human user in chat to approve a Cloud boundary escalation inline (for pure CLI / SSH sessions)."
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "workspace_export_pr",
-                    "description": "[Lease-Gated] Merge your CoW shadow workspace into the repository via 4-Tier LCS Diff3, create a Git branch, commit changes, and export a unified Git patch and GitHub Pull Request payload.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "workspace_id": { "type": "string" },
-                            "branch_name": { "type": "string" },
-                            "commit_title": { "type": "string" },
-                            "overwrite_binaries": { "type": "boolean" },
-                            "totp": {
-                                "type": "string",
-                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
                             }
                         }
                     }
@@ -615,11 +671,16 @@ impl AegisRuntimeKernel {
                     }
                 },
                 {
-                    "name": "github_ci_inspect",
-                    "description": "[Zero-Prompt Same-Repo / Approval Cross-Repo] Inspect GitHub Actions workflow runs, job steps, and DLP-redacted failed CI logs via the host broker.",
+                    "name": "github_inspect",
+                    "description": "[Zero-Prompt Same-Repo / Approval Cross-Repo] Read-only GitHub inspection via the host broker with DLP secret redaction: inspect CI workflow runs & failed logs (`kind: 'ci'`), Pull Requests & diffs (`kind: 'pr'`), or Issues (`kind: 'issue'`).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
+                            "kind": {
+                                "type": "string",
+                                "enum": ["ci", "pr", "issue"],
+                                "description": "GitHub resource kind to inspect: 'ci', 'pr', or 'issue'."
+                            },
                             "repo": {
                                 "type": "string",
                                 "description": "GitHub repository slug (`owner/name`); auto-detected from host `.git/config` `origin` remote when omitted (cross-repo queries require approval)."
@@ -630,227 +691,126 @@ impl AegisRuntimeKernel {
                             },
                             "run_id": {
                                 "type": "integer",
-                                "description": "Optional GitHub Actions workflow run ID to inspect (returns status + failed log tail)."
+                                "description": "(`kind: 'ci'`) Optional GitHub Actions workflow run ID to inspect (returns status + failed log tail)."
                             },
                             "job_id": {
                                 "type": "integer",
-                                "description": "Optional GitHub Actions job ID to inspect logs for directly."
+                                "description": "(`kind: 'ci'`) Optional GitHub Actions job ID to inspect logs for directly."
                             },
                             "branch": {
                                 "type": "string",
-                                "description": "Optional branch filter when listing recent workflow runs."
-                            },
-                            "limit": {
-                                "type": "integer",
-                                "description": "Maximum workflow runs to return when listing (1..=20, default 8)."
+                                "description": "(`kind: 'ci'`) Optional branch filter when listing recent workflow runs."
                             },
                             "failed_only": {
                                 "type": "boolean",
-                                "description": "Fetch only failed step logs (`--log-failed`, default true) vs full log (`--log`) when `run_id` is given."
+                                "description": "(`kind: 'ci'`) Fetch only failed step logs (`--log-failed`, default true) vs full log (`--log`) when `run_id` is given."
                             },
                             "tail_lines": {
                                 "type": "integer",
-                                "description": "Maximum trailing log lines to return after DLP secret redaction (1..=400, default 120)."
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "github_ci_rerun",
-                    "description": "[Lease-Gated] Rerun failed jobs (or entire workflow / single job) for a GitHub Actions workflow run via the host broker after human approval.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "run_id": {
-                                "type": "integer",
-                                "description": "GitHub Actions workflow run ID to rerun."
+                                "description": "(`kind: 'ci'`) Maximum trailing log lines to return after DLP secret redaction (1..=400, default 120)."
                             },
-                            "repo": {
-                                "type": "string",
-                                "description": "GitHub repository slug (`owner/name`); defaults to host `origin`."
-                            },
-                            "workspace_repo": {
-                                "type": "string",
-                                "description": "Optional child repository subpath relative to workspace root used to auto-detect origin owner/name in multi-repo workspaces."
-                            },
-                            "failed_only": {
-                                "type": "boolean",
-                                "description": "Rerun only failed jobs (`--failed`, default true)."
-                            },
-                            "job_id": {
-                                "type": "integer",
-                                "description": "Optional specific job ID to rerun."
-                            },
-                            "totp": {
-                                "type": "string",
-                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
-                            }
-                        },
-                        "required": ["run_id"]
-                    }
-                },
-                {
-                    "name": "github_pr_inspect",
-                    "description": "[Zero-Prompt Same-Repo / Approval Cross-Repo] List or inspect GitHub Pull Requests, review status, checks, comments, and DLP-redacted diff via the host broker.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
                             "pr_number": {
                                 "type": "integer",
-                                "description": "Pull Request number to inspect (lists PRs when omitted)."
+                                "description": "(`kind: 'pr'`) Pull Request number to inspect (lists PRs when omitted)."
+                            },
+                            "issue_number": {
+                                "type": "integer",
+                                "description": "(`kind: 'issue'`) Issue number to inspect (lists issues when omitted)."
                             },
                             "state": {
                                 "type": "string",
                                 "enum": ["open", "closed", "merged", "all"],
-                                "description": "Filter PR state when listing (default: 'open')."
+                                "description": "(`kind: 'pr'|'issue'`) Filter state when listing (default: 'open'; 'merged' is PR-only)."
                             },
                             "limit": {
                                 "type": "integer",
-                                "description": "Maximum PRs to return when listing (1..=30, default 10)."
+                                "description": "Maximum items to return when listing (1..=20 for `ci` default 8; 1..=30 for `pr`/`issue` default 10)."
                             },
                             "include_comments": { "type": "boolean" },
                             "include_checks": { "type": "boolean" },
-                            "include_diff": { "type": "boolean" },
-                            "repo": {
-                                "type": "string",
-                                "description": "GitHub repository slug (`owner/name`); defaults to host `origin`."
-                            },
-                            "workspace_repo": {
-                                "type": "string",
-                                "description": "Optional child repository subpath relative to workspace root used to auto-detect origin owner/name in multi-repo workspaces."
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "github_issue_inspect",
-                    "description": "[Zero-Prompt Same-Repo / Approval Cross-Repo] List or inspect GitHub Issues and comments with DLP secret redaction via the host broker.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "issue_number": {
-                                "type": "integer",
-                                "description": "Issue number to inspect (lists issues when omitted)."
-                            },
-                            "state": {
-                                "type": "string",
-                                "enum": ["open", "closed", "all"],
-                                "description": "Filter issue state when listing (default: 'open')."
-                            },
-                            "limit": {
-                                "type": "integer",
-                                "description": "Maximum issues to return when listing (1..=30, default 10)."
-                            },
-                            "include_comments": { "type": "boolean" },
-                            "repo": {
-                                "type": "string",
-                                "description": "GitHub repository slug (`owner/name`); defaults to host `origin`."
-                            },
-                            "workspace_repo": {
-                                "type": "string",
-                                "description": "Optional child repository subpath relative to workspace root used to auto-detect origin owner/name in multi-repo workspaces."
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "github_pr_create",
-                    "description": "[Lease-Gated] Create a GitHub Pull Request after outbound DLP secret scanning and human approval (SHA-256 pinned to title/body/head/base).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "title": { "type": "string" },
-                            "body": { "type": "string" },
-                            "base": { "type": "string" },
-                            "head": { "type": "string" },
-                            "draft": { "type": "boolean" },
-                            "repo": {
-                                "type": "string",
-                                "description": "GitHub repository slug (`owner/name`); defaults to host `origin`."
-                            },
-                            "workspace_repo": {
-                                "type": "string",
-                                "description": "Optional child repository subpath relative to workspace root used to auto-detect origin owner/name in multi-repo workspaces."
-                            },
-                            "totp": {
-                                "type": "string",
-                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
-                            }
+                            "include_diff": { "type": "boolean" }
                         },
-                        "required": ["title"]
+                        "required": ["kind"]
                     }
                 },
                 {
-                    "name": "github_comment_create",
-                    "description": "[Lease-Gated] Post a GitHub Pull Request or Issue comment after outbound DLP secret scanning and human approval (SHA-256 pinned to repo/number/body).",
+                    "name": "github_mutate",
+                    "description": "[Lease-Gated] Perform DLP-guarded GitHub mutations via the host broker after human approval: rerun Actions workflows (`action: 'ci_rerun'`), create a Pull Request (`action: 'pr_create'`), post a PR/Issue comment (`action: 'comment_create'`), or merge a Pull Request (`action: 'pr_merge'`, destructive one-shot approval).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "number": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["ci_rerun", "pr_create", "comment_create", "pr_merge"],
+                                "description": "GitHub mutation to execute."
+                            },
+                            "repo": {
+                                "type": "string",
+                                "description": "GitHub repository slug (`owner/name`); defaults to host `origin`."
+                            },
+                            "workspace_repo": {
+                                "type": "string",
+                                "description": "Optional child repository subpath relative to workspace root used to auto-detect origin owner/name in multi-repo workspaces."
+                            },
+                            "run_id": {
                                 "type": "integer",
-                                "description": "Target Pull Request or Issue number."
+                                "description": "(`ci_rerun`) GitHub Actions workflow run ID to rerun."
+                            },
+                            "failed_only": {
+                                "type": "boolean",
+                                "description": "(`ci_rerun`) Rerun only failed jobs (`--failed`, default true)."
+                            },
+                            "job_id": {
+                                "type": "integer",
+                                "description": "(`ci_rerun`) Optional specific job ID to rerun."
+                            },
+                            "title": {
+                                "type": "string",
+                                "description": "(`pr_create`) Pull Request title."
                             },
                             "body": {
                                 "type": "string",
-                                "description": "Markdown comment body (checked fail-closed by DLP)."
+                                "description": "(`pr_create` / `comment_create` / `pr_merge`) Markdown body text (checked fail-closed by DLP)."
                             },
-                            "repo": {
+                            "base": {
                                 "type": "string",
-                                "description": "GitHub repository slug (`owner/name`); defaults to host `origin`."
+                                "description": "(`pr_create`) Target base branch."
                             },
-                            "workspace_repo": {
+                            "head": {
                                 "type": "string",
-                                "description": "Optional child repository subpath relative to workspace root used to auto-detect origin owner/name in multi-repo workspaces."
+                                "description": "(`pr_create`) Source head branch."
                             },
-                            "totp": {
-                                "type": "string",
-                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
-                            }
-                        },
-                        "required": ["number", "body"]
-                    }
-                },
-                {
-                    "name": "github_pr_merge",
-                    "description": "[Lease-Gated · Destructive] Merge an approved GitHub Pull Request via the host broker after explicit human approval (SHA-256 pinned to pr_number/method/delete_branch/subject/body).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
+                            "draft": {
+                                "type": "boolean",
+                                "description": "(`pr_create`) Create PR as draft."
+                            },
+                            "number": {
+                                "type": "integer",
+                                "description": "(`comment_create`) Target Pull Request or Issue number."
+                            },
                             "pr_number": {
                                 "type": "integer",
-                                "description": "Pull Request number to merge."
+                                "description": "(`pr_merge`) Pull Request number to merge."
                             },
                             "method": {
                                 "type": "string",
                                 "enum": ["merge", "squash", "rebase"],
-                                "description": "Merge strategy (default: 'squash')."
+                                "description": "(`pr_merge`) Merge strategy (default: 'squash')."
                             },
                             "delete_branch": {
                                 "type": "boolean",
-                                "description": "Whether to delete the remote head branch after merge (default: false)."
+                                "description": "(`pr_merge`) Whether to delete the remote head branch after merge (default: false)."
                             },
                             "subject": {
                                 "type": "string",
-                                "description": "Optional custom merge commit subject (checked fail-closed by DLP)."
-                            },
-                            "body": {
-                                "type": "string",
-                                "description": "Optional custom merge commit message body (checked fail-closed by DLP)."
-                            },
-                            "repo": {
-                                "type": "string",
-                                "description": "GitHub repository slug (`owner/name`); defaults to host `origin`."
-                            },
-                            "workspace_repo": {
-                                "type": "string",
-                                "description": "Optional child repository subpath relative to workspace root used to auto-detect origin owner/name in multi-repo workspaces."
+                                "description": "(`pr_merge`) Optional custom merge commit subject (checked fail-closed by DLP)."
                             },
                             "totp": {
                                 "type": "string",
                                 "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
                             }
                         },
-                        "required": ["pr_number"]
+                        "required": ["action"]
                     }
                 },
                 {
@@ -994,78 +954,75 @@ impl AegisRuntimeKernel {
                     }
                 },
                 {
-                    "name": "org_artifact_publish",
-                    "description": "[Zero-Prompt Intra-Org] Publish an immutable artifact (UTF-8 text, base64 payload, or sandbox file via `source_path`) to the Organization's CAS store for peer Agents.",
+                    "name": "org_artifact",
+                    "description": "[Zero-Prompt Intra-Org] Publish or fetch immutable artifacts in the Organization's CAS store: `action: 'publish'` (UTF-8 `content`, `content_base64`, or sandbox `source_path`) or `action: 'fetch'` (by `uri`, optionally writing raw bytes directly to `dest_path`).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "name": { "type": "string" },
-                            "content": { "type": "string" },
+                            "action": {
+                                "type": "string",
+                                "enum": ["publish", "fetch"],
+                                "description": "Artifact operation to perform."
+                            },
+                            "name": {
+                                "type": "string",
+                                "description": "(`publish`) Artifact name."
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "(`publish`) UTF-8 content."
+                            },
                             "content_base64": {
                                 "type": "string",
-                                "description": "Optional base64-encoded binary content (alternative to `content` / `source_path`)."
+                                "description": "(`publish`) Optional base64-encoded binary content (alternative to `content` / `source_path`)."
                             },
                             "source_path": {
                                 "type": "string",
-                                "description": "Optional path inside CoW shadow or $TMPDIR/agent_home to publish raw bytes without passing content through JSON."
+                                "description": "(`publish`) Optional path inside CoW shadow or $TMPDIR/agent_home to publish raw bytes without passing content through JSON."
                             },
                             "content_type": { "type": "string" },
-                            "metadata": { "type": "object" }
-                        },
-                        "required": ["name"]
-                    }
-                },
-                {
-                    "name": "org_artifact_fetch",
-                    "description": "[Zero-Prompt Intra-Org] Fetch an artifact from the Organization's CAS store by `artifact://<org>/sha256:<hash>` (pass `dest_path` to write raw bytes directly into your CoW shadow workspace).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "uri": { "type": "string" },
+                            "metadata": { "type": "object" },
+                            "uri": {
+                                "type": "string",
+                                "description": "(`fetch`) Artifact URI (`artifact://<org>/sha256:<hash>`)."
+                            },
                             "dest_path": {
                                 "type": "string",
-                                "description": "Optional relative path in your CoW shadow workspace to write raw artifact bytes directly without JSON serialization."
+                                "description": "(`fetch`) Optional relative path in your CoW shadow workspace to write raw artifact bytes directly without JSON serialization."
                             }
                         },
-                        "required": ["uri"]
+                        "required": ["action"]
                     }
                 },
                 {
-                    "name": "org_kv_put",
-                    "description": "[Zero-Prompt Intra-Org] Store a versioned key-value entry in the Organization shared store.",
+                    "name": "org_kv",
+                    "description": "[Zero-Prompt Intra-Org] Store or read versioned key-value entries in the Organization shared store (`action: 'put' | 'get'`).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["put", "get"],
+                                "description": "KV operation to perform."
+                            },
                             "namespace": { "type": "string" },
                             "key": { "type": "string" },
                             "value": {},
                             "expected_version": { "type": "integer" }
                         },
-                        "required": ["key", "value"]
-                    }
-                },
-                {
-                    "name": "org_kv_get",
-                    "description": "[Zero-Prompt Intra-Org] Read a key-value entry from the Organization shared store.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "namespace": { "type": "string" },
-                            "key": { "type": "string" }
-                        },
-                        "required": ["key"]
+                        "required": ["action", "key"]
                     }
                 },
                 {
                     "name": "ipc_list_peers",
-                    "description": "[Zero-Prompt] Discover both current-Organization peers (`peers`) and the Global Workstation Peer List across all active repositories (`global_peers`, with Google A2A `agent_card`, `<org_id>/<agent_id>` address, `skills`, client, PID, liveness, and `workspace_root`). Automatically prunes exited client processes.",
+                    "description": "[Zero-Prompt] Discover current-Organization peers (`peers`) and, when `scope` is `'all'` or `'global'` for local workstation peers, the Global Workstation Peer List across all active repositories (`global_peers`, with Google A2A `agent_card`, `<org_id>/<agent_id>` address, `skills`, client, PID, liveness, and `workspace_root`). Automatically prunes exited client processes.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "scope": {
                                 "type": "string",
-                                "enum": ["all", "global", "org"],
-                                "description": "Optional scope ('all' default returns both org `peers` and workstation-wide `global_peers`)."
+                                "enum": ["org", "all", "global"],
+                                "description": "Optional scope ('org' default returns same-org `peers`; 'all' or 'global' also returns workstation-wide `global_peers` for local workstation callers)."
                             },
                             "skill_tag": {
                                 "type": "string",
@@ -1075,191 +1032,143 @@ impl AegisRuntimeKernel {
                     }
                 },
                 {
-                    "name": "ipc_update_card",
-                    "description": "[Zero-Prompt] Update this Agent's Google A2A `AgentCard` (`summary` and advertised `skills`) in the global peer registry.",
+                    "name": "ipc_task",
+                    "description": "[Zero-Prompt] Inspect, list, or transition stateful Google A2A Tasks: `action: 'list'` (default, list org tasks), `action: 'get'` (fetch task + subtasks + audit trace by `task_id`), or `action: 'update'` (transition `state` and optionally attach output `artifacts`).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "summary": { "type": "string" },
-                            "skills": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "id": { "type": "string" },
-                                        "name": { "type": "string" },
-                                        "description": { "type": "string" },
-                                        "tags": { "type": "array", "items": { "type": "string" } }
-                                    },
-                                    "required": ["id", "name"]
-                                }
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "ipc_task_update",
-                    "description": "[Zero-Prompt] Transition a Google A2A `Task` state (`working`, `input-required`, `completed`, `failed`, `canceled`, `rejected`) and optionally attach output `artifacts`.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "task_id": { "type": "string" },
+                            "action": {
+                                "type": "string",
+                                "enum": ["list", "get", "update"],
+                                "description": "Task operation (default: 'list')."
+                            },
+                            "task_id": {
+                                "type": "string",
+                                "description": "(`get` / `update`) Target A2A Task ID."
+                            },
+                            "include_audit_trace": {
+                                "type": "boolean",
+                                "description": "(`get`) If true (default), include the task's Flight Recorder audit trail and SHA-256 hash chain verification."
+                            },
+                            "scope": {
+                                "type": "string",
+                                "enum": ["org"],
+                                "default": "org",
+                                "description": "(`list`) Listing scope (organization-only)."
+                            },
+                            "agent_id": {
+                                "type": "string",
+                                "description": "(`list`) Optional assignee agent filter."
+                            },
                             "state": {
                                 "type": "string",
-                                "enum": ["submitted", "working", "input-required", "completed", "failed", "canceled", "rejected"]
+                                "enum": ["submitted", "working", "input-required", "completed", "failed", "canceled", "rejected"],
+                                "description": "(`update`) Target A2A Task state."
                             },
                             "message": { "type": "string" },
                             "artifacts": { "type": "array" },
-                            "expected_revision": { "type": "integer", "description": "Optional CAS revision; rejects the update if the task has moved." }
-                        },
-                        "required": ["task_id", "state"]
-                    }
-                },
-                {
-                    "name": "ipc_task_get",
-                    "description": "[Zero-Prompt] Retrieve a stateful Google A2A `Task` by `task_id` (including `state`, `parts`, `artifacts`, transition `history`, child `subtasks`, and tamper-evident SHA-256 `audit_trace`).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "task_id": { "type": "string" },
-                            "include_audit_trace": {
-                                "type": "boolean",
-                                "description": "If true (default), include the task's Flight Recorder audit trail and SHA-256 hash chain verification."
-                            }
-                        },
-                        "required": ["task_id"]
-                    }
-                },
-                {
-                    "name": "ipc_task_list",
-                    "description": "[Zero-Prompt] List stateful Google A2A `Task`s (with parent/child hierarchy, claimed paths, and hash chain health) in the caller's Organization. Cross-org listing is operator-only.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "scope": { "type": "string", "enum": ["org"], "default": "org" },
-                            "agent_id": { "type": "string" }
-                        }
-                    }
-                },
-                {
-                    "name": "ipc_wait",
-                    "description": "[Zero-Prompt] Reactive synchronization primitive: wait without busy-polling until a delegated `task_id` changes state, new inbox messages arrive (`wait_for_inbox`), or peer-held `claim_paths` are released (optionally auto-claiming and auto-rebasing your CoW shadow workspace onto the peer's latest commit).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "task_id": {
-                                "type": "string",
-                                "description": "Optional A2A task ID to watch for state transitions or completion."
-                            },
-                            "since_revision": {
+                            "expected_revision": {
                                 "type": "integer",
-                                "description": "Optional task revision baseline; returns immediately if the task's revision has already advanced past this number."
-                            },
-                            "claim_paths": {
-                                "type": "array",
-                                "items": { "type": "string" },
-                                "description": "Optional repo paths/globs to wait on until released by peers."
-                            },
-                            "auto_claim": {
-                                "type": "boolean",
-                                "description": "If true (default), automatically claim `claim_paths` and run `refresh_from_host` as soon as they are released."
-                            },
-                            "wait_for_inbox": {
-                                "type": "boolean",
-                                "description": "If true, wake up as soon as any unread message arrives in this Agent's inbox."
-                            },
-                            "timeout_ms": {
-                                "type": "integer",
-                                "description": "Maximum wait duration in milliseconds (default: 15000, max: 120000)."
+                                "description": "(`update`) Optional CAS revision; rejects the update if the task has moved."
                             }
                         }
                     }
                 },
                 {
                     "name": "ipc_send",
-                    "description": "[Zero-Prompt] Send a direct point-to-point message to a peer Agent (`to_agent` accepts either `<agent_id>` or global `<org_id>/<agent_id>`).",
+                    "description": "[Zero-Prompt] Send an IPC message to peer Agent(s): direct message (`action: 'send'`, default), topic broadcast (`action: 'publish'`), structured A2A task delegation (`action: 'request'`), or reply to a `request` (`action: 'reply'`).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "to_agent": { "type": "string", "description": "Peer `<agent_id>` or global `<org_id>/<agent_id>` address from `ipc_list_peers`." },
-                            "subject": { "type": "string" },
-                            "payload": { "type": "object" },
-                            "attachments": { "type": "array", "items": { "type": "string" } }
-                        },
-                        "required": ["to_agent", "subject", "payload"]
-                    }
-                },
-                {
-                    "name": "ipc_request",
-                    "description": "[Zero-Prompt] Delegate a structured task to a peer Agent (`to_agent` accepts either `<agent_id>` or global `<org_id>/<agent_id>`) and correlate its `ipc_reply`.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "to_agent": { "type": "string", "description": "Peer `<agent_id>` or global `<org_id>/<agent_id>` address from `ipc_list_peers`." },
+                            "action": {
+                                "type": "string",
+                                "enum": ["send", "publish", "request", "reply"],
+                                "description": "Message mode (default: 'send', or 'publish' if `topic` is set without `to_agent`)."
+                            },
+                            "to_agent": {
+                                "type": "string",
+                                "description": "(`send` / `request`) Peer `<agent_id>` or global `<org_id>/<agent_id>` address from `ipc_list_peers`."
+                            },
+                            "topic": {
+                                "type": "string",
+                                "description": "(`publish`) Broadcast topic name."
+                            },
+                            "msg_id": {
+                                "type": "string",
+                                "description": "(`reply`) Original `request` message ID."
+                            },
                             "subject": { "type": "string" },
                             "payload": { "type": "object" },
                             "attachments": { "type": "array", "items": { "type": "string" } },
-                            "timeout_secs": { "type": "integer" }
-                        },
-                        "required": ["to_agent", "subject", "payload"]
-                    }
-                },
-                {
-                    "name": "ipc_reply",
-                    "description": "[Zero-Prompt Intra-Org] Reply to a peer Agent's `ipc_request` with structured output and CAS attachments.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "msg_id": { "type": "string" },
-                            "success": { "type": "boolean" },
-                            "payload": { "type": "object" },
-                            "attachments": { "type": "array", "items": { "type": "string" } }
-                        },
-                        "required": ["msg_id", "payload"]
-                    }
-                },
-                {
-                    "name": "ipc_recv",
-                    "description": "[Zero-Prompt] Receive pending messages and task requests from this Agent's IPC mailbox.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "unread_only": { "type": "boolean" },
-                            "limit": { "type": "integer" }
+                            "success": {
+                                "type": "boolean",
+                                "description": "(`reply`) Whether the delegated task succeeded (default: true)."
+                            },
+                            "timeout_secs": {
+                                "type": "integer",
+                                "description": "(`request`) Optional task timeout in seconds."
+                            },
+                            "parent_task_id": {
+                                "type": "string",
+                                "description": "(`request`) Optional parent A2A task ID."
+                            },
+                            "depends_on": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "(`request`) Optional prerequisite task IDs."
+                            }
                         }
                     }
                 },
                 {
-                    "name": "ipc_publish",
-                    "description": "[Zero-Prompt Intra-Org] Broadcast an event to all peer Agents subscribed to a topic in the Organization.",
+                    "name": "ipc_inbox",
+                    "description": "[Zero-Prompt] Read, acknowledge, or wait on your Agent IPC mailbox and A2A synchronization events: `action: 'recv'` (default, fetch messages), `action: 'ack'` (mark `msg_id` processed), or `action: 'wait'` (wait without busy-polling until `task_id` updates, `wait_for_inbox` receives mail, or `claim_paths` are released).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "topic": { "type": "string" },
-                            "subject": { "type": "string" },
-                            "payload": { "type": "object" },
-                            "attachments": { "type": "array", "items": { "type": "string" } }
-                        },
-                        "required": ["topic", "payload"]
-                    }
-                },
-                {
-                    "name": "ipc_subscribe",
-                    "description": "[Zero-Prompt Intra-Org] Subscribe this Agent principal to one or more Organization broadcast topics.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "topics": { "type": "array", "items": { "type": "string" } }
+                            "action": {
+                                "type": "string",
+                                "enum": ["recv", "ack", "wait"],
+                                "description": "Inbox operation (default: 'recv')."
+                            },
+                            "unread_only": {
+                                "type": "boolean",
+                                "description": "(`recv`) Return only unread/pending messages (default: true)."
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "(`recv`) Maximum messages to return (default: 20)."
+                            },
+                            "msg_id": {
+                                "type": "string",
+                                "description": "(`ack`) Message ID to acknowledge."
+                            },
+                            "task_id": {
+                                "type": "string",
+                                "description": "(`wait`) Optional A2A task ID to watch for state transitions or completion."
+                            },
+                            "since_revision": {
+                                "type": "integer",
+                                "description": "(`wait`) Optional task revision baseline."
+                            },
+                            "claim_paths": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "(`wait`) Optional repo paths/globs to wait on until released by peers."
+                            },
+                            "auto_claim": {
+                                "type": "boolean",
+                                "description": "(`wait`) If true (default), automatically claim `claim_paths` and run `refresh_from_host` once released."
+                            },
+                            "wait_for_inbox": {
+                                "type": "boolean",
+                                "description": "(`wait`) If true, wake up as soon as any unread message arrives in this Agent's inbox."
+                            },
+                            "timeout_ms": {
+                                "type": "integer",
+                                "description": "(`wait`) Maximum wait duration in milliseconds (default: 15000, max: 120000)."
+                            }
                         }
-                    }
-                },
-                {
-                    "name": "ipc_ack",
-                    "description": "[Zero-Prompt Intra-Org] Acknowledge and mark an IPC message ID as processed.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": { "msg_id": { "type": "string" } },
-                        "required": ["msg_id"]
                     }
                 },
                 {
@@ -1282,29 +1191,34 @@ impl AegisRuntimeKernel {
                     }
                 },
                 {
-                    "name": "coord_claim",
-                    "description": "[Zero-Prompt Intra-Org] Claim repo paths/globs (e.g. `crates/aos-vfs/**`) for a TTL. `mode: \"write\"` (default) is exclusive; `mode: \"read\"` may coexist with other read claims but conflicts with writes. Peers are notified automatically; writes to write-claimed paths are blocked until release or expiry.",
+                    "name": "coord_lock",
+                    "description": "[Zero-Prompt Intra-Org] Claim or release advisory file locks on repo paths/globs (e.g. `crates/aos-vfs/**`) for a TTL (`action: 'claim' | 'release'`). `mode: \"write\"` (default) is exclusive; `mode: \"read\"` may coexist with other read claims but conflicts with writes. Peers are notified automatically; writes to write-claimed paths are blocked until release or expiry.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "paths": { "type": "array", "items": { "type": "string" } },
+                            "action": {
+                                "type": "string",
+                                "enum": ["claim", "release"],
+                                "description": "Lock operation to perform."
+                            },
+                            "paths": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Repo paths/globs (required for `claim`; optional for `release` to release all claims)."
+                            },
                             "ttl_secs": { "type": "integer" },
                             "note": { "type": "string" },
                             "mode": {
                                 "type": "string",
                                 "enum": ["read", "write"],
                                 "description": "Claim mode; defaults to write."
+                            },
+                            "task_id": {
+                                "type": "string",
+                                "description": "Optional A2A task ID to bind the claim to."
                             }
                         },
-                        "required": ["paths"]
-                    }
-                },
-                {
-                    "name": "coord_release",
-                    "description": "[Zero-Prompt Intra-Org] Release your claims (all of them if `paths` is omitted) and notify peers.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": { "paths": { "type": "array", "items": { "type": "string" } } }
+                        "required": ["action"]
                     }
                 },
                 {
@@ -1386,7 +1300,6 @@ impl AegisRuntimeKernel {
                             "server_id": { "type": "string", "description": "Optional explicit server alias slug." },
                             "scope": { "type": "string", "enum": ["org", "workspace"], "description": "`org` (global across repos, default) or `workspace` (also records zero-secret declaration in `.aegis/mcp.json`)." },
                             "reason": { "type": "string", "description": "Why the agent needs this external MCP." },
-                            "trust": { "type": "string", "enum": ["untrusted", "trusted"], "description": "Requested initial trust posture (defaults to `untrusted`)." },
                             "allow_local_http": { "type": "boolean", "description": "Allow plaintext http:// loopback endpoints (local dev/testing only)." },
                             "totp": { "type": "string", "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval." }
                         },

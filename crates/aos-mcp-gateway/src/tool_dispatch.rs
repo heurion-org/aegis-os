@@ -1,5 +1,208 @@
 use super::*;
 
+fn resolve_ipc_send_policy_action(args: &Value) -> anyhow::Result<&'static str> {
+    if let Some(raw) = args.get("action").and_then(|v| v.as_str()) {
+        return match raw.trim() {
+            "send" => Ok("ipc_send"),
+            "publish" => Ok("ipc_publish"),
+            "request" => Ok("ipc_request"),
+            "reply" => Ok("ipc_reply"),
+            other => bail!(
+                "Invalid ipc_send action '{}'; expected 'send', 'publish', 'request', or 'reply'",
+                other
+            ),
+        };
+    }
+    let has_topic = args
+        .get("topic")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_to = args
+        .get("to_agent")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_topic && !has_to {
+        Ok("ipc_publish")
+    } else {
+        Ok("ipc_send")
+    }
+}
+
+fn derive_policy_action<'a>(tool_name: &'a str, args: &Value) -> anyhow::Result<&'a str> {
+    match tool_name {
+        "workspace_checkpoint" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .context("Missing 'action' for workspace_checkpoint (expected 'snapshot', 'diff', or 'rollback')")?;
+            match action {
+                "snapshot" => Ok("workspace_snapshot"),
+                "diff" => Ok("workspace_diff"),
+                "rollback" => Ok("workspace_rollback"),
+                other => bail!(
+                    "Invalid workspace_checkpoint action '{}'; expected 'snapshot', 'diff', or 'rollback'",
+                    other
+                ),
+            }
+        }
+        "github_inspect" => {
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .context("Missing 'kind' for github_inspect (expected 'ci', 'pr', or 'issue')")?;
+            match kind {
+                "ci" => Ok("github_ci_inspect"),
+                "pr" => Ok("github_pr_inspect"),
+                "issue" => Ok("github_issue_inspect"),
+                other => bail!(
+                    "Invalid github_inspect kind '{}'; expected 'ci', 'pr', or 'issue'",
+                    other
+                ),
+            }
+        }
+        "github_mutate" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .context("Missing 'action' for github_mutate (expected 'ci_rerun', 'pr_create', 'comment_create', or 'pr_merge')")?;
+            match action {
+                "ci_rerun" => Ok("github_ci_rerun"),
+                "pr_create" => Ok("github_pr_create"),
+                "comment_create" => Ok("github_comment_create"),
+                "pr_merge" => Ok("github_pr_merge"),
+                other => bail!(
+                    "Invalid github_mutate action '{}'; expected 'ci_rerun', 'pr_create', 'comment_create', or 'pr_merge'",
+                    other
+                ),
+            }
+        }
+        "org_artifact" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .context("Missing 'action' for org_artifact (expected 'publish' or 'fetch')")?;
+            match action {
+                "publish" => Ok("org_artifact_publish"),
+                "fetch" => Ok("org_artifact_fetch"),
+                other => bail!(
+                    "Invalid org_artifact action '{}'; expected 'publish' or 'fetch'",
+                    other
+                ),
+            }
+        }
+        "org_kv" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .context("Missing 'action' for org_kv (expected 'put' or 'get')")?;
+            match action {
+                "put" => Ok("org_kv_put"),
+                "get" => Ok("org_kv_get"),
+                other => bail!("Invalid org_kv action '{}'; expected 'put' or 'get'", other),
+            }
+        }
+        "ipc_task" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("list");
+            match action {
+                "list" => Ok("ipc_task_list"),
+                "get" => Ok("ipc_task_get"),
+                "update" => Ok("ipc_task_update"),
+                other => bail!(
+                    "Invalid ipc_task action '{}'; expected 'list', 'get', or 'update'",
+                    other
+                ),
+            }
+        }
+        "ipc_send" => resolve_ipc_send_policy_action(args),
+        "ipc_inbox" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("recv");
+            match action {
+                "recv" => Ok("ipc_recv"),
+                "ack" => Ok("ipc_ack"),
+                "wait" => Ok("ipc_wait"),
+                other => bail!(
+                    "Invalid ipc_inbox action '{}'; expected 'recv', 'ack', or 'wait'",
+                    other
+                ),
+            }
+        }
+        "coord_lock" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .context("Missing 'action' for coord_lock (expected 'claim' or 'release')")?;
+            match action {
+                "claim" => Ok("coord_claim"),
+                "release" => Ok("coord_release"),
+                other => bail!(
+                    "Invalid coord_lock action '{}'; expected 'claim' or 'release'",
+                    other
+                ),
+            }
+        }
+        "workspace_snapshot"
+        | "workspace_diff"
+        | "workspace_rollback"
+        | "workspace_export_pr"
+        | "github_ci_inspect"
+        | "github_pr_inspect"
+        | "github_issue_inspect"
+        | "github_ci_rerun"
+        | "github_pr_create"
+        | "github_comment_create"
+        | "github_pr_merge"
+        | "org_artifact_publish"
+        | "org_artifact_fetch"
+        | "org_kv_put"
+        | "org_kv_get"
+        | "ipc_update_card"
+        | "ipc_task_update"
+        | "ipc_task_get"
+        | "ipc_task_list"
+        | "ipc_request"
+        | "ipc_reply"
+        | "ipc_recv"
+        | "ipc_publish"
+        | "ipc_subscribe"
+        | "ipc_ack"
+        | "ipc_wait"
+        | "coord_claim"
+        | "coord_release"
+        | "fs_list"
+        | "proc_manage"
+        | "mcp_mount_server" => {
+            bail!("Unknown Aegis OS MCP tool '{}'", tool_name)
+        }
+        other => Ok(other),
+    }
+}
+
+fn peer_matches_skill_tag(p: &aos_core::PeerInfo, tag: &str) -> bool {
+    p.capabilities.iter().any(|c| c.to_lowercase().contains(tag))
+        || p.skills.iter().any(|s| {
+            s.id.to_lowercase().contains(tag)
+                || s.name.to_lowercase().contains(tag)
+                || s.tags.iter().any(|t| t.to_lowercase().contains(tag))
+        })
+        || p.summary
+            .as_ref()
+            .is_some_and(|sum| sum.to_lowercase().contains(tag))
+}
+
 impl AegisRuntimeKernel {
     pub async fn call_tool(
         &self,
@@ -26,7 +229,9 @@ impl AegisRuntimeKernel {
             .cloned()
             .with_context(|| format!("Agent environment '{}' is not initialized", key))?;
 
-        if tool_name == "workspace_commit" {
+        let policy_action = derive_policy_action(tool_name, &args)?;
+
+        if policy_action == "workspace_commit" {
             let _ = env.workspace.refresh_from_host().await;
         }
 
@@ -445,7 +650,7 @@ impl AegisRuntimeKernel {
             pre_commit_evidence_hash = Some(plan.evidence_hash.clone());
             pre_import_plan = Some(plan);
         } else if matches!(
-            tool_name,
+            policy_action,
             "github_ci_inspect" | "github_pr_inspect" | "github_issue_inspect"
         ) {
             let (resource, meta) =
@@ -461,7 +666,7 @@ impl AegisRuntimeKernel {
             if let Some(ev) = audit_metadata.get("evidence_hash").and_then(|v| v.as_str()) {
                 pre_commit_evidence_hash = Some(ev.to_string());
             }
-        } else if tool_name == "github_ci_rerun" {
+        } else if policy_action == "github_ci_rerun" {
             let (plan, resource, meta) =
                 Self::prepare_github_ci_rerun_plan(env.workspace.host_source_root(), &args)?;
             target_resource = resource;
@@ -474,7 +679,7 @@ impl AegisRuntimeKernel {
             }
             pre_commit_evidence_hash = Some(plan.evidence_hash.clone());
             pre_ci_rerun_plan = Some(plan);
-        } else if tool_name == "github_pr_create" {
+        } else if policy_action == "github_pr_create" {
             let (plan, resource, diffs, meta) =
                 Self::prepare_github_pr_create_plan(env.workspace.host_source_root(), &args)?;
             target_resource = resource;
@@ -488,7 +693,7 @@ impl AegisRuntimeKernel {
             pre_commit_diffs = Some(diffs);
             pre_commit_evidence_hash = Some(plan.evidence_hash.clone());
             pre_pr_create_plan = Some(plan);
-        } else if tool_name == "github_comment_create" {
+        } else if policy_action == "github_comment_create" {
             let (plan, resource, diffs, meta) =
                 Self::prepare_github_comment_create_plan(env.workspace.host_source_root(), &args)?;
             target_resource = resource;
@@ -502,7 +707,7 @@ impl AegisRuntimeKernel {
             pre_commit_diffs = Some(diffs);
             pre_commit_evidence_hash = Some(plan.evidence_hash.clone());
             pre_comment_create_plan = Some(plan);
-        } else if tool_name == "github_pr_merge" {
+        } else if policy_action == "github_pr_merge" {
             let (plan, resource, diffs, meta) =
                 Self::prepare_github_pr_merge_plan(env.workspace.host_source_root(), &args)?;
             target_resource = resource;
@@ -571,7 +776,7 @@ impl AegisRuntimeKernel {
         }
         let mut resolved_cross_org_peer: Option<(String, String)> = None;
 
-        if matches!(tool_name, "ipc_send" | "ipc_request") {
+        if matches!(policy_action, "ipc_send" | "ipc_request") {
             if let Some(raw_to) = args.get("to_agent").and_then(|v| v.as_str()) {
                 let cleaned = raw_to.strip_prefix("agent:").unwrap_or(raw_to);
                 let all_peers = self.ipc.list_all_peers().await.unwrap_or_default();
@@ -631,12 +836,11 @@ impl AegisRuntimeKernel {
 
         let mut policy_matched_rule: Option<String> = None;
         if matches!(
-            tool_name,
+            policy_action,
             "fs_read"
                 | "fs_write"
                 | "fs_edit"
                 | "fs_delete"
-                | "fs_list"
                 | "fs_glob"
                 | "fs_grep"
                 | "workspace_status"
@@ -649,20 +853,19 @@ impl AegisRuntimeKernel {
                 | "github_pr_inspect"
                 | "github_issue_inspect"
                 | "proc_exec"
-                | "proc_manage"
         ) {
             if let Some(obj) = audit_metadata.as_object_mut() {
                 obj.insert("owner_agent_id".to_string(), json!(identity.agent_id));
             }
         }
         if !matches!(
-            tool_name,
+            policy_action,
             "policy_grant_lease" | "policy_approve_escalation" | "policy_list_escalations"
         ) {
             match self
                 .authorize_and_audit(
                     identity,
-                    tool_name,
+                    policy_action,
                     &target_org,
                     &target_resource,
                     audit_metadata,
@@ -678,7 +881,7 @@ impl AegisRuntimeKernel {
                     suggested_lease_scope,
                 } => {
                     if matches!(
-                        tool_name,
+                        policy_action,
                         "workspace_commit"
                             | "fs_export_file"
                             | "fs_import_file"
@@ -1344,7 +1547,7 @@ impl AegisRuntimeKernel {
                 }))
             }
 
-            "fs_glob" | "fs_list" => {
+            "fs_glob" => {
                 let filter = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
                 let trimmed_filter = filter.trim();
                 let tmp_sub_filter = if trimmed_filter == "$TMPDIR" || trimmed_filter == "${TMPDIR}"
@@ -1570,41 +1773,42 @@ impl AegisRuntimeKernel {
                 }))
             }
 
-            "workspace_snapshot" => {
-                let label = args
-                    .get("label")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("manual-checkpoint");
-                let snap = env.workspace.create_snapshot(label).await?;
-                Ok(serde_json::to_value(snap)?)
-            }
-
-            "workspace_diff" => {
-                let snap_id = args.get("snapshot_id").and_then(|v| v.as_str());
-                let refresh = if snap_id.is_none() {
-                    Some(env.workspace.refresh_from_host().await?)
-                } else {
-                    None
-                };
-                let diffs = env.workspace.diff(snap_id).await?;
-                Ok(json!({
-                    "base": snap_id.unwrap_or("host_source"),
-                    "auto_refresh": refresh,
-                    "changes": diffs
-                }))
-            }
-
-            "workspace_rollback" => {
-                let snap_id = args
-                    .get("snapshot_id")
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'snapshot_id'")?;
-                env.workspace.rollback(snap_id).await?;
-                Ok(json!({
-                    "status": "rolled_back",
-                    "snapshot_id": snap_id
-                }))
-            }
+            "workspace_checkpoint" => match policy_action {
+                "workspace_snapshot" => {
+                    let label = args
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("manual-checkpoint");
+                    let snap = env.workspace.create_snapshot(label).await?;
+                    Ok(serde_json::to_value(snap)?)
+                }
+                "workspace_diff" => {
+                    let snap_id = args.get("snapshot_id").and_then(|v| v.as_str());
+                    let refresh = if snap_id.is_none() {
+                        Some(env.workspace.refresh_from_host().await?)
+                    } else {
+                        None
+                    };
+                    let diffs = env.workspace.diff(snap_id).await?;
+                    Ok(json!({
+                        "base": snap_id.unwrap_or("host_source"),
+                        "auto_refresh": refresh,
+                        "changes": diffs
+                    }))
+                }
+                "workspace_rollback" => {
+                    let snap_id = args
+                        .get("snapshot_id")
+                        .and_then(|v| v.as_str())
+                        .context("Missing 'snapshot_id'")?;
+                    env.workspace.rollback(snap_id).await?;
+                    Ok(json!({
+                        "status": "rolled_back",
+                        "snapshot_id": snap_id
+                    }))
+                }
+                other => bail!("Unsupported workspace_checkpoint action '{}'", other),
+            },
 
             "workspace_commit" => {
                 let filter_paths: Option<Vec<String>> = args
@@ -1916,32 +2120,6 @@ impl AegisRuntimeKernel {
                 Ok(payload)
             }
 
-            "workspace_export_pr" => {
-                let branch_name = args
-                    .get("branch_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let commit_title = args
-                    .get("commit_title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let workspace_id = args.get("workspace_id").and_then(|v| v.as_str());
-                let overwrite_binaries = args
-                    .get("overwrite_binaries")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                self.paas
-                    .export_workspace_pr(
-                        self,
-                        identity,
-                        workspace_id,
-                        branch_name,
-                        commit_title,
-                        overwrite_binaries,
-                    )
-                    .await
-            }
-
             "workspace_git_inspect" => execute_workspace_git_inspect(&env, &args).await,
 
             "workspace_git" => {
@@ -1949,39 +2127,42 @@ impl AegisRuntimeKernel {
                 execute_workspace_git_plan(self, &env, plan, identity).await
             }
 
-            "github_ci_inspect" => {
-                execute_github_ci_inspect(env.workspace.host_source_root(), &args).await
-            }
+            "github_inspect" => match policy_action {
+                "github_ci_inspect" => {
+                    execute_github_ci_inspect(env.workspace.host_source_root(), &args).await
+                }
+                "github_pr_inspect" => {
+                    execute_github_pr_inspect(env.workspace.host_source_root(), &args).await
+                }
+                "github_issue_inspect" => {
+                    execute_github_issue_inspect(env.workspace.host_source_root(), &args).await
+                }
+                other => bail!("Unsupported github_inspect action '{}'", other),
+            },
 
-            "github_ci_rerun" => {
-                let plan = pre_ci_rerun_plan.context("Missing pre-validated github_ci_rerun plan")?;
-                execute_github_ci_rerun(plan).await
-            }
-
-            "github_pr_inspect" => {
-                execute_github_pr_inspect(env.workspace.host_source_root(), &args).await
-            }
-
-            "github_issue_inspect" => {
-                execute_github_issue_inspect(env.workspace.host_source_root(), &args).await
-            }
-
-            "github_pr_create" => {
-                let plan = pre_pr_create_plan.context("Missing pre-validated github_pr_create plan")?;
-                execute_github_pr_create(plan).await
-            }
-
-            "github_comment_create" => {
-                let plan = pre_comment_create_plan
-                    .context("Missing pre-validated github_comment_create plan")?;
-                execute_github_comment_create(plan).await
-            }
-
-            "github_pr_merge" => {
-                let plan = pre_pr_merge_plan
-                    .context("Missing pre-validated github_pr_merge plan")?;
-                execute_github_pr_merge(plan).await
-            }
+            "github_mutate" => match policy_action {
+                "github_ci_rerun" => {
+                    let plan = pre_ci_rerun_plan
+                        .context("Missing pre-validated github_ci_rerun plan")?;
+                    execute_github_ci_rerun(plan).await
+                }
+                "github_pr_create" => {
+                    let plan = pre_pr_create_plan
+                        .context("Missing pre-validated github_pr_create plan")?;
+                    execute_github_pr_create(plan).await
+                }
+                "github_comment_create" => {
+                    let plan = pre_comment_create_plan
+                        .context("Missing pre-validated github_comment_create plan")?;
+                    execute_github_comment_create(plan).await
+                }
+                "github_pr_merge" => {
+                    let plan = pre_pr_merge_plan
+                        .context("Missing pre-validated github_pr_merge plan")?;
+                    execute_github_pr_merge(plan).await
+                }
+                other => bail!("Unsupported github_mutate action '{}'", other),
+            },
 
             "pkg_install" => {
                 let plan = pre_pkg_install_plan.context("Missing pre-validated pkg_install plan")?;
@@ -2429,105 +2610,110 @@ impl AegisRuntimeKernel {
             // ----------------------------------------------------------------
             // 3. Intra-Organization Shared CAS Artifacts & KV Tools
             // ----------------------------------------------------------------
-            "org_artifact_publish" => {
+            "org_artifact" => {
                 self.ensure_org_vault(&identity.org_id).await?;
-                let name = args
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'name'")?;
-                let (raw_bytes, inferred_ct): (Vec<u8>, Option<&'static str>) =
-                    if let Some(src_path) = args
-                        .get("source_path")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let (resolved, bytes) = read_sandbox_file_bytes_no_symlink(
-                            env.workspace.shadow_root(),
-                            &env.sandbox.config().agent_home_dir,
-                            &env.sandbox.config().org_agent_pub_dir,
-                            src_path,
-                        )?;
-                        (bytes, Some(infer_mime_type(&resolved)))
-                    } else if let Some(b64) = args
-                        .get("content_base64")
-                        .and_then(|v| v.as_str())
-                    {
-                        let bytes = base64::engine::general_purpose::STANDARD
-                            .decode(b64.trim())
-                            .context("Invalid 'content_base64' in org_artifact_publish")?;
-                        (bytes, Some("application/octet-stream"))
-                    } else if let Some(content) = args.get("content").and_then(|v| v.as_str()) {
-                        (content.as_bytes().to_vec(), None)
-                    } else {
-                        bail!("org_artifact_publish requires one of 'source_path', 'content_base64', or 'content'");
-                    };
-                let content_type = args
-                    .get("content_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_else(|| inferred_ct.unwrap_or("text/plain"));
-                let metadata = args.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                match policy_action {
+                    "org_artifact_publish" => {
+                        let name = args
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .context("Missing 'name'")?;
+                        let (raw_bytes, inferred_ct): (Vec<u8>, Option<&'static str>) =
+                            if let Some(src_path) = args
+                                .get("source_path")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let (resolved, bytes) = read_sandbox_file_bytes_no_symlink(
+                                    env.workspace.shadow_root(),
+                                    &env.sandbox.config().agent_home_dir,
+                                    &env.sandbox.config().org_agent_pub_dir,
+                                    src_path,
+                                )?;
+                                (bytes, Some(infer_mime_type(&resolved)))
+                            } else if let Some(b64) =
+                                args.get("content_base64").and_then(|v| v.as_str())
+                            {
+                                let bytes = base64::engine::general_purpose::STANDARD
+                                    .decode(b64.trim())
+                                    .context("Invalid 'content_base64' in org_artifact")?;
+                                (bytes, Some("application/octet-stream"))
+                            } else if let Some(content) =
+                                args.get("content").and_then(|v| v.as_str())
+                            {
+                                (content.as_bytes().to_vec(), None)
+                            } else {
+                                bail!("org_artifact (action='publish') requires one of 'source_path', 'content_base64', or 'content'");
+                            };
+                        let content_type = args
+                            .get("content_type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_else(|| inferred_ct.unwrap_or("text/plain"));
+                        let metadata = args.get("metadata").cloned().unwrap_or_else(|| json!({}));
 
-                let meta = self
-                    .org_storage
-                    .publish_artifact(
-                        identity,
-                        name,
-                        &raw_bytes,
-                        content_type,
-                        metadata,
-                    )
-                    .await?;
-                Ok(serde_json::to_value(meta)?)
+                        let meta = self
+                            .org_storage
+                            .publish_artifact(
+                                identity,
+                                name,
+                                &raw_bytes,
+                                content_type,
+                                metadata,
+                            )
+                            .await?;
+                        Ok(serde_json::to_value(meta)?)
+                    }
+                    "org_artifact_fetch" => {
+                        let uri = args
+                            .get("uri")
+                            .and_then(|v| v.as_str())
+                            .context("Missing 'uri'")?;
+                        let (meta, bytes) = self.org_storage.fetch_artifact(identity, uri).await?;
+                        if let Some(dest_path) = args
+                            .get("dest_path")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let (clean, full_path) =
+                                shadow_path_for_write(env.workspace.shadow_root(), dest_path)?;
+                            let size_bytes = bytes.len();
+                            aos_core::session::write_bytes_atomic_synced_async(&full_path, bytes)
+                                .await?;
+                            return Ok(json!({
+                                "artifact": meta,
+                                "written_to_shadow": clean,
+                                "size_bytes": size_bytes,
+                            }));
+                        }
+                        if let Ok(text) = String::from_utf8(bytes.clone()) {
+                            return Ok(json!({
+                                "artifact": meta,
+                                "content": text,
+                            }));
+                        }
+                        if bytes.len() <= MAX_INLINE_ARTIFACT_FETCH_BYTES {
+                            return Ok(json!({
+                                "artifact": meta,
+                                "is_binary": true,
+                                "size_bytes": bytes.len(),
+                                "content_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                                "content": String::from_utf8_lossy(&bytes),
+                            }));
+                        }
+                        Ok(json!({
+                            "artifact": meta,
+                            "is_binary": true,
+                            "size_bytes": bytes.len(),
+                            "hint": "Pass dest_path to stage binary artifact directly into your CoW shadow workspace, or pass artifact URI to fs_export_file.",
+                        }))
+                    }
+                    other => bail!("Unsupported org_artifact action '{}'", other),
+                }
             }
 
-            "org_artifact_fetch" => {
-                self.ensure_org_vault(&identity.org_id).await?;
-                let uri = args
-                    .get("uri")
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'uri'")?;
-                let (meta, bytes) = self.org_storage.fetch_artifact(identity, uri).await?;
-                if let Some(dest_path) = args
-                    .get("dest_path")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let (clean, full_path) =
-                        shadow_path_for_write(env.workspace.shadow_root(), dest_path)?;
-                    let size_bytes = bytes.len();
-                    aos_core::session::write_bytes_atomic_synced_async(&full_path, bytes).await?;
-                    return Ok(json!({
-                        "artifact": meta,
-                        "written_to_shadow": clean,
-                        "size_bytes": size_bytes,
-                    }));
-                }
-                if let Ok(text) = String::from_utf8(bytes.clone()) {
-                    return Ok(json!({
-                        "artifact": meta,
-                        "content": text,
-                    }));
-                }
-                if bytes.len() <= MAX_INLINE_ARTIFACT_FETCH_BYTES {
-                    return Ok(json!({
-                        "artifact": meta,
-                        "is_binary": true,
-                        "size_bytes": bytes.len(),
-                        "content_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
-                        "content": String::from_utf8_lossy(&bytes),
-                    }));
-                }
-                Ok(json!({
-                    "artifact": meta,
-                    "is_binary": true,
-                    "size_bytes": bytes.len(),
-                    "hint": "Pass dest_path to stage binary artifact directly into your CoW shadow workspace, or pass artifact URI to fs_export_file.",
-                }))
-            }
-
-            "org_kv_put" => {
+            "org_kv" => {
                 self.ensure_org_vault(&identity.org_id).await?;
                 let ns = args
                     .get("namespace")
@@ -2537,33 +2723,28 @@ impl AegisRuntimeKernel {
                     .get("key")
                     .and_then(|v| v.as_str())
                     .context("Missing 'key'")?;
-                let value = args.get("value").cloned().context("Missing 'value'")?;
-                let exp_ver = args.get("expected_version").and_then(|v| v.as_u64());
-                let entry = self
-                    .org_storage
-                    .kv_put(identity, ns, key, value, exp_ver)
-                    .await?;
-                Ok(serde_json::to_value(entry)?)
-            }
-
-            "org_kv_get" => {
-                self.ensure_org_vault(&identity.org_id).await?;
-                let ns = args
-                    .get("namespace")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("default");
-                let key = args
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'key'")?;
-                let entry = self.org_storage.kv_get(&identity.org_id, ns, key).await?;
-                Ok(json!({ "entry": entry }))
+                match policy_action {
+                    "org_kv_put" => {
+                        let value = args.get("value").cloned().context("Missing 'value'")?;
+                        let exp_ver = args.get("expected_version").and_then(|v| v.as_u64());
+                        let entry = self
+                            .org_storage
+                            .kv_put(identity, ns, key, value, exp_ver)
+                            .await?;
+                        Ok(serde_json::to_value(entry)?)
+                    }
+                    "org_kv_get" => {
+                        let entry = self.org_storage.kv_get(&identity.org_id, ns, key).await?;
+                        Ok(json!({ "entry": entry }))
+                    }
+                    other => bail!("Unsupported org_kv action '{}'", other),
+                }
             }
 
             // ----------------------------------------------------------------
             // 4. First-Class Inter-Agent Communication (IPC) Tools
             // ----------------------------------------------------------------
-            "coord_claim" | "coord_release" => self.coord_claims_tool(identity, tool_name, &args).await,
+            "coord_lock" => self.coord_claims_tool(identity, policy_action, &args).await,
 
             "ipc_list_peers" => {
                 let scope = args
@@ -2573,8 +2754,13 @@ impl AegisRuntimeKernel {
                 let skill_tag = args
                     .get("skill_tag")
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(|s| s.to_lowercase());
-                let peers = self.ipc.list_peers(&identity.org_id).await?;
+                let mut peers = self.ipc.list_peers(&identity.org_id).await?;
+                if let Some(ref tag) = skill_tag {
+                    peers.retain(|p| peer_matches_skill_tag(p, tag));
+                }
                 if matches!(scope, "all" | "global") {
                     let all_peers = self.ipc.list_all_peers().await?;
                     let caller_is_workstation_peer = all_peers.iter().any(|p| {
@@ -2587,19 +2773,9 @@ impl AegisRuntimeKernel {
                             .into_iter()
                             .filter(|p| p.online && p.pid.is_some())
                             .filter(|p| {
-                                skill_tag.as_ref().is_none_or(|tag| {
-                                    p.capabilities.iter().any(|c| c.to_lowercase().contains(tag))
-                                        || p.skills.iter().any(|s| {
-                                            s.id.to_lowercase().contains(tag)
-                                                || s.name.to_lowercase().contains(tag)
-                                                || s.tags
-                                                    .iter()
-                                                    .any(|t| t.to_lowercase().contains(tag))
-                                        })
-                                        || p.summary
-                                            .as_ref()
-                                            .is_some_and(|sum| sum.to_lowercase().contains(tag))
-                                })
+                                skill_tag
+                                    .as_ref()
+                                    .is_none_or(|tag| peer_matches_skill_tag(p, tag))
                             })
                             .map(|p| {
                                 let card = p.to_agent_card("http://127.0.0.1:7080");
@@ -2637,503 +2813,492 @@ impl AegisRuntimeKernel {
                 }))
             }
 
-            "ipc_update_card" => {
-                let summary = args
-                    .get("summary")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let skills: Vec<AgentSkill> = args
-                    .get("skills")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-                let updated = self.ipc.update_agent_card(identity, summary, skills).await?;
-                Ok(json!({
-                    "status": "updated",
-                    "address": updated.address(),
-                    "agent_card": updated.to_agent_card("http://127.0.0.1:7080")
-                }))
-            }
-
-            "ipc_task_update" => {
-                let task_id = args
-                    .get("task_id")
-                    .or_else(|| args.get("id"))
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'task_id'")?;
-                let raw_state = args
-                    .get("state")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("working");
-                let state = match raw_state {
-                    "submitted" => A2ATaskState::Submitted,
-                    "working" => A2ATaskState::Working,
-                    "input-required" | "input_required" => A2ATaskState::InputRequired,
-                    "completed" => A2ATaskState::Completed,
-                    "failed" => A2ATaskState::Failed,
-                    "canceled" | "cancelled" => A2ATaskState::Canceled,
-                    "rejected" => A2ATaskState::Rejected,
-                    other => bail!("Invalid A2A task state '{}'", other),
-                };
-                let message = args
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let artifacts: Vec<A2AArtifact> = args
-                    .get("artifacts")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-                let target_task = self.ipc.get_task(task_id).await?;
-                let caller_is_requester = target_task
-                    .as_ref()
-                    .is_some_and(|t| t.is_requester(&identity.org_id, &identity.agent_id));
-                if !caller_is_requester {
-                    if let Some(active) = self.active_task_id(identity).await {
-                        if active != task_id {
-                            bail!(
-                                "A2A task '{}' is not the agent's active task '{}'",
-                                task_id,
-                                active
-                            );
-                        }
-                    }
-                }
-                let expected_revision = args
-                    .get("expected_revision")
-                    .and_then(|v| v.as_u64());
-                let task = self
-                    .ipc
-                    .update_task_state_cas(
-                        identity,
-                        task_id,
-                        expected_revision,
-                        state,
-                        message,
-                        artifacts,
-                    )
-                    .await?;
-                if task.state.is_terminal() {
-                    self.cleanup_terminal_task(identity, &task.id).await;
-                }
-                Ok(serde_json::to_value(task)?)
-            }
-
-            "ipc_task_get" => {
-                let task_id = args
-                    .get("task_id")
-                    .or_else(|| args.get("id"))
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'task_id'")?;
-                let include_audit = args
-                    .get("include_audit_trace")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let task = self
-                    .ipc
-                    .get_task(task_id)
-                    .await?
-                    .filter(|t| t.visible_to_org(&identity.org_id))
-                    .with_context(|| format!("A2A task '{}' not found", task_id))?;
-                let mut out = serde_json::to_value(&task)?;
-                let subtasks: Vec<_> = self
-                    .ipc
-                    .list_subtasks(task_id)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|t| t.visible_to_org(&identity.org_id))
-                    .collect();
-                if let Some(obj) = out.as_object_mut() {
-                    obj.insert("subtasks_count".to_string(), json!(subtasks.len()));
-                    obj.insert("subtasks".to_string(), json!(subtasks));
-                    if include_audit {
-                        let trace = self
-                            .recorder
-                            .trace_task(&identity.org_id, task_id)
-                            .await
-                            .unwrap_or_default();
-                        let chain_report = self
-                            .recorder
-                            .verify_chain(Some(&identity.org_id))
-                            .await
-                            .unwrap_or_else(|_| json!({ "verified": true }));
-                        obj.insert(
-                            "hash_chain_verified".to_string(),
-                            chain_report
-                                .get("verified")
-                                .cloned()
-                                .unwrap_or(json!(true)),
-                        );
-                        obj.insert("hash_chain_report".to_string(), chain_report);
-                        obj.insert("audit_trace".to_string(), json!(trace));
-                    }
-                }
-                Ok(out)
-            }
-
-            "ipc_task_list" => {
-                let scope = args
-                    .get("scope")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("org");
-                if scope == "all" {
-                    bail!(
-                        "scope='all' is operator-only; agents may only list A2A tasks in their own organization (use scope='org')"
-                    );
-                }
-                if scope != "org" {
-                    bail!("Invalid task list scope '{}'; expected 'org'", scope);
-                }
-                let org_filter = Some(identity.org_id.as_str());
-                let agent_filter = args.get("agent_id").and_then(|v| v.as_str());
-                let tasks = self.ipc.list_tasks(org_filter, agent_filter).await?;
-                let chain_report = self
-                    .recorder
-                    .verify_chain(Some(&identity.org_id))
-                    .await
-                    .unwrap_or_else(|_| json!({ "verified": true }));
-                Ok(json!({
-                    "tasks_count": tasks.len(),
-                    "tasks": tasks,
-                    "hash_chain_verified": chain_report.get("verified").cloned().unwrap_or(json!(true)),
-                    "audit_chain": chain_report
-                }))
-            }
-
-            "ipc_send" | "ipc_request" => {
-                let raw_to_agent = args
-                    .get("to_agent")
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'to_agent'")?;
-                let (dest_org, dest_agent) = match resolved_cross_org_peer {
-                    Some((o, a)) => (o, a),
-                    None => (target_org.clone(), raw_to_agent.to_string()),
-                };
-                let from_field = if dest_org != identity.org_id {
-                    format!("{}/{}", identity.org_id, identity.agent_id)
-                } else {
-                    identity.agent_id.clone()
-                };
-                let subject = args
-                    .get("subject")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("(no subject)");
-                let mut payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
-                if tool_name == "ipc_request" {
-                    let active_tid = self.active_task_id(identity).await;
-                    if let Some(obj) = payload.as_object_mut() {
-                        if obj.get("parent_task_id").is_none() {
-                            if let Some(explicit_parent) =
-                                args.get("parent_task_id").and_then(|v| v.as_str())
-                            {
-                                obj.insert("parent_task_id".to_string(), json!(explicit_parent));
-                            } else if let Some(tid) = active_tid {
-                                obj.insert("parent_task_id".to_string(), json!(tid));
+            "ipc_task" => match policy_action {
+                "ipc_task_update" => {
+                    let task_id = args
+                        .get("task_id")
+                        .or_else(|| args.get("id"))
+                        .and_then(|v| v.as_str())
+                        .context("Missing 'task_id'")?;
+                    let raw_state = args
+                        .get("state")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("working");
+                    let state = match raw_state {
+                        "submitted" => A2ATaskState::Submitted,
+                        "working" => A2ATaskState::Working,
+                        "input-required" | "input_required" => A2ATaskState::InputRequired,
+                        "completed" => A2ATaskState::Completed,
+                        "failed" => A2ATaskState::Failed,
+                        "canceled" | "cancelled" => A2ATaskState::Canceled,
+                        "rejected" => A2ATaskState::Rejected,
+                        other => bail!("Invalid A2A task state '{}'", other),
+                    };
+                    let message = args
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let artifacts: Vec<A2AArtifact> = args
+                        .get("artifacts")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let target_task = self.ipc.get_task(task_id).await?;
+                    let caller_is_requester = target_task
+                        .as_ref()
+                        .is_some_and(|t| t.is_requester(&identity.org_id, &identity.agent_id));
+                    if !caller_is_requester {
+                        if let Some(active) = self.active_task_id(identity).await {
+                            if active != task_id {
+                                bail!(
+                                    "A2A task '{}' is not the agent's active task '{}'",
+                                    task_id,
+                                    active
+                                );
                             }
                         }
-                        if obj.get("depends_on").is_none() {
-                            if let Some(deps) = args.get("depends_on") {
-                                obj.insert("depends_on".to_string(), deps.clone());
-                            }
-                        }
-                        if obj.get("workspace_id").is_none() {
-                            obj.insert(
-                                "workspace_id".to_string(),
-                                json!(env.workspace.shadow_root().display().to_string()),
-                            );
-                        }
                     }
-                }
-                let attachments: Vec<String> = args
-                    .get("attachments")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-
-                let kind = if tool_name == "ipc_request" {
-                    IpcKind::TaskRequest {
-                        timeout_secs: args.get("timeout_secs").and_then(|v| v.as_u64()),
-                    }
-                } else {
-                    IpcKind::DirectMessage
-                };
-
-                let sent = self
-                    .ipc
-                    .send(IpcEnvelope {
-                        msg_id: String::new(),
-                        org_id: dest_org,
-                        from_agent: from_field,
-                        to_target: dest_agent,
-                        kind,
-                        subject: subject.to_string(),
-                        payload,
-                        attachments,
-                        status: MessageDeliveryStatus::Unread,
-                        created_at_ms: 0,
-                    })
-                    .await?;
-                Ok(serde_json::to_value(sent)?)
-            }
-
-            "ipc_publish" => {
-                let topic = args
-                    .get("topic")
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'topic'")?;
-                let subject = args
-                    .get("subject")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(topic);
-                let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
-                let attachments: Vec<String> = args
-                    .get("attachments")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-
-                let sent = self
-                    .ipc
-                    .send(IpcEnvelope {
-                        msg_id: String::new(),
-                        org_id: target_org,
-                        from_agent: identity.agent_id.clone(),
-                        to_target: format!("topic:{}", topic),
-                        kind: IpcKind::TopicBroadcast {
-                            topic: topic.to_string(),
-                        },
-                        subject: subject.to_string(),
-                        payload,
-                        attachments,
-                        status: MessageDeliveryStatus::Unread,
-                        created_at_ms: 0,
-                    })
-                    .await?;
-                Ok(serde_json::to_value(sent)?)
-            }
-
-            "ipc_recv" => {
-                let unread_only = args
-                    .get("unread_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let limit = args
-                    .get("limit")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(20) as usize;
-                let messages = self
-                    .ipc
-                    .recv_inbox(&identity.org_id, &identity.agent_id, unread_only, limit)
-                    .await?;
-                Ok(json!({
-                    "agent_id": identity.agent_id,
-                    "messages_count": messages.len(),
-                    "messages": messages
-                }))
-            }
-
-            "ipc_reply" => {
-                let original_msg_id = args
-                    .get("msg_id")
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'msg_id'")?;
-                let success = args
-                    .get("success")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
-                let attachments: Vec<String> = args
-                    .get("attachments")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-
-                let reply = self
-                    .ipc
-                    .reply(identity, original_msg_id, success, payload, attachments)
-                    .await?;
-                self.cleanup_terminal_task(identity, original_msg_id).await;
-                Ok(serde_json::to_value(reply)?)
-            }
-
-            "ipc_wait" => {
-                let task_id = args
-                    .get("task_id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let since_revision = args.get("since_revision").and_then(|v| v.as_u64());
-                let claim_paths: Vec<String> = args
-                    .get("claim_paths")
-                    .or_else(|| args.get("paths"))
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-                let auto_claim = args
-                    .get("auto_claim")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let wait_for_inbox = args
-                    .get("wait_for_inbox")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or_else(|| task_id.is_none() && claim_paths.is_empty());
-                let timeout_ms = args
-                    .get("timeout_ms")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(15_000)
-                    .min(120_000);
-
-                let start = std::time::Instant::now();
-                let deadline = start + std::time::Duration::from_millis(timeout_ms);
-
-                let initial_task = if let Some(ref tid) = task_id {
-                    let t = self
+                    let expected_revision = args
+                        .get("expected_revision")
+                        .and_then(|v| v.as_u64());
+                    let task = self
                         .ipc
-                        .get_task(tid)
+                        .update_task_state_cas(
+                            identity,
+                            task_id,
+                            expected_revision,
+                            state,
+                            message,
+                            artifacts,
+                        )
+                        .await?;
+                    if task.state.is_terminal() {
+                        self.cleanup_terminal_task(identity, &task.id).await;
+                    }
+                    Ok(serde_json::to_value(task)?)
+                }
+                "ipc_task_get" => {
+                    let task_id = args
+                        .get("task_id")
+                        .or_else(|| args.get("id"))
+                        .and_then(|v| v.as_str())
+                        .context("Missing 'task_id'")?;
+                    let include_audit = args
+                        .get("include_audit_trace")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let task = self
+                        .ipc
+                        .get_task(task_id)
                         .await?
                         .filter(|t| t.visible_to_org(&identity.org_id))
-                        .with_context(|| format!("A2A task '{}' not found", tid))?;
-                    Some((t.revision, t.state))
-                } else {
-                    None
-                };
+                        .with_context(|| format!("A2A task '{}' not found", task_id))?;
+                    let mut out = serde_json::to_value(&task)?;
+                    let subtasks: Vec<_> = self
+                        .ipc
+                        .list_subtasks(task_id)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| t.visible_to_org(&identity.org_id))
+                        .collect();
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("subtasks_count".to_string(), json!(subtasks.len()));
+                        obj.insert("subtasks".to_string(), json!(subtasks));
+                        if include_audit {
+                            let trace = self
+                                .recorder
+                                .trace_task(&identity.org_id, task_id)
+                                .await
+                                .unwrap_or_default();
+                            let chain_report = self
+                                .recorder
+                                .verify_chain(Some(&identity.org_id))
+                                .await
+                                .unwrap_or_else(|_| json!({ "verified": true }));
+                            obj.insert(
+                                "hash_chain_verified".to_string(),
+                                chain_report
+                                    .get("verified")
+                                    .cloned()
+                                    .unwrap_or(json!(true)),
+                            );
+                            obj.insert("hash_chain_report".to_string(), chain_report);
+                            obj.insert("audit_trace".to_string(), json!(trace));
+                        }
+                    }
+                    Ok(out)
+                }
+                "ipc_task_list" => {
+                    let scope = args
+                        .get("scope")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("org");
+                    if scope == "all" {
+                        bail!(
+                            "scope='all' is operator-only; agents may only list A2A tasks in their own organization (use scope='org')"
+                        );
+                    }
+                    if scope != "org" {
+                        bail!("Invalid task list scope '{}'; expected 'org'", scope);
+                    }
+                    let org_filter = Some(identity.org_id.as_str());
+                    let agent_filter = args.get("agent_id").and_then(|v| v.as_str());
+                    let tasks = self.ipc.list_tasks(org_filter, agent_filter).await?;
+                    let chain_report = self
+                        .recorder
+                        .verify_chain(Some(&identity.org_id))
+                        .await
+                        .unwrap_or_else(|_| json!({ "verified": true }));
+                    Ok(json!({
+                        "tasks_count": tasks.len(),
+                        "tasks": tasks,
+                        "hash_chain_verified": chain_report.get("verified").cloned().unwrap_or(json!(true)),
+                        "audit_chain": chain_report
+                    }))
+                }
+                other => bail!("Unsupported ipc_task action '{}'", other),
+            },
 
-                loop {
-                    let elapsed_ms = start.elapsed().as_millis() as u64;
-
-                    // 1. Check file claims availability
-                    if !claim_paths.is_empty() {
-                        let (mut table, _) = self.load_claims(&identity.org_id).await?;
-                        let now_ms = Utc::now().timestamp_millis();
-                        claims::prune_expired(&mut table, now_ms);
-                        let live = self.live_peer_ids(&identity.org_id).await;
-                        let any_conflict = claim_paths.iter().any(|glob| {
-                            table.iter().any(|(g, c)| {
-                                c.owner != identity.agent_id
-                                    && live.contains(&c.owner)
-                                    && claims::globs_may_overlap(g, glob, &[])
-                            })
-                        });
-                        if !any_conflict {
-                            if auto_claim {
-                                let claim_res = self
-                                    .coord_claims_tool(
-                                        identity,
-                                        "coord_claim",
-                                        &json!({
-                                            "paths": claim_paths,
-                                            "note": "auto-claimed via ipc_wait"
-                                        }),
-                                    )
-                                    .await?;
-                                if claim_res
-                                    .get("rejected")
-                                    .and_then(|v| v.as_array())
-                                    .is_some_and(|r| r.is_empty())
+            "ipc_send" => match policy_action {
+                "ipc_send" | "ipc_request" => {
+                    let raw_to_agent = args
+                        .get("to_agent")
+                        .and_then(|v| v.as_str())
+                        .context("Missing 'to_agent'")?;
+                    let (dest_org, dest_agent) = match resolved_cross_org_peer {
+                        Some((o, a)) => (o, a),
+                        None => (target_org.clone(), raw_to_agent.to_string()),
+                    };
+                    let from_field = if dest_org != identity.org_id {
+                        format!("{}/{}", identity.org_id, identity.agent_id)
+                    } else {
+                        identity.agent_id.clone()
+                    };
+                    let subject = args
+                        .get("subject")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("(no subject)");
+                    let mut payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
+                    if policy_action == "ipc_request" {
+                        let active_tid = self.active_task_id(identity).await;
+                        if let Some(obj) = payload.as_object_mut() {
+                            if obj.get("parent_task_id").is_none() {
+                                if let Some(explicit_parent) =
+                                    args.get("parent_task_id").and_then(|v| v.as_str())
                                 {
-                                    let refresh =
-                                        env.workspace.refresh_from_host().await.unwrap_or_default();
-                                    return Ok(json!({
-                                        "status": "ready",
-                                        "reason": "claims_available",
-                                        "claimed": claim_res,
-                                        "auto_refresh": refresh,
-                                        "waited_ms": elapsed_ms
-                                    }));
+                                    obj.insert("parent_task_id".to_string(), json!(explicit_parent));
+                                } else if let Some(tid) = active_tid {
+                                    obj.insert("parent_task_id".to_string(), json!(tid));
                                 }
-                            } else {
-                                let refresh =
-                                    env.workspace.refresh_from_host().await.unwrap_or_default();
-                                return Ok(json!({
-                                    "status": "ready",
-                                    "reason": "claims_available",
-                                    "auto_refresh": refresh,
-                                    "waited_ms": elapsed_ms
-                                }));
+                            }
+                            if obj.get("depends_on").is_none() {
+                                if let Some(deps) = args.get("depends_on") {
+                                    obj.insert("depends_on".to_string(), deps.clone());
+                                }
+                            }
+                            if obj.get("workspace_id").is_none() {
+                                obj.insert(
+                                    "workspace_id".to_string(),
+                                    json!(env.workspace.shadow_root().display().to_string()),
+                                );
                             }
                         }
                     }
+                    let attachments: Vec<String> = args
+                        .get("attachments")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
 
-                    // 2. Check A2A task state transition
-                    if let Some(ref tid) = task_id {
-                        let task = self
+                    let kind = if policy_action == "ipc_request" {
+                        IpcKind::TaskRequest {
+                            timeout_secs: args.get("timeout_secs").and_then(|v| v.as_u64()),
+                        }
+                    } else {
+                        IpcKind::DirectMessage
+                    };
+
+                    let sent = self
+                        .ipc
+                        .send(IpcEnvelope {
+                            msg_id: String::new(),
+                            org_id: dest_org,
+                            from_agent: from_field,
+                            to_target: dest_agent,
+                            kind,
+                            subject: subject.to_string(),
+                            payload,
+                            attachments,
+                            status: MessageDeliveryStatus::Unread,
+                            created_at_ms: 0,
+                        })
+                        .await?;
+                    Ok(serde_json::to_value(sent)?)
+                }
+                "ipc_publish" => {
+                    let topic = args
+                        .get("topic")
+                        .and_then(|v| v.as_str())
+                        .context("Missing 'topic'")?;
+                    let subject = args
+                        .get("subject")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(topic);
+                    let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
+                    let attachments: Vec<String> = args
+                        .get("attachments")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+
+                    let sent = self
+                        .ipc
+                        .send(IpcEnvelope {
+                            msg_id: String::new(),
+                            org_id: target_org,
+                            from_agent: identity.agent_id.clone(),
+                            to_target: format!("topic:{}", topic),
+                            kind: IpcKind::TopicBroadcast {
+                                topic: topic.to_string(),
+                            },
+                            subject: subject.to_string(),
+                            payload,
+                            attachments,
+                            status: MessageDeliveryStatus::Unread,
+                            created_at_ms: 0,
+                        })
+                        .await?;
+                    Ok(serde_json::to_value(sent)?)
+                }
+                "ipc_reply" => {
+                    let original_msg_id = args
+                        .get("msg_id")
+                        .and_then(|v| v.as_str())
+                        .context("Missing 'msg_id'")?;
+                    let success = args
+                        .get("success")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
+                    let attachments: Vec<String> = args
+                        .get("attachments")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+
+                    let reply = self
+                        .ipc
+                        .reply(identity, original_msg_id, success, payload, attachments)
+                        .await?;
+                    self.cleanup_terminal_task(identity, original_msg_id).await;
+                    Ok(serde_json::to_value(reply)?)
+                }
+                other => bail!("Unsupported ipc_send action '{}'", other),
+            },
+
+            "ipc_inbox" => match policy_action {
+                "ipc_recv" => {
+                    let unread_only = args
+                        .get("unread_only")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(20) as usize;
+                    let messages = self
+                        .ipc
+                        .recv_inbox(&identity.org_id, &identity.agent_id, unread_only, limit)
+                        .await?;
+                    Ok(json!({
+                        "agent_id": identity.agent_id,
+                        "messages_count": messages.len(),
+                        "messages": messages
+                    }))
+                }
+                "ipc_ack" => {
+                    let msg_id = args
+                        .get("msg_id")
+                        .and_then(|v| v.as_str())
+                        .context("Missing 'msg_id'")?;
+                    self.ipc
+                        .ack(&identity.org_id, &identity.agent_id, msg_id)
+                        .await?;
+                    Ok(json!({ "status": "acked", "msg_id": msg_id }))
+                }
+                "ipc_wait" => {
+                    let task_id = args
+                        .get("task_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let since_revision = args.get("since_revision").and_then(|v| v.as_u64());
+                    let claim_paths: Vec<String> = args
+                        .get("claim_paths")
+                        .or_else(|| args.get("paths"))
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let auto_claim = args
+                        .get("auto_claim")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let wait_for_inbox = args
+                        .get("wait_for_inbox")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or_else(|| task_id.is_none() && claim_paths.is_empty());
+                    let timeout_ms = args
+                        .get("timeout_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(15_000)
+                        .min(120_000);
+
+                    let start = std::time::Instant::now();
+                    let deadline = start + std::time::Duration::from_millis(timeout_ms);
+
+                    let initial_task = if let Some(ref tid) = task_id {
+                        let t = self
                             .ipc
                             .get_task(tid)
                             .await?
                             .filter(|t| t.visible_to_org(&identity.org_id))
                             .with_context(|| format!("A2A task '{}' not found", tid))?;
-                        let ready = match since_revision {
-                            Some(rev) => {
-                                task.revision > rev
-                                    || task.state.is_terminal()
-                                    || task.state == A2ATaskState::InputRequired
+                        Some((t.revision, t.state))
+                    } else {
+                        None
+                    };
+
+                    loop {
+                        let elapsed_ms = start.elapsed().as_millis() as u64;
+
+                        // 1. Check file claims availability
+                        if !claim_paths.is_empty() {
+                            let (mut table, _) = self.load_claims(&identity.org_id).await?;
+                            let now_ms = Utc::now().timestamp_millis();
+                            claims::prune_expired(&mut table, now_ms);
+                            let live = self.live_peer_ids(&identity.org_id).await;
+                            let any_conflict = claim_paths.iter().any(|glob| {
+                                table.iter().any(|(g, c)| {
+                                    c.owner != identity.agent_id
+                                        && live.contains(&c.owner)
+                                        && claims::globs_may_overlap(g, glob, &[])
+                                })
+                            });
+                            if !any_conflict {
+                                if auto_claim {
+                                    let claim_res = self
+                                        .coord_claims_tool(
+                                            identity,
+                                            "coord_claim",
+                                            &json!({
+                                                "paths": claim_paths,
+                                                "note": "auto-claimed via ipc_inbox wait"
+                                            }),
+                                        )
+                                        .await?;
+                                    if claim_res
+                                        .get("rejected")
+                                        .and_then(|v| v.as_array())
+                                        .is_some_and(|r| r.is_empty())
+                                    {
+                                        let refresh = env
+                                            .workspace
+                                            .refresh_from_host()
+                                            .await
+                                            .unwrap_or_default();
+                                        return Ok(json!({
+                                            "status": "ready",
+                                            "reason": "claims_available",
+                                            "claimed": claim_res,
+                                            "auto_refresh": refresh,
+                                            "waited_ms": elapsed_ms
+                                        }));
+                                    }
+                                } else {
+                                    let refresh = env
+                                        .workspace
+                                        .refresh_from_host()
+                                        .await
+                                        .unwrap_or_default();
+                                    return Ok(json!({
+                                        "status": "ready",
+                                        "reason": "claims_available",
+                                        "auto_refresh": refresh,
+                                        "waited_ms": elapsed_ms
+                                    }));
+                                }
                             }
-                            None => {
-                                task.state.is_terminal()
-                                    || task.state == A2ATaskState::InputRequired
-                                    || initial_task.is_some_and(|(init_rev, init_state)| {
-                                        task.revision > init_rev && task.state != init_state
-                                    })
+                        }
+
+                        // 2. Check A2A task state transition
+                        if let Some(ref tid) = task_id {
+                            let task = self
+                                .ipc
+                                .get_task(tid)
+                                .await?
+                                .filter(|t| t.visible_to_org(&identity.org_id))
+                                .with_context(|| format!("A2A task '{}' not found", tid))?;
+                            let ready = match since_revision {
+                                Some(rev) => {
+                                    task.revision > rev
+                                        || task.state.is_terminal()
+                                        || task.state == A2ATaskState::InputRequired
+                                }
+                                None => {
+                                    task.state.is_terminal()
+                                        || task.state == A2ATaskState::InputRequired
+                                        || initial_task.is_some_and(|(init_rev, init_state)| {
+                                            task.revision > init_rev && task.state != init_state
+                                        })
+                                }
+                            };
+                            if ready {
+                                let refresh = env
+                                    .workspace
+                                    .refresh_from_host()
+                                    .await
+                                    .unwrap_or_default();
+                                return Ok(json!({
+                                    "status": "ready",
+                                    "reason": "task_updated",
+                                    "task": task,
+                                    "auto_refresh": refresh,
+                                    "waited_ms": elapsed_ms
+                                }));
                             }
-                        };
-                        if ready {
-                            let refresh =
-                                env.workspace.refresh_from_host().await.unwrap_or_default();
+                        }
+
+                        // 3. Check unread inbox messages
+                        if wait_for_inbox {
+                            let msgs = self
+                                .ipc
+                                .peek_inbox(&identity.org_id, &identity.agent_id, 20)
+                                .await
+                                .unwrap_or_default();
+                            if !msgs.is_empty() {
+                                let refresh = env
+                                    .workspace
+                                    .refresh_from_host()
+                                    .await
+                                    .unwrap_or_default();
+                                return Ok(json!({
+                                    "status": "ready",
+                                    "reason": "inbox_messages",
+                                    "messages_count": msgs.len(),
+                                    "messages": msgs,
+                                    "auto_refresh": refresh,
+                                    "waited_ms": elapsed_ms
+                                }));
+                            }
+                        }
+
+                        if std::time::Instant::now() >= deadline {
                             return Ok(json!({
-                                "status": "ready",
-                                "reason": "task_updated",
-                                "task": task,
-                                "auto_refresh": refresh,
-                                "waited_ms": elapsed_ms
+                                "status": "timeout",
+                                "waited_ms": start.elapsed().as_millis() as u64
                             }));
                         }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
-
-                    // 3. Check unread inbox messages
-                    if wait_for_inbox {
-                        let msgs = self
-                            .ipc
-                            .peek_inbox(&identity.org_id, &identity.agent_id, 20)
-                            .await
-                            .unwrap_or_default();
-                        if !msgs.is_empty() {
-                            let refresh =
-                                env.workspace.refresh_from_host().await.unwrap_or_default();
-                            return Ok(json!({
-                                "status": "ready",
-                                "reason": "inbox_messages",
-                                "messages_count": msgs.len(),
-                                "messages": msgs,
-                                "auto_refresh": refresh,
-                                "waited_ms": elapsed_ms
-                            }));
-                        }
-                    }
-
-                    if std::time::Instant::now() >= deadline {
-                        return Ok(json!({
-                            "status": "timeout",
-                            "waited_ms": start.elapsed().as_millis() as u64
-                        }));
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
-            }
-
-            "ipc_ack" => {
-                let msg_id = args
-                    .get("msg_id")
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'msg_id'")?;
-                self.ipc
-                    .ack(&identity.org_id, &identity.agent_id, msg_id)
-                    .await?;
-                Ok(json!({ "status": "acked", "msg_id": msg_id }))
-            }
-
-            "ipc_subscribe" => {
-                let topics: Vec<String> = args
-                    .get("topics")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_else(|| vec!["*".to_string()]);
-                self.ipc.register_peer(identity, topics.clone()).await?;
-                Ok(json!({ "status": "subscribed", "topics": topics }))
-            }
+                other => bail!("Unsupported ipc_inbox action '{}'", other),
+            },
 
             "egress_http_request" => {
                 match self.execute_egress_http_request(&env, identity, &args).await {
@@ -3265,30 +3430,6 @@ impl AegisRuntimeKernel {
                     list.retain(|e| e.status == aos_core::EscalationStatus::Pending);
                 }
                 Ok(json!({ "escalations": list }))
-            }
-
-            "mcp_mount_server" => {
-                let name = args
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'name'")?;
-                let endpoint = args
-                    .get("endpoint")
-                    .and_then(|v| v.as_str())
-                    .context("Missing 'endpoint'")?;
-                let scope = args
-                    .get("scope")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("agent");
-
-                let srv = MountedMcpServer {
-                    name: name.to_string(),
-                    endpoint: endpoint.to_string(),
-                    scope: scope.to_string(),
-                    mounted_by: identity.fqn(),
-                };
-                self.mounted_mcp_servers.write().await.push(srv.clone());
-                Ok(serde_json::to_value(srv)?)
             }
 
             other => bail!("Unknown Aegis OS MCP tool '{}'", other),

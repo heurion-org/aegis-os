@@ -210,7 +210,7 @@ Follow these rules whenever operating inside an Aegis OS managed workspace so co
 | External HTTP / HTTPS / JSON-RPC requests | `egress_http_request` (`{"url":"https://...","method":"GET\|POST","body":"..."}`) | `curl` / `wget` / Python `urllib` in `proc_exec` |
 | Install npm / PyPI / crates / Go packages | `pkg_install` | `npm install` / `pip install` / `cargo fetch` in `proc_exec` |
 | Read, write, edit, glob repository files | `fs_read`, `fs_write`, `fs_edit`, `fs_delete`, `fs_glob` | Native `write_file` / `edit_file` |
-| Read/write host git or GitHub CI/PRs | `workspace_git_inspect`, `workspace_git`, `github_*` | Native `gh` or `git commit`/`push` |
+| Read/write host git or GitHub CI/PRs | `workspace_git_inspect`, `workspace_git`, `github_inspect`, `github_mutate` | Native `gh` or `git commit`/`push` |
 | Host-native simulators / unsandboxed tools | `host_exec` (broker-approved) | Nested `sandbox-exec` / `bwrap` |
 | External MCP servers (Registry / Hot Bridge) | `mcp_list_installed`, `mcp_discover`, `mcp_request_install`, `mcp_hot_list_tools`, `mcp_hot_call_tool` (human host setup: `aegis-os mcp ui` or `aegis-os mcp install <name>`) | Raw `curl`/local secret reads for external tokens |
 
@@ -453,16 +453,16 @@ You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Co
 | External HTTP/HTTPS requests | `egress_http_request` (host-brokered, DLP-redacted; `url` defaults `execute: true`) | `curl` / `wget` inside `proc_exec` (no outbound internet) |
 | Install npm / Python / Rust / Go packages | `pkg_install` (registry-restricted proxy; `allow_scripts` gated) | `npm install` / `pip install` without registry egress approval |
 | Run unsandboxed host sibling commands (e.g. nested sandbox/container benchmarks, simulators) | `host_exec` (enforced SessionBroker only; SHA-256 frozen bundle, human approval, scrubbed env, control-plane lock) | Nested `sandbox-exec`/`bwrap` or inline `python3 -c` inside `proc_exec` |
-| Read / write / edit / delete repo files | `fs_read`, `fs_write`, `fs_edit`, `fs_delete`, `fs_glob` | `write_file` / `edit_file` (denied for repo files) |
-| Claim / release files when collaborating | `coord_claim`, `coord_release` | Uncoordinated overlapping edits |
-| Multi-agent messaging & task handoff | `ipc_list_peers`, `ipc_send`, `ipc_request`, `ipc_reply`, `ipc_recv`, `ipc_ack`, `ipc_wait`, `ipc_task_get`, `ipc_task_list`, `ipc_task_update` | Manual user relay |
-| Land shadow changes onto host repo | `workspace_diff` -> `workspace_commit` | Direct host mutation |
+| Read / write / edit / delete repo files | `fs_read`, `fs_write`, `fs_edit`, `fs_delete`, `fs_glob`, `fs_grep` | `write_file` / `edit_file` (denied for repo files) |
+| Claim / release files when collaborating | `coord_lock` (`action: "claim" \| "release"`) | Uncoordinated overlapping edits |
+| Multi-agent messaging & task handoff | `ipc_list_peers`, `ipc_send`, `ipc_inbox`, `ipc_task` | Manual user relay |
+| Land shadow changes onto host repo | `workspace_checkpoint` (`action: "diff"`) -> `workspace_commit` | Direct host mutation |
 | Export binary/PDF artifacts to host | `fs_export_file` (zero-token copy from shadow) | Chunked hex/ASCII `write_file` workarounds |
 | Import external host files safely | `fs_import_file` (SHA-256 pinned import into `<agent_home>/imports/`) | Direct host `$HOME` reads bypassing isolation |
 | Switch active project directory | `workspace_switch` | Cross-directory native `write_file` / `run_command` |
 | Inspect host Git status / branches / logs | `workspace_git_inspect` (zero-prompt, DLP-redacted) | Native `.git` guessing |
 | Land shadow / commit / tag / branch / push | `workspace_git` (supports one-click `auto_commit_shadow: true`) | Native `git commit` / `git push` in `run_command` |
-| Inspect & rerun CI, PRs, Issues | `github_ci_inspect`, `github_ci_rerun`, `github_pr_inspect`, `github_pr_create`, `github_comment_create`, `github_pr_merge`, `github_issue_inspect` | Native `gh run/pr/issue` / unauthenticated curl |
+| Inspect & mutate GitHub CI, PRs, Issues | `github_inspect` (`kind: "ci" \| "pr" \| "issue"`), `github_mutate` (`action: "ci_rerun" \| "pr_create" \| "comment_create" \| "pr_merge"`) | Native `gh run/pr/issue` / unauthenticated curl |
 | Switch Cloud vs. Local execution mode | `runtime_configure_mode` (`mode: "cloud" \| "local"`) | Manual CLI configuration |
 | Discover & hot-bridge external MCPs | `mcp_list_installed`, `mcp_discover`, `mcp_request_install`, `mcp_hot_list_tools`, `mcp_hot_call_tool` (host setup: `aegis-os mcp ui` / `aegis-os mcp install <name>`) | Unsandboxed `npx`/`uvx` or raw credential reads |
 
@@ -493,45 +493,31 @@ You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Co
         "fs_edit",
         "fs_delete",
         "fs_glob",
+        "fs_grep",
         "proc_exec",
         "egress_http_request",
         "pkg_install",
         "host_exec",
         "workspace_status",
-        "workspace_snapshot",
-        "workspace_diff",
-        "workspace_rollback",
+        "workspace_sync",
+        "workspace_checkpoint",
         "workspace_commit",
-        "coord_claim",
-        "coord_release",
+        "coord_lock",
         "ipc_list_peers",
-        "ipc_update_card",
-        "ipc_task_update",
-        "ipc_task_get",
-        "ipc_task_list",
+        "ipc_task",
         "ipc_send",
-        "ipc_request",
-        "ipc_reply",
-        "ipc_recv",
-        "ipc_ack",
-        "ipc_wait",
-        "ipc_publish",
-        "org_artifact_publish",
-        "org_artifact_fetch",
-        "org_kv_put",
-        "org_kv_get",
+        "ipc_inbox",
+        "org_artifact",
+        "org_kv",
         "fs_export_file",
         "fs_import_file",
         "workspace_switch",
         "workspace_git_inspect",
         "workspace_git",
-        "github_ci_inspect",
-        "github_ci_rerun",
-        "github_pr_inspect",
-        "github_issue_inspect",
-        "github_pr_create",
-        "github_comment_create",
-        "github_pr_merge",
+        "github_inspect",
+        "github_mutate",
+        "policy_list_escalations",
+        "memory_policy_evaluate",
         "runtime_configure_mode",
         "mcp_list_installed",
         "mcp_discover",
@@ -624,46 +610,31 @@ You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Co
         "mcp(aegis-os/fs_edit)",
         "mcp(aegis-os/fs_delete)",
         "mcp(aegis-os/fs_glob)",
+        "mcp(aegis-os/fs_grep)",
         "mcp(aegis-os/workspace_status)",
-        "mcp(aegis-os/workspace_snapshot)",
-        "mcp(aegis-os/workspace_diff)",
-        "mcp(aegis-os/workspace_rollback)",
+        "mcp(aegis-os/workspace_sync)",
+        "mcp(aegis-os/workspace_checkpoint)",
         "mcp(aegis-os/workspace_commit)",
         "mcp(aegis-os/proc_exec)",
         "mcp(aegis-os/egress_http_request)",
         "mcp(aegis-os/pkg_install)",
         "mcp(aegis-os/host_exec)",
-        "mcp(aegis-os/coord_claim)",
-        "mcp(aegis-os/coord_release)",
-        "mcp(aegis-os/org_artifact_publish)",
-        "mcp(aegis-os/org_artifact_fetch)",
-        "mcp(aegis-os/org_kv_put)",
-        "mcp(aegis-os/org_kv_get)",
+        "mcp(aegis-os/coord_lock)",
+        "mcp(aegis-os/org_artifact)",
+        "mcp(aegis-os/org_kv)",
         "mcp(aegis-os/ipc_list_peers)",
-        "mcp(aegis-os/ipc_update_card)",
-        "mcp(aegis-os/ipc_task_update)",
-        "mcp(aegis-os/ipc_task_get)",
-        "mcp(aegis-os/ipc_task_list)",
+        "mcp(aegis-os/ipc_task)",
         "mcp(aegis-os/ipc_send)",
-        "mcp(aegis-os/ipc_request)",
-        "mcp(aegis-os/ipc_reply)",
-        "mcp(aegis-os/ipc_recv)",
-        "mcp(aegis-os/ipc_ack)",
-        "mcp(aegis-os/ipc_wait)",
-        "mcp(aegis-os/ipc_subscribe)",
-        "mcp(aegis-os/ipc_publish)",
+        "mcp(aegis-os/ipc_inbox)",
         "mcp(aegis-os/fs_export_file)",
         "mcp(aegis-os/fs_import_file)",
         "mcp(aegis-os/workspace_switch)",
         "mcp(aegis-os/workspace_git_inspect)",
         "mcp(aegis-os/workspace_git)",
-        "mcp(aegis-os/github_ci_inspect)",
-        "mcp(aegis-os/github_ci_rerun)",
-        "mcp(aegis-os/github_pr_inspect)",
-        "mcp(aegis-os/github_issue_inspect)",
-        "mcp(aegis-os/github_pr_create)",
-        "mcp(aegis-os/github_comment_create)",
-        "mcp(aegis-os/github_pr_merge)",
+        "mcp(aegis-os/github_inspect)",
+        "mcp(aegis-os/github_mutate)",
+        "mcp(aegis-os/policy_list_escalations)",
+        "mcp(aegis-os/memory_policy_evaluate)",
         "mcp(aegis-os/runtime_configure_mode)",
         "mcp(aegis-os/mcp_list_installed)",
         "mcp(aegis-os/mcp_discover)",
@@ -801,46 +772,31 @@ You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Co
         "fs_edit",
         "fs_delete",
         "fs_glob",
+        "fs_grep",
         "workspace_status",
-        "workspace_snapshot",
-        "workspace_diff",
-        "workspace_rollback",
+        "workspace_sync",
+        "workspace_checkpoint",
         "workspace_commit",
         "proc_exec",
         "egress_http_request",
         "pkg_install",
         "host_exec",
-        "coord_claim",
-        "coord_release",
-        "org_artifact_publish",
-        "org_artifact_fetch",
-        "org_kv_put",
-        "org_kv_get",
+        "coord_lock",
+        "org_artifact",
+        "org_kv",
         "ipc_list_peers",
-        "ipc_update_card",
-        "ipc_task_update",
-        "ipc_task_get",
-        "ipc_task_list",
+        "ipc_task",
         "ipc_send",
-        "ipc_request",
-        "ipc_reply",
-        "ipc_recv",
-        "ipc_ack",
-        "ipc_wait",
-        "ipc_subscribe",
-        "ipc_publish",
+        "ipc_inbox",
         "fs_export_file",
         "fs_import_file",
         "workspace_switch",
         "workspace_git_inspect",
         "workspace_git",
-        "github_ci_inspect",
-        "github_ci_rerun",
-        "github_pr_inspect",
-        "github_issue_inspect",
-        "github_pr_create",
-        "github_comment_create",
-        "github_pr_merge",
+        "github_inspect",
+        "github_mutate",
+        "policy_list_escalations",
+        "memory_policy_evaluate",
         "mcp_list_installed",
         "mcp_discover",
         "mcp_request_install",
@@ -1240,16 +1196,16 @@ You are operating inside **Aegis OS Runtime** (`{role}`) within Organization **`
 | External HTTP/HTTPS requests | `egress_http_request` (host-brokered, DLP-redacted; `url` defaults `execute: true`) | `curl` / `wget` inside `proc_exec` (no outbound internet) |
 | Install npm / Python / Rust / Go packages | `pkg_install` (registry-restricted proxy; `allow_scripts` gated) | `npm install` / `pip install` without registry egress approval |
 | Run unsandboxed host sibling commands (e.g. nested sandbox/container benchmarks, simulators) | `host_exec` (enforced SessionBroker only; SHA-256 frozen bundle, human approval, scrubbed env, control-plane lock) | Nested `sandbox-exec`/`bwrap` or inline `python3 -c` inside `proc_exec` |
-| Read / write / edit / delete repo files | `fs_read`, `fs_write`, `fs_edit`, `fs_delete`, `fs_glob` | `write_file` / `edit_file` (denied for repo files) |
-| Claim / release files when collaborating | `coord_claim`, `coord_release` | Uncoordinated overlapping edits |
-| Multi-agent messaging & task handoff | `ipc_list_peers`, `ipc_send`, `ipc_request`, `ipc_reply`, `ipc_recv`, `ipc_ack`, `ipc_wait`, `ipc_task_get`, `ipc_task_list`, `ipc_task_update` | Manual user relay |
-| Land shadow changes onto host repo | `workspace_diff` -> `workspace_commit` | Direct host mutation |
+| Read / write / edit / delete repo files | `fs_read`, `fs_write`, `fs_edit`, `fs_delete`, `fs_glob`, `fs_grep` | `write_file` / `edit_file` (denied for repo files) |
+| Claim / release files when collaborating | `coord_lock` (`action: "claim" \| "release"`) | Uncoordinated overlapping edits |
+| Multi-agent messaging & task handoff | `ipc_list_peers`, `ipc_send`, `ipc_inbox`, `ipc_task` | Manual user relay |
+| Land shadow changes onto host repo | `workspace_checkpoint` (`action: "diff"`) -> `workspace_commit` | Direct host mutation |
 | Export binary/PDF artifacts to host | `fs_export_file` (zero-token copy from shadow) | Chunked hex/ASCII `write_file` workarounds |
 | Import external host files safely | `fs_import_file` (SHA-256 pinned import into `<agent_home>/imports/`) | Direct host `$HOME` reads bypassing isolation |
 | Switch active project directory | `workspace_switch` | Cross-directory native `write_file` / `run_command` |
 | Inspect host Git status / branches / logs | `workspace_git_inspect` (zero-prompt, DLP-redacted) | Native `.git` guessing |
 | Land shadow / commit / tag / branch / push | `workspace_git` (supports one-click `auto_commit_shadow: true`) | Native `git commit` / `git push` in `run_command` |
-| Inspect & rerun CI, PRs, Issues | `github_ci_inspect`, `github_ci_rerun`, `github_pr_inspect`, `github_pr_create`, `github_comment_create`, `github_pr_merge`, `github_issue_inspect` | Native `gh run/pr/issue` / unauthenticated curl |
+| Inspect & mutate GitHub CI, PRs, Issues | `github_inspect` (`kind: "ci" \| "pr" \| "issue"`), `github_mutate` (`action: "ci_rerun" \| "pr_create" \| "comment_create" \| "pr_merge"`) | Native `gh run/pr/issue` / unauthenticated curl |
 | Discover & hot-bridge external MCPs | `mcp_list_installed`, `mcp_discover`, `mcp_request_install`, `mcp_hot_list_tools`, `mcp_hot_call_tool` (host setup: `aegis-os mcp ui` / `aegis-os mcp install <name>`) | Unsandboxed `npx`/`uvx` or raw credential reads |
 
 ## Sandbox Scratch & Search Rules

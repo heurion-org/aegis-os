@@ -732,13 +732,13 @@ fn host_boundary_reason_for_client_and_platform(
         let ci_tip = if cmd == "gh" {
             let sub2 = words.get(2).map(|s| s.as_str()).unwrap_or("");
             match (sub, sub2) {
-                ("run", "rerun") => format!("\n  • Tip: Use lease-gated MCP tool `{mcp}github_ci_rerun` ({{\"run_id\":<id>,\"failed_only\":true}}) to rerun CI workflows via the host broker."),
-                ("run" | "workflow", _) => format!("\n  • Tip: Use zero-prompt MCP tool `{mcp}github_ci_inspect` ({{\"run_id\":<id>,\"failed_only\":true}}) to inspect CI runs and failed logs safely without host `gh` execution."),
-                ("pr", "create") => format!("\n  • Tip: Use DLP-guarded MCP tool `{mcp}github_pr_create` ({{\"title\":...,\"body\":...}}) to open Pull Requests via the host broker."),
-                ("pr", "merge") => format!("\n  • Tip: Use one-shot approved MCP tool `{mcp}github_pr_merge` ({{\"pr_number\":<id>,\"method\":\"squash\"}}) to merge Pull Requests via the host broker."),
-                ("pr", "comment") | ("issue", "comment") => format!("\n  • Tip: Use DLP-guarded MCP tool `{mcp}github_comment_create` ({{\"number\":<id>,\"body\":...}}) to comment on PRs or Issues via the host broker."),
-                ("pr", _) => format!("\n  • Tip: Use MCP tool `{mcp}github_pr_inspect` ({{\"pr_number\":<id>}}) to list or inspect Pull Requests, checks, and diffs safely."),
-                ("issue", _) => format!("\n  • Tip: Use MCP tool `{mcp}github_issue_inspect` ({{\"issue_number\":<id>}}) to list or inspect Issues safely."),
+                ("run", "rerun") => format!("\n  • Tip: Use lease-gated MCP tool `{mcp}github_mutate` ({{\"action\":\"ci_rerun\",\"run_id\":<id>,\"failed_only\":true}}) to rerun CI workflows via the host broker."),
+                ("run" | "workflow", _) => format!("\n  • Tip: Use zero-prompt MCP tool `{mcp}github_inspect` ({{\"kind\":\"ci\",\"run_id\":<id>,\"failed_only\":true}}) to inspect CI runs and failed logs safely without host `gh` execution."),
+                ("pr", "create") => format!("\n  • Tip: Use DLP-guarded MCP tool `{mcp}github_mutate` ({{\"action\":\"pr_create\",\"title\":...,\"body\":...}}) to open Pull Requests via the host broker."),
+                ("pr", "merge") => format!("\n  • Tip: Use one-shot approved MCP tool `{mcp}github_mutate` ({{\"action\":\"pr_merge\",\"pr_number\":<id>,\"method\":\"squash\"}}) to merge Pull Requests via the host broker."),
+                ("pr", "comment") | ("issue", "comment") => format!("\n  • Tip: Use DLP-guarded MCP tool `{mcp}github_mutate` ({{\"action\":\"comment_create\",\"number\":<id>,\"body\":...}}) to comment on PRs or Issues via the host broker."),
+                ("pr", _) => format!("\n  • Tip: Use MCP tool `{mcp}github_inspect` ({{\"kind\":\"pr\",\"pr_number\":<id>}}) to list or inspect Pull Requests, checks, and diffs safely."),
+                ("issue", _) => format!("\n  • Tip: Use MCP tool `{mcp}github_inspect` ({{\"kind\":\"issue\",\"issue_number\":<id>}}) to list or inspect Issues safely."),
                 _ => String::new(),
             }
         } else if matches!(cmd, "du" | "tmutil" | "diskutil" | "mdutil")
@@ -1004,7 +1004,7 @@ pub(crate) fn sandbox_redirect_reason_for_client_and_platform(
                 .get(1)
                 .is_some_and(|sub| matches!(sub.as_str(), "run" | "workflow"))
     }) {
-        format!("\nTip: `~/.config/gh` and Keychain tokens are masked inside sandboxes; use {mcp}github_ci_inspect {{\"run_id\":<id>,\"failed_only\":true}} (or {{}} to list recent runs) to inspect CI status and logs via the host broker, or {mcp}github_ci_rerun to rerun workflows.")
+        format!("\nTip: `~/.config/gh` and Keychain tokens are masked inside sandboxes; use {mcp}github_inspect {{\"kind\":\"ci\",\"run_id\":<id>,\"failed_only\":true}} (or {{\"kind\":\"ci\"}} to list recent runs) to inspect CI status and logs via the host broker, or {mcp}github_mutate {{\"action\":\"ci_rerun\",...}} to rerun workflows.")
     } else if segments.iter().any(|s| {
         let (_, words) = leading_words(s);
         words.first().is_some_and(|w| basename(w) == "gh")
@@ -1012,7 +1012,7 @@ pub(crate) fn sandbox_redirect_reason_for_client_and_platform(
                 .get(1)
                 .is_some_and(|sub| matches!(sub.as_str(), "pr" | "issue"))
     }) {
-        format!("\nTip: `~/.config/gh` and Keychain tokens are masked inside sandboxes; use {mcp}github_pr_inspect / {mcp}github_pr_create / {mcp}github_comment_create / {mcp}github_pr_merge / {mcp}github_issue_inspect via the host broker.")
+        format!("\nTip: `~/.config/gh` and Keychain tokens are masked inside sandboxes; use {mcp}github_inspect / {mcp}github_mutate via the host broker.")
     } else {
         String::new()
     };
@@ -2190,13 +2190,13 @@ mod tests {
         assert!(reason.contains(r#"["-c","ls -la \"my dir\""]"#), "{reason}");
         assert!(!reason.contains("AOS_HOST=1"), "must not instruct agent to bypass sandbox via AOS_HOST=1");
         let gh_reason = sandbox_redirect_reason("gh run view 43917672749 --log-failed", &shadow(), Path::new("/repo"));
-        assert!(gh_reason.contains("mcp_aegis-os_github_ci_inspect"), "{gh_reason}");
+        assert!(gh_reason.contains("mcp_aegis-os_github_inspect"), "{gh_reason}");
         let Route::HostBoundary { reason: gh_ask_reason } =
             classify_run_command("gh run view 43917672749 --log-failed", &shadow(), Path::new("/repo"))
         else {
             panic!()
         };
-        assert!(gh_ask_reason.contains("mcp_aegis-os_github_ci_inspect"), "{gh_ask_reason}");
+        assert!(gh_ask_reason.contains("mcp_aegis-os_github_inspect"), "{gh_ask_reason}");
         let pkg_reason = sandbox_redirect_reason("npm install express", &shadow(), Path::new("/repo"));
         assert!(pkg_reason.contains("mcp_aegis-os_pkg_install"), "{pkg_reason}");
         let pip_reason = sandbox_redirect_reason("pip install requests", &shadow(), Path::new("/repo"));
@@ -2424,13 +2424,13 @@ mod tests {
         else {
             panic!();
         };
-        assert!(pr_reason.contains("mcp_aegis-os_github_pr_create"), "{pr_reason}");
+        assert!(pr_reason.contains("mcp_aegis-os_github_mutate"), "{pr_reason}");
         let Route::HostBoundary { reason: rerun_reason } =
             classify_run_command("gh run rerun 12345", host, host)
         else {
             panic!();
         };
-        assert!(rerun_reason.contains("mcp_aegis-os_github_ci_rerun"), "{rerun_reason}");
+        assert!(rerun_reason.contains("mcp_aegis-os_github_mutate"), "{rerun_reason}");
 
         // Read-only git stays in proc_exec, not workspace_git redirect.
         assert!(classify_enforced_git_redirect("git status --short", host).is_none());

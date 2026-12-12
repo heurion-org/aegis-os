@@ -223,45 +223,71 @@ fn every_mcp_tool_declares_all_four_annotation_hints() {
 #[tokio::test]
 async fn gateway_tool_profile_slims_schema_without_breaking_annotations() {
     let minimal = AegisRuntimeKernel::mcp_tools_schema_for_profile(GatewayToolProfile::Minimal);
+    let core = AegisRuntimeKernel::mcp_tools_schema_for_profile(GatewayToolProfile::Core);
     let collab = AegisRuntimeKernel::mcp_tools_schema_for_profile(GatewayToolProfile::Collab);
-    let standard =
-        AegisRuntimeKernel::mcp_tools_schema_for_profile(GatewayToolProfile::Standard);
+    let full = AegisRuntimeKernel::mcp_tools_schema_for_profile(GatewayToolProfile::Full);
 
-    let min_names: Vec<&str> = minimal["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    let col_names: Vec<&str> = collab["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    let std_names: Vec<&str> = standard["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
+    fn extract_names(v: &Value) -> Vec<&str> {
+        v["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect()
+    }
 
-    assert_eq!(min_names.len(), 10);
+    let min_names = extract_names(&minimal);
+    let core_names = extract_names(&core);
+    let col_names = extract_names(&collab);
+    let full_names = extract_names(&full);
+
+    assert_eq!(min_names.len(), 14);
+    assert!(min_names.contains(&"fs_read"));
+    assert!(min_names.contains(&"fs_write"));
+    assert!(min_names.contains(&"fs_edit"));
+    assert!(min_names.contains(&"fs_grep"));
+    assert!(min_names.contains(&"workspace_checkpoint"));
     assert!(min_names.contains(&"policy_list_escalations"));
     assert!(min_names.contains(&"workspace_commit"));
-    assert_eq!(col_names.len(), 27);
-    assert_eq!(std_names.len(), 56);
-    assert!(std_names.contains(&"fs_grep"));
-    assert!(std_names.contains(&"mcp_list_installed"));
-    assert!(std_names.contains(&"mcp_discover"));
-    assert!(std_names.contains(&"mcp_request_install"));
-    assert!(std_names.contains(&"mcp_hot_list_tools"));
-    assert!(std_names.contains(&"mcp_hot_call_tool"));
-    assert!(!std_names.contains(&"app_catalog_search"));
-    assert!(!std_names.contains(&"app_mount_session"));
-    assert!(!std_names.contains(&"app_call_tool"));
 
-    // Default runtime `tools/list` advertises Standard profile (no deprecated app_* tools or catalog resource).
+    assert_eq!(core_names.len(), 17);
+    assert!(core_names.contains(&"pkg_install"));
+    assert!(core_names.contains(&"workspace_git_inspect"));
+    assert!(core_names.contains(&"workspace_git"));
+    assert!(!core_names.contains(&"ipc_send"));
+    assert!(!core_names.contains(&"host_exec"));
+
+    assert_eq!(col_names.len(), 27);
+    assert!(col_names.contains(&"workspace_sync"));
+    assert!(col_names.contains(&"coord_lock"));
+    assert!(col_names.contains(&"ipc_list_peers"));
+    assert!(col_names.contains(&"ipc_send"));
+    assert!(col_names.contains(&"ipc_inbox"));
+    assert!(col_names.contains(&"ipc_task"));
+    assert!(col_names.contains(&"org_artifact"));
+    assert!(col_names.contains(&"org_kv"));
+    assert!(col_names.contains(&"github_inspect"));
+    assert!(col_names.contains(&"github_mutate"));
+
+    assert_eq!(full_names.len(), 36);
+    assert_eq!(GatewayToolProfile::Standard, GatewayToolProfile::Full);
+    assert_eq!(GatewayToolProfile::from_str_or_env(Some("")), GatewayToolProfile::Core);
+    assert_eq!(GatewayToolProfile::from_str_or_env(Some("full")), GatewayToolProfile::Full);
+    assert_eq!(GatewayToolProfile::from_str_or_env(Some("minimal")), GatewayToolProfile::Minimal);
+    assert!(full_names.contains(&"fs_grep"));
+    assert!(full_names.contains(&"mcp_list_installed"));
+    assert!(full_names.contains(&"mcp_discover"));
+    assert!(full_names.contains(&"mcp_request_install"));
+    assert!(full_names.contains(&"mcp_hot_list_tools"));
+    assert!(full_names.contains(&"mcp_hot_call_tool"));
+    assert!(!full_names.contains(&"app_catalog_search"));
+    assert!(!full_names.contains(&"app_mount_session"));
+    assert!(!full_names.contains(&"app_call_tool"));
+    assert!(!full_names.contains(&"workspace_export_pr"));
+    assert!(!full_names.contains(&"ipc_update_card"));
+    assert!(!full_names.contains(&"ipc_subscribe"));
+
+    // Default runtime `tools/list` advertises Core profile + dynamic capability unlocking.
     let temp = tempfile::tempdir().unwrap();
     let kernel = AegisRuntimeKernel::new(&temp.path().join("rt")).await.unwrap();
     let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
@@ -277,7 +303,104 @@ async fn gateway_tool_profile_slims_schema_without_breaking_annotations() {
         .collect();
     assert!(!live_names.contains(&"app_call_tool"));
     assert!(live_names.contains(&"policy_list_escalations"));
+    assert!(!live_names.contains(&"ipc_send"));
+    assert!(!live_names.contains(&"host_exec"));
+    assert!(!live_names.contains(&"runtime_configure_mode"));
+    assert!(!live_names.contains(&"mcp_hot_call_tool"));
     assert!(kernel.call_tool(&agent, "app_call_tool", json!({})).await.is_err());
+
+    // Dynamic capability unlocking:
+    // 1. Registering a second live peer unlocks Collab tools (`ipc_*`, `org_*`, `coord_lock`, `workspace_sync`).
+    let peer2 = AgentIdentity::new("acme", "reviewer-2", "Reviewer");
+    kernel.ipc.register_peer(&agent, vec![]).await.unwrap();
+    kernel.ipc.register_peer(&peer2, vec![]).await.unwrap();
+    let list_collab = kernel
+        .handle_jsonrpc_message(&agent, json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }))
+        .await
+        .unwrap();
+    let collab_live: Vec<&str> = list_collab["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(collab_live.contains(&"ipc_send"), "{collab_live:?}");
+    assert!(collab_live.contains(&"ipc_inbox"));
+    assert!(collab_live.contains(&"ipc_task"));
+    assert!(collab_live.contains(&"coord_lock"));
+    assert!(collab_live.contains(&"org_artifact"));
+    assert!(collab_live.contains(&"workspace_sync"));
+
+    // 2. Configuring host_exec unlocks `host_exec`.
+    kernel
+        .set_host_exec_config(HostExecBrokerConfig {
+            session_dir: temp.path().join("ses_dyn"),
+            host_home: temp.path().to_path_buf(),
+            clean_host_path: "/usr/bin:/bin".to_string(),
+            host_workspace_root: temp.path().to_path_buf(),
+            on_run_finished: None,
+        })
+        .await;
+    let list_host = kernel
+        .handle_jsonrpc_message(&agent, json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/list" }))
+        .await
+        .unwrap();
+    let host_live: Vec<&str> = list_host["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(host_live.contains(&"host_exec"), "{host_live:?}");
+
+    // 2b. Configuring memory engine unlocks `memory_policy_evaluate`.
+    let mut mem_kernel = AegisRuntimeKernel::new(&temp.path().join("rt_mem")).await.unwrap();
+    mem_kernel.memory_url = Some("http://127.0.0.1:19999".to_string());
+    let list_mem = mem_kernel
+        .handle_jsonrpc_message(&agent, json!({ "jsonrpc": "2.0", "id": 13, "method": "tools/list" }))
+        .await
+        .unwrap();
+    let mem_live: Vec<&str> = list_mem["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(mem_live.contains(&"memory_policy_evaluate"), "{mem_live:?}");
+
+    // 3. Hot-bridging an external MCP unlocks `mcp_hot_list_tools` / `mcp_hot_call_tool` and `mcp_discover`.
+    kernel
+        .hot_bridged_mcp_servers
+        .write()
+        .await
+        .entry(("acme".to_string(), "coder-1".to_string()))
+        .or_default()
+        .insert("linear".to_string());
+    let list_mcp = kernel
+        .handle_jsonrpc_message(&agent, json!({ "jsonrpc": "2.0", "id": 12, "method": "tools/list" }))
+        .await
+        .unwrap();
+    let mcp_live: Vec<&str> = list_mcp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(mcp_live.contains(&"mcp_hot_list_tools"));
+    assert!(mcp_live.contains(&"mcp_hot_call_tool"));
+    assert!(mcp_live.contains(&"mcp_discover"));
+
+    // 4. `stdio_bridge_mode: true` exposes `runtime_configure_mode` while HTTP gateway hides it.
+    let stdio_schema = kernel
+        .mcp_tools_schema_for_context(&agent, GatewayToolProfile::Core, true)
+        .await;
+    let stdio_names: Vec<&str> = stdio_schema["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(stdio_names.contains(&"runtime_configure_mode"));
 
     let res_list = kernel
         .handle_jsonrpc_message(&agent, json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }))
@@ -656,8 +779,9 @@ async fn test_end_to_end_multi_agent_ipc_and_cow_workflow() {
     let pub_res = kernel
         .call_tool(
             &researcher,
-            "org_artifact_publish",
+            "org_artifact",
             json!({
+                "action": "publish",
                 "name": "upgrade_spec.json",
                 "content": "{\"target_version\": 2}",
                 "content_type": "application/json"
@@ -670,8 +794,9 @@ async fn test_end_to_end_multi_agent_ipc_and_cow_workflow() {
     let req_res = kernel
         .call_tool(
             &researcher,
-            "ipc_request",
+            "ipc_send",
             json!({
+                "action": "request",
                 "to_agent": "coder-1",
                 "subject": "Bump library version to 2",
                 "payload": { "instructions": "Follow attached spec" },
@@ -683,7 +808,7 @@ async fn test_end_to_end_multi_agent_ipc_and_cow_workflow() {
     let req_msg_id = req_res.get("msg_id").unwrap().as_str().unwrap().to_string();
 
     let inbox_res = kernel
-        .call_tool(&coder, "ipc_recv", json!({ "unread_only": true }))
+        .call_tool(&coder, "ipc_inbox", json!({ "action": "recv", "unread_only": true }))
         .await
         .unwrap();
     assert_eq!(inbox_res["messages_count"], 1);
@@ -737,8 +862,9 @@ async fn test_end_to_end_multi_agent_ipc_and_cow_workflow() {
     kernel
         .call_tool(
             &coder,
-            "ipc_reply",
+            "ipc_send",
             json!({
+                "action": "reply",
                 "msg_id": req_msg_id,
                 "success": true,
                 "payload": { "committed_files": ["lib.rs"] }
@@ -748,7 +874,7 @@ async fn test_end_to_end_multi_agent_ipc_and_cow_workflow() {
         .unwrap();
 
     let researcher_inbox = kernel
-        .call_tool(&researcher, "ipc_recv", json!({ "unread_only": true }))
+        .call_tool(&researcher, "ipc_inbox", json!({ "action": "recv", "unread_only": true }))
         .await
         .unwrap();
     assert_eq!(researcher_inbox["messages_count"], 1);
@@ -2060,8 +2186,9 @@ async fn test_multi_agent_collaboration_task_tree_claims_ipc_wait_and_hash_chain
     let t1_sent = kernel
         .call_tool(
             &user_client,
-            "ipc_request",
+            "ipc_send",
             json!({
+                "action": "request",
                 "to_agent": "agy-lead",
                 "subject": "Upgrade VFS collaboration engine",
                 "payload": { "goal": "phase-abc" }
@@ -2093,8 +2220,9 @@ async fn test_multi_agent_collaboration_task_tree_claims_ipc_wait_and_hash_chain
     let t2_sent = kernel
         .call_tool(
             &lead_agent,
-            "ipc_request",
+            "ipc_send",
             json!({
+                "action": "request",
                 "to_agent": "claude-worker",
                 "subject": "Implement VFS helper",
                 "payload": { "module": "vfs" }
@@ -2110,7 +2238,7 @@ async fn test_multi_agent_collaboration_task_tree_claims_ipc_wait_and_hash_chain
     );
 
     let t2_info = kernel
-        .call_tool(&lead_agent, "ipc_task_get", json!({ "task_id": t2_id }))
+        .call_tool(&lead_agent, "ipc_task", json!({ "action": "get", "task_id": t2_id }))
         .await
         .unwrap();
     assert_eq!(t2_info["parent_task_id"], json!(t1_id));
@@ -2120,8 +2248,8 @@ async fn test_multi_agent_collaboration_task_tree_claims_ipc_wait_and_hash_chain
     let claim_lead = kernel
         .call_tool(
             &lead_agent,
-            "coord_claim",
-            json!({ "paths": ["crates/aos-vfs/**"], "note": "Lead editing VFS" }),
+            "coord_lock",
+            json!({ "action": "claim", "paths": ["crates/aos-vfs/**"], "note": "Lead editing VFS" }),
         )
         .await
         .unwrap();
@@ -2130,8 +2258,8 @@ async fn test_multi_agent_collaboration_task_tree_claims_ipc_wait_and_hash_chain
     let claim_worker_clash = kernel
         .call_tool(
             &worker_agent,
-            "coord_claim",
-            json!({ "paths": ["crates/*/src/lib.rs"] }),
+            "coord_lock",
+            json!({ "action": "claim", "paths": ["crates/*/src/lib.rs"] }),
         )
         .await
         .unwrap();
@@ -2158,7 +2286,7 @@ async fn test_multi_agent_collaboration_task_tree_claims_ipc_wait_and_hash_chain
             .contains("agy-lead"),
         "Expected coordination_warning on proc_exec touching peer-claimed path, got: {exec_warn}"
     );
-    // Rollback worker's uncoordinated edit before waiting properly via `ipc_wait`
+    // Rollback worker's uncoordinated edit before waiting properly via `ipc_inbox(action='wait')`
     let snaps = kernel
         .call_tool(&worker_agent, "workspace_status", json!({}))
         .await
@@ -2167,13 +2295,13 @@ async fn test_multi_agent_collaboration_task_tree_claims_ipc_wait_and_hash_chain
     kernel
         .call_tool(
             &worker_agent,
-            "workspace_rollback",
-            json!({ "snapshot_id": base_snap }),
+            "workspace_checkpoint",
+            json!({ "action": "rollback", "snapshot_id": base_snap }),
         )
         .await
         .unwrap();
 
-    // 5. Worker Agent calls `ipc_wait(claim_paths=["crates/aos-vfs/src/lib.rs"], auto_claim=true)`
+    // 5. Worker Agent calls `ipc_inbox(action="wait", claim_paths=["crates/aos-vfs/src/lib.rs"], auto_claim=true)`
     //    concurrently while Lead Agent edits and runs `workspace_commit` (which auto-releases its claim!).
     let k_wait = kernel.clone();
     let worker_clone = worker_agent.clone();
@@ -2181,8 +2309,9 @@ async fn test_multi_agent_collaboration_task_tree_claims_ipc_wait_and_hash_chain
         k_wait
             .call_tool(
                 &worker_clone,
-                "ipc_wait",
+                "ipc_inbox",
                 json!({
+                    "action": "wait",
                     "claim_paths": ["crates/aos-vfs/src/lib.rs"],
                     "auto_claim": true,
                     "timeout_ms": 5000
@@ -2244,8 +2373,9 @@ async fn test_multi_agent_collaboration_task_tree_claims_ipc_wait_and_hash_chain
     kernel
         .call_tool(
             &user_client,
-            "ipc_task_update",
+            "ipc_task",
             json!({
+                "action": "update",
                 "task_id": t1_id,
                 "state": "canceled",
                 "message": "Cancel parent epic"
@@ -2257,8 +2387,8 @@ async fn test_multi_agent_collaboration_task_tree_claims_ipc_wait_and_hash_chain
     let t1_final = kernel
         .call_tool(
             &user_client,
-            "ipc_task_get",
-            json!({ "task_id": t1_id, "include_audit_trace": true }),
+            "ipc_task",
+            json!({ "action": "get", "task_id": t1_id, "include_audit_trace": true }),
         )
         .await
         .unwrap();
@@ -2657,8 +2787,8 @@ async fn test_orphaned_shadow_detection_and_recovery_after_crash() {
         kernel1
             .call_tool(
                 &crashed,
-                "workspace_snapshot",
-                json!({ "label": "before-crash" }),
+                "workspace_checkpoint",
+                json!({ "action": "snapshot", "label": "before-crash" }),
             )
             .await
             .unwrap();
@@ -3578,8 +3708,9 @@ async fn test_binary_org_artifact_source_path_dest_path_and_base64_roundtrip() {
     let meta = kernel
         .call_tool(
             &publisher,
-            "org_artifact_publish",
+            "org_artifact",
             json!({
+                "action": "publish",
                 "name": "chart.png",
                 "source_path": "$TMPDIR/chart.png"
             }),
@@ -3591,7 +3722,7 @@ async fn test_binary_org_artifact_source_path_dest_path_and_base64_roundtrip() {
 
     // Omitting dest_path for large binary avoids lossy multi-KB string dumps
     let fetch_summary = kernel
-        .call_tool(&consumer, "org_artifact_fetch", json!({ "uri": uri }))
+        .call_tool(&consumer, "org_artifact", json!({ "action": "fetch", "uri": uri }))
         .await
         .unwrap();
     assert_eq!(fetch_summary["is_binary"], true);
@@ -3601,8 +3732,8 @@ async fn test_binary_org_artifact_source_path_dest_path_and_base64_roundtrip() {
     let fetch_staged = kernel
         .call_tool(
             &consumer,
-            "org_artifact_fetch",
-            json!({ "uri": uri, "dest_path": "figures/chart.png" }),
+            "org_artifact",
+            json!({ "action": "fetch", "uri": uri, "dest_path": "figures/chart.png" }),
         )
         .await
         .unwrap();
@@ -4404,10 +4535,10 @@ async fn test_workspace_git_inspect_auto_commit_shadow_branch_and_cross_repo_gua
         "{ask_fp}"
     );
 
-    // 4. `github_ci_inspect` with non-GitHub origin (bare path) triggers cross-repo escalation;
-    //    `github_pr_create` blocks secret patterns via DLP BEFORE creating an escalation.
+    // 4. `github_inspect` with non-GitHub origin (bare path) triggers cross-repo escalation;
+    //    `github_mutate` (`pr_create`) blocks secret patterns via DLP BEFORE creating an escalation.
     let ask_ci = kernel
-        .call_tool(&agent, "github_ci_inspect", json!({ "repo": "heurion-org/aegis-os" }))
+        .call_tool(&agent, "github_inspect", json!({ "kind": "ci", "repo": "heurion-org/aegis-os" }))
         .await
         .unwrap();
     assert_eq!(ask_ci["status"], "approval_required", "{ask_ci}");
@@ -4415,8 +4546,9 @@ async fn test_workspace_git_inspect_auto_commit_shadow_branch_and_cross_repo_gua
     let dlp_err = kernel
         .call_tool(
             &agent,
-            "github_pr_create",
+            "github_mutate",
             json!({
+                "action": "pr_create",
                 "repo": "heurion-org/aegis-os",
                 "title": "fix auth",
                 "body": "accidentally pasted ghp_1234567890abcdefghijklmnop"
@@ -4583,8 +4715,8 @@ async fn test_github_comment_pr_merge_dlp_pinning_and_structured_evidence() {
     let bad_comment = kernel
         .call_tool(
             &agent,
-            "github_comment_create",
-            json!({ "number": 12, "body": "Token ghp_RealSecretToken1234567890abcdef" }),
+            "github_mutate",
+            json!({ "action": "comment_create", "number": 12, "body": "Token ghp_RealSecretToken1234567890abcdef" }),
         )
         .await
         .unwrap_err()
@@ -4594,8 +4726,9 @@ async fn test_github_comment_pr_merge_dlp_pinning_and_structured_evidence() {
     let bad_merge = kernel
         .call_tool(
             &agent,
-            "github_pr_merge",
+            "github_mutate",
             json!({
+                "action": "pr_merge",
                 "pr_number": 12,
                 "method": "squash",
                 "subject": "Merge PR with AKIAQ7X9K2M4P8R6T1VW"
@@ -4606,12 +4739,12 @@ async fn test_github_comment_pr_merge_dlp_pinning_and_structured_evidence() {
         .to_string();
     assert!(bad_merge.contains("DLP policy"), "{bad_merge}");
 
-    // 2. github_comment_create populates PendingEscalation.evidence and #sha256: pins
+    // 2. github_mutate(comment_create) populates PendingEscalation.evidence and #sha256: pins
     let ask_comment = kernel
         .call_tool(
             &agent,
-            "github_comment_create",
-            json!({ "number": 12, "body": "Verified CI pass." }),
+            "github_mutate",
+            json!({ "action": "comment_create", "number": 12, "body": "Verified CI pass." }),
         )
         .await
         .unwrap();
@@ -4625,12 +4758,12 @@ async fn test_github_comment_pr_merge_dlp_pinning_and_structured_evidence() {
     let lease_c = kernel.policy.approve_escalation(&esc_c, 0, "user").await.unwrap();
     assert!(lease_c.resource_pattern.contains("#sha256:"));
 
-    // 3. github_pr_merge populates structured evidence
+    // 3. github_mutate(pr_merge) populates structured evidence
     let ask_merge = kernel
         .call_tool(
             &agent,
-            "github_pr_merge",
-            json!({ "pr_number": 12, "method": "squash", "delete_branch": true }),
+            "github_mutate",
+            json!({ "action": "pr_merge", "pr_number": 12, "method": "squash", "delete_branch": true }),
         )
         .await
         .unwrap();
@@ -6195,7 +6328,7 @@ async fn mcp_ui_hub_and_registry_install_env_remove_routes_enforce_auth_and_work
     assert!(
         set_cookie_line.contains("HttpOnly")
             && set_cookie_line.contains("SameSite=Strict")
-            && set_cookie_line.contains("Path=/v1/mcp"),
+            && set_cookie_line.contains("Path=/"),
         "{boot_head}"
     );
     let cookie_pair = set_cookie_line

@@ -324,8 +324,9 @@ pub(crate) async fn run_end_to_end_multi_client_demo() -> anyhow::Result<()> {
     let spec = kernel
         .call_tool(
             &agy_id,
-            "org_artifact_publish",
+            "org_artifact",
             json!({
+                "action": "publish",
                 "name": "stripe_webhook_spec.md",
                 "content": "Verify HMAC-SHA256 signature header before parsing payload."
             }),
@@ -336,8 +337,9 @@ pub(crate) async fn run_end_to_end_multi_client_demo() -> anyhow::Result<()> {
     let req_to_claude = kernel
         .call_tool(
             &agy_id,
-            "ipc_request",
+            "ipc_send",
             json!({
+                "action": "request",
                 "to_agent": "claude-code",
                 "subject": "Implement webhook verifier in CoW workspace",
                 "payload": { "target": "Cargo.toml" },
@@ -401,8 +403,9 @@ pub(crate) async fn run_end_to_end_multi_client_demo() -> anyhow::Result<()> {
     kernel
         .call_tool(
             &claude_id,
-            "ipc_reply",
+            "ipc_send",
             json!({
+                "action": "reply",
                 "msg_id": req_to_claude["msg_id"].as_str().unwrap(),
                 "success": true,
                 "payload": { "status": "Merged cleanly via 3-way merge" }
@@ -413,8 +416,9 @@ pub(crate) async fn run_end_to_end_multi_client_demo() -> anyhow::Result<()> {
     kernel
         .call_tool(
             &claude_id,
-            "ipc_publish",
+            "ipc_send",
             json!({
+                "action": "publish",
                 "topic": "ci-events",
                 "subject": "Webhook verifier ready for Codex test run",
                 "payload": { "from": "claude-code" }

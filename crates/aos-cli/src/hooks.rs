@@ -232,17 +232,21 @@ async fn has_inline_approval_lease(
                 || (pat.ends_with('*') && canon_src.starts_with(pat.trim_end_matches('*')))
         });
     }
-    if matches!(
-        sub_tool,
-        "github_ci_rerun" | "github_pr_create" | "github_comment_create"
-    ) {
-        return leases.iter().any(|l| {
-            !l.resource_pattern.contains("#sha256:")
-                && !l.resource_pattern.starts_with("sha256:")
-                && l.action_pattern == "*"
-        });
-    }
-    if sub_tool == "github_pr_merge" {
+    if sub_tool == "github_mutate" {
+        let action = inner_args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if action == "pr_merge" {
+            return false;
+        }
+        if matches!(action, "ci_rerun" | "pr_create" | "comment_create") {
+            return leases.iter().any(|l| {
+                !l.resource_pattern.contains("#sha256:")
+                    && !l.resource_pattern.starts_with("sha256:")
+                    && l.action_pattern == "*"
+            });
+        }
         return false;
     }
     if sub_tool == "pkg_install" {
@@ -366,72 +370,78 @@ async fn build_boundary_approval_prompt(
         );
     }
 
-    if sub_tool == "github_ci_rerun" {
-        let run_id = inner_args
-            .get("run_id")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let failed_only = inner_args
-            .get("failed_only")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        return format!(
-            "[Aegis OS GitHub CI Rerun Approval]\n  • What this does: Rerun GitHub Actions run `{}` (failed_only={}) via the host broker for agent `{}/{}`.\n  • Approval scope: Clicking Allow triggers this workflow rerun on the host.",
-            run_id, failed_only, identity.org_id, identity.agent_id
-        );
-    }
+    if sub_tool == "github_mutate" {
+        let gh_action = inner_args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if gh_action == "ci_rerun" {
+            let run_id = inner_args
+                .get("run_id")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let failed_only = inner_args
+                .get("failed_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            return format!(
+                "[Aegis OS GitHub CI Rerun Approval]\n  • What this does: Rerun GitHub Actions run `{}` (failed_only={}) via the host broker for agent `{}/{}`.\n  • Approval scope: Clicking Allow triggers this workflow rerun on the host.",
+                run_id, failed_only, identity.org_id, identity.agent_id
+            );
+        }
 
-    if sub_tool == "github_pr_create" {
-        let title = inner_args
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("<untitled>");
-        let base = inner_args
-            .get("base")
-            .and_then(|v| v.as_str())
-            .unwrap_or("<default>");
-        let head = inner_args
-            .get("head")
-            .and_then(|v| v.as_str())
-            .unwrap_or("<current>");
-        return format!(
-            "[Aegis OS GitHub PR Creation Approval]\n  • What this does: Open GitHub Pull Request (`{}` -> `{}`) titled \"{}\" via agent `{}/{}`.\n  • Approval scope: Clicking Allow triggers PR creation via the host broker after DLP scanning.",
-            head, base, title, identity.org_id, identity.agent_id
-        );
-    }
+        if gh_action == "pr_create" {
+            let title = inner_args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<untitled>");
+            let base = inner_args
+                .get("base")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<default>");
+            let head = inner_args
+                .get("head")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<current>");
+            return format!(
+                "[Aegis OS GitHub PR Creation Approval]\n  • What this does: Open GitHub Pull Request (`{}` -> `{}`) titled \"{}\" via agent `{}/{}`.\n  • Approval scope: Clicking Allow triggers PR creation via the host broker after DLP scanning.",
+                head, base, title, identity.org_id, identity.agent_id
+            );
+        }
 
-    if sub_tool == "github_comment_create" {
-        let number = inner_args.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
-        let preview: String = inner_args
-            .get("body")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .chars()
-            .take(80)
-            .collect();
-        return format!(
-            "[Aegis OS GitHub Comment Approval]\n  • What this does: Post comment on GitHub Issue/PR `#{}` (\"{}\") via agent `{}/{}`.\n  • Approval scope: Clicking Allow posts this exact DLP-scanned comment via the host broker.",
-            number, preview, identity.org_id, identity.agent_id
-        );
-    }
+        if gh_action == "comment_create" {
+            let number = inner_args.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+            let preview: String = inner_args
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect();
+            return format!(
+                "[Aegis OS GitHub Comment Approval]\n  • What this does: Post comment on GitHub Issue/PR `#{}` (\"{}\") via agent `{}/{}`.\n  • Approval scope: Clicking Allow posts this exact DLP-scanned comment via the host broker.",
+                number, preview, identity.org_id, identity.agent_id
+            );
+        }
 
-    if sub_tool == "github_pr_merge" {
-        let pr_number = inner_args
-            .get("pr_number")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let method = inner_args
-            .get("method")
-            .and_then(|v| v.as_str())
-            .unwrap_or("squash");
-        let delete_branch = inner_args
-            .get("delete_branch")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        return format!(
-            "[DESTRUCTIVE: Aegis OS GitHub PR Merge Approval]\n  • What this does: {}-merge GitHub PR `#{}` (delete_branch={}) via agent `{}/{}`.\n  • Approval scope: One-shot approval (`#sha256:` pinned to PR/method/subject); merges the pull request on GitHub.",
-            method, pr_number, delete_branch, identity.org_id, identity.agent_id
-        );
+        if gh_action == "pr_merge" {
+            let pr_number = inner_args
+                .get("pr_number")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let method = inner_args
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("squash");
+            let delete_branch = inner_args
+                .get("delete_branch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return format!(
+                "[DESTRUCTIVE: Aegis OS GitHub PR Merge Approval]\n  • What this does: {}-merge GitHub PR `#{}` (delete_branch={}) via agent `{}/{}`.\n  • Approval scope: One-shot approval (`#sha256:` pinned to PR/method/subject); merges the pull request on GitHub.",
+                method, pr_number, delete_branch, identity.org_id, identity.agent_id
+            );
+        }
     }
 
     if sub_tool == "pkg_install" {
@@ -1387,10 +1397,7 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                         | "fs_export_file"
                         | "fs_import_file"
                         | "workspace_git"
-                        | "github_ci_rerun"
-                        | "github_pr_create"
-                        | "github_comment_create"
-                        | "github_pr_merge"
+                        | "github_mutate"
                         | "pkg_install"
                 ) && ctx.inline_approve
                     && cloud::resolve_active_cloud_binding(ctx.runtime_dir, ctx.effective_workspace)
