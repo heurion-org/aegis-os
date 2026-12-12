@@ -179,7 +179,7 @@ impl AegisRuntimeKernel {
             "tools": [
                 {
                     "name": "fs_read",
-                    "description": "[Zero-Prompt] Read a file inside the Agent's Copy-on-Write shadow workspace or `$TMPDIR/...` scratch dir. Supports optional 1-based `start_line`/`end_line` slicing; UTF-8 reads default to a 40 KiB cap so large files can be paginated cleanly.",
+                    "description": "[Zero-Prompt] Read a file inside the Agent's Copy-on-Write shadow workspace or `$TMPDIR/...` scratch dir. For PNG/JPEG/GIF/WebP images up to 8 MiB, defaults (`encoding='auto'`) return native MCP multimodal ImageContent directly so you can inspect screenshots and generated images without exporting or calling host `Read`. Supports optional 1-based `start_line`/`end_line` slicing for UTF-8 text (40 KiB cap per call).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -196,8 +196,8 @@ impl AegisRuntimeKernel {
                             },
                             "encoding": {
                                 "type": "string",
-                                "enum": ["utf8", "base64"],
-                                "description": "Optional output encoding ('utf8' default, or 'base64' for small binary files)."
+                                "enum": ["auto", "utf8", "image", "base64"],
+                                "description": "Optional output encoding ('auto' default: returns native MCP image content for PNG/JPEG/GIF/WebP up to 8 MiB and UTF-8 text otherwise; 'utf8'; 'image'; or 'base64' JSON for small binary payloads)."
                             }
                         },
                         "required": ["path"]
@@ -252,7 +252,7 @@ impl AegisRuntimeKernel {
                 },
                 {
                     "name": "fs_export_file",
-                    "description": "[Lease-Gated Zero-Copy] Export a file or binary artifact (e.g. PDF, PNG, ZIP, Parquet) directly from your CoW shadow workspace, $TMPDIR, or Org CAS (`artifact://...`) to an explicit host path without encoding bytes in tool arguments. Validates magic headers, freezes a SHA-256 CAS snapshot before approval, and writes atomically via OS CoW clone/copy.",
+                    "description": "[Lease-Gated Zero-Copy] Export a deliverable file or binary artifact (e.g. PDF, PNG, ZIP, Parquet) directly from your CoW shadow workspace, $TMPDIR, or Org CAS (`artifact://...`) to an explicit host path for the user or host applications without encoding bytes in tool arguments. NOTE: Exported host paths (including host `/tmp`) are NOT visible inside the agent sandbox — NEVER use `fs_export_file` to inspect files yourself (use `fs_read` on workspace-relative paths or `$TMPDIR`, which returns PNG/JPEG/GIF/WebP images natively). Validates magic headers, freezes a SHA-256 CAS snapshot before approval, and writes atomically via OS CoW clone/copy.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1333,7 +1333,8 @@ impl AegisRuntimeKernel {
 /// knows Aegis OS sandbox boundaries from handshake before attempting failing shell commands.
 pub const MCP_SERVER_INSTRUCTIONS: &str = concat!(
     "Aegis OS Runtime (MCP-First, Kernel-Sandboxed):\n",
-    "- Repo edits & builds: use `fs_read`/`fs_write`/`fs_edit`/`fs_glob` + `proc_exec` (writes stay in CoW shadow until `workspace_commit` or `workspace_git`).\n",
+    "- Repo edits & builds: use `fs_read`/`fs_write`/`fs_edit`/`fs_glob` + `proc_exec` (writes stay in CoW shadow until `workspace_commit` or `workspace_git`). Pass workspace-relative paths or `$TMPDIR/...`: never try to read host `~/.aegis/.../upper_workspace` directly.\n",
+    "- Viewing images: `fs_read` returns PNG/JPEG/GIF/WebP images (<= 8 MiB) natively as multimodal MCP ImageContent; never call `fs_export_file` to `/tmp` just to inspect files yourself (host `/tmp` is invisible inside the sandbox).\n",
     "- Outbound network: `proc_exec` has NO internet (`curl`/`wget`/network fail); use `egress_http_request` (`url` defaults `execute: true`) for HTTP/HTTPS and `pkg_install` for packages.\n",
     "- Temp files on macOS: host `/tmp` and `/private/tmp` are read-only in Seatbelt; always use `$TMPDIR` (`<agent_home>/tmp`).\n",
     "- Host visibility: Seatbelt (`tighten_home_read`) hides host `$HOME` paths outside the active workspace (e.g. `~/Library`, `~/.aegis`, sibling repos); use `host_exec` or ask the user for host-wide diagnostics (`tmutil`, `diskutil`, `du ~/Library`).\n",

@@ -3521,12 +3521,52 @@ async fn test_binary_org_artifact_source_path_dest_path_and_base64_roundtrip() {
         .unwrap();
     assert_eq!(read_b64["content_base64"], small_b64);
 
-    let utf8_err = kernel
+    // Default (`encoding="auto"`) returns native image metadata + base64 for valid PNGs.
+    let read_auto_img = kernel
         .call_tool(&publisher, "fs_read", json!({ "path": "assets/icon.png" }))
+        .await
+        .unwrap();
+    assert_eq!(read_auto_img["encoding"], "image");
+    assert_eq!(read_auto_img["mime_type"], "image/png");
+    assert_eq!(read_auto_img["content_base64"], small_b64);
+
+    // Explicit `utf8` still rejects binary PNG with actionable `encoding='image'` guidance.
+    let utf8_err = kernel
+        .call_tool(
+            &publisher,
+            "fs_read",
+            json!({ "path": "assets/icon.png", "encoding": "utf8" }),
+        )
         .await
         .unwrap_err()
         .to_string();
-    assert!(utf8_err.contains("binary") && utf8_err.contains("fs_export_file"), "{utf8_err}");
+    assert!(
+        utf8_err.contains("binary")
+            && utf8_err.contains("encoding='image'")
+            && utf8_err.contains("fs_export_file"),
+        "{utf8_err}"
+    );
+
+    // Non-image binary files under default `auto` encoding still return a binary error.
+    let non_img_b64 = base64::engine::general_purpose::STANDARD.encode([0xffu8, 0x00, 0xfe]);
+    kernel
+        .call_tool(
+            &publisher,
+            "fs_write",
+            json!({
+                "path": "assets/blob.bin",
+                "content": non_img_b64,
+                "encoding": "base64"
+            }),
+        )
+        .await
+        .unwrap();
+    let blob_err = kernel
+        .call_tool(&publisher, "fs_read", json!({ "path": "assets/blob.bin" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(blob_err.contains("binary") && blob_err.contains("encoding='image'"), "{blob_err}");
 
     // 2. Large (>32 KiB) binary PNG in $TMPDIR published via `source_path` and fetched via `dest_path`
     let mut large_png = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -9864,5 +9904,150 @@ fn p1_host_exec_blocks_wrappers_expanded_env_and_32mib_total_harvest_cap() {
     assert!(
         !shadow.join("a.bin").exists(),
         "atomic harvest must not write partial outputs when cumulative cap is exceeded"
+    );
+}
+
+#[tokio::test]
+async fn fs_read_returns_multimodal_mcp_image_content_and_workspace_status_path_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt_dir = tmp.path().join("rt");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let kernel = AegisRuntimeKernel::new(&rt_dir).await.unwrap();
+    let agent = AgentIdentity::new("acme", "img-reader-1", "Engineer");
+    let env = kernel
+        .ensure_agent_environment(
+            agent.clone(),
+            &repo,
+            aos_core::IsolationTier::NativeOsSandbox,
+            vec!["*".to_string()],
+        )
+        .await
+        .unwrap();
+
+    // 1. PNG larger than 512 KiB in shadow workspace must transmit intact as MCP ImageContent
+    // (never truncated by `MAX_MCP_TOOL_RESPONSE_BYTES` and without `content_base64` duplicated in text).
+    let mut big_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    big_png.extend(vec![0xABu8; 600 * 1024]);
+    let big_png_b64 = base64::engine::general_purpose::STANDARD.encode(&big_png);
+    std::fs::write(env.workspace.shadow_root().join("preview.png"), &big_png).unwrap();
+
+    let rpc_png = kernel
+        .handle_jsonrpc_message(
+            &agent,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "fs_read",
+                    "arguments": { "path": "preview.png" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let content = rpc_png["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["mimeType"], "image/png");
+    assert_eq!(content[0]["data"], big_png_b64);
+    assert_eq!(content[1]["type"], "text");
+    let meta: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["path"], "preview.png");
+    assert_eq!(meta["encoding"], "image");
+    assert_eq!(meta["mime_type"], "image/png");
+    assert_eq!(meta["size_bytes"], big_png.len());
+    assert!(meta.get("content_base64").is_none());
+
+    // 2. JPEG & WebP in `$TMPDIR` also return native MCP ImageContent.
+    let mut jpg = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+    jpg.extend(vec![0x11u8; 64]);
+    let mut webp = b"RIFF\x24\x00\x00\x00WEBP".to_vec();
+    webp.extend(vec![0x22u8; 32]);
+    let tmp_dir = env.sandbox.config().agent_home_dir.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("shot.jpg"), &jpg).unwrap();
+    std::fs::write(tmp_dir.join("sprite.webp"), &webp).unwrap();
+
+    let rpc_jpg = kernel
+        .handle_jsonrpc_message(
+            &agent,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "fs_read", "arguments": { "path": "$TMPDIR/shot.jpg" } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rpc_jpg["result"]["content"][0]["type"], "image");
+    assert_eq!(rpc_jpg["result"]["content"][0]["mimeType"], "image/jpeg");
+
+    let rpc_webp = kernel
+        .handle_jsonrpc_message(
+            &agent,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "fs_read", "arguments": { "path": "$TMPDIR/sprite.webp" } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rpc_webp["result"]["content"][0]["type"], "image");
+    assert_eq!(rpc_webp["result"]["content"][0]["mimeType"], "image/webp");
+
+    // 3. >8 MiB image fails fast with resize guidance (never suggesting `fs_export_file`).
+    let mut oversized_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    oversized_png.extend(vec![0u8; 9 * 1024 * 1024]);
+    std::fs::write(env.workspace.shadow_root().join("huge.png"), &oversized_png).unwrap();
+    let huge_err = kernel
+        .call_tool(&agent, "fs_read", json!({ "path": "huge.png" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(huge_err.contains("exceeds maximum inline fs_read image limit"), "{huge_err}");
+    assert!(!huge_err.contains("fs_export_file"), "{huge_err}");
+
+    // 4. `encoding: "image"` rejects line ranges and non-image payloads.
+    let line_err = kernel
+        .call_tool(
+            &agent,
+            "fs_read",
+            json!({ "path": "preview.png", "encoding": "image", "start_line": 1 }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(line_err.contains("start_line/end_line"), "{line_err}");
+
+    std::fs::write(env.workspace.shadow_root().join("notes.txt"), "hello\n").unwrap();
+    let non_img_err = kernel
+        .call_tool(
+            &agent,
+            "fs_read",
+            json!({ "path": "notes.txt", "encoding": "image" }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(non_img_err.contains("not a supported inline image"), "{non_img_err}");
+
+    // 5. `workspace_status` exposes `workspace_path` and actionable `path_hint`.
+    let status = kernel
+        .call_tool(&agent, "workspace_status", json!({}))
+        .await
+        .unwrap();
+    assert!(status["workspace_path"].as_str().is_some());
+    assert!(
+        status["path_hint"]
+            .as_str()
+            .is_some_and(|s| s.contains("shadow_root") && s.contains("fs_read")),
+        "{status:?}"
     );
 }

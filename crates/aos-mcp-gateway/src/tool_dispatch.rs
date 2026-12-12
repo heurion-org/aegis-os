@@ -741,7 +741,13 @@ impl AegisRuntimeKernel {
                 let encoding = args
                     .get("encoding")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("utf8");
+                    .unwrap_or("auto");
+                if !matches!(encoding, "auto" | "utf8" | "image" | "base64") {
+                    bail!(
+                        "Unsupported fs_read encoding '{}'; expected 'auto', 'utf8', 'image', or 'base64'",
+                        encoding
+                    );
+                }
                 let start_line = match args.get("start_line").filter(|v| !v.is_null()) {
                     Some(v) => {
                         let n = v
@@ -767,6 +773,9 @@ impl AegisRuntimeKernel {
                         bail!("Invalid line range: end_line ({e}) < start_line ({s})");
                     }
                 }
+                if encoding == "image" && (start_line.is_some() || end_line.is_some()) {
+                    bail!("start_line/end_line cannot be used with fs_read encoding='image'");
+                }
                 let (scope, clean, full_path) = resolve_fs_path_for_read(
                     env.workspace.shadow_root(),
                     env.workspace.host_source_root(),
@@ -780,6 +789,19 @@ impl AegisRuntimeKernel {
                 let read_meta = std::fs::symlink_metadata(&full_path)?;
                 if read_meta.file_type().is_symlink() || !read_meta.is_file() {
                     bail!("Refusing fs_read on symlink or non-regular file '{}'", clean);
+                }
+                let expect_inline_image = encoding == "image"
+                    || (encoding == "auto"
+                        && start_line.is_none()
+                        && end_line.is_none()
+                        && is_inline_image_extension(Path::new(&clean)));
+                if expect_inline_image && read_meta.len() > MAX_FS_READ_IMAGE_BYTES {
+                    bail!(
+                        "Image '{}' ({} bytes) exceeds maximum inline fs_read image limit ({} bytes); resize or compress a preview copy into the workspace or $TMPDIR with proc_exec and read that preview with fs_read",
+                        clean,
+                        read_meta.len(),
+                        MAX_FS_READ_IMAGE_BYTES
+                    );
                 }
                 if read_meta.len() > MAX_FS_READ_BYTES {
                     bail!(
@@ -831,6 +853,53 @@ impl AegisRuntimeKernel {
                         MAX_FS_READ_BYTES
                     );
                 }
+                let detected_image_mime = if encoding == "image" {
+                    if (raw_bytes.len() as u64) > MAX_FS_READ_IMAGE_BYTES {
+                        bail!(
+                            "Image '{}' ({} bytes) exceeds maximum inline fs_read image limit ({} bytes); resize or compress a preview copy into the workspace or $TMPDIR with proc_exec and read that preview with fs_read",
+                            clean,
+                            raw_bytes.len(),
+                            MAX_FS_READ_IMAGE_BYTES
+                        );
+                    }
+                    Some(
+                        detect_inline_image_mime(Path::new(&clean), &raw_bytes)
+                            .or_else(|| detect_inline_image_mime_from_bytes(&raw_bytes))
+                            .with_context(|| {
+                                format!(
+                                    "File '{}' is not a supported inline image (PNG, JPEG, GIF, WebP)",
+                                    clean
+                                )
+                            })?,
+                    )
+                } else if encoding == "auto" && start_line.is_none() && end_line.is_none() {
+                    match detect_inline_image_mime(Path::new(&clean), &raw_bytes) {
+                        Some(mime_type) => {
+                            if (raw_bytes.len() as u64) > MAX_FS_READ_IMAGE_BYTES {
+                                bail!(
+                                    "Image '{}' ({} bytes) exceeds maximum inline fs_read image limit ({} bytes); resize or compress a preview copy into the workspace or $TMPDIR with proc_exec and read that preview with fs_read",
+                                    clean,
+                                    raw_bytes.len(),
+                                    MAX_FS_READ_IMAGE_BYTES
+                                );
+                            }
+                            Some(mime_type)
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(mime_type) = detected_image_mime {
+                    return Ok(json!({
+                        "path": clean,
+                        "encoding": "image",
+                        "mime_type": mime_type,
+                        "size_bytes": raw_bytes.len(),
+                        "content_base64": base64::engine::general_purpose::STANDARD.encode(&raw_bytes),
+                        "workspace_mode": workspace_mode
+                    }));
+                }
                 match encoding {
                     "base64" => Ok(json!({
                         "path": clean,
@@ -839,7 +908,7 @@ impl AegisRuntimeKernel {
                         "content_base64": base64::engine::general_purpose::STANDARD.encode(&raw_bytes),
                         "workspace_mode": workspace_mode
                     })),
-                    "utf8" => match String::from_utf8(raw_bytes) {
+                    "auto" | "utf8" => match String::from_utf8(raw_bytes) {
                         Ok(content) => {
                             let size_bytes = content.len();
                             let lines: Vec<&str> = content.lines().collect();
@@ -920,14 +989,14 @@ impl AegisRuntimeKernel {
                         Err(e) => {
                             let size = e.into_bytes().len();
                             bail!(
-                                "File '{}' is binary ({} bytes); inspect or process it with proc_exec, read small assets with encoding='base64', or export it via fs_export_file",
+                                "File '{}' is binary ({} bytes); inspect or process it with proc_exec, read small payloads with encoding='base64', or use encoding='image' for PNG/JPEG/GIF/WebP images (note: fs_export_file only writes deliverables for the host user — exported host paths such as /tmp are not visible inside the sandbox)",
                                 clean,
                                 size
                             );
                         }
                     },
                     other => bail!(
-                        "Unsupported fs_read encoding '{}'; expected 'utf8' or 'base64'",
+                        "Unsupported fs_read encoding '{}'; expected 'auto', 'utf8', 'image', or 'base64'",
                         other
                     ),
                 }
@@ -1034,6 +1103,7 @@ impl AegisRuntimeKernel {
                     "sha256": sha256,
                     "artifact_uri": artifact_meta.uri,
                     "evidence_hash": evidence_hash,
+                    "visibility_note": "Exported to the host filesystem for the user/host apps. Host paths (including host /tmp) are not visible inside the agent sandbox; use fs_read on workspace-relative paths or $TMPDIR to inspect files yourself."
                 }))
             }
 
@@ -1291,6 +1361,7 @@ impl AegisRuntimeKernel {
                     .collect();
                 let diffs = env.workspace.diff(None).await?;
                 Ok(json!({
+                    "workspace_path": env.workspace.host_source_root(),
                     "shadow_root": env.workspace.shadow_root(),
                     "files_count": matched.len(),
                     "files": matched,
@@ -1362,6 +1433,8 @@ impl AegisRuntimeKernel {
                 Ok(json!({
                     "identity": identity,
                     "workspace_id": aos_core::session::workspace_id_for_path(env.workspace.host_source_root()),
+                    "workspace_path": env.workspace.host_source_root(),
+                    "path_hint": "Pass workspace-relative paths (or '$TMPDIR/...') to fs_read/fs_write/fs_edit/proc_exec. Inside enforced sandboxes, host shadow_root paths under ~/.aegis/... are masked and unreadable; CoW edits are mounted directly at workspace_path, and fs_read returns PNG/JPEG/GIF/WebP images natively.",
                     "shadow_root": env.workspace.shadow_root(),
                     "tmp_dir": tmp_dir,
                     "host_source_root": env.workspace.host_source_root(),

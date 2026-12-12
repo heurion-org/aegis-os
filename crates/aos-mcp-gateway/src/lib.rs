@@ -3019,21 +3019,58 @@ impl AegisRuntimeKernel {
                                 }
                             }
                         }
-                        let text = format_capped_mcp_tool_text(
-                            val,
-                            MAX_MCP_TOOL_RESPONSE_BYTES,
-                            skip_cap,
-                        )?;
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "content": [{
-                                    "type": "text",
-                                    "text": text
-                                }]
-                            }
-                        })
+                        if name == "fs_read"
+                            && val.get("encoding").and_then(|v| v.as_str()) == Some("image")
+                        {
+                            let mime_type = val
+                                .get("mime_type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("image/png")
+                                .to_string();
+                            let image_b64 = val
+                                .as_object_mut()
+                                .and_then(|obj| obj.remove("content_base64"))
+                                .and_then(|v| v.as_str().map(str::to_string))
+                                .unwrap_or_default();
+                            let meta_text = format_capped_mcp_tool_text(
+                                val,
+                                MAX_MCP_TOOL_RESPONSE_BYTES,
+                                false,
+                            )?;
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [
+                                        {
+                                            "type": "image",
+                                            "data": image_b64,
+                                            "mimeType": mime_type
+                                        },
+                                        {
+                                            "type": "text",
+                                            "text": meta_text
+                                        }
+                                    ]
+                                }
+                            })
+                        } else {
+                            let text = format_capped_mcp_tool_text(
+                                val,
+                                MAX_MCP_TOOL_RESPONSE_BYTES,
+                                skip_cap,
+                            )?;
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{
+                                        "type": "text",
+                                        "text": text
+                                    }]
+                                }
+                            })
+                        }
                     }
                     Err(err) => json!({
                         "jsonrpc": "2.0",

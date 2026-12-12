@@ -224,6 +224,36 @@ pub(crate) fn resolve_fs_path_for_read(
 
 pub(crate) const MAX_BINARY_EXPORT_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_INLINE_ARTIFACT_FETCH_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_FS_READ_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+pub(crate) fn is_inline_image_extension(path: &Path) -> bool {
+    matches!(
+        infer_mime_type(path),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+pub(crate) fn detect_inline_image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn detect_inline_image_mime(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    let ext_mime = infer_mime_type(path);
+    match detect_inline_image_mime_from_bytes(bytes) {
+        Some(magic_mime) if magic_mime == ext_mime => Some(magic_mime),
+        _ => None,
+    }
+}
 
 pub(crate) fn infer_mime_type(path: &Path) -> &'static str {
     match path
