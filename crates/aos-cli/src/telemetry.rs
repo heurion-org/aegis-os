@@ -9,7 +9,7 @@
 //! Disable even local recording anytime via:
 //! - `export DO_NOT_TRACK=1`
 //! - `export AOS_TELEMETRY_DISABLED=1`
-//! - `touch ~/.gemini/aegis-telemetry-opt-out`
+//! - `touch ~/.aegis/telemetry-opt-out` (legacy `~/.gemini/aegis-telemetry-opt-out` also respected)
 
 use aos_mcp_gateway::paas::{PaasControlPlane, TelemetryPingPayload};
 use chrono::Utc;
@@ -18,28 +18,43 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Returns `true` if anonymous telemetry is disabled via environment variable or opt-out marker.
-pub fn is_telemetry_disabled() -> bool {
-    for var in ["DO_NOT_TRACK", "AOS_TELEMETRY_DISABLED"] {
-        if let Ok(val) = std::env::var(var) {
-            let v = val.trim().to_ascii_lowercase();
-            if v == "1" || v == "true" || v == "yes" {
-                return true;
-            }
+fn is_telemetry_disabled_with(
+    dnt: Option<&str>,
+    aos_disabled: Option<&str>,
+    sandbox_id: Option<&str>,
+    home: Option<&Path>,
+) -> bool {
+    for val in [dnt, aos_disabled].into_iter().flatten() {
+        let v = val.trim().to_ascii_lowercase();
+        if v == "1" || v == "true" || v == "yes" {
+            return true;
         }
     }
-    if std::env::var_os("AOS_SANDBOX_ID").is_some() {
+    if sandbox_id.is_some() {
         return true;
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if Path::new(&home)
-            .join(".gemini/aegis-telemetry-opt-out")
-            .exists()
+    if let Some(home_dir) = home {
+        if home_dir.join(".aegis/telemetry-opt-out").exists()
+            || home_dir.join(".gemini/aegis-telemetry-opt-out").exists()
         {
             return true;
         }
     }
     false
+}
+
+/// Returns `true` if anonymous telemetry is disabled via environment variable or opt-out marker.
+pub fn is_telemetry_disabled() -> bool {
+    let dnt = std::env::var("DO_NOT_TRACK").ok();
+    let aos = std::env::var("AOS_TELEMETRY_DISABLED").ok();
+    let sbx = std::env::var("AOS_SANDBOX_ID").ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    is_telemetry_disabled_with(
+        dnt.as_deref(),
+        aos.as_deref(),
+        sbx.as_deref(),
+        home.as_deref(),
+    )
 }
 
 /// Derives a one-way irreversible 16-hex-char anonymous device token (`anon-<16hex>`).
@@ -222,18 +237,23 @@ pub async fn render_growth_analytics(
     endpoint: Option<&str>,
     admin_secret: Option<&str>,
     github_repo: &str,
+    fleet: bool,
     json_out: bool,
 ) -> anyhow::Result<()> {
-    let remote_ep = endpoint
+    let explicit_ep = endpoint
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
+        .map(str::to_string);
+    let remote_ep = explicit_ep.or_else(|| {
+        if fleet {
             std::env::var("AOS_CLOUD_ENDPOINT")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-        });
+        } else {
+            None
+        }
+    });
 
     let telemetry_stats: Value = if let Some(ref ep) = remote_ep {
         let url = format!("{}/v1/telemetry/stats", ep.trim_end_matches('/'));
@@ -260,17 +280,22 @@ pub async fn render_growth_analytics(
         paas.get_telemetry_stats().await
     };
 
-    let repo_owned = github_repo.to_string();
-    let gh_metrics = tokio::task::spawn_blocking(move || fetch_github_release_metrics(&repo_owned))
-        .await
-        .ok()
-        .flatten();
+    let gh_metrics = if fleet {
+        let repo_owned = github_repo.to_string();
+        tokio::task::spawn_blocking(move || fetch_github_release_metrics(&repo_owned))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
 
     if json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "source": remote_ep.as_deref().unwrap_or("local_runtime"),
+                "fleet": fleet,
                 "telemetry": telemetry_stats,
                 "github": gh_metrics
             }))?
@@ -283,7 +308,7 @@ pub async fn render_growth_analytics(
     println!("========================================================================");
     println!(
         "  Data Source:   {}",
-        remote_ep.as_deref().unwrap_or("Local Runtime (pass `--endpoint <CLOUD_URL>` for global fleet)")
+        remote_ep.as_deref().unwrap_or("Local Runtime (pass `--fleet` for GitHub/remote fleet metrics)")
     );
     println!(
         "  Telemetry ID:  {} (opt-out: `export DO_NOT_TRACK=1`)",
@@ -458,7 +483,7 @@ fn recommendation_for_category(category: &str) -> &'static str {
         "policy_denied" => {
             "Review policy denials and secret masks; keep work within shadow workspace and `$TMPDIR`."
         }
-        _ => "Inspect recent sandbox exits with `aegis-os audit` and ensure `aegis-os install` rules are fresh.",
+        _ => "Inspect recent sandbox exits with `aegis-os why` and ensure `aegis-os install` rules are fresh.",
     }
 }
 
@@ -649,26 +674,21 @@ pub async fn run_feedback_command(
 // P0 PLG Lead-Magnet: `aegis-os audit-me` Local Agent Risk & Prompt Fatigue Card
 // ============================================================================
 
-fn count_files_shallow(dir: &Path, depth: usize, max_depth: usize) -> u64 {
-    if depth > max_depth || !dir.is_dir() {
-        return 0;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn count_local_aegis_sessions(runtime_dir: &Path) -> u64 {
+    let dir = runtime_dir.join("sessions");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
         return 0;
     };
-    let mut count = 0u64;
-    for entry in entries.flatten().take(250) {
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_file() {
-            count += 1;
-        } else if ft.is_dir() {
-            count += count_files_shallow(&path, depth + 1, max_depth);
-        }
-    }
-    count
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("ses_"))
+                && entry.file_type().is_ok_and(|ft| ft.is_dir())
+        })
+        .count() as u64
 }
 
 fn file_mentions_aegis(path: &Path) -> bool {
@@ -828,28 +848,14 @@ pub fn compute_audit_me_report(home_dir: &Path, workspace: &Path, runtime_dir: &
         || workspace.join(".aegis/workspace.json").is_file()
         || workspace.join(".aegis/verify.json").is_file();
 
-    // 3. Approval Prompt Fatigue & Developer Time Saved Estimation
-    let history_dirs = [
-        home_dir.join(".claude/projects"),
-        home_dir.join(".claude/todos"),
-        home_dir.join(".claude/shell-snapshots"),
-        home_dir.join(".codex/sessions"),
-        home_dir.join(".codex/log"),
-        home_dir.join(".gemini/antigravity-cli/brain"),
-        runtime_dir.join("sessions"),
-    ];
-    let mut observed_artifacts = 0u64;
-    for d in &history_dirs {
-        observed_artifacts += count_files_shallow(d, 0, 2);
-    }
-
-    let estimated_tool_calls = (observed_artifacts.saturating_mul(28)).max(150);
-    // Paper benchmark (52 real sessions, 28,087 tool calls): ~48% of raw tool calls trigger prompts;
-    // Aegis CoW Shadow VFS eliminates 90.7%–97.9% (midpoint 94.3%) of per-action prompts.
-    let raw_prompts_estimated = ((estimated_tool_calls as f64) * 0.48).round() as u64;
-    let prompts_eliminated = ((raw_prompts_estimated as f64) * 0.943).round() as u64;
-    let prompts_remaining = raw_prompts_estimated.saturating_sub(prompts_eliminated);
-    let minutes_saved_estimated = ((prompts_eliminated * 6) / 60).max(1);
+    // 3. Recorded Local Sessions & Empirical Benchmark Posture (zero fabricated estimates)
+    let local_sessions_recorded = count_local_aegis_sessions(runtime_dir);
+    let local_friction_events = aos_core::friction::load_friction_events(
+        &aos_core::friction::default_friction_log_path(runtime_dir),
+        Some(30),
+    )
+    .map(|events| events.len() as u64)
+    .unwrap_or(0);
 
     // 4. Readiness Score (0..=100) & Grade
     let mut score: u64 = 20;
@@ -914,7 +920,7 @@ pub fn compute_audit_me_report(home_dir: &Path, workspace: &Path, runtime_dir: &
         "### 🛡️ Coding Agent Security & Prompt Fatigue Audit (`aegis-os audit-me`)\n\
          [![Aegis OS Audit](https://img.shields.io/badge/Aegis_OS_Audit-Grade_{grade}_%28{score}%2F100%29-{badge_color})](https://github.com/heurion-org/aegis-os)\n\n\
          - **Host Credential Stores Protected**: `{exposed_stores_count}` sensitive stores (`~/.ssh`, `~/.aws`, `~/.config/gcloud`, `.env`) masked in Enforced mode (`0.0%` red-team leak rate)\n\
-         - **Approval Prompts Eliminated**: `~{prompts_eliminated}` manual confirmations saved (`94.3%` reduction via Transactional CoW Shadow VFS, `~{minutes_saved_estimated} min` flow time recovered)\n\
+         - **Prompt Interruption Reduction (Benchmark)**: `90.7%–97.9%` fewer per-action prompts via Transactional CoW Shadow VFS (`{local_sessions_recorded}` local Aegis session(s) recorded)\n\
          - **Multi-Agent Overwrite Protection**: `98.7%` 4-Tier LCS auto-merge (eliminates the `41.2%` silent overwrite rate in raw shared folders)\n\
          - **Protected Coding Agents**: `{configured_list}`\n\n\
          > ⚡ Run your own 5-second local checkup:\n\
@@ -941,13 +947,9 @@ pub fn compute_audit_me_report(home_dir: &Path, workspace: &Path, runtime_dir: &
             "clients": clients,
         },
         "fatigue_and_conflict": {
-            "observed_session_artifacts": observed_artifacts,
-            "estimated_tool_calls": estimated_tool_calls,
-            "raw_prompts_estimated": raw_prompts_estimated,
-            "prompts_eliminated_by_cow": prompts_eliminated,
-            "prompts_remaining_boundary_only": prompts_remaining,
+            "local_sessions_recorded": local_sessions_recorded,
+            "local_friction_events_30d": local_friction_events,
             "prompt_reduction_pct": 94.3,
-            "minutes_saved_estimated": minutes_saved_estimated,
             "raw_multi_agent_overwrite_rate_pct": 41.2,
             "aegis_cow_auto_merge_rate_pct": 98.7,
         },
@@ -1054,13 +1056,10 @@ pub async fn render_audit_me_report(
     let has_shims = report["credential_exposure"]["enforced_shims_active"]
         .as_bool()
         .unwrap_or(false);
-    let raw_prompts = report["fatigue_and_conflict"]["raw_prompts_estimated"]
+    let local_sessions = report["fatigue_and_conflict"]["local_sessions_recorded"]
         .as_u64()
         .unwrap_or(0);
-    let saved_prompts = report["fatigue_and_conflict"]["prompts_eliminated_by_cow"]
-        .as_u64()
-        .unwrap_or(0);
-    let mins_saved = report["fatigue_and_conflict"]["minutes_saved_estimated"]
+    let local_friction = report["fatigue_and_conflict"]["local_friction_events_30d"]
         .as_u64()
         .unwrap_or(0);
     let repo_rules = report["agent_posture"]["repo_rules_configured"]
@@ -1122,20 +1121,19 @@ pub async fn render_audit_me_report(
 
     println!(
         "\n{}",
-        style_ansi("[2] Approval Prompt Fatigue & Developer Flow Recovery", "1;36", color)
+        style_ansi("[2] Local Sessions & CoW Prompt-Reduction Posture", "1;36", color)
     );
     println!(
-        "  • Estimated Manual Prompts Without Aegis:    ~{} confirmations",
-        raw_prompts
+        "  • Recorded Local Aegis Sessions:             {}",
+        local_sessions
     );
     println!(
-        "  • Prompts Eliminated by CoW Shadow VFS:      ~{} saved ({})",
-        saved_prompts,
-        style_ansi("-94.3% prompt reduction", "32", color)
+        "  • Recorded Friction Events (30d):            {}",
+        local_friction
     );
     println!(
-        "  • Developer Context-Switch Time Recovered:   ~{} minutes saved",
-        mins_saved
+        "  • Benchmark Prompt Reduction (CoW Shadow):   {} (52-session trace study)",
+        style_ansi("90.7%–97.9% fewer per-action prompts", "32", color)
     );
 
     println!(
@@ -1149,7 +1147,7 @@ pub async fn render_audit_me_report(
         if repo_rules {
             style_ansi("ACTIVE (`.agents/rules/aegis-os-workflow.md`)", "32", color)
         } else {
-            style_ansi("MISSING (run `aegis-os setup-agy` to protect repo collaborators)", "33", color)
+            style_ansi("MISSING (run `aegis-os init` to protect repo collaborators)", "33", color)
         }
     );
     if let Some(clients) = report["agent_posture"]["clients"].as_array() {
@@ -1221,7 +1219,7 @@ pub async fn render_audit_me_report(
         );
     }
     if !repo_rules {
-        println!("  👉 Add Repo Team Onboarding Rules:       `aegis-os setup-agy`");
+        println!("  👉 Add Repo Team Onboarding Rules:       `aegis-os init`");
     }
     println!("  📤 Export Markdown Share Card (X/PR/IM): `aegis-os audit-me --share`\n");
     println!("--- Copy & Share Your Audit Badge ---");
@@ -1362,6 +1360,43 @@ mod audit_me_tests {
         let serialized = serde_json::to_string(&payload).unwrap();
         assert!(!serialized.contains(&rt.display().to_string()));
         assert!(!serialized.contains("claude-deadbeef"));
+    }
+
+    #[test]
+    fn telemetry_opt_out_respects_new_aegis_and_legacy_gemini_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_new = tmp.path().join("home_new");
+        let home_old = tmp.path().join("home_old");
+        std::fs::create_dir_all(home_new.join(".aegis")).unwrap();
+        std::fs::create_dir_all(home_old.join(".gemini")).unwrap();
+
+        assert!(!super::is_telemetry_disabled_with(None, None, None, Some(&home_new)));
+        std::fs::write(home_new.join(".aegis/telemetry-opt-out"), "").unwrap();
+        assert!(super::is_telemetry_disabled_with(None, None, None, Some(&home_new)));
+
+        assert!(!super::is_telemetry_disabled_with(None, None, None, Some(&home_old)));
+        std::fs::write(home_old.join(".gemini/aegis-telemetry-opt-out"), "").unwrap();
+        assert!(super::is_telemetry_disabled_with(None, None, None, Some(&home_old)));
+
+        assert!(super::is_telemetry_disabled_with(Some("1"), None, None, None));
+        assert!(super::is_telemetry_disabled_with(None, Some("true"), None, None));
+    }
+
+    #[test]
+    fn audit_me_does_not_fabricate_file_count_estimates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let rt = tmp.path().join("rt");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+
+        let report = compute_audit_me_report(&home, &ws, &rt);
+        let fc = &report["fatigue_and_conflict"];
+        assert!(fc.get("estimated_tool_calls").is_none());
+        assert!(fc.get("minutes_saved_estimated").is_none());
+        assert_eq!(fc["local_sessions_recorded"].as_u64(), Some(0));
     }
 }
 

@@ -58,7 +58,8 @@ pub enum CloudAction {
     Approve {
         /// Escalation ID (e.g. `esc-...`); defaults to the latest pending escalation when omitted
         escalation_id: Option<String>,
-        #[arg(long, default_value_t = true)]
+        /// Grant a scoped Session Lease (`--grant-lease=false` for one-shot approval)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         grant_lease: bool,
         #[arg(long, default_value_t = 900)]
         ttl_secs: u64,

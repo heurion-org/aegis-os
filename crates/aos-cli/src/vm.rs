@@ -207,6 +207,16 @@ fn download_bytes(url: &str, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
             }
             Ok(buf)
         }
+        Err(ureq::Error::Status(404, _)) => {
+            if url.ends_with(".sig") {
+                bail!(
+                    "failed downloading signature {url} (HTTP 404 Not Found): release/mirror is missing the OpenSSH `.sig` signature file. Verify `--tag` matches a signed MicroVM release, or import a local verified bundle via `aegis-os vm pull --from-dir <dir>`."
+                );
+            }
+            bail!(
+                "failed downloading {url} (HTTP 404 Not Found): verify `--tag` exists and includes MicroVM assets for this architecture, or pass `--from-dir <dir>`."
+            );
+        }
         Err(err) => bail!("failed downloading {url}: {err}"),
     }
 }
@@ -367,17 +377,25 @@ fn pull_vm_images_with_base(
     force: bool,
     base_url_override: Option<&str>,
 ) -> anyhow::Result<VerifiedVmImages> {
-    if tag.is_some() {
-        normalize_tag(tag)?;
-    }
+    let requested_tag = match tag {
+        Some(t) => Some(normalize_tag(Some(t))?),
+        None => None,
+    };
     ensure_not_symlink(runtime_dir)?;
     let images_root = runtime_dir.join("vm-images");
     ensure_not_symlink(&images_root)?;
     let dest_dir = default_vm_images_dir(runtime_dir);
     ensure_not_symlink(&dest_dir)?;
 
-    if !force && dest_dir.exists() && verify_cached_vm_images(&dest_dir).is_ok() {
-        return verify_cached_vm_images(&dest_dir);
+    if !force && dest_dir.exists() {
+        if let Ok(cached) = verify_cached_vm_images(&dest_dir) {
+            let tag_matches = requested_tag.as_deref().is_none_or(|req| {
+                cached.manifest.version.trim_start_matches('v') == req.trim_start_matches('v')
+            });
+            if tag_matches {
+                return Ok(cached);
+            }
+        }
     }
 
     let arch = host_vm_arch();
@@ -752,6 +770,61 @@ mod tests {
             err.to_string().contains("404") || err.to_string().contains("failed downloading"),
             "unexpected error: {err}"
         );
+        assert!(
+            err.to_string().contains("--from-dir"),
+            "404 .sig error should include actionable hint: {err}"
+        );
         let _ = server.join();
+    }
+
+    #[test]
+    fn pull_with_mismatched_tag_bypasses_stale_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("bundle");
+        let rt_dir = tmp.path().join("runtime");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&rt_dir).unwrap();
+
+        let kernel = b"cached-kernel";
+        let initrd = b"cached-initrd";
+        let manifest = VmImageManifest {
+            version: "0.7.0".to_string(),
+            arch: host_vm_arch().to_string(),
+            kernel_file: "vmlinuz".to_string(),
+            initramfs_file: "initramfs.cpio.gz".to_string(),
+            kernel_sha256: hex::encode(Sha256::digest(kernel)),
+            initramfs_sha256: hex::encode(Sha256::digest(initrd)),
+        };
+        std::fs::write(src_dir.join("vmlinuz"), kernel).unwrap();
+        std::fs::write(src_dir.join("initramfs.cpio.gz"), initrd).unwrap();
+        std::fs::write(
+            src_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cached = pull_vm_images(&rt_dir, None, Some(&src_dir), false).unwrap();
+        assert_eq!(cached.manifest.version, "0.7.0");
+
+        // Matching tag returns cached bundle even with unreachable base URL.
+        let hit = pull_vm_images_with_base(
+            &rt_dir,
+            Some("v0.7.0"),
+            None,
+            false,
+            Some("http://127.0.0.1:1"),
+        )
+        .unwrap();
+        assert_eq!(hit.manifest.version, "0.7.0");
+
+        // Different `--tag` must NOT return the cached v0.7.0 bundle.
+        let miss = pull_vm_images_with_base(
+            &rt_dir,
+            Some("v0.8.0"),
+            None,
+            false,
+            Some("http://127.0.0.1:1"),
+        );
+        assert!(miss.is_err(), "mismatched --tag must bypass cache and attempt fetch");
     }
 }

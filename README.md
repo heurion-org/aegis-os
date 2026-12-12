@@ -106,7 +106,7 @@ Or try the **10-second safe red-team demo** inside a disposable `mktemp -d` fixt
 ```
 
 <details>
-<summary><strong>More setup options: transparent PATH shims, --no-shim, build from source, upgrade &amp; uninstall</strong></summary>
+<summary><strong>More setup options: PATH shims, init, config show, doctor, upgrade &amp; uninstall</strong></summary>
 
 ```bash
 # Default global setup: client hooks/MCP + transparent ~/.aegis/bin PATH shims (enforced automatically)
@@ -114,6 +114,11 @@ aegis-os install
 
 # Hooks/MCP only without PATH shims (launch enforced sessions explicitly via `aegis-os run -- <agent>`)
 aegis-os install --no-shim
+
+# Initialize project-local `.agents/` workflow rules & inspect effective org/workspace config
+aegis-os init
+aegis-os config show
+aegis-os doctor
 
 # Build from source
 git clone https://github.com/heurion-org/aegis-os.git && cd aegis-os
@@ -143,7 +148,7 @@ aegis-os uninstall           # or: aegis-os uninstall --workspace-clean --purge 
 
 ### 2. Zero-Trust External MCP Firewall (`aegis-os mcp`)
 - **Credential-free 1:1 proxy stubs**: Stages `aegis-os mcp proxy <id>` / `/__aegis/mcp/<id>` into confined `claude`, `agy`, `opencode`, `codex`, and `cursor` sessions while keeping real OAuth/API tokens sealed in host AES-256-GCM vaults.
-- **Full-channel inspection**: Enforces Cedar policies, SQL risk tiering, session tainting, bidirectional PII pseudonymization/blocking, SHA-256 Outbox approvals, live OAuth 2.1 Auth Realms hot-reload, and declarative bundles (`aegis-mcp-bundle/v1`).
+- **Full-channel inspection**: Enforces Cedar policies, SQL risk tiering, session tainting, bidirectional PII pseudonymization/blocking, SHA-256 Outbox approvals, live OAuth 2.1 Auth Realms hot-reload, declarative bundles (`aegis-mcp-bundle/v1`), and a focused default `Core` MCP tool profile (with consolidated `workspace_checkpoint`; set `AOS_MCP_TOOL_PROFILE=full` for all tools).
 - **`v0.11.0` Option B Open Registry & Hot Bridge**: Stdio network isolation (`--isolate-network`), dynamic discovery, and live bridge promotion; see [`docs/EXTERNAL_MCP_DESIGN.md`](docs/EXTERNAL_MCP_DESIGN.md).
 
 ### 3. Multi-Agent Collaboration Without `git worktree` Tax
@@ -167,9 +172,12 @@ aegis-os uninstall           # or: aegis-os uninstall --workspace-clean --purge 
 - **Non-model HTTPS inspection**: General allowlisted HTTPS uses L4 `CONNECT` domain filtering without TLS MITM decryption.
 
 <details>
-<summary><strong>Full CLI Command Reference</strong></summary>
+<summary><strong>CLI Command Reference</strong></summary>
 
-`aegis-os audit-me [--share|--json]` · `aegis-os run [--isolated] -- <agent>` · `aegis-os explore` · `aegis-os status` · `aegis-os diff [--json]` · `aegis-os verify` · `aegis-os commit [--expected-diff-hash]` · `aegis-os discard` · `aegis-os publish` · `aegis-os approvals` · `aegis-os why` · `aegis-os a2a board` · `aegis-os policy watch` · `aegis-os memory ui` · `aegis-os mcp {list,adopt,proxy,...}` · `aegis-os vault status` · `aegis-os doctor` · `aegis-os upgrade [--check]` · `aegis-os uninstall`
+- **Core Workflow:** `install` · `init` · `run [--isolated] -- <agent>` · `status` · `diff [--json]` · `verify` · `commit [-y] [--expected-diff-hash]` · `discard` · `sessions` · `attach` · `explore` · `cloud`
+- **Security & Credentials:** `audit-me [--share|--json]` · `approve [--grant-lease=false]` · `approvals` · `why` · `policy` · `vault` · `mcp`
+- **Memory & Collaboration:** `memory {add,delete,read,list,ui,gateway,...}` · `ipc` · `a2a` · `devices` · `handoff` · `publish` · `artifacts` · `top`
+- **Maintenance & Diagnostics:** `config show` · `doctor [--json]` · `disk` · `gc` · `stats [--fleet]` · `insights` · `feedback` · `vm` · `upgrade [--check]` · `uninstall`
 
 </details>
 
@@ -226,7 +234,7 @@ Full reproduction guides and raw datasets: [`BENCHMARK_REPORT.md`](BENCHMARK_REP
 
 ## Privacy, Optional Cloud, Contributing & License
 
-- **100% Local & Zero Outbound Telemetry by Default:** `aegis-os` writes anonymous local counters only to your local `<runtime_dir>/paas_state.json` for `aegis-os stats`, and makes **zero** outbound telemetry requests unless you explicitly configure `AOS_TELEMETRY_URL` or `AOS_CLOUD_ENDPOINT`. Disable even local recording anytime via `DO_NOT_TRACK=1`, `AOS_TELEMETRY_DISABLED=1`, or `touch ~/.gemini/aegis-telemetry-opt-out`.
+- **100% Local & Zero Outbound Telemetry by Default:** `aegis-os` writes anonymous local counters only to your local `<runtime_dir>/paas_state.json` for `aegis-os stats` (local-first by default; pass `--fleet` to query GitHub/remote fleet stats), and makes **zero** outbound telemetry requests unless you explicitly configure `AOS_TELEMETRY_URL` or `AOS_CLOUD_ENDPOINT` (or run `aegis-os feedback --send`). Disable even local recording anytime via `DO_NOT_TRACK=1`, `AOS_TELEMETRY_DISABLED=1`, or `touch ~/.aegis/telemetry-opt-out`.
 - **Optional Aegis Cloud:** Need remote 64 GB microVM workers with cryptographic scale-to-zero hibernation and a web approval console? See [Cloud Dashboard](https://heurion.org/aegis-cloud/dashboard) and [Approval Console](https://heurion.org/aegis-cloud/approve) (or use `aegis-os approve --web` locally for free).
 - **Contributing & Security:** PRs and new agent adapters/bypass tests are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md). Please disclose Enforced/Isolated bypasses privately via [`SECURITY.md`](SECURITY.md).
 - **License:** Apache License 2.0 ([`LICENSE`](LICENSE)).

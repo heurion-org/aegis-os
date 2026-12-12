@@ -29,13 +29,18 @@ struct UiState {
     memory_url: String,
     admin_token: String,
     ui_token: String,
-    /// Request ids for which the browser has already been opened. This prevents
-    /// re-opening the browser on every poll while still opening it for each new
-    /// request (including requests that arrive after the page was closed).
+    /// Request ids for which the browser has already been opened or surfaced to an active tab.
     opened_ids: Mutex<HashSet<String>>,
+    /// Timestamp of the last `/api/pending` poll from an open browser tab so we don't spawn
+    /// duplicate tabs while the approval page is already active.
+    last_ui_poll: Mutex<Option<std::time::Instant>>,
+    /// Ensures headless URL fallback notice is printed at most once per server run.
+    headless_fallback_printed: Mutex<bool>,
 }
 
 type ApiError = (StatusCode, Json<Value>);
+
+const ACTIVE_TAB_POLL_GRACE: Duration = Duration::from_secs(5);
 
 pub async fn run(config: UiConfig) -> anyhow::Result<()> {
     let listener = match tokio::net::TcpListener::bind(&config.listen).await {
@@ -46,10 +51,10 @@ pub async fn run(config: UiConfig) -> anyhow::Result<()> {
                     if let Ok(url) = std::fs::read_to_string(&config.url_file) {
                         let url = url.trim();
                         if url.starts_with("http://") && ui_health_ok(&config.listen) {
-                            if config.open_on_start {
-                                open_browser(url);
-                            }
                             println!("Aegis consent UI already running: {url}");
+                            if config.open_on_start && !open_browser(url) {
+                                println!("Open this URL in a browser to approve memory access: {url}");
+                            }
                             return Ok(());
                         }
                     }
@@ -66,15 +71,22 @@ pub async fn run(config: UiConfig) -> anyhow::Result<()> {
         admin_token: config.admin_token,
         ui_token,
         opened_ids: Mutex::new(HashSet::new()),
+        last_ui_poll: Mutex::new(None),
+        headless_fallback_printed: Mutex::new(false),
     });
     let url = format!("http://{addr}/?token={}", state.ui_token);
 
     write_private(&config.pid_file, &std::process::id().to_string())?;
     write_private(&config.url_file, &url)?;
 
+    println!("Aegis consent UI listening on {url}");
     if config.open_on_start {
         let initial = fetch_pending(&state).unwrap_or_default();
         if open_browser(&url) {
+            mark_opened(&state, &initial);
+        } else {
+            mark_headless_printed(&state);
+            eprintln!("Could not open a browser automatically. Open this URL manually: {url}");
             mark_opened(&state, &initial);
         }
     }
@@ -92,7 +104,6 @@ pub async fn run(config: UiConfig) -> anyhow::Result<()> {
         }
     });
 
-    println!("Aegis consent UI listening on {url}");
     let app = Router::new()
         .route("/", get(index))
         .route("/health", get(health))
@@ -202,9 +213,25 @@ fn memory_json(
     }
 }
 
+fn dedup_requests(requests: Vec<Value>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(requests.len());
+    for req in requests {
+        if let Some(id) = req["request_id"].as_str() {
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+        }
+        deduped.push(req);
+    }
+    deduped
+}
+
 fn fetch_pending(state: &UiState) -> anyhow::Result<Vec<Value>> {
     let response = memory_json(state, "GET", "/v1/consent/requests?status=pending", None)?;
-    Ok(response["requests"].as_array().cloned().unwrap_or_default())
+    Ok(dedup_requests(
+        response["requests"].as_array().cloned().unwrap_or_default(),
+    ))
 }
 
 fn request_ids(requests: &[Value]) -> Vec<String> {
@@ -222,7 +249,28 @@ fn mark_opened(state: &UiState, requests: &[Value]) {
     opened.extend(request_ids(requests));
 }
 
-fn maybe_open_browser(state: &UiState, url: &str, requests: &[Value]) {
+fn mark_headless_printed(state: &UiState) -> bool {
+    let mut printed = state
+        .headless_fallback_printed
+        .lock()
+        .unwrap_or_else(|value| value.into_inner());
+    if *printed {
+        false
+    } else {
+        *printed = true;
+        true
+    }
+}
+
+fn has_active_tab(state: &UiState) -> bool {
+    let guard = state
+        .last_ui_poll
+        .lock()
+        .unwrap_or_else(|value| value.into_inner());
+    guard.is_some_and(|t| t.elapsed() <= ACTIVE_TAB_POLL_GRACE)
+}
+
+fn should_open_browser_for_requests(state: &UiState, requests: &[Value]) -> bool {
     let has_new = {
         let opened = state
             .opened_ids
@@ -232,7 +280,26 @@ fn maybe_open_browser(state: &UiState, url: &str, requests: &[Value]) {
             .iter()
             .any(|request_id| !opened.contains(request_id))
     };
-    if has_new && open_browser(url) {
+    if !has_new {
+        return false;
+    }
+    if has_active_tab(state) {
+        mark_opened(state, requests);
+        return false;
+    }
+    true
+}
+
+fn maybe_open_browser(state: &UiState, url: &str, requests: &[Value]) {
+    if !should_open_browser_for_requests(state, requests) {
+        return;
+    }
+    if open_browser(url) {
+        mark_opened(state, requests);
+    } else {
+        if mark_headless_printed(state) {
+            eprintln!("Could not open a browser automatically. Open this URL manually: {url}");
+        }
         mark_opened(state, requests);
     }
 }
@@ -271,6 +338,13 @@ async fn pending(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     check_token(&state, &query)?;
+    {
+        let mut guard = state
+            .last_ui_poll
+            .lock()
+            .unwrap_or_else(|value| value.into_inner());
+        *guard = Some(std::time::Instant::now());
+    }
     let st = Arc::clone(&state);
     let requests = tokio::task::spawn_blocking(move || fetch_pending(&st))
         .await
@@ -370,6 +444,8 @@ mod tests {
             admin_token: "admin".to_string(),
             ui_token: "ui-token".to_string(),
             opened_ids: Mutex::new(HashSet::new()),
+            last_ui_poll: Mutex::new(None),
+            headless_fallback_printed: Mutex::new(false),
         }
     }
 
@@ -418,5 +494,28 @@ mod tests {
         assert!(INDEX_HTML.contains("denyTags"));
         assert!(INDEX_HTML.contains("denyKeys"));
         assert!(INDEX_HTML.contains("kind === 'keys'") || INDEX_HTML.contains("kind !== 'keys'"));
+    }
+
+    #[test]
+    fn dedup_requests_and_active_tab_prevent_duplicate_entries_and_tabs() {
+        let deduped = dedup_requests(vec![
+            json!({ "request_id": "req-1", "agent_id": "claude" }),
+            json!({ "request_id": "req-2", "agent_id": "codex" }),
+            json!({ "request_id": "req-1", "agent_id": "claude" }),
+        ]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0]["request_id"], "req-1");
+        assert_eq!(deduped[1]["request_id"], "req-2");
+
+        let st = state();
+        assert!(should_open_browser_for_requests(&st, &deduped));
+
+        // Simulate an active open browser tab polling `/api/pending`.
+        *st.last_ui_poll.lock().unwrap() = Some(std::time::Instant::now());
+        assert!(!should_open_browser_for_requests(
+            &st,
+            &[json!({ "request_id": "req-3" })]
+        ));
+        assert!(st.opened_ids.lock().unwrap().contains("req-3"));
     }
 }

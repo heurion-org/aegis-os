@@ -65,6 +65,95 @@ fn parse_kv_pairs(raw_items: &[String]) -> anyhow::Result<BTreeMap<String, Strin
     Ok(map)
 }
 
+async fn resolve_logout_realm_id(
+    kernel: &AegisRuntimeKernel,
+    org_id: &str,
+    target: &str,
+) -> anyhow::Result<String> {
+    let clean = sanitize_realm_id(target)?;
+    if let Some(realm) = kernel.mcp_oauth.get_realm(org_id, &clean).await {
+        return Ok(realm.realm_id);
+    }
+    if let Some(srv) = kernel.mcp_firewall.get_server(org_id, target).await {
+        if let Some(realm_id) = srv.auth_realm {
+            return Ok(realm_id);
+        }
+    }
+    if let Some(bundle) = kernel.mcp_bundles.get_bundle(org_id, target).await {
+        if let Some(realm_id) = bundle.auth_realm_id {
+            return Ok(realm_id);
+        }
+    }
+    Ok(clean)
+}
+
+fn format_dry_run_install_details(res: &Value) -> String {
+    let resolved = &res["resolved"];
+    let kind = resolved["kind"].as_str().unwrap_or("-");
+    let mut lines = vec![format!(
+        "[dry-run] MCP install preview (scope={}, trust={}, dlp={}):",
+        res["scope"].as_str().unwrap_or("-"),
+        res["trust"].as_str().unwrap_or("-"),
+        res["dlp"].as_str().unwrap_or("-"),
+    )];
+    if res["already_installed"].as_bool() == Some(true) {
+        lines.push("  note: target appears already installed (would update config)".to_string());
+    }
+    if kind == "bundle" {
+        lines.push(format!(
+            "  bundle source: {}",
+            resolved["source"].as_str().unwrap_or("-")
+        ));
+        return lines.join("\n");
+    }
+    let sid = resolved["server_id"]
+        .as_str()
+        .or_else(|| res["server_id"].as_str())
+        .unwrap_or("-");
+    let name = resolved["name"].as_str().unwrap_or("-");
+    let tier = resolved["trust_tier"].as_str().unwrap_or("-");
+    let transport = resolved["transport_kind"]
+        .as_str()
+        .or_else(|| res["kind"].as_str())
+        .unwrap_or("-");
+    let auth_mode = resolved["auth_mode"]
+        .as_str()
+        .or_else(|| res["auth_status"].as_str())
+        .unwrap_or("-");
+    lines.push(format!("  server:    {sid} ({name})"));
+    lines.push(format!(
+        "  posture:   tier={tier} | transport={transport} | auth={auth_mode}"
+    ));
+    if let Some(url) = resolved["remote_url"].as_str() {
+        lines.push(format!("  endpoint:  {url}"));
+    } else if let Some(pkg) = resolved.get("package_spec").filter(|v| !v.is_null()) {
+        let cmd = pkg["command"].as_str().unwrap_or("");
+        let args = pkg["args"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        lines.push(format!("  command:   {cmd} {args}"));
+    }
+    if let Some(hosts) = resolved["allowed_hosts"].as_array().filter(|a| !a.is_empty()) {
+        let host_list: Vec<&str> = hosts.iter().filter_map(|v| v.as_str()).collect();
+        lines.push(format!("  hosts:     {}", host_list.join(", ")));
+    }
+    if let Some(warnings) = resolved["warnings"].as_array().filter(|a| !a.is_empty()) {
+        for w in warnings {
+            if let Some(ws) = w.as_str() {
+                lines.push(format!("  warning:   {ws}"));
+            }
+        }
+    }
+    lines.push("  (no files or Vault entries modified)".to_string());
+    lines.join("\n")
+}
+
 fn resolve_home_dir(home_dir: Option<PathBuf>) -> PathBuf {
     home_dir.unwrap_or_else(|| {
         std::env::var_os("HOME")
@@ -582,17 +671,31 @@ pub(crate) async fn handle_mcp_command(
 
         McpAction::Logout { realm_id, json } => {
             let kernel = AegisRuntimeKernel::new(runtime_dir).await?;
+            let resolved_realm =
+                resolve_logout_realm_id(&kernel, &identity.org_id, &realm_id).await?;
             let revoked = kernel
                 .mcp_oauth
-                .logout_realm(&identity.org_id, &realm_id)
+                .logout_realm(&identity.org_id, &resolved_realm)
                 .await?;
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({ "realm_id": realm_id, "logged_out": revoked }))?
+                    serde_json::to_string_pretty(&json!({
+                        "realm_id": resolved_realm,
+                        "requested": realm_id,
+                        "logged_out": revoked
+                    }))?
+                );
+            } else if resolved_realm != realm_id {
+                println!(
+                    "Cleared stored credentials for MCP realm '{}' (resolved from '{}', had_token={}).",
+                    resolved_realm, realm_id, revoked
                 );
             } else {
-                println!("Cleared stored credentials for MCP realm '{}' (had_token={}).", realm_id, revoked);
+                println!(
+                    "Cleared stored credentials for MCP realm '{}' (had_token={}).",
+                    resolved_realm, revoked
+                );
             }
         }
 
@@ -726,6 +829,24 @@ pub(crate) async fn handle_mcp_command(
                                 "login": login_result,
                             }))?
                         );
+                    } else if dry_run {
+                        let servers = if rec.server_ids.is_empty() {
+                            "-".to_string()
+                        } else {
+                            rec.server_ids.join(", ")
+                        };
+                        println!(
+                            "[dry-run] Would install MCP bundle '{}' v{} ({} server(s): {}, {} client config entries, {} skills).",
+                            rec.bundle_id,
+                            rec.version,
+                            rec.server_ids.len(),
+                            servers,
+                            rec.synced_client_entries.len(),
+                            rec.installed_skill_dirs.len()
+                        );
+                        if let Some(ref realm) = rec.auth_realm_id {
+                            println!("  auth realm: {realm}");
+                        }
                     } else {
                         println!(
                             "Installed MCP bundle '{}' v{} ({} server(s), {} client config entries, {} skills).",
@@ -1116,14 +1237,25 @@ pub(crate) async fn handle_mcp_command(
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
+                let prefix = if dry_run { "[dry-run] " } else { "" };
                 println!(
-                    "MCP sync (org='{}', dry_run={}, installed={}, up_to_date={}, synced_client_files={}):",
+                    "{}MCP sync (org='{}', installed={}, up_to_date={}, synced_client_files={}):",
+                    prefix,
                     identity.org_id,
-                    dry_run,
                     res["installed_count"].as_u64().unwrap_or(0),
                     res["up_to_date_count"].as_u64().unwrap_or(0),
                     res["synced_client_entries"].as_u64().unwrap_or(0)
                 );
+                if let Some(items) = res["items"].as_array() {
+                    for item in items {
+                        println!(
+                            "  • [{}] {} ({})",
+                            item["status"].as_str().unwrap_or("-"),
+                            item["server_id"].as_str().unwrap_or("-"),
+                            item["source"].as_str().unwrap_or("-"),
+                        );
+                    }
+                }
             }
         }
 
@@ -1179,11 +1311,27 @@ pub(crate) async fn handle_mcp_command(
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
+                let prefix = if dry_run { "[dry-run] " } else { "" };
                 println!(
-                    "MCP upgrade complete (dry_run={}, checked={}).",
-                    dry_run,
+                    "{}MCP upgrade complete (checked={}).",
+                    prefix,
                     res["checked"].as_u64().unwrap_or(0)
                 );
+                if let Some(servers) = res["servers"].as_array() {
+                    for srv in servers {
+                        let st = srv["status"].as_str().unwrap_or("-");
+                        let sid = srv["server_id"].as_str().unwrap_or("-");
+                        let from_v = srv["from_version"].as_str().unwrap_or("-");
+                        let to_v = srv["to_version"].as_str().unwrap_or("-");
+                        if from_v != "-" || to_v != "-" {
+                            println!("  • [{st}] {sid} ({from_v} -> {to_v})");
+                        } else if let Some(reason) = srv["reason"].as_str() {
+                            println!("  • [{st}] {sid} ({reason})");
+                        } else {
+                            println!("  • [{st}] {sid}");
+                        }
+                    }
+                }
             }
         }
 
@@ -1359,8 +1507,10 @@ pub(crate) async fn handle_mcp_command(
                 },
             )
             .await?;
-            if json || res["dry_run"].as_bool() == Some(true) {
+            if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if res["dry_run"].as_bool() == Some(true) {
+                println!("{}", format_dry_run_install_details(&res));
             } else {
                 println!(
                     "Installed MCP '{}' (kind={}, trust_tier={}, auth_status={}, scope={}).",
@@ -2079,7 +2229,7 @@ for line in sys.stdin:
             String::from_utf8_lossy(&raw).to_string()
         }
 
-        // 3. `/__aegis/mcp/_kernel` exposes slim Standard profile (50 tools, hides removed `app_catalog_search`).
+        // 3. `/__aegis/mcp/_kernel` exposes slim Core default profile (hides removed `app_catalog_search` and inactive dynamic tools).
         let kernel_raw = post_proxy_raw(
             proxy_sock,
             &broker.agent_token,
@@ -2091,10 +2241,23 @@ for line in sys.stdin:
         let kernel_body: Value =
             serde_json::from_str(kernel_raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let tools = kernel_body["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 56);
+        let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(
-            !tools.iter().any(|t| t["name"] == "app_catalog_search"),
-            "Standard profile must not expose removed app_catalog_search"
+            !tool_names.is_empty() && tool_names.len() < 56,
+            "Core default profile should expose a focused subset (< 56 tools), got {}: {:?}",
+            tool_names.len(),
+            tool_names
+        );
+        for expected in ["fs_read", "proc_exec", "workspace_commit", "workspace_checkpoint"] {
+            assert!(
+                tool_names.contains(&expected),
+                "Core default profile must expose '{expected}', got: {:?}",
+                tool_names
+            );
+        }
+        assert!(
+            !tool_names.contains(&"app_catalog_search"),
+            "Core default profile must not expose removed app_catalog_search"
         );
 
         // 4. Before host login, calling `/__aegis/mcp/heurion-macro` fails with an actionable `mcp login` hint.
@@ -2854,5 +3017,79 @@ for line in sys.stdin:
         assert!(rem["removed_client_entries"].as_u64().unwrap() >= 1);
         let claude_removed = std::fs::read_to_string(home_dir.join(".claude.json")).unwrap();
         assert!(!claude_removed.contains("cli-env-mcp"), "{claude_removed}");
+    }
+
+    #[tokio::test]
+    async fn logout_resolves_server_id_to_auth_realm_and_dry_run_formats_details() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("rt");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let kernel = AegisRuntimeKernel::new(&rt_dir).await.unwrap();
+
+        kernel
+            .mcp_firewall
+            .register_http_server_with_options(
+                "org-logout",
+                "linear-tools",
+                "https://mcp.linear.app/sse",
+                BTreeMap::new(),
+                McpServerPolicy::default(),
+                Some("linear-oauth"),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        kernel
+            .mcp_oauth
+            .login_static_token(
+                "org-logout",
+                "linear-oauth",
+                "tok_secret_123",
+                vec!["mcp.linear.app".to_string()],
+                false,
+            )
+            .await
+            .unwrap();
+
+        let resolved = resolve_logout_realm_id(&kernel, "org-logout", "linear-tools")
+            .await
+            .unwrap();
+        assert_eq!(resolved, "linear-oauth");
+        assert!(kernel
+            .mcp_oauth
+            .logout_realm("org-logout", &resolved)
+            .await
+            .unwrap());
+        assert!(kernel
+            .mcp_oauth
+            .get_realm("org-logout", "linear-oauth")
+            .await
+            .unwrap()
+            .sealed_access_token
+            .is_none());
+
+        let preview = json!({
+            "scope": "org",
+            "trust": "untrusted",
+            "dlp": "pseudonymize",
+            "already_installed": true,
+            "resolved": {
+                "kind": "remote",
+                "server_id": "linear-tools",
+                "name": "Linear MCP",
+                "trust_tier": "tier1",
+                "transport_kind": "http",
+                "auth_mode": "oauth2",
+                "remote_url": "https://mcp.linear.app/sse",
+                "allowed_hosts": ["mcp.linear.app"],
+                "warnings": ["check scopes"]
+            }
+        });
+        let text = format_dry_run_install_details(&preview);
+        assert!(text.contains("[dry-run]"));
+        assert!(text.contains("linear-tools"));
+        assert!(text.contains("mcp.linear.app"));
+        assert!(text.contains("check scopes"));
     }
 }

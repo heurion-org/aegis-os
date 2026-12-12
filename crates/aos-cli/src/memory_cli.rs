@@ -167,6 +167,65 @@ pub(crate) fn native_memory_status(db: Option<&Path>) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn parse_memory_sensitivity(raw: &str) -> anyhow::Result<aos_memory::Sensitivity> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Ok(aos_memory::Sensitivity::Low),
+        "medium" | "med" => Ok(aos_memory::Sensitivity::Medium),
+        "high" => Ok(aos_memory::Sensitivity::High),
+        other => anyhow::bail!("invalid sensitivity '{other}' (expected 'low', 'medium', or 'high')"),
+    }
+}
+
+pub(crate) fn native_memory_add(
+    key: &str,
+    value: &str,
+    tags: &[String],
+    sensitivity: &str,
+    description: Option<&str>,
+    db: Option<&Path>,
+) -> anyhow::Result<()> {
+    let sens = parse_memory_sensitivity(sensitivity)?;
+    let parsed_value = serde_json::from_str::<Value>(value)
+        .unwrap_or_else(|_| Value::String(value.to_string()));
+    let mut clean_tags: Vec<String> = tags
+        .iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if clean_tags.is_empty() {
+        clean_tags.push("notes".to_string());
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let store = open_memory_store(db)?;
+    store.set(&aos_memory_store::MemoryItem {
+        key: key.to_string(),
+        value: parsed_value,
+        tags: clean_tags.clone(),
+        sensitivity: sens,
+        source: "cli".to_string(),
+        created_at: now.clone(),
+        updated_at: now,
+        description: description.map(str::to_string),
+    })?;
+    println!(
+        "Stored memory item '{}' [{}] (sensitivity={}).",
+        key,
+        clean_tags.join(", "),
+        sensitivity_label(sens)
+    );
+    Ok(())
+}
+
+pub(crate) fn native_memory_delete(key: &str, db: Option<&Path>) -> anyhow::Result<()> {
+    let store = open_memory_store(db)?;
+    if store.delete(key)? {
+        println!("Deleted memory item '{key}'.");
+        Ok(())
+    } else {
+        anyhow::bail!("memory item '{key}' not found")
+    }
+}
+
 pub(crate) fn default_data_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -323,11 +382,69 @@ pub(crate) fn ensure_memory_server(listen: &str, no_server: bool) -> anyhow::Res
 
 pub(crate) fn validate_memory_client(client: &str) -> anyhow::Result<&str> {
     match client {
-        "claude" | "cursor" | "opencode" => Ok(client),
+        "claude" | "cursor" | "opencode" | "agy" | "codex" => Ok(client),
         _ => anyhow::bail!(
-            "unsupported memory MCP client '{client}' (expected 'claude', 'cursor', or 'opencode')"
+            "unsupported memory MCP client '{client}' (expected 'claude', 'cursor', 'opencode', 'agy', or 'codex')"
         ),
     }
+}
+
+const UOMP_CODEX_START: &str = "# --- UOMP-MEMORY-START ---";
+const UOMP_CODEX_END: &str = "# --- UOMP-MEMORY-END ---";
+
+fn toml_quote(s: &str) -> String {
+    format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    )
+}
+
+fn replace_or_append_marked_toml_block(existing: &str, block: &str) -> String {
+    if let (Some(start), Some(end_rel)) = (existing.find(UOMP_CODEX_START), existing.find(UOMP_CODEX_END)) {
+        if end_rel >= start {
+            let end = end_rel + UOMP_CODEX_END.len();
+            let prefix = existing[..start].trim_end();
+            let suffix = existing[end..].trim_start();
+            let mut out = String::new();
+            if !prefix.is_empty() {
+                out.push_str(prefix);
+                out.push_str("\n\n");
+            }
+            out.push_str(block.trim());
+            out.push('\n');
+            if !suffix.is_empty() {
+                out.push('\n');
+                out.push_str(suffix);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            return out;
+        }
+    }
+    let trimmed = existing.trim_end();
+    if trimmed.is_empty() {
+        format!("{}\n", block.trim())
+    } else {
+        format!("{trimmed}\n\n{}\n", block.trim())
+    }
+}
+
+fn remove_marked_toml_block(existing: &str) -> String {
+    if let (Some(start), Some(end_rel)) = (existing.find(UOMP_CODEX_START), existing.find(UOMP_CODEX_END)) {
+        if end_rel >= start {
+            let end = end_rel + UOMP_CODEX_END.len();
+            let prefix = existing[..start].trim_end();
+            let suffix = existing[end..].trim_start();
+            return match (prefix.is_empty(), suffix.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => format!("{prefix}\n"),
+                (true, false) => format!("{suffix}\n"),
+                (false, false) => format!("{prefix}\n\n{suffix}\n"),
+            };
+        }
+    }
+    existing.to_string()
 }
 
 fn parse_valid_pid(raw: &str) -> anyhow::Result<u32> {
@@ -349,6 +466,10 @@ pub(crate) fn write_mcp_config(
     env_key: &str,
 ) -> anyhow::Result<PathBuf> {
     let client = validate_memory_client(client)?;
+    let exe_str = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("aegis-os"))
+        .to_string_lossy()
+        .to_string();
     let public_key = default_secrets_dir().join("ed25519-public.jwk");
     let args = vec![
         "memory".to_string(),
@@ -370,6 +491,29 @@ pub(crate) fn write_mcp_config(
             );
         }
     }
+    if client == "codex" {
+        let existing = if config_path.exists() {
+            std::fs::read_to_string(&config_path)?
+        } else {
+            String::new()
+        };
+        let args_toml = args
+            .iter()
+            .map(|a| toml_quote(a))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let block = format!(
+            "{UOMP_CODEX_START}\n[mcp_servers.uomp]\ncommand = {}\nargs = [{args_toml}]\nenabled = true\n\n[mcp_servers.uomp.env]\n{env_key} = {}\n{UOMP_CODEX_END}",
+            toml_quote(&exe_str),
+            toml_quote(&env_path.to_string_lossy())
+        );
+        let updated = replace_or_append_marked_toml_block(&existing, &block);
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        aos_core::session::write_bytes_atomic_synced(&config_path, updated.as_bytes())?;
+        return Ok(config_path);
+    }
     let mut config = if config_path.exists() {
         serde_json::from_str::<Value>(&std::fs::read_to_string(&config_path)?)?
     } else {
@@ -379,7 +523,7 @@ pub(crate) fn write_mcp_config(
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("MCP config '{}' must be a JSON object", config_path.display()))?;
     if client == "opencode" {
-        let mut command = vec!["aegis-os".to_string()];
+        let mut command = vec![exe_str];
         command.extend(args.iter().cloned());
         let mcp_val = root_obj.entry("mcp").or_insert_with(|| json!({}));
         if !mcp_val.is_object() {
@@ -401,7 +545,7 @@ pub(crate) fn write_mcp_config(
             *servers_val = json!({});
         }
         servers_val["uomp"] = json!({
-            "command": "aegis-os",
+            "command": exe_str,
             "args": args,
             "env": env
         });
@@ -477,6 +621,7 @@ pub(crate) fn memory_connect(
     println!("  Env     {}", env_path.display());
     println!("  Config  {}", config_path.display());
     println!("  Store   {}", store_path.display());
+    println!("  TTL     Token expires in 30 minutes (inspect with `aegis-os memory sessions`)");
     Ok(())
 }
 
@@ -533,6 +678,8 @@ pub(crate) fn default_client_config(client: &str) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     match client {
+        "agy" => home.join(".gemini").join("config").join("mcp_config.json"),
+        "codex" => home.join(".codex").join("config.toml"),
         "cursor" => home.join(".cursor").join("mcp.json"),
         "opencode" => home.join(".config").join("opencode").join("opencode.json"),
         _ => {
@@ -640,18 +787,24 @@ pub(crate) fn memory_disconnect(client: &str, config_path: Option<&Path>) -> any
                 );
             }
         }
-        let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
-        if client == "opencode" {
-            if let Some(mcp) = config.get_mut("mcp").and_then(|value| value.as_object_mut()) {
-                mcp.remove("uomp");
-                if let Some(servers) = mcp.get_mut("servers").and_then(|value| value.as_object_mut()) {
-                    servers.remove("uomp");
+        if client == "codex" {
+            let existing = std::fs::read_to_string(&config_path)?;
+            let updated = remove_marked_toml_block(&existing);
+            aos_core::session::write_bytes_atomic_synced(&config_path, updated.as_bytes())?;
+        } else {
+            let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+            if client == "opencode" {
+                if let Some(mcp) = config.get_mut("mcp").and_then(|value| value.as_object_mut()) {
+                    mcp.remove("uomp");
+                    if let Some(servers) = mcp.get_mut("servers").and_then(|value| value.as_object_mut()) {
+                        servers.remove("uomp");
+                    }
                 }
+            } else if let Some(servers) = config.get_mut("mcpServers").and_then(|value| value.as_object_mut()) {
+                servers.remove("uomp");
             }
-        } else if let Some(servers) = config.get_mut("mcpServers").and_then(|value| value.as_object_mut()) {
-            servers.remove("uomp");
+            aos_core::session::write_bytes_atomic_synced(&config_path, &serde_json::to_vec_pretty(&config)?)?;
         }
-        aos_core::session::write_bytes_atomic_synced(&config_path, &serde_json::to_vec_pretty(&config)?)?;
     }
     println!("Disconnected {client}.");
     Ok(())
@@ -900,6 +1053,7 @@ pub(crate) fn request_bridge_consent(
         .ok_or_else(|| anyhow::anyhow!("consent response missing request_id"))?
         .to_string();
     eprintln!("Aegis memory: consent required for {}", bridge.agent_id);
+    eprintln!("  Token TTL:   30 minutes once approved");
     eprintln!("  Approve in the local consent UI (opened automatically)");
     eprintln!("  Or run: aegis-os memory approve {request_id}");
     eprintln!("  Review with:  aegis-os memory pending");
@@ -1758,5 +1912,56 @@ mod tests {
         let after: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert!(after["mcp"]["servers"]["other"].is_object());
         assert!(after["mcp"]["servers"].get("uomp").is_none());
+    }
+
+    #[test]
+    fn memory_supports_agy_and_codex_and_native_add_delete() {
+        assert!(validate_memory_client("agy").is_ok());
+        assert!(validate_memory_client("codex").is_ok());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store_p = tmp.path().join("mem.db");
+        let env_p = tmp.path().join("client.env");
+        let exe_str = std::env::current_exe().unwrap().to_string_lossy().to_string();
+
+        // AGY JSON config
+        let agy_cfg = tmp.path().join("mcp_config.json");
+        write_mcp_config("agy", Some(&agy_cfg), &store_p, &env_p, "UOMP_BRIDGE_FILE").unwrap();
+        let agy_val: Value = serde_json::from_str(&std::fs::read_to_string(&agy_cfg).unwrap()).unwrap();
+        assert_eq!(agy_val["mcpServers"]["uomp"]["command"], exe_str);
+        memory_disconnect("agy", Some(&agy_cfg)).unwrap();
+        let agy_after: Value = serde_json::from_str(&std::fs::read_to_string(&agy_cfg).unwrap()).unwrap();
+        assert!(agy_after["mcpServers"].get("uomp").is_none());
+
+        // Codex TOML config
+        let codex_cfg = tmp.path().join("config.toml");
+        std::fs::write(&codex_cfg, "model = \"gpt-5\"\n").unwrap();
+        write_mcp_config("codex", Some(&codex_cfg), &store_p, &env_p, "UOMP_BRIDGE_FILE").unwrap();
+        let codex_text = std::fs::read_to_string(&codex_cfg).unwrap();
+        assert!(codex_text.contains("model = \"gpt-5\""));
+        assert!(codex_text.contains("[mcp_servers.uomp]"));
+        assert!(codex_text.contains(&exe_str));
+        memory_disconnect("codex", Some(&codex_cfg)).unwrap();
+        let codex_after = std::fs::read_to_string(&codex_cfg).unwrap();
+        assert!(codex_after.contains("model = \"gpt-5\""));
+        assert!(!codex_after.contains("[mcp_servers.uomp]"));
+
+        // native_memory_add & native_memory_delete
+        native_memory_add(
+            "pref.editor",
+            "neovim",
+            &["tools".to_string()],
+            "low",
+            Some("Preferred editor"),
+            Some(&store_p),
+        )
+        .unwrap();
+        let store = open_memory_store(Some(&store_p)).unwrap();
+        let item = store.get("pref.editor").unwrap().unwrap();
+        assert_eq!(item.value, json!("neovim"));
+        assert_eq!(item.tags, vec!["tools".to_string()]);
+        native_memory_delete("pref.editor", Some(&store_p)).unwrap();
+        assert!(store.get("pref.editor").unwrap().is_none());
+        assert!(native_memory_delete("pref.editor", Some(&store_p)).is_err());
     }
 }

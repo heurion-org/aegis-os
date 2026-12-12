@@ -674,55 +674,56 @@ fn workspace_matches_binding(canon_ws: &Path, local_workspace: &str) -> bool {
     canon_ws.starts_with(&canon_lw)
 }
 
-fn resolve_auto_org_id_with_env(
+fn find_project_toml_org(canon_ws: &Path) -> Option<(PathBuf, String)> {
+    let mut probe = Some(canon_ws);
+    for _ in 0..=2 {
+        let Some(dir) = probe else {
+            break;
+        };
+        let path = dir.join(".aegis/project.toml");
+        if let Some(org) = read_toml_org_id(&path) {
+            return Some((path, org));
+        }
+        probe = dir.parent();
+    }
+    None
+}
+
+/// Detailed result from resolving `--org auto` without coupling to `cwd` basename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedOrgInfo {
+    pub org_id: String,
+    pub source: String,
+    pub untrusted_project_toml: Option<PathBuf>,
+    pub project_toml_path: Option<PathBuf>,
+    pub host_config_path: PathBuf,
+    pub cloud_bindings_path: PathBuf,
+}
+
+fn resolve_env_org_override(
+    env_org: Option<&str>,
+    env_org_id: Option<&str>,
+) -> Option<(&'static str, String)> {
+    for (name, val) in [("env:AOS_ORG", env_org), ("env:AOS_ORG_ID", env_org_id)] {
+        if let Some(trimmed) = val.map(str::trim) {
+            if !trimmed.is_empty() && trimmed != "auto" {
+                return Some((name, trimmed.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_auto_org_detailed_with_env(
     runtime_dir: &Path,
     workspace: &Path,
     env_org: Option<&str>,
+    env_org_id: Option<&str>,
     trust_project_org_env: Option<&str>,
-) -> String {
-    if let Some(trimmed) = env_org.map(str::trim) {
-        if !trimmed.is_empty() && trimmed != "auto" {
-            return trimmed.to_string();
-        }
-    }
-
+) -> ResolvedOrgInfo {
     let canon_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-
-    if let Ok(bytes) = std::fs::read(runtime_dir.join("cloud_bindings.json")) {
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if let Some(bindings) = val.get("bindings").and_then(|v| v.as_array()) {
-                if let Some(matched) = bindings.iter().find(|b| {
-                    b.get("enabled").and_then(|v| v.as_bool()) == Some(true)
-                        && b.get("local_workspace")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|lw| workspace_matches_binding(&canon_ws, lw))
-                }) {
-                    if let Some(org) = matched
-                        .get("org_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return org.to_string();
-                    }
-                }
-            }
-            if let Some(org) = val
-                .get("auth")
-                .and_then(|a| a.get("org_id"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return org.to_string();
-            }
-        }
-    }
-
     let host_config_path = runtime_dir.join("config.toml");
-    if let Some(org) = read_toml_org_id(&host_config_path) {
-        return org;
-    }
+    let cloud_bindings_path = runtime_dir.join("cloud_bindings.json");
 
     let trust_project_org = trust_project_org_env.is_some_and(|v| {
         let t = v.trim();
@@ -730,40 +731,151 @@ fn resolve_auto_org_id_with_env(
     }) || read_toml_bool_flag(&host_config_path, "trust_project_org")
         == Some(true);
 
-    if trust_project_org {
-        let mut probe = Some(canon_ws.as_path());
-        for _ in 0..=2 {
-            let Some(dir) = probe else {
-                break;
-            };
-            if let Some(org) = read_toml_org_id(&dir.join(".aegis/project.toml")) {
-                return org;
+    let project_toml_candidate = find_project_toml_org(&canon_ws);
+    let untrusted_project_toml = if !trust_project_org {
+        project_toml_candidate.as_ref().map(|(p, _)| p.clone())
+    } else {
+        None
+    };
+
+    if let Some((source, org_id)) = resolve_env_org_override(env_org, env_org_id) {
+        return ResolvedOrgInfo {
+            org_id,
+            source: source.to_string(),
+            untrusted_project_toml,
+            project_toml_path: None,
+            host_config_path,
+            cloud_bindings_path,
+        };
+    }
+
+    let cloud_json = std::fs::read(&cloud_bindings_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+
+    if let Some(ref val) = cloud_json {
+        if let Some(bindings) = val.get("bindings").and_then(|v| v.as_array()) {
+            if let Some(matched) = bindings.iter().find(|b| {
+                b.get("enabled").and_then(|v| v.as_bool()) == Some(true)
+                    && b.get("local_workspace")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|lw| workspace_matches_binding(&canon_ws, lw))
+            }) {
+                if let Some(org) = matched
+                    .get("org_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return ResolvedOrgInfo {
+                        org_id: org.to_string(),
+                        source: "cloud_bindings.json:workspace_binding".to_string(),
+                        untrusted_project_toml,
+                        project_toml_path: None,
+                        host_config_path,
+                        cloud_bindings_path,
+                    };
+                }
             }
-            probe = dir.parent();
         }
     }
 
-    DEFAULT_PERSONAL_ORG_ID.to_string()
+    if let Some(org) = read_toml_org_id(&host_config_path) {
+        return ResolvedOrgInfo {
+            org_id: org,
+            source: "config.toml".to_string(),
+            untrusted_project_toml,
+            project_toml_path: None,
+            host_config_path,
+            cloud_bindings_path,
+        };
+    }
+
+    if let Some(ref val) = cloud_json {
+        if let Some(org) = val
+            .get("auth")
+            .and_then(|a| a.get("org_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ResolvedOrgInfo {
+                org_id: org.to_string(),
+                source: "cloud_bindings.json:auth".to_string(),
+                untrusted_project_toml,
+                project_toml_path: None,
+                host_config_path,
+                cloud_bindings_path,
+            };
+        }
+    }
+
+    if trust_project_org {
+        if let Some((path, org)) = project_toml_candidate {
+            return ResolvedOrgInfo {
+                org_id: org,
+                source: "project.toml".to_string(),
+                untrusted_project_toml: None,
+                project_toml_path: Some(path),
+                host_config_path,
+                cloud_bindings_path,
+            };
+        }
+    }
+
+    ResolvedOrgInfo {
+        org_id: DEFAULT_PERSONAL_ORG_ID.to_string(),
+        source: "default".to_string(),
+        untrusted_project_toml,
+        project_toml_path: None,
+        host_config_path,
+        cloud_bindings_path,
+    }
 }
 
-/// Resolve the automatic `org_id` without coupling to the terminal `cwd` directory basename.
+#[cfg(test)]
+fn resolve_auto_org_id_with_env(
+    runtime_dir: &Path,
+    workspace: &Path,
+    env_org: Option<&str>,
+    trust_project_org_env: Option<&str>,
+) -> String {
+    resolve_auto_org_detailed_with_env(
+        runtime_dir,
+        workspace,
+        env_org,
+        None,
+        trust_project_org_env,
+    )
+    .org_id
+}
+
+/// Resolve the automatic `org_id` and its resolution source without coupling to `cwd` basename.
 ///
 /// Precedence:
-/// 1. `AOS_ORG` env var (when non-empty and not `"auto"`).
-/// 2. Enabled Cloud binding matching `workspace` in `<runtime_dir>/cloud_bindings.json` (or `auth.org_id`).
+/// 1. `AOS_ORG` (then `AOS_ORG_ID`) env var (when non-empty and not `"auto"`).
+/// 2. Enabled Cloud binding matching `workspace` in `<runtime_dir>/cloud_bindings.json`.
 /// 3. Global host `<runtime_dir>/config.toml` (`org_id = "..."`).
-/// 4. Repo `.aegis/project.toml` (`org_id = "..."`) in `workspace` or up to 2 ancestor dirs,
+/// 4. Logged-in Cloud fallback `auth.org_id` in `<runtime_dir>/cloud_bindings.json`.
+/// 5. Repo `.aegis/project.toml` (`org_id = "..."`) in `workspace` or up to 2 ancestor dirs,
 ///    only when opted in via `AOS_TRUST_PROJECT_ORG=1` (or `trust_project_org = true` in `<runtime_dir>/config.toml`).
-/// 5. [`DEFAULT_PERSONAL_ORG_ID`] (`"personal"`).
-pub fn resolve_auto_org_id(runtime_dir: &Path, workspace: &Path) -> String {
+/// 6. [`DEFAULT_PERSONAL_ORG_ID`] (`"personal"`).
+pub fn resolve_auto_org_detailed(runtime_dir: &Path, workspace: &Path) -> ResolvedOrgInfo {
     let env_org = std::env::var("AOS_ORG").ok();
+    let env_org_id = std::env::var("AOS_ORG_ID").ok();
     let trust_env = std::env::var("AOS_TRUST_PROJECT_ORG").ok();
-    resolve_auto_org_id_with_env(
+    resolve_auto_org_detailed_with_env(
         runtime_dir,
         workspace,
         env_org.as_deref(),
+        env_org_id.as_deref(),
         trust_env.as_deref(),
     )
+}
+
+/// Resolve the automatic `org_id` without coupling to the terminal `cwd` directory basename.
+pub fn resolve_auto_org_id(runtime_dir: &Path, workspace: &Path) -> String {
+    resolve_auto_org_detailed(runtime_dir, workspace).org_id
 }
 
 /// Bind the current client process session's active workspace root (and optional umbrella parent).
@@ -1076,6 +1188,37 @@ mod tests {
             "cloud-auth-org"
         );
         assert_eq!(resolve_auto_org_id_with_env(&rt, &dir_a, None, Some("1")), "cloud-auth-org");
+
+        // Explicit `config.toml` org_id ranks AHEAD of `cloud_bindings.json` `auth.org_id`,
+        // while matched workspace binding still applies to `dir_b`.
+        std::fs::write(rt.join("config.toml"), "org_id = \"host-org\"\n").unwrap();
+        let host_over_auth =
+            resolve_auto_org_detailed_with_env(&rt, &dir_a, None, None, None);
+        assert_eq!(host_over_auth.org_id, "host-org");
+        assert_eq!(host_over_auth.source, "config.toml");
+        assert_eq!(
+            host_over_auth.untrusted_project_toml,
+            Some(std::fs::canonicalize(&dir_a).unwrap().join(".aegis/project.toml"))
+        );
+        assert_eq!(
+            resolve_auto_org_id_with_env(&rt, &dir_b, None, None),
+            "cloud-ws-org"
+        );
+
+        // `AOS_ORG_ID` acts as env fallback when `AOS_ORG` is unset or "auto", and `AOS_ORG` wins over `AOS_ORG_ID`.
+        let from_org_id =
+            resolve_auto_org_detailed_with_env(&rt, &dir_a, Some("auto"), Some("env-org-id"), None);
+        assert_eq!(from_org_id.org_id, "env-org-id");
+        assert_eq!(from_org_id.source, "env:AOS_ORG_ID");
+        let from_aos_org = resolve_auto_org_detailed_with_env(
+            &rt,
+            &dir_a,
+            Some("env-org"),
+            Some("env-org-id"),
+            None,
+        );
+        assert_eq!(from_aos_org.org_id, "env-org");
+        assert_eq!(from_aos_org.source, "env:AOS_ORG");
     }
 
     #[test]

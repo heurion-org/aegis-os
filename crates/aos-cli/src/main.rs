@@ -109,6 +109,15 @@ use cli_args::*;
 use memory_cli::*;
 use mission_control::*;
 
+pub(crate) struct DoctorInvocationOptions {
+    pub(crate) runtime_dir: PathBuf,
+    pub(crate) json: bool,
+}
+
+tokio::task_local! {
+    pub(crate) static DOCTOR_OPTIONS: DoctorInvocationOptions;
+}
+
 fn parse_adapter_input(input: Option<String>) -> anyhow::Result<Value> {
     match input {
         Some(raw) if !raw.trim().is_empty() => Ok(serde_json::from_str(&raw)?),
@@ -315,21 +324,22 @@ fn resolve_target_home_and_runtime(
     (custom_home, target_home, effective_runtime_dir)
 }
 /// Automatically resolves `(org_id, agent_id, role)` when `--org auto` or `--agent auto` is used.
-/// - `org_id` defaults to the canonical workspace directory's basename (so `agy`, `claude`, and `codex`
-///   launched in `/path/to/my-repo` all automatically join `org = "my-repo"`!).
-/// - `agent_id` defaults to `<client>-agent` (e.g., `agy-agent`, `claude-agent`, `codex-agent`).
-pub(crate) fn resolve_identity(
+/// - `org_id` resolves via `AOS_ORG`/`AOS_ORG_ID`, Cloud workspace binding, `~/.aegis/config.toml`,
+///   Cloud auth fallback, trusted `.aegis/project.toml`, or `personal`.
+/// - `agent_id` defaults to session-bound ID or `<client>-agent` / `claude-code` / `codex-cli`.
+pub(crate) fn resolve_identity_with_org_info(
     raw_org: &str,
     raw_agent: &str,
     client: &str,
     raw_role: &str,
     canonical_workspace: &Path,
     runtime_dir: &Path,
-) -> AgentIdentity {
-    let org_id = if raw_org == "auto" || raw_org.is_empty() {
-        aos_core::session::resolve_auto_org_id(runtime_dir, canonical_workspace)
+) -> (AgentIdentity, Option<aos_core::session::ResolvedOrgInfo>) {
+    let (org_id, org_info) = if raw_org == "auto" || raw_org.is_empty() {
+        let info = aos_core::session::resolve_auto_org_detailed(runtime_dir, canonical_workspace);
+        (info.org_id.clone(), Some(info))
     } else {
-        raw_org.to_string()
+        (raw_org.to_string(), None)
     };
 
     let agent_id = if raw_agent == "auto" || raw_agent.is_empty() {
@@ -371,7 +381,27 @@ pub(crate) fn resolve_identity(
         raw_role.to_string()
     };
 
-    AgentIdentity::new(org_id, agent_id, role)
+    (AgentIdentity::new(org_id, agent_id, role), org_info)
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_identity(
+    raw_org: &str,
+    raw_agent: &str,
+    client: &str,
+    raw_role: &str,
+    canonical_workspace: &Path,
+    runtime_dir: &Path,
+) -> AgentIdentity {
+    resolve_identity_with_org_info(
+        raw_org,
+        raw_agent,
+        client,
+        raw_role,
+        canonical_workspace,
+        runtime_dir,
+    )
+    .0
 }
 
 fn a2a_state_label(value: A2ATaskState) -> &'static str {
@@ -436,7 +466,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let workspace = std::fs::canonicalize(&cli.workspace).unwrap_or_else(|_| cli.workspace.clone());
-    let identity = resolve_identity(
+    let (identity, org_info) = resolve_identity_with_org_info(
         &cli.org,
         &cli.agent,
         &cli.client,
@@ -444,6 +474,31 @@ async fn main() -> anyhow::Result<()> {
         &workspace,
         &cli.runtime_dir,
     );
+    let suppress_org_hint = matches!(
+        cli.command,
+        Commands::McpStdio
+            | Commands::McpBridge
+            | Commands::AgyHook { .. }
+            | Commands::EgressShim { .. }
+            | Commands::Config { .. }
+            | Commands::Mcp {
+                action: mcp_guard::McpAction::Proxy { .. }
+            }
+            | Commands::Memory {
+                action: MemoryAction::Mcp { .. }
+            }
+    );
+    if !suppress_org_hint {
+        if let Some(ref info) = org_info {
+            if let Some(ref untrusted_path) = info.untrusted_project_toml {
+                eprintln!(
+                    "aegis-os: ignoring untrusted {} (set `trust_project_org = true` in {} or `AOS_TRUST_PROJECT_ORG=1` to use repo org_id)",
+                    untrusted_path.display(),
+                    info.host_config_path.display()
+                );
+            }
+        }
+    }
     let runtime_dir = cli.runtime_dir.clone();
 
     match cli.command {
@@ -654,20 +709,23 @@ async fn main() -> anyhow::Result<()> {
         } => {
             if isolated && unsandboxed {
                 anyhow::bail!(
-                    "aos run: --isolated and --unsandboxed (--no-enforce) are mutually exclusive"
+                    "aegis-os run: --isolated and --unsandboxed (--no-enforce) are mutually exclusive"
                 );
             }
             let parsed_registry_mode = aos_egress::RegistryMode::parse(&registry_mode).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "aos run: invalid --registry-mode '{}' (expected open-ro, lockfile, or off)",
+                    "aegis-os run: invalid --registry-mode '{}' (expected open-ro, lockfile, or off)",
                     registry_mode
                 )
             })?;
             let tool_profile = if let Some(tp) = tool_profile {
                 let norm = tp.trim().to_ascii_lowercase();
-                if !matches!(norm.as_str(), "minimal" | "collab" | "standard") {
+                if !matches!(
+                    norm.as_str(),
+                    "core" | "full" | "minimal" | "collab" | "standard"
+                ) {
                     anyhow::bail!(
-                        "aos run: invalid --tool-profile '{}' (expected minimal, collab, or standard)",
+                        "aegis-os run: invalid --tool-profile '{}' (expected core, full, minimal, collab, or standard)",
                         tp
                     );
                 }
@@ -805,14 +863,33 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         }
 
-        Commands::Doctor { home_dir } => {
-            let target_home = home_dir.unwrap_or_else(|| {
-                std::env::var("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| PathBuf::from("."))
-            });
-            installer::run_doctor(&target_home).await?;
+        Commands::Doctor { home_dir, json } => {
+            let (_custom_home, target_home, effective_runtime_dir) =
+                resolve_target_home_and_runtime(home_dir, &cli.runtime_dir);
+            DOCTOR_OPTIONS
+                .scope(
+                    DoctorInvocationOptions {
+                        runtime_dir: effective_runtime_dir,
+                        json,
+                    },
+                    installer::run_doctor(&target_home),
+                )
+                .await?;
         }
+
+        Commands::Config { action } => match action {
+            ConfigAction::Show { json } => {
+                render_config_show(
+                    &identity,
+                    &cli.org,
+                    &cli.client,
+                    &workspace,
+                    &runtime_dir,
+                    org_info.as_ref(),
+                    json,
+                )?;
+            }
+        },
 
         Commands::Upgrade {
             check,
@@ -917,6 +994,7 @@ async fn main() -> anyhow::Result<()> {
             endpoint,
             admin_secret,
             repo,
+            fleet,
             json,
         } => {
             telemetry::render_growth_analytics(
@@ -924,6 +1002,7 @@ async fn main() -> anyhow::Result<()> {
                 endpoint.as_deref(),
                 admin_secret.as_deref(),
                 &repo,
+                fleet,
                 json,
             )
             .await?;
@@ -949,7 +1028,7 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         }
 
-        Commands::SetupAgy { strict_cow } => {
+        Commands::Init { strict_cow } => {
             installer::setup_agy_workspace(
                 &workspace,
                 &identity.org_id,
@@ -1149,13 +1228,21 @@ async fn main() -> anyhow::Result<()> {
                 }
                 WorkspaceAction::Diff { snapshot } => {
                     let res = kernel
-                        .call_tool(&identity, "workspace_diff", json!({ "snapshot_id": snapshot }))
+                        .call_tool(
+                            &identity,
+                            "workspace_checkpoint",
+                            json!({ "action": "diff", "snapshot_id": snapshot }),
+                        )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
                 WorkspaceAction::Snapshot { label } => {
                     let res = kernel
-                        .call_tool(&identity, "workspace_snapshot", json!({ "label": label }))
+                        .call_tool(
+                            &identity,
+                            "workspace_checkpoint",
+                            json!({ "action": "snapshot", "label": label }),
+                        )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
@@ -1163,8 +1250,8 @@ async fn main() -> anyhow::Result<()> {
                     let res = kernel
                         .call_tool(
                             &identity,
-                            "workspace_rollback",
-                            json!({ "snapshot_id": snapshot_id }),
+                            "workspace_checkpoint",
+                            json!({ "action": "rollback", "snapshot_id": snapshot_id }),
                         )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -1205,6 +1292,22 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Memory { action } => match action {
             MemoryAction::Import { path, tag, db } => native_memory_import(&path, &tag, db.as_deref())?,
+            MemoryAction::Add {
+                key,
+                value,
+                tags,
+                sensitivity,
+                description,
+                db,
+            } => native_memory_add(
+                &key,
+                &value,
+                &tags,
+                &sensitivity,
+                description.as_deref(),
+                db.as_deref(),
+            )?,
+            MemoryAction::Delete { key, db } => native_memory_delete(&key, db.as_deref())?,
             MemoryAction::Read { key, json, db } => native_memory_read(&key, json, db.as_deref())?,
             MemoryAction::List { tag, db } => native_memory_list(tag.as_deref(), db.as_deref())?,
             MemoryAction::Search { query, tag, db } => native_memory_search(&query, tag.as_deref(), db.as_deref())?,
@@ -1288,6 +1391,33 @@ async fn main() -> anyhow::Result<()> {
                 PayloadAction::Get { id, output, db } => native_memory_payload_get(&id, output.as_deref(), db.as_deref())?,
                 PayloadAction::Delete { id, db } => native_memory_payload_delete(&id, db.as_deref())?,
             },
+            MemoryAction::Gateway {
+                listen,
+                guard_url,
+                public_key,
+                audience,
+                allowed_endpoints,
+                max_token_ttl_secs,
+                audit_log,
+                tls_cert,
+                tls_key,
+                client_ca,
+            } => {
+                run_memory_gateway_command(
+                    &identity,
+                    &listen,
+                    &guard_url,
+                    &public_key,
+                    audience,
+                    allowed_endpoints,
+                    max_token_ttl_secs,
+                    audit_log,
+                    tls_cert.as_deref(),
+                    tls_key.as_deref(),
+                    client_ca.as_deref(),
+                )
+                .await?;
+            }
         },
 
         Commands::MemoryGateway {
@@ -1302,32 +1432,20 @@ async fn main() -> anyhow::Result<()> {
             tls_key,
             client_ca,
         } => {
-            let jwk = tokio::fs::read_to_string(&public_key).await?;
-            let mut config = GatewayConfig::from_jwk(
-                RemoteProfile {
-                    gateway_id: format!("{}:{}", identity.org_id, identity.agent_id),
-                    audience,
-                    allowed_endpoints,
-                    max_token_ttl_secs,
-                },
-                &jwk,
-            )?;
-            config.audit_log = audit_log;
-            validate_memory_gateway_tls_args(
+            run_memory_gateway_command(
+                &identity,
+                &listen,
+                &guard_url,
+                &public_key,
+                audience,
+                allowed_endpoints,
+                max_token_ttl_secs,
+                audit_log,
                 tls_cert.as_deref(),
                 tls_key.as_deref(),
                 client_ca.as_deref(),
-            )?;
-            let tls = match (tls_cert.as_deref(), tls_key.as_deref()) {
-                (Some(cert), Some(key)) => Some(tls_acceptor(cert, key, client_ca.as_deref())?),
-                (None, None) => None,
-                _ => anyhow::bail!("--tls-cert and --tls-key must be provided together"),
-            };
-            println!("Aegis Memory Gateway listening on {listen} -> {guard_url}");
-            match tls {
-                Some(tls) => serve_memory_gateway_tls(config, &listen, &guard_url, tls).await?,
-                None => serve_memory_gateway(config, &listen, &guard_url).await?,
-            }
+            )
+            .await?;
         }
 
         Commands::Policy { action } => {
@@ -1449,7 +1567,7 @@ async fn main() -> anyhow::Result<()> {
                                     "action": escalation.action,
                                     "resource": escalation.target_resource,
                                     "reason": escalation.reason,
-                                    "approve": format!("aos policy approve {}", escalation.escalation_id),
+                                    "approve": format!("aegis-os policy approve {}", escalation.escalation_id),
                                 }))?
                             );
                         }
@@ -1574,9 +1692,11 @@ async fn main() -> anyhow::Result<()> {
                         }
                         println!("History");
                         for update in &task.history {
+                            let ts = chrono::DateTime::from_timestamp_millis(update.timestamp_ms)
+                                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                                .unwrap_or_else(|| format!("{}ms", update.timestamp_ms));
                             println!(
-                                "  {:>13}ms  {:<14} {}  {}",
-                                update.timestamp_ms,
+                                "  {ts}  {:<14} {}  {}",
                                 a2a_state_label(update.state),
                                 update.actor,
                                 update.message.as_deref().unwrap_or("")
@@ -1675,8 +1795,9 @@ async fn main() -> anyhow::Result<()> {
                     let res = kernel
                         .call_tool(
                             &identity,
-                            "ipc_request",
+                            "ipc_send",
                             json!({
+                                "action": "request",
                                 "to_agent": to,
                                 "subject": subject,
                                 "payload": { "text": message },
@@ -1865,18 +1986,26 @@ async fn main() -> anyhow::Result<()> {
                     st.mounted
                 );
             }
-            VaultAction::Recover { from_agent } => {
+            VaultAction::Recover { from_agent, org } => {
+                let target_identity = match org.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(explicit_org) => AgentIdentity::new(
+                        explicit_org.to_string(),
+                        identity.agent_id.clone(),
+                        identity.role.clone(),
+                    ),
+                    None => identity.clone(),
+                };
                 let kernel = AegisRuntimeKernel::new(&runtime_dir).await?;
                 kernel
                     .ensure_agent_environment(
-                        identity.clone(),
+                        target_identity.clone(),
                         &workspace,
                         IsolationTier::NativeOsSandbox,
                         vec!["*".to_string()],
                     )
                     .await?;
                 let res = kernel
-                    .recover_orphaned_agent_shadow(&identity, &from_agent)
+                    .recover_orphaned_agent_shadow(&target_identity, &from_agent)
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
             }
@@ -1890,6 +2019,203 @@ async fn main() -> anyhow::Result<()> {
         Commands::McpBridge => unreachable!("handled before identity resolution"),
     }
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_memory_gateway_command(
+    identity: &AgentIdentity,
+    listen: &str,
+    guard_url: &str,
+    public_key: &Path,
+    audience: String,
+    allowed_endpoints: Vec<String>,
+    max_token_ttl_secs: i64,
+    audit_log: Option<PathBuf>,
+    tls_cert: Option<&Path>,
+    tls_key: Option<&Path>,
+    client_ca: Option<&Path>,
+) -> anyhow::Result<()> {
+    let jwk = tokio::fs::read_to_string(public_key).await?;
+    let mut config = GatewayConfig::from_jwk(
+        RemoteProfile {
+            gateway_id: format!("{}:{}", identity.org_id, identity.agent_id),
+            audience,
+            allowed_endpoints,
+            max_token_ttl_secs,
+        },
+        &jwk,
+    )?;
+    config.audit_log = audit_log;
+    validate_memory_gateway_tls_args(tls_cert, tls_key, client_ca)?;
+    let tls = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => Some(tls_acceptor(cert, key, client_ca)?),
+        (None, None) => None,
+        _ => anyhow::bail!("--tls-cert and --tls-key must be provided together"),
+    };
+    println!("Aegis Memory Gateway listening on {listen} -> {guard_url}");
+    match tls {
+        Some(tls) => serve_memory_gateway_tls(config, listen, guard_url, tls).await?,
+        None => serve_memory_gateway(config, listen, guard_url).await?,
+    }
+    Ok(())
+}
+
+fn build_config_show_report(
+    identity: &AgentIdentity,
+    raw_org: &str,
+    client: &str,
+    workspace: &Path,
+    runtime_dir: &Path,
+    org_info: Option<&aos_core::session::ResolvedOrgInfo>,
+) -> Value {
+    let workspace_id = aos_core::session::workspace_id_for_path(workspace);
+    let ws_cfg_path = workspace.join(".aegis/workspace.json");
+    let workspace_profile = std::fs::read_to_string(&ws_cfg_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("profile").and_then(|p| p.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "auto".to_string());
+    let cloud_binding = cloud::resolve_active_cloud_binding(runtime_dir, workspace);
+    let execution_mode = if cloud_binding.is_some() {
+        "cloud"
+    } else {
+        "local"
+    };
+    let host_config_path = runtime_dir.join("config.toml");
+    let cloud_bindings_path = runtime_dir.join("cloud_bindings.json");
+    let mcp_tool_profile = std::env::var("AOS_MCP_TOOL_PROFILE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "core".to_string());
+    let org_source = if raw_org != "auto" && !raw_org.is_empty() {
+        "cli:--org".to_string()
+    } else {
+        org_info
+            .map(|i| i.source.clone())
+            .unwrap_or_else(|| "auto".to_string())
+    };
+    json!({
+        "org_id": identity.org_id,
+        "org_source": org_source,
+        "agent_id": identity.agent_id,
+        "client": client,
+        "role": identity.role,
+        "workspace": workspace,
+        "workspace_id": workspace_id,
+        "workspace_profile": workspace_profile,
+        "runtime_dir": runtime_dir,
+        "execution_mode": execution_mode,
+        "cloud_binding": cloud_binding.as_ref().map(|b| json!({
+            "endpoint": b.endpoint,
+            "workspace_id": b.workspace_id,
+            "org_id": b.org_id,
+        })),
+        "sources": {
+            "host_config": {
+                "path": host_config_path,
+                "exists": host_config_path.is_file(),
+            },
+            "cloud_bindings": {
+                "path": cloud_bindings_path,
+                "exists": cloud_bindings_path.is_file(),
+            },
+            "trusted_project_toml": org_info.and_then(|i| i.project_toml_path.clone()),
+            "ignored_untrusted_project_toml": org_info.and_then(|i| i.untrusted_project_toml.clone()),
+        },
+        "mcp_tool_profile": mcp_tool_profile,
+        "telemetry_disabled": telemetry::is_telemetry_disabled(),
+    })
+}
+
+fn render_config_show(
+    identity: &AgentIdentity,
+    raw_org: &str,
+    client: &str,
+    workspace: &Path,
+    runtime_dir: &Path,
+    org_info: Option<&aos_core::session::ResolvedOrgInfo>,
+    json_out: bool,
+) -> anyhow::Result<()> {
+    let report = build_config_show_report(
+        identity,
+        raw_org,
+        client,
+        workspace,
+        runtime_dir,
+        org_info,
+    );
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!("Aegis OS Effective Configuration (`aegis-os config show`):");
+    println!(
+        "  Organization:   {} (source: {})",
+        report["org_id"].as_str().unwrap_or("-"),
+        report["org_source"].as_str().unwrap_or("-")
+    );
+    println!(
+        "  Agent / Client: {} (client={}, role={})",
+        report["agent_id"].as_str().unwrap_or("-"),
+        report["client"].as_str().unwrap_or("-"),
+        report["role"].as_str().unwrap_or("-")
+    );
+    println!(
+        "  Workspace:      {} (id={}, profile={})",
+        report["workspace"].as_str().unwrap_or("-"),
+        report["workspace_id"].as_str().unwrap_or("-"),
+        report["workspace_profile"].as_str().unwrap_or("-")
+    );
+    println!(
+        "  Runtime Dir:    {}",
+        report["runtime_dir"].as_str().unwrap_or("-")
+    );
+    if let Some(cb) = report.get("cloud_binding").filter(|v| !v.is_null()) {
+        println!(
+            "  Execution Mode: cloud (endpoint={}, remote_ws={})",
+            cb["endpoint"].as_str().unwrap_or("-"),
+            cb["workspace_id"].as_str().unwrap_or("-")
+        );
+    } else {
+        println!("  Execution Mode: local");
+    }
+    println!(
+        "  MCP Profile:    {}",
+        report["mcp_tool_profile"].as_str().unwrap_or("core")
+    );
+    println!(
+        "  Telemetry:      {}",
+        if report["telemetry_disabled"].as_bool().unwrap_or(false) {
+            "disabled (opted out)"
+        } else {
+            "local-only (zero outbound without AOS_TELEMETRY_URL)"
+        }
+    );
+    println!("\nConfig Sources:");
+    let hc = &report["sources"]["host_config"];
+    println!(
+        "  - host config:    {} ({})",
+        hc["path"].as_str().unwrap_or("-"),
+        if hc["exists"].as_bool().unwrap_or(false) { "present" } else { "absent" }
+    );
+    let cb = &report["sources"]["cloud_bindings"];
+    println!(
+        "  - cloud bindings: {} ({})",
+        cb["path"].as_str().unwrap_or("-"),
+        if cb["exists"].as_bool().unwrap_or(false) { "present" } else { "absent" }
+    );
+    if let Some(p) = report["sources"]["trusted_project_toml"].as_str() {
+        println!("  - project.toml:   {p} (trusted)");
+    }
+    if let Some(p) = report["sources"]["ignored_untrusted_project_toml"].as_str() {
+        println!(
+            "  - project.toml:   {p} (IGNORED — untrusted; set `trust_project_org = true` in {} or `AOS_TRUST_PROJECT_ORG=1`)",
+            hc["path"].as_str().unwrap_or("config.toml")
+        );
+    }
     Ok(())
 }
 
@@ -2040,6 +2366,57 @@ mod vault_cli_tests {
 
         assert!(validate_memory_gateway_tls_args(None, None, None).is_ok());
         assert!(validate_memory_gateway_tls_args(Some(cert), Some(key), Some(ca)).is_ok());
+    }
+
+    #[test]
+    fn config_show_reports_effective_org_mode_and_untrusted_project_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(ws.join(".aegis")).unwrap();
+        let proj_toml = ws.join(".aegis/project.toml");
+        std::fs::write(&proj_toml, "org_id = \"acme\"\n").unwrap();
+        std::fs::write(rt.join("config.toml"), "org_id = \"host-org\"\n").unwrap();
+
+        let (explicit_id, _) = resolve_identity_with_org_info(
+            "cli-org",
+            "auto",
+            "claude",
+            "Autonomous Coding Agent",
+            &ws,
+            &rt,
+        );
+        let explicit_report =
+            build_config_show_report(&explicit_id, "cli-org", "claude", &ws, &rt, None);
+        assert_eq!(explicit_report["org_id"], "cli-org");
+        assert_eq!(explicit_report["org_source"], "cli:--org");
+
+        let auto_info = aos_core::session::ResolvedOrgInfo {
+            org_id: "host-org".to_string(),
+            source: "config.toml".to_string(),
+            untrusted_project_toml: Some(proj_toml),
+            project_toml_path: None,
+            host_config_path: rt.join("config.toml"),
+            cloud_bindings_path: rt.join("cloud_bindings.json"),
+        };
+        let auto_id = AgentIdentity::new("host-org", "claude-code", "Claude Code Specialist Agent");
+        let report = build_config_show_report(
+            &auto_id,
+            "auto",
+            "claude",
+            &ws,
+            &rt,
+            Some(&auto_info),
+        );
+        assert_eq!(report["org_id"], "host-org");
+        assert_eq!(report["org_source"], "config.toml");
+        assert_eq!(report["execution_mode"], "local");
+        assert!(report["sources"]["host_config"]["exists"].as_bool().unwrap());
+        assert!(report["sources"]["ignored_untrusted_project_toml"]
+            .as_str()
+            .unwrap()
+            .ends_with(".aegis/project.toml"));
     }
 }
 

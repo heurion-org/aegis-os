@@ -7,7 +7,7 @@ use super::*;
     about = "Aegis OS: Zero-Config Agent Operating System Runtime for AGY, Claude Code & Codex"
 )]
 pub(crate) struct Cli {
-    /// Organization ID. Defaults to `auto` (inferred from current git/project directory name).
+    /// Organization ID. Defaults to `auto` (resolves via `AOS_ORG`/`AOS_ORG_ID`, Cloud binding, `~/.aegis/config.toml`, Cloud auth, trusted `.aegis/project.toml`, or `personal`).
     #[arg(long, global = true, default_value = "auto")]
     pub(crate) org: String,
 
@@ -43,7 +43,7 @@ pub(crate) enum AgentAction {
     Add { manifest: PathBuf },
     /// Check one agent's binary, config and bubblewrap support
     Doctor { id: String },
-    /// Test binary/config, or live adapter hello/heartbeat/MCP inside `aos run`
+    /// Test binary/config, or live adapter hello/heartbeat/MCP inside `aegis-os run`
     Test { id: String },
 }
 
@@ -187,8 +187,23 @@ pub(crate) enum HandoffAction {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum ConfigAction {
+    /// Show effective resolved organization, workspace, execution mode, and config sources
+    Show {
+        /// Output machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum Commands {
+    // ------------------------------------------------------------------------
+    // Core Workflow
+    // ------------------------------------------------------------------------
+
     /// [One-Step Global Setup] Automatically configure AGY, Claude Code, and Codex CLI globally
+    #[command(next_help_heading = "Core Workflow")]
     Install {
         /// Optional custom home directory (defaults to `$HOME`; useful for testing/sandboxing)
         #[arg(long)]
@@ -196,8 +211,8 @@ pub(crate) enum Commands {
         /// Only print what would be configured without writing files
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-        /// Install ~/.aegis/bin shims so agents launch through `aos run` (enabled by default; kept for compatibility)
-        #[arg(long, default_value_t = false)]
+        /// Install ~/.aegis/bin shims so agents launch through `aegis-os run` (enabled by default; kept for compatibility)
+        #[arg(long, hide = true, default_value_t = false)]
         enforce: bool,
         /// Skip ~/.aegis/bin PATH shims (only configure client hooks/MCP; use `aegis-os run -- <agent>` manually)
         #[arg(long, default_value_t = false, conflicts_with = "enforce")]
@@ -213,35 +228,15 @@ pub(crate) enum Commands {
         client: Vec<String>,
     },
 
-    /// Remove Aegis PATH shims, client MCP/Hook/rule integrations, and optionally runtime/vault data
-    Uninstall {
-        /// Only remove ~/.aegis/bin shims and shell PATH block; keep client MCP/Hook integrations
-        #[arg(long, default_value_t = false)]
-        shim_only: bool,
-        /// Also lock/destroy all OrgVaults, delete ~/.aegis runtime state, and remove master KEK material
-        #[arg(long, default_value_t = false)]
-        purge: bool,
-        /// Also remove Aegis-generated files inside `<workspace>/.agents/`
-        #[arg(long, default_value_t = false)]
-        workspace_clean: bool,
-        /// Preview what would be removed without modifying files or vaults
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-        /// Confirm destructive `--purge` non-interactively
-        #[arg(long, short = 'y', default_value_t = false)]
-        yes: bool,
-        /// Optional custom home directory (defaults to `$HOME`; useful for testing/sandboxing)
-        #[arg(long)]
-        home_dir: Option<PathBuf>,
-    },
-
-    /// Check installation health for AGY, Claude Code, and Codex CLI integrations
-    Doctor {
-        #[arg(long)]
-        home_dir: Option<PathBuf>,
+    /// Initialize project-local `.agents/` rules and workspace configuration
+    #[command(name = "init", alias = "setup-agy", next_help_heading = "Core Workflow")]
+    Init {
+        #[arg(long, default_value_t = true)]
+        strict_cow: bool,
     },
 
     /// Launch an agent process tree inside the enforced runtime (Linux bwrap / macOS Seatbelt)
+    #[command(next_help_heading = "Core Workflow")]
     Run {
         /// Session mode (`implement` only in Phase 1)
         #[arg(long, default_value = "implement")]
@@ -291,7 +286,7 @@ pub(crate) enum Commands {
         /// Memory size in MiB allocated to MicroVM when `--isolated` is enabled
         #[arg(long, default_value_t = 2048)]
         mem_mb: u64,
-        /// MCP Gateway tool exposure profile (`minimal`, `collab`, `standard`)
+        /// MCP Gateway tool exposure profile (`core`, `full`, `minimal`, `collab`, `standard`)
         #[arg(long)]
         tool_profile: Option<String>,
         /// Require E2EE cross-device relay sharing for this session (fails if not logged in)
@@ -324,6 +319,7 @@ pub(crate) enum Commands {
     },
 
     /// Show the latest (or named) enforced session
+    #[command(next_help_heading = "Core Workflow")]
     Status {
         #[arg(long)]
         session: Option<String>,
@@ -331,10 +327,8 @@ pub(crate) enum Commands {
         json: bool,
     },
 
-    /// Print the latest enforced session directory (Phase 1)
-    Last,
-
     /// Diff the latest (or named) session shadow against its baseline snapshot
+    #[command(next_help_heading = "Core Workflow")]
     Diff {
         #[arg(long)]
         session: Option<String>,
@@ -350,6 +344,7 @@ pub(crate) enum Commands {
     },
 
     /// Run the domain verification gate for the latest (or named) session
+    #[command(next_help_heading = "Core Workflow")]
     Verify {
         #[arg(long)]
         session: Option<String>,
@@ -358,22 +353,8 @@ pub(crate) enum Commands {
         cmd: Option<String>,
     },
 
-    /// Publish session artifacts to the organization SHA-256 CAS
-    Publish {
-        #[arg(long)]
-        session: Option<String>,
-        /// File or directory (relative to the shadow); defaults to changed files
-        #[arg(long = "path")]
-        paths: Vec<String>,
-    },
-
-    /// Inspect or fetch organization CAS artifacts
-    Artifacts {
-        #[command(subcommand)]
-        action: ArtifactAction,
-    },
-
     /// Commit the latest (or named) session shadow to the host workspace (human action)
+    #[command(next_help_heading = "Core Workflow")]
     Commit {
         #[arg(long)]
         session: Option<String>,
@@ -384,7 +365,7 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = false)]
         allow_sensitive: bool,
         /// Skip the interactive confirmation (still requires --allow-sensitive for sensitive paths)
-        #[arg(long, default_value_t = false)]
+        #[arg(long, short = 'y', default_value_t = false)]
         yes: bool,
         /// Cryptographic TOCTOU guard: abort if the current shadow diff SHA-256 does not match this expected hash
         #[arg(long, alias = "diff-hash")]
@@ -398,6 +379,7 @@ pub(crate) enum Commands {
     },
 
     /// Discard the latest (or named) session shadow
+    #[command(next_help_heading = "Core Workflow")]
     Discard {
         #[arg(long)]
         session: Option<String>,
@@ -406,288 +388,8 @@ pub(crate) enum Commands {
         yes: bool,
     },
 
-    /// Inspect Agent support and Phase 1 enforcement readiness
-    Agent {
-        #[command(subcommand)]
-        action: AgentAction,
-    },
-
-    /// Agent Adapter Protocol client (talk to the per-session broker)
-    Adapter {
-        #[command(subcommand)]
-        action: AdapterAction,
-    },
-
-    /// Manage launcher commit approval tickets
-    Approvals {
-        #[command(subcommand)]
-        action: ApprovalAction,
-    },
-
-    /// Explain the latest (or named) session's approval and audit trail
-    Why {
-        #[arg(long)]
-        session: Option<String>,
-    },
-
-    /// Upgrade Aegis OS in-place (Homebrew / Source / Cargo / Signed Release) and refresh client integrations
-    #[command(visible_aliases = ["update", "self-update"])]
-    Upgrade {
-        /// Check current version vs latest available release and inspect client config drift
-        #[arg(long, default_value_t = false)]
-        check: bool,
-        /// Upgrade source (`auto`, `release`, `brew`, `source`, `cargo`)
-        #[arg(long, default_value = "auto")]
-        method: String,
-        /// Target release tag (e.g. `v0.4.6`) when upgrading via `release` or `cargo`
-        #[arg(long, visible_alias = "target-version")]
-        tag: Option<String>,
-        /// Explicit path to local Aegis OS source checkout (for `--method source`)
-        #[arg(long)]
-        source_dir: Option<PathBuf>,
-        /// Build offline when using `--method source` (or skip remote lookup with `--check`)
-        #[arg(long, default_value_t = false)]
-        offline: bool,
-        /// Skip binary upgrade and only re-sync client MCP/Hook/rule integrations and shims
-        #[arg(long, default_value_t = false)]
-        refresh_only: bool,
-        /// Upgrade the binary only without updating client MCP/Hook configurations
-        #[arg(long, default_value_t = false)]
-        no_refresh: bool,
-        /// Print detected install method and upgrade plan without modifying files or binary
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-        /// Show detailed download URLs, internal paths, and client refresh logs
-        #[arg(long, short = 'v', default_value_t = false)]
-        verbose: bool,
-        /// Optional custom home directory for post-upgrade client refresh (defaults to `$HOME`)
-        #[arg(long)]
-        home_dir: Option<PathBuf>,
-    },
-
-    /// Diagnose local agent sandbox stalls & retries from zero-PII friction telemetry (`~/.aegis/friction_events.jsonl`)
-    Insights {
-        /// Trailing window in days (default: 30)
-        #[arg(long, default_value_t = 30)]
-        days: u32,
-        /// Output machine-readable JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-
-    /// Preview or submit anonymized aggregate friction metrics (defaults to `--dry-run`; passes NO code, paths, domains, or commands)
-    Feedback {
-        /// Trailing window in days (default: 30)
-        #[arg(long, default_value_t = 30)]
-        days: u32,
-        /// Print preview JSON locally without sending (default behavior unless `--send` is passed)
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-        /// Explicitly upload the zero-PII aggregate summary to telemetry endpoint
-        #[arg(long, default_value_t = false, conflicts_with = "dry_run")]
-        send: bool,
-        /// Override telemetry endpoint URL (defaults to `AOS_TELEMETRY_URL` / `AOS_CLOUD_ENDPOINT` / https://heurion.org/aegis-cloud)
-        #[arg(long)]
-        endpoint: Option<String>,
-    },
-
-    /// Inspect Aegis OS runtime disk usage across vaults, CoW shadows, build caches, and sessions
-    #[command(visible_alias = "du")]
-    Disk {
-        /// Maximum number of largest entries to show in the top consumers list
-        #[arg(long, default_value_t = 20)]
-        top: usize,
-        /// Output raw JSON report
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-
-    /// Reclaim offline agent caches, scratch dirs, old exited sessions, and clean shadows under `--runtime-dir` (default `~/.aegis`)
-    #[command(visible_alias = "prune")]
-    Gc {
-        /// Only prune items older than N days (`0` skips age filtering for eligible offline items)
-        #[arg(long, default_value_t = 7)]
-        older_than_days: u64,
-        /// Also include clean offline CoW shadow workspaces (`cow_workspace`)
-        #[arg(long, default_value_t = false)]
-        include_shadows: bool,
-        /// Allow deleting dirty offline CoW shadows (requires `--include-shadows`; discards unrecovered edits)
-        #[arg(long, default_value_t = false)]
-        force_dirty: bool,
-        /// Preview reclaimable space without deleting anything (default behavior unless `--yes` is passed)
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-        /// Apply planned deletions and vault compactions (required to actually free disk space)
-        #[arg(long, short = 'y', default_value_t = false, conflicts_with = "dry_run")]
-        yes: bool,
-        /// Compact unmounted APFS `.sparsebundle` vaults via `hdiutil compact` on macOS (skips mounted vaults with lock hint)
-        #[arg(long, default_value_t = false)]
-        compact_vaults: bool,
-        /// Keep at most N full (uncompacted) sessions per workspace; compact older clean sessions
-        #[arg(long)]
-        keep_last: Option<usize>,
-        /// Compact oldest clean sessions until total session payload is under this limit (in GiB)
-        #[arg(long)]
-        max_gb: Option<f64>,
-        /// Compact eligible old sessions (preserve audit metadata) instead of deleting session directories
-        #[arg(long, default_value_t = false)]
-        compact_only: bool,
-        /// Output raw JSON plan/result
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-
-    /// View Product Growth & User Analytics (GitHub Release downloads, DAU / WAU / MAU, Retention & Client breakdown)
-    #[command(visible_alias = "telemetry")]
-    Stats {
-        /// Optional Aegis Cloud endpoint URL (e.g. `https://cloud.aegis-os.dev`); defaults to local runtime or `AOS_CLOUD_ENDPOINT`
-        #[arg(long)]
-        endpoint: Option<String>,
-        /// Optional operator/admin token for remote `/v1/telemetry/stats`
-        #[arg(long)]
-        admin_secret: Option<String>,
-        /// GitHub repository (`owner/repo`) for live Star/Fork and Release binary download metrics
-        #[arg(long, default_value = "heurion-org/aegis-os")]
-        repo: String,
-        /// Output raw JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-
-    /// Run a 5-second local Coding Agent Security & Approval Fatigue Audit and generate a shareable report (`audit-me`)
-    #[command(name = "audit-me", visible_aliases = ["checkup", "risk-scan"])]
-    AuditMe {
-        /// Optional custom home directory (defaults to `$HOME`)
-        #[arg(long)]
-        home_dir: Option<PathBuf>,
-        /// Output only the copy-pasteable Markdown share card (for GitHub PRs, X, Reddit, Slack)
-        #[arg(long, visible_alias = "markdown", default_value_t = false)]
-        share: bool,
-        /// Output raw JSON diagnostic report
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-
-    /// Approve (or `--deny`) the latest pending boundary escalation (auto-detects Local vs. Cloud mode)
-    Approve {
-        /// Escalation ID (e.g. `esc-...`); defaults to the latest pending escalation when omitted
-        escalation_id: Option<String>,
-        #[arg(long, default_value_t = true)]
-        grant_lease: bool,
-        #[arg(long, alias = "ttl", default_value_t = 3600)]
-        ttl_secs: u64,
-        /// Reject the escalation instead of approving it
-        #[arg(long, default_value_t = false)]
-        deny: bool,
-        /// Approver's 6-digit authenticator code (Cloud mode only; prompted when omitted)
-        #[arg(long)]
-        code: Option<String>,
-        /// Open the interactive Web Approval Console (`/approve`) in the default browser
-        #[arg(long, default_value_t = false)]
-        web: bool,
-    },
-
-    /// Initialize project-local `.agents/` files for AGY in a specific workspace
-    #[command(hide = true)]
-    SetupAgy {
-        #[arg(long, default_value_t = true)]
-        strict_cow: bool,
-    },
-
-    /// Start Aegis OS as an MCP Server over Stdio (used automatically by `agy`, `claude`, and `codex`)
-    #[command(hide = true)]
-    McpStdio,
-
-    /// [Internal] In-sandbox MCP stdio → session broker bridge
-    #[command(hide = true)]
-    McpBridge,
-
-    /// Native lifecycle hook handler for AGY & Claude Code (`SessionStart`, `PreToolUse`)
-    #[command(hide = true)]
-    AgyHook {
-        #[arg(long, default_value = "PreToolUse")]
-        event: String,
-        #[arg(long, default_value_t = true)]
-        strict_cow: bool,
-    },
-
-    /// Inspect Google A2A multi-agent tasks
-    A2a {
-        #[command(subcommand)]
-        action: A2aAction,
-    },
-
-    /// Inspect and manage the Agent's Copy-on-Write Shadow Workspace
-    Workspace {
-        #[command(subcommand)]
-        action: WorkspaceAction,
-    },
-
-    /// Manage per-organization encrypted OrgVault persistence & crash recovery
-    Vault {
-        #[command(subcommand)]
-        action: VaultAction,
-    },
-
-    /// Inspect pending boundary escalations and grant Session Leases
-    Policy {
-        #[command(subcommand)]
-        action: PolicyAction,
-    },
-
-    /// Local memory commands
-    Memory {
-        #[command(subcommand)]
-        action: MemoryAction,
-    },
-
-    /// Start the local Aegis Memory Gateway for remote UOMP Agents
-    MemoryGateway {
-        /// Listen address (put a TLS 1.3 / mTLS terminator in front in production).
-        #[arg(long, default_value = "127.0.0.1:9443")]
-        listen: String,
-        /// Local UOMP Memory Guard base URL.
-        #[arg(long, default_value = "http://127.0.0.1:9374")]
-        guard_url: String,
-        /// Path to the UOMP Ed25519 public JWK.
-        #[arg(long)]
-        public_key: PathBuf,
-        /// Expected UOMP token audience (Gateway public URL).
-        #[arg(long)]
-        audience: String,
-        /// Allowed request endpoint prefix. Repeatable.
-        #[arg(long = "allowed-endpoint")]
-        allowed_endpoints: Vec<String>,
-        /// Maximum accepted token lifetime in seconds.
-        #[arg(long, default_value_t = 600)]
-        max_token_ttl_secs: i64,
-        /// Optional JSONL audit log. Defaults to stderr.
-        #[arg(long)]
-        audit_log: Option<PathBuf>,
-        /// TLS certificate chain (PEM). Requires --tls-key.
-        #[arg(long)]
-        tls_cert: Option<PathBuf>,
-        /// TLS private key (PEM). Requires --tls-cert.
-        #[arg(long)]
-        tls_key: Option<PathBuf>,
-        /// Client CA bundle (PEM). Enables mTLS when set.
-        #[arg(long)]
-        client_ca: Option<PathBuf>,
-    },
-
-    /// Monitor and interact with the Organization's Inter-Agent Communication (IPC) Bus
-    Ipc {
-        #[command(subcommand)]
-        action: IpcAction,
-    },
-
-    /// Manage paired devices in your E2EE cross-device trust ring (`pair`, `join`, `list`, `revoke`)
-    Devices {
-        #[command(subcommand)]
-        action: DeviceAction,
-    },
-
     /// List, inspect, compact, or remove local and shared cloud Agent sessions
+    #[command(next_help_heading = "Core Workflow")]
     Sessions {
         /// Machine-readable JSON output
         #[arg(long, default_value_t = false)]
@@ -721,6 +423,7 @@ pub(crate) enum Commands {
     },
 
     /// Attach interactively (or read-only with `--observe`) to a live local or E2EE remote session
+    #[command(next_help_heading = "Core Workflow")]
     Attach {
         /// Session ID (e.g. `ses_...`)
         session_id: String,
@@ -729,38 +432,417 @@ pub(crate) enum Commands {
         observe: bool,
     },
 
-    /// Encrypt, deduplicate, and restore offline session handoff bundles (`push`, `pull`, `list`, `rm`)
-    Handoff {
-        #[command(subcommand)]
-        action: HandoffAction,
-    },
-
-    /// Manage Aegis Cloud Sandbox bindings (`up`/`down`), source-only sync (`push`/`pull`), and Scale-to-Zero
-    Cloud {
-        #[command(subcommand)]
-        action: cloud::CloudAction,
-    },
-
     /// Explore K isolated CoW strategy/hypothesis paths in parallel (`run`, `status`, `diff`, `apply`, `resume`, `discard`)
-    #[command(visible_alias = "paths")]
+    #[command(visible_alias = "paths", next_help_heading = "Core Workflow")]
     Explore {
         #[command(subcommand)]
         action: explore::ExploreAction,
     },
 
-    /// Inspect host MicroVM readiness and manage verified kernel/initramfs images (`status`, `pull`, `verify`)
-    Vm {
+    /// Manage Aegis Cloud Sandbox bindings (`up`/`down`), source-only sync (`push`/`pull`), and Scale-to-Zero
+    #[command(next_help_heading = "Core Workflow")]
+    Cloud {
         #[command(subcommand)]
-        action: vm::VmAction,
+        action: cloud::CloudAction,
+    },
+
+    // ------------------------------------------------------------------------
+    // Security & Credentials
+    // ------------------------------------------------------------------------
+
+    /// Run a 5-second local Coding Agent Security & Approval Fatigue Audit and generate a shareable report (`audit-me`)
+    #[command(name = "audit-me", visible_aliases = ["checkup", "risk-scan"], next_help_heading = "Security & Credentials")]
+    AuditMe {
+        /// Optional custom home directory (defaults to `$HOME`)
+        #[arg(long)]
+        home_dir: Option<PathBuf>,
+        /// Output only the copy-pasteable Markdown share card (for GitHub PRs, X, Reddit, Slack)
+        #[arg(long, visible_alias = "markdown", default_value_t = false)]
+        share: bool,
+        /// Output raw JSON diagnostic report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Approve (or `--deny`) the latest pending boundary escalation (auto-detects Local vs. Cloud mode)
+    #[command(next_help_heading = "Security & Credentials")]
+    Approve {
+        /// Escalation ID (e.g. `esc-...`); defaults to the latest pending escalation when omitted
+        escalation_id: Option<String>,
+        /// Grant a scoped Session Lease (`--grant-lease=false` for one-shot approval)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        grant_lease: bool,
+        #[arg(long, alias = "ttl", default_value_t = 3600)]
+        ttl_secs: u64,
+        /// Reject the escalation instead of approving it
+        #[arg(long, default_value_t = false)]
+        deny: bool,
+        /// Approver's 6-digit authenticator code (Cloud mode only; prompted when omitted)
+        #[arg(long)]
+        code: Option<String>,
+        /// Open the interactive Web Approval Console (`/approve`) in the default browser
+        #[arg(long, default_value_t = false)]
+        web: bool,
+    },
+
+    /// Manage launcher commit approval tickets
+    #[command(next_help_heading = "Security & Credentials")]
+    Approvals {
+        #[command(subcommand)]
+        action: ApprovalAction,
+    },
+
+    /// Explain the latest (or named) session's approval and audit trail
+    #[command(next_help_heading = "Security & Credentials")]
+    Why {
+        #[arg(long)]
+        session: Option<String>,
+    },
+
+    /// Inspect pending boundary escalations and grant Session Leases
+    #[command(next_help_heading = "Security & Credentials")]
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
+    },
+
+    /// Manage per-organization encrypted OrgVault persistence & crash recovery
+    #[command(next_help_heading = "Security & Credentials")]
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
     },
 
     /// Zero-Trust MCP Registry, Hub & Firewall (`ui`, `search`, `install`, `uninstall`, `status`, `doctor`, `login`, `sync`, `adopt`)
+    #[command(next_help_heading = "Security & Credentials")]
     Mcp {
         #[command(subcommand)]
         action: mcp_guard::McpAction,
     },
 
+    // ------------------------------------------------------------------------
+    // Memory & Collaboration
+    // ------------------------------------------------------------------------
+
+    /// Local memory commands
+    #[command(next_help_heading = "Memory & Collaboration")]
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
+
+    /// Monitor and interact with the Organization's Inter-Agent Communication (IPC) Bus
+    #[command(next_help_heading = "Memory & Collaboration")]
+    Ipc {
+        #[command(subcommand)]
+        action: IpcAction,
+    },
+
+    /// Inspect Google A2A multi-agent tasks
+    #[command(next_help_heading = "Memory & Collaboration")]
+    A2a {
+        #[command(subcommand)]
+        action: A2aAction,
+    },
+
+    /// Manage paired devices in your E2EE cross-device trust ring (`pair`, `join`, `list`, `revoke`)
+    #[command(next_help_heading = "Memory & Collaboration")]
+    Devices {
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
+
+    /// Encrypt, deduplicate, and restore offline session handoff bundles (`push`, `pull`, `list`, `rm`)
+    #[command(next_help_heading = "Memory & Collaboration")]
+    Handoff {
+        #[command(subcommand)]
+        action: HandoffAction,
+    },
+
+    /// Publish session artifacts to the organization SHA-256 CAS
+    #[command(next_help_heading = "Memory & Collaboration")]
+    Publish {
+        #[arg(long)]
+        session: Option<String>,
+        /// File or directory (relative to the shadow); defaults to changed files
+        #[arg(long = "path")]
+        paths: Vec<String>,
+    },
+
+    /// Inspect or fetch organization CAS artifacts
+    #[command(next_help_heading = "Memory & Collaboration")]
+    Artifacts {
+        #[command(subcommand)]
+        action: ArtifactAction,
+    },
+
+    /// Display the Mission Control dashboard for all Agents, CoW Workspaces, IPC & Escalations
+    #[command(next_help_heading = "Memory & Collaboration")]
+    Top,
+
+    // ------------------------------------------------------------------------
+    // Maintenance / Diagnostics
+    // ------------------------------------------------------------------------
+
+    /// Inspect effective resolved organization, workspace, execution mode, and config sources
+    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+
+    /// Check installation health for AGY, Claude Code, Codex CLI, and sandbox readiness
+    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    Doctor {
+        #[arg(long)]
+        home_dir: Option<PathBuf>,
+        /// Output machine-readable JSON diagnostics
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Inspect Agent support and Phase 1 enforcement readiness
+    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    Agent {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
+
+    /// Inspect Aegis OS runtime disk usage across vaults, CoW shadows, build caches, and sessions
+    #[command(visible_alias = "du", next_help_heading = "Maintenance / Diagnostics")]
+    Disk {
+        /// Maximum number of largest entries to show in the top consumers list
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Output raw JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Reclaim offline agent caches, scratch dirs, old exited sessions, and clean shadows under `--runtime-dir` (default `~/.aegis`)
+    #[command(visible_alias = "prune", next_help_heading = "Maintenance / Diagnostics")]
+    Gc {
+        /// Only prune items older than N days (`0` skips age filtering for eligible offline items)
+        #[arg(long, default_value_t = 7)]
+        older_than_days: u64,
+        /// Also include clean offline CoW shadow workspaces (`cow_workspace`)
+        #[arg(long, default_value_t = false)]
+        include_shadows: bool,
+        /// Allow deleting dirty offline CoW shadows (requires `--include-shadows`; discards unrecovered edits)
+        #[arg(long, default_value_t = false)]
+        force_dirty: bool,
+        /// Preview reclaimable space without deleting anything (default behavior unless `--yes` is passed)
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Apply planned deletions and vault compactions (required to actually free disk space)
+        #[arg(long, short = 'y', default_value_t = false, conflicts_with = "dry_run")]
+        yes: bool,
+        /// Compact unmounted APFS `.sparsebundle` vaults via `hdiutil compact` on macOS (skips mounted vaults with lock hint)
+        #[arg(long, default_value_t = false)]
+        compact_vaults: bool,
+        /// Keep at most N full (uncompacted) sessions per workspace; compact older clean sessions
+        #[arg(long)]
+        keep_last: Option<usize>,
+        /// Compact oldest clean sessions until total session payload is under this limit (in GiB)
+        #[arg(long)]
+        max_gb: Option<f64>,
+        /// Compact eligible old sessions (preserve audit metadata) instead of deleting session directories
+        #[arg(long, default_value_t = false)]
+        compact_only: bool,
+        /// Output raw JSON plan/result
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// View local usage analytics (pass `--fleet` for GitHub Release downloads & remote fleet metrics)
+    #[command(visible_alias = "telemetry", next_help_heading = "Maintenance / Diagnostics")]
+    Stats {
+        /// Optional Aegis Cloud endpoint URL (e.g. `https://cloud.aegis-os.dev`)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional operator/admin token for remote `/v1/telemetry/stats`
+        #[arg(long)]
+        admin_secret: Option<String>,
+        /// GitHub repository (`owner/repo`) for live Star/Fork and Release binary download metrics (used with `--fleet`)
+        #[arg(long, default_value = "heurion-org/aegis-os")]
+        repo: String,
+        /// Fetch remote GitHub release/star metrics and remote cloud fleet stats (`AOS_CLOUD_ENDPOINT`)
+        #[arg(long, default_value_t = false)]
+        fleet: bool,
+        /// Output raw JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Diagnose local agent sandbox stalls & retries from zero-PII friction telemetry (`~/.aegis/friction_events.jsonl`)
+    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    Insights {
+        /// Trailing window in days (default: 30)
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+        /// Output machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Preview or submit anonymized aggregate friction metrics (defaults to `--dry-run`; passes NO code, paths, domains, or commands)
+    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    Feedback {
+        /// Trailing window in days (default: 30)
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+        /// Print preview JSON locally without sending (default behavior unless `--send` is passed)
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Explicitly upload the zero-PII aggregate summary to telemetry endpoint
+        #[arg(long, default_value_t = false, conflicts_with = "dry_run")]
+        send: bool,
+        /// Override telemetry endpoint URL (defaults to `AOS_TELEMETRY_URL` / `AOS_CLOUD_ENDPOINT` / https://heurion.org/aegis-cloud)
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+
+    /// Inspect host MicroVM readiness and manage verified kernel/initramfs images (`status`, `pull`, `verify`)
+    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    Vm {
+        #[command(subcommand)]
+        action: vm::VmAction,
+    },
+
+    /// Upgrade Aegis OS in-place (Homebrew / Source / Cargo / Signed Release) and refresh client integrations
+    #[command(visible_aliases = ["update", "self-update"], next_help_heading = "Maintenance / Diagnostics")]
+    Upgrade {
+        /// Check current version vs latest available release and inspect client config drift
+        #[arg(long, default_value_t = false)]
+        check: bool,
+        /// Upgrade source (`auto`, `release`, `brew`, `source`, `cargo`)
+        #[arg(long, default_value = "auto")]
+        method: String,
+        /// Target release tag (e.g. `v0.4.6`) when upgrading via `release` or `cargo`
+        #[arg(long, visible_alias = "target-version")]
+        tag: Option<String>,
+        /// Explicit path to local Aegis OS source checkout (for `--method source`)
+        #[arg(long)]
+        source_dir: Option<PathBuf>,
+        /// Build offline when using `--method source` (or skip remote lookup with `--check`)
+        #[arg(long, default_value_t = false)]
+        offline: bool,
+        /// Skip binary upgrade and only re-sync client MCP/Hook/rule integrations and shims
+        #[arg(long, default_value_t = false)]
+        refresh_only: bool,
+        /// Upgrade the binary only without updating client MCP/Hook configurations
+        #[arg(long, default_value_t = false)]
+        no_refresh: bool,
+        /// Print detected install method and upgrade plan without modifying files or binary
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Show detailed download URLs, internal paths, and client refresh logs
+        #[arg(long, short = 'v', default_value_t = false)]
+        verbose: bool,
+        /// Optional custom home directory for post-upgrade client refresh (defaults to `$HOME`)
+        #[arg(long)]
+        home_dir: Option<PathBuf>,
+    },
+
+    /// Remove Aegis PATH shims, client MCP/Hook/rule integrations, and optionally runtime/vault data
+    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    Uninstall {
+        /// Only remove ~/.aegis/bin shims and shell PATH block; keep client MCP/Hook integrations
+        #[arg(long, default_value_t = false)]
+        shim_only: bool,
+        /// Also lock/destroy all OrgVaults, delete ~/.aegis runtime state, and remove master KEK material
+        #[arg(long, default_value_t = false)]
+        purge: bool,
+        /// Also remove Aegis-generated files inside `<workspace>/.agents/`
+        #[arg(long, default_value_t = false)]
+        workspace_clean: bool,
+        /// Preview what would be removed without modifying files or vaults
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Confirm destructive `--purge` non-interactively
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
+        /// Optional custom home directory (defaults to `$HOME`; useful for testing/sandboxing)
+        #[arg(long)]
+        home_dir: Option<PathBuf>,
+    },
+
+    // ------------------------------------------------------------------------
+    // Hidden / Internal / Legacy Compatibility Commands
+    // ------------------------------------------------------------------------
+
+    /// Print the latest enforced session directory (Phase 1)
+    #[command(hide = true)]
+    Last,
+
+    /// Agent Adapter Protocol client (talk to the per-session broker)
+    #[command(hide = true)]
+    Adapter {
+        #[command(subcommand)]
+        action: AdapterAction,
+    },
+
+    /// Inspect and manage the Agent's Copy-on-Write Shadow Workspace
+    #[command(hide = true)]
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
+    },
+
+    /// Start Aegis OS as an MCP Server over Stdio (used automatically by `agy`, `claude`, and `codex`)
+    #[command(hide = true)]
+    McpStdio,
+
+    /// [Internal] In-sandbox MCP stdio → session broker bridge
+    #[command(hide = true)]
+    McpBridge,
+
+    /// Native lifecycle hook handler for AGY & Claude Code (`SessionStart`, `PreToolUse`)
+    #[command(hide = true)]
+    AgyHook {
+        #[arg(long, default_value = "PreToolUse")]
+        event: String,
+        #[arg(long, default_value_t = true)]
+        strict_cow: bool,
+    },
+
+    /// Start the local Aegis Memory Gateway for remote UOMP Agents (alias for `aegis-os memory gateway`)
+    #[command(hide = true)]
+    MemoryGateway {
+        /// Listen address (put a TLS 1.3 / mTLS terminator in front in production).
+        #[arg(long, default_value = "127.0.0.1:9443")]
+        listen: String,
+        /// Local UOMP Memory Guard base URL.
+        #[arg(long, default_value = "http://127.0.0.1:9374")]
+        guard_url: String,
+        /// Path to the UOMP Ed25519 public JWK.
+        #[arg(long)]
+        public_key: PathBuf,
+        /// Expected UOMP token audience (Gateway public URL).
+        #[arg(long)]
+        audience: String,
+        /// Allowed request endpoint prefix. Repeatable.
+        #[arg(long = "allowed-endpoint")]
+        allowed_endpoints: Vec<String>,
+        /// Maximum accepted token lifetime in seconds.
+        #[arg(long, default_value_t = 600)]
+        max_token_ttl_secs: i64,
+        /// Optional JSONL audit log. Defaults to stderr.
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+        /// TLS certificate chain (PEM). Requires --tls-key.
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// TLS private key (PEM). Requires --tls-cert.
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Client CA bundle (PEM). Enables mTLS when set.
+        #[arg(long)]
+        client_ca: Option<PathBuf>,
+    },
+
     /// Start the persistent Aegis OS HTTP MCP Daemon & Egress Proxy Server
+    #[command(hide = true)]
     Daemon {
         #[arg(long, default_value = "127.0.0.1:7080")]
         listen: String,
@@ -779,10 +861,8 @@ pub(crate) enum Commands {
         listen: String,
     },
 
-    /// Display the Mission Control dashboard for all Agents, CoW Workspaces, IPC & Escalations
-    Top,
-
     /// Run the Quantitative Paper Benchmark Suite (RQ1 - RQ5) and output Markdown & LaTeX tables
+    #[command(hide = true)]
     Bench {
         /// Optional path to write the publication-ready Markdown + LaTeX benchmark report
         #[arg(long, default_value = "BENCHMARK_REPORT.md")]
@@ -790,11 +870,12 @@ pub(crate) enum Commands {
     },
 
     /// Run a complete end-to-end simulation of heterogeneous Agents (`agy` + `claude` + `codex`) collaborating
+    #[command(hide = true)]
     Demo,
 
     /// [Internal] Linux in-sandbox egress & preview shim: relays loopback proxy/preview ports over
     /// Unix sockets between host and sandbox netns, then runs a command. Spawned by `aos-sandbox`
-    /// or `aos run`, not for direct use.
+    /// or `aegis-os run`, not for direct use.
     #[command(hide = true)]
     EgressShim {
         /// Optional loopback `host:port` to listen on inside the sandbox network namespace
@@ -819,6 +900,29 @@ pub(crate) enum MemoryAction {
         path: PathBuf,
         #[arg(long, default_value = "notes")]
         tag: String,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Add or update a memory item
+    Add {
+        key: String,
+        /// Value string or JSON literal
+        value: String,
+        /// Tag(s) for this item (repeatable; defaults to `notes`)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Sensitivity level (`low`, `medium`, `high`)
+        #[arg(long, default_value = "low")]
+        sensitivity: String,
+        /// Optional human-readable description
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Delete a memory item by key
+    Delete {
+        key: String,
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -991,6 +1095,39 @@ pub(crate) enum MemoryAction {
         #[command(subcommand)]
         action: PayloadAction,
     },
+    /// Start the local Aegis Memory Gateway for remote UOMP Agents
+    Gateway {
+        /// Listen address (put a TLS 1.3 / mTLS terminator in front in production).
+        #[arg(long, default_value = "127.0.0.1:9443")]
+        listen: String,
+        /// Local UOMP Memory Guard base URL.
+        #[arg(long, default_value = "http://127.0.0.1:9374")]
+        guard_url: String,
+        /// Path to the UOMP Ed25519 public JWK.
+        #[arg(long)]
+        public_key: PathBuf,
+        /// Expected UOMP token audience (Gateway public URL).
+        #[arg(long)]
+        audience: String,
+        /// Allowed request endpoint prefix. Repeatable.
+        #[arg(long = "allowed-endpoint")]
+        allowed_endpoints: Vec<String>,
+        /// Maximum accepted token lifetime in seconds.
+        #[arg(long, default_value_t = 600)]
+        max_token_ttl_secs: i64,
+        /// Optional JSONL audit log. Defaults to stderr.
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+        /// TLS certificate chain (PEM). Requires --tls-key.
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// TLS private key (PEM). Requires --tls-cert.
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Client CA bundle (PEM). Enables mTLS when set.
+        #[arg(long)]
+        client_ca: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1083,6 +1220,9 @@ pub(crate) enum VaultAction {
         /// Previous orphaned agent ID (as shown by `aegis-os vault status` or `workspace_status`)
         #[arg(long)]
         from_agent: String,
+        /// Target organization ID override (defaults to `--org` / resolved org)
+        #[arg(long)]
+        org: Option<String>,
     },
 }
 
@@ -1570,6 +1710,125 @@ mod tests {
                             model: Some(ref m),
                             ..
                         } if v == "openrouter" && m == "google/gemini-2.5-pro"
+                    ));
+
+                    // Batch 5B-2 CLI additions: init / setup-agy alias, config show, doctor --runtime-dir --json,
+                    // commit -y, stats --fleet, approve --grant-lease=false, vault recover --org, memory add/delete/gateway.
+                    let init_cmd = Cli::try_parse_from(["aegis-os", "init"]).unwrap();
+                    assert!(matches!(init_cmd.command, Commands::Init { strict_cow: true }));
+                    let setup_agy_alias = Cli::try_parse_from(["aegis-os", "setup-agy"]).unwrap();
+                    assert!(matches!(setup_agy_alias.command, Commands::Init { strict_cow: true }));
+
+                    let cfg_show = Cli::try_parse_from(["aegis-os", "config", "show", "--json"]).unwrap();
+                    assert!(matches!(
+                        cfg_show.command,
+                        Commands::Config { action: ConfigAction::Show { json: true } }
+                    ));
+
+                    let commit_short_y = Cli::try_parse_from(["aegis-os", "commit", "-y"]).unwrap();
+                    assert!(matches!(commit_short_y.command, Commands::Commit { yes: true, .. }));
+
+                    let doc_flags = Cli::try_parse_from([
+                        "aegis-os",
+                        "doctor",
+                        "--runtime-dir",
+                        "/tmp/rt",
+                        "--json",
+                    ])
+                    .unwrap();
+                    assert_eq!(doc_flags.runtime_dir, PathBuf::from("/tmp/rt"));
+                    assert!(matches!(doc_flags.command, Commands::Doctor { json: true, .. }));
+
+                    let stats_fleet = Cli::try_parse_from(["aegis-os", "stats", "--fleet"]).unwrap();
+                    assert!(matches!(stats_fleet.command, Commands::Stats { fleet: true, .. }));
+
+                    let approve_oneshot = Cli::try_parse_from([
+                        "aegis-os",
+                        "approve",
+                        "esc-1",
+                        "--grant-lease=false",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        approve_oneshot.command,
+                        Commands::Approve { grant_lease: false, .. }
+                    ));
+
+                    let cloud_approve_oneshot = Cli::try_parse_from([
+                        "aegis-os",
+                        "cloud",
+                        "approve",
+                        "esc-1",
+                        "--grant-lease=false",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        cloud_approve_oneshot.command,
+                        Commands::Cloud {
+                            action: cloud::CloudAction::Approve { grant_lease: false, .. }
+                        }
+                    ));
+
+                    let vault_rec = Cli::try_parse_from([
+                        "aegis-os",
+                        "vault",
+                        "recover",
+                        "--from-agent",
+                        "agy-old",
+                        "--org",
+                        "acme",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        vault_rec.command,
+                        Commands::Vault {
+                            action: VaultAction::Recover { ref from_agent, ref org }
+                        } if from_agent == "agy-old" && org.as_deref() == Some("acme")
+                    ));
+
+                    let mem_add = Cli::try_parse_from([
+                        "aegis-os",
+                        "memory",
+                        "add",
+                        "pref.theme",
+                        "dark",
+                        "--tag",
+                        "prefs",
+                        "--sensitivity",
+                        "low",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        mem_add.command,
+                        Commands::Memory {
+                            action: MemoryAction::Add { ref key, .. }
+                        } if key == "pref.theme"
+                    ));
+
+                    let mem_del =
+                        Cli::try_parse_from(["aegis-os", "memory", "delete", "pref.theme"]).unwrap();
+                    assert!(matches!(
+                        mem_del.command,
+                        Commands::Memory {
+                            action: MemoryAction::Delete { ref key, .. }
+                        } if key == "pref.theme"
+                    ));
+
+                    let mem_gw = Cli::try_parse_from([
+                        "aegis-os",
+                        "memory",
+                        "gateway",
+                        "--public-key",
+                        "/tmp/pub.jwk",
+                        "--audience",
+                        "https://gw.example",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        mem_gw.command,
+                        Commands::Memory {
+                            action: MemoryAction::Gateway { .. }
+                        }
                     ));
                 }
             })

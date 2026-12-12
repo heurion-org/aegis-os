@@ -90,7 +90,7 @@ pub async fn handle_cloud_command(
             store.auth = Some(auth.clone());
             save_store(runtime_dir, &store)?;
             let base_url = api_base(&clean_ep);
-            eprintln!("  Dashboard : {base_url}/dashboard?org={}#key={resolved_key}", identity.org_id);
+            eprintln!("  Dashboard : {base_url}/dashboard?org={}", identity.org_id);
             eprintln!("  Mobile/Web: {base_url}/app");
             println!(
                 "{}",
@@ -537,11 +537,12 @@ pub async fn handle_cloud_command(
             }
 
             let decision = if deny { "deny" } else { "approve" };
+            let effective_ttl_secs = if grant_lease { ttl_secs } else { 0 };
             let mut body = json!({
                 "escalation_id": resolved_esc_id,
                 "decision": decision,
                 "grant_lease": grant_lease,
-                "ttl_secs": ttl_secs
+                "ttl_secs": effective_ttl_secs
             });
 
             let resp = if let Ok(operator_token) = operator_token_from(std::env::var("AOS_ADMIN_SECRET").ok()) {
@@ -1046,7 +1047,7 @@ fn apply_pull_entries_with_conflict_guard(
     Ok(outcome)
 }
 
-/// Unified top-level `aegis-os approve` (`aos approve`) handler:
+/// Unified top-level `aegis-os approve` handler:
 /// - Automatically detects whether the current workspace is bound to Aegis Cloud or running in Local Mode.
 /// - If `escalation_id` is omitted, automatically selects the latest pending escalation (checking the current
 ///   org first, and falling back to any pending local escalation across all orgs in Local Mode).
@@ -1223,7 +1224,7 @@ pub async fn handle_unified_approve(
         let lease_ttl = if grant_lease {
             (ttl_secs as i64).max(60)
         } else {
-            60
+            0
         };
         let lease = kernel
             .policy

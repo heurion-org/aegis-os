@@ -1036,6 +1036,12 @@ pub async fn render_disk_report(runtime_dir: &Path, top: usize, json: bool) -> a
 
     println!();
     println!("Next steps:");
+    if report.agent_cache_bytes > 0 {
+        println!(
+            "  • Share Cargo/dep caches across org agents: set AOS_SHARED_ORG_CACHE=1 (currently {} in per-agent caches)",
+            format_bytes(report.agent_cache_bytes)
+        );
+    }
     println!("  • Preview cleanup:   aegis-os gc --dry-run");
     println!("  • Reclaim safe items: aegis-os gc --yes");
     println!("  • Include clean CoW:  aegis-os gc --include-shadows --yes");
@@ -1864,15 +1870,23 @@ pub async fn render_gc_command(opts: GcOptions) -> anyhow::Result<()> {
         "Aegis OS Garbage Collection ({})",
         if report.dry_run { "DRY RUN" } else { "APPLIED" }
     );
+    let keep_last_str = report
+        .keep_last
+        .map(|k| k.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let max_gb_str = report
+        .max_gb
+        .map(|g| format!("{g:.2} GB"))
+        .unwrap_or_else(|| "none".to_string());
     println!(
-        "  Policy: older_than_days={}, include_shadows={}, force_dirty={}, compact_vaults={}, compact_only={}, keep_last={:?}, max_gb={:?}",
+        "  Policy: older_than_days={}, include_shadows={}, force_dirty={}, compact_vaults={}, compact_only={}, keep_last={}, max_gb={}",
         report.older_than_days,
         report.include_shadows,
         report.force_dirty,
         report.compact_vaults,
         report.compact_only,
-        report.keep_last,
-        report.max_gb
+        keep_last_str,
+        max_gb_str
     );
     if report.dry_run {
         println!(
