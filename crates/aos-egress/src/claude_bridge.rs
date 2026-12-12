@@ -2173,14 +2173,12 @@ pub fn translate_anthropic_request_to_codex_responses(
             };
             match role {
                 "assistant" => match content {
-                    Value::String(s) => {
-                        if !s.is_empty() {
-                            input_items.push(json!({
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [{ "type": "output_text", "text": s }],
-                            }));
-                        }
+                    Value::String(s) if !s.is_empty() => {
+                        input_items.push(json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": s }],
+                        }));
                     }
                     Value::Array(blocks) => {
                         let mut text_parts: Vec<Value> = Vec::new();
@@ -2712,16 +2710,14 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                     self.push_text_delta(out, idx, delta);
                 }
             }
-            "response.output_text.done" => {
-                if !self.saw_text_delta_in_block {
-                    if let Some(full_text) =
-                        ev.get("text").and_then(Value::as_str).filter(|s| !s.is_empty())
-                    {
-                        self.emitter.ensure_started(out);
-                        let idx = self.ensure_text_block(out);
-                        self.saw_text_delta_in_block = true;
-                        self.push_text_delta(out, idx, full_text);
-                    }
+            "response.output_text.done" if !self.saw_text_delta_in_block => {
+                if let Some(full_text) =
+                    ev.get("text").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    self.emitter.ensure_started(out);
+                    let idx = self.ensure_text_block(out);
+                    self.saw_text_delta_in_block = true;
+                    self.push_text_delta(out, idx, full_text);
                 }
             }
             "response.output_item.added" => {

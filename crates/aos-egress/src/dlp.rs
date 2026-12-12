@@ -572,47 +572,43 @@ fn match_dlp_at<'a>(
                 ));
             }
         }
-        b'-' => {
-            if bytes[i..].starts_with(b"-----BEGIN ") {
-                let label_start = i + "-----BEGIN ".len();
-                let rest = &text[label_start..];
-                if let Some(close_rel) = rest.find("-----").filter(|&p| p <= 96) {
-                    let label = &rest[..close_rel];
-                    if !label.chars().any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
-                        && label.contains("PRIVATE KEY")
-                    {
-                        let min_end = label_start + close_rel + "-----".len();
-                        let mut end_marker_end: Option<usize> = None;
-                        let mut end_search = min_end;
-                        while let Some(end_rel) = text[end_search..].find("-----END ") {
-                            let end_start = end_search + end_rel;
-                            let end_label_start = end_start + "-----END ".len();
-                            let end_rest = &text[end_label_start..];
-                            if let Some(end_close_rel) =
-                                end_rest.find("-----").filter(|&p| p <= 96)
+        b'-' if bytes[i..].starts_with(b"-----BEGIN ") => {
+            let label_start = i + "-----BEGIN ".len();
+            let rest = &text[label_start..];
+            if let Some(close_rel) = rest.find("-----").filter(|&p| p <= 96) {
+                let label = &rest[..close_rel];
+                if !label.chars().any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
+                    && label.contains("PRIVATE KEY")
+                {
+                    let min_end = label_start + close_rel + "-----".len();
+                    let mut end_marker_end: Option<usize> = None;
+                    let mut end_search = min_end;
+                    while let Some(end_rel) = text[end_search..].find("-----END ") {
+                        let end_start = end_search + end_rel;
+                        let end_label_start = end_start + "-----END ".len();
+                        let end_rest = &text[end_label_start..];
+                        if let Some(end_close_rel) = end_rest.find("-----").filter(|&p| p <= 96) {
+                            let end_label = &end_rest[..end_close_rel];
+                            if !end_label
+                                .chars()
+                                .any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
+                                && end_label.contains("PRIVATE KEY")
                             {
-                                let end_label = &end_rest[..end_close_rel];
-                                if !end_label
-                                    .chars()
-                                    .any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
-                                    && end_label.contains("PRIVATE KEY")
-                                {
-                                    end_marker_end =
-                                        Some(end_label_start + end_close_rel + "-----".len());
-                                    break;
-                                }
+                                end_marker_end =
+                                    Some(end_label_start + end_close_rel + "-----".len());
+                                break;
                             }
-                            end_search = end_label_start;
                         }
-                        let full_end = end_marker_end
-                            .unwrap_or_else(|| bounded_unterminated_pem_end(text, min_end));
-                        return Some((
-                            i,
-                            full_end,
-                            Cow::Borrowed("[REDACTED_BY_AEGIS_DLP:PEM_PRIVATE_KEY]"),
-                            "DLP:PEM_PRIVATE_KEY",
-                        ));
+                        end_search = end_label_start;
                     }
+                    let full_end =
+                        end_marker_end.unwrap_or_else(|| bounded_unterminated_pem_end(text, min_end));
+                    return Some((
+                        i,
+                        full_end,
+                        Cow::Borrowed("[REDACTED_BY_AEGIS_DLP:PEM_PRIVATE_KEY]"),
+                        "DLP:PEM_PRIVATE_KEY",
+                    ));
                 }
             }
         }
@@ -716,51 +712,49 @@ fn match_dlp_at<'a>(
                 }
             }
         }
-        b':' => {
-            if bytes[i..].starts_with(b"://") {
-                let mut scheme_start = i;
-                while scheme_start > min_boundary_idx && i - scheme_start < 32 {
-                    let prev = bytes[scheme_start - 1];
-                    if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'.' | b'-') {
-                        scheme_start -= 1;
-                    } else {
-                        break;
-                    }
+        b':' if bytes[i..].starts_with(b"://") => {
+            let mut scheme_start = i;
+            while scheme_start > min_boundary_idx && i - scheme_start < 32 {
+                let prev = bytes[scheme_start - 1];
+                if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'.' | b'-') {
+                    scheme_start -= 1;
+                } else {
+                    break;
                 }
-                let scheme_len = i - scheme_start;
-                let valid_scheme = scheme_len >= 2
-                    && bytes[scheme_start].is_ascii_alphabetic()
-                    && (scheme_start == min_boundary_idx
-                        || !bytes[scheme_start - 1].is_ascii_alphanumeric());
-                let after_scheme = i + 3;
-                if valid_scheme && after_scheme < text.len() {
-                    let tail = &text[after_scheme..];
-                    let authority_end = tail
-                        .find(|c: char| {
-                            matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>' | ')')
-                                || c.is_whitespace()
-                        })
-                        .unwrap_or(tail.len());
-                    let authority = &tail[..authority_end];
-                    if let Some(at_pos) = authority.rfind('@') {
-                        let userinfo = &authority[..at_pos];
-                        let host_port = &authority[at_pos + 1..];
-                        if let Some((_user, secret)) = userinfo.split_once(':') {
-                            let is_placeholder = secret.starts_with('<')
-                                || secret.starts_with('{')
-                                || secret.contains('*')
-                                || secret.contains("...")
-                                || secret.eq_ignore_ascii_case("REDACTED")
-                                || secret.eq_ignore_ascii_case("EXAMPLE")
-                                || is_local_dev_db_url(host_port, secret);
-                            if secret.len() >= 6 && !is_placeholder {
-                                return Some((
-                                    after_scheme,
-                                    after_scheme + at_pos + 1,
-                                    Cow::Borrowed("[REDACTED_BY_AEGIS_DLP]@"),
-                                    "DLP:URL_USERINFO_SECRET",
-                                ));
-                            }
+            }
+            let scheme_len = i - scheme_start;
+            let valid_scheme = scheme_len >= 2
+                && bytes[scheme_start].is_ascii_alphabetic()
+                && (scheme_start == min_boundary_idx
+                    || !bytes[scheme_start - 1].is_ascii_alphanumeric());
+            let after_scheme = i + 3;
+            if valid_scheme && after_scheme < text.len() {
+                let tail = &text[after_scheme..];
+                let authority_end = tail
+                    .find(|c: char| {
+                        matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>' | ')')
+                            || c.is_whitespace()
+                    })
+                    .unwrap_or(tail.len());
+                let authority = &tail[..authority_end];
+                if let Some(at_pos) = authority.rfind('@') {
+                    let userinfo = &authority[..at_pos];
+                    let host_port = &authority[at_pos + 1..];
+                    if let Some((_user, secret)) = userinfo.split_once(':') {
+                        let is_placeholder = secret.starts_with('<')
+                            || secret.starts_with('{')
+                            || secret.contains('*')
+                            || secret.contains("...")
+                            || secret.eq_ignore_ascii_case("REDACTED")
+                            || secret.eq_ignore_ascii_case("EXAMPLE")
+                            || is_local_dev_db_url(host_port, secret);
+                        if secret.len() >= 6 && !is_placeholder {
+                            return Some((
+                                after_scheme,
+                                after_scheme + at_pos + 1,
+                                Cow::Borrowed("[REDACTED_BY_AEGIS_DLP]@"),
+                                "DLP:URL_USERINFO_SECRET",
+                            ));
                         }
                     }
                 }
