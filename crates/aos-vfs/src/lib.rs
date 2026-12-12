@@ -1268,7 +1268,6 @@ impl CoWWorkspace {
             use std::ffi::CString;
             use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
             use std::os::unix::ffi::OsStrExt;
-            use std::os::unix::fs::MetadataExt;
 
             let (mut src_file, src_st) =
                 aos_core::security::open_regular_file_no_symlink_under_root(src_root, src_rel)?;
@@ -1394,6 +1393,7 @@ impl CoWWorkspace {
                 #[cfg(target_os = "linux")]
                 let cloned = {
                     use std::collections::HashSet;
+                    use std::os::unix::fs::MetadataExt;
                     use std::sync::{LazyLock, Mutex};
                     // Linux `FICLONE` ioctl request code (`_IOW(0x94, 9, int)` = 0x40049409)
                     const FICLONE: libc::c_ulong = 0x40049409;
