@@ -248,14 +248,13 @@ fn sanitize_memory_guard_url(raw: &str) -> Option<String> {
         }
         if after_close.is_empty() {
             ("[::1]", None)
-        } else if let Some(port_str) = after_close.strip_prefix(':') {
+        } else {
+            let port_str = after_close.strip_prefix(':')?;
             let port: u16 = port_str.parse().ok()?;
             if port == 0 {
                 return None;
             }
             ("[::1]", Some(port))
-        } else {
-            return None;
         }
     } else if let Some((h, port_str)) = authority.split_once(':') {
         let port: u16 = port_str.parse().ok()?;

@@ -2,7 +2,9 @@
 
 use anyhow::{bail, Context};
 use aos_guest_init::{GuestBootConfig, DEFAULT_GUEST_PROXY_PORT};
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
+use std::path::PathBuf;
 
 #[cfg(any(target_os = "linux", test))]
 fn write_dmesg_restrict_at(path: &Path) -> anyhow::Result<()> {

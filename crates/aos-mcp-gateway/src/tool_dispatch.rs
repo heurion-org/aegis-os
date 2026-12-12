@@ -4092,14 +4092,12 @@ mod fs_search {
         }
         let chars: Vec<char> = line.chars().collect();
         let mut visited = vec![0usize; insts.len()];
-        let mut gen_id = 1usize;
         let mut current = Vec::new();
         let mut next = Vec::new();
 
-        for pos in 0..=chars.len() {
+        for (gen_id, pos) in (2usize..).zip(0..=chars.len()) {
             let prev_ch = pos.checked_sub(1).and_then(|i| chars.get(i).copied());
             let cur_ch = chars.get(pos).copied();
-            gen_id += 1;
             let mut merged = Vec::new();
             {
                 let mut ctx = NfaStepCtx {
