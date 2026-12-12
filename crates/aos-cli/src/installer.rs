@@ -2380,9 +2380,13 @@ mod install_tests {
         );
 
         let unrelated_home = Path::new("/var/empty/unrelated_home");
-        let err_shallow =
-            super::purge_runtime_root(Path::new("/tmp"), unrelated_home, false, "test")
-                .unwrap_err();
+        let err_shallow = super::purge_runtime_root(
+            Path::new("/aegis-shallow-test"),
+            unrelated_home,
+            false,
+            "test",
+        )
+        .unwrap_err();
         assert!(err_shallow.to_string().contains("shallow"), "{err_shallow}");
 
         assert!(sentinel.exists());
@@ -2430,7 +2434,9 @@ mod install_tests {
         assert!(claude_shim.is_file());
 
         let script = std::fs::read_to_string(&claude_shim).unwrap();
-        let quoted_real = super::shell_single_quote(&real_claude.to_string_lossy());
+        let canon_real_claude =
+            std::fs::canonicalize(&real_claude).unwrap_or_else(|_| real_claude.clone());
+        let quoted_real = super::shell_single_quote(&canon_real_claude.to_string_lossy());
         assert!(
             script.contains(&format!("exec {quoted_real} \"$@\"")),
             "expected single-quoted exec in shim:\n{script}"
