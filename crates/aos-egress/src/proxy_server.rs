@@ -4,10 +4,11 @@ use crate::breaker::{self, EgressGuardEvent, UsageReport};
 use crate::claude_bridge::{
     self, ClaudeBridgeConfig, ClaudeBridgeWireProtocol,
 };
-use crate::dlp::parse_http_response_head;
+use crate::dlp::{gunzip_bounded, parse_http_response_head};
 use crate::http_proto::{
-    MAX_PROXY_BODY_BYTES, decode_dlp_body_text, extract_origin_path_and_query, has_header_ci,
-    header_ci, normalize_request_path, read_proxy_http_request, send_json_response,
+    ContentEncodingKind, DlpBodyDecodeError, MAX_PROXY_BODY_BYTES, decode_dlp_body_text,
+    extract_origin_path_and_query, has_header_ci, header_ci, normalize_request_path,
+    parse_supported_content_encoding, read_proxy_http_request, send_json_response,
     split_host_and_port, write_proxy_json_error,
 };
 use crate::pseudonym::{PseudonymMode, PseudonymSessionTable};
@@ -103,7 +104,7 @@ fn resolve_upstream_addr(raw_target: &str, headers: &HashMap<String, String>) ->
         .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
     {
         let rest = &trimmed_target[7..];
-        let authority = rest.split('/').next().unwrap_or("localhost:80");
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("localhost:80");
         return if authority.contains(':') {
             authority.to_string()
         } else {
@@ -1007,20 +1008,6 @@ async fn handle_proxy_connection(
         return;
     };
 
-    let req_body_text = match decode_dlp_body_text(&parsed.headers, &parsed.body) {
-        Ok(t) => t,
-        Err(err) => {
-            let body = json!({
-                "egress": "blocked_exfiltration",
-                "placeholder": "DLP:UNINSPECTABLE_GZIP_BODY",
-                "message": format!("Blocked gzip request body that failed bounded DLP inspection: {err}")
-            })
-            .to_string();
-            send_json_response(&mut stream, "HTTP/1.1 403 Forbidden", &body).await;
-            return;
-        }
-    };
-
     let identity = if let Some(pinned) = bound_id {
         pinned
     } else {
@@ -1093,8 +1080,7 @@ async fn handle_proxy_connection(
         return;
     }
 
-    handle_forward_http_proxy(&gw_conn, &mut stream, &identity, &parsed, req_body_text.as_ref())
-        .await;
+    handle_forward_http_proxy(&gw_conn, &mut stream, &identity, &parsed).await;
 }
 
 async fn handle_registry_proxy_request(
@@ -1236,6 +1222,42 @@ async fn handle_mcp_broker_relay(
     }
 }
 
+const GZIP_SPAWN_BLOCKING_THRESHOLD: usize = 64 * 1024;
+
+async fn gunzip_bounded_async(raw_body: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if raw_body.len() > GZIP_SPAWN_BLOCKING_THRESHOLD {
+        let owned = raw_body.to_vec();
+        tokio::task::spawn_blocking(move || gunzip_bounded(&owned, MAX_PROXY_BODY_BYTES))
+            .await
+            .unwrap_or(Err("gzip decompression task failed"))
+    } else {
+        gunzip_bounded(raw_body, MAX_PROXY_BODY_BYTES)
+    }
+}
+
+async fn send_dlp_body_decode_error(stream: &mut TcpStream, err: DlpBodyDecodeError) {
+    match err {
+        DlpBodyDecodeError::UnsupportedEncoding(msg) => {
+            let body = json!({
+                "egress": "unsupported_content_encoding",
+                "error": msg,
+                "message": format!("Unsupported Content-Encoding on DLP-inspected route: {msg}")
+            })
+            .to_string();
+            send_json_response(stream, "HTTP/1.1 415 Unsupported Media Type", &body).await;
+        }
+        DlpBodyDecodeError::InvalidGzip(msg) => {
+            let body = json!({
+                "egress": "blocked_exfiltration",
+                "placeholder": "DLP:UNINSPECTABLE_GZIP_BODY",
+                "message": format!("Blocked gzip request body that failed bounded DLP inspection: {msg}")
+            })
+            .to_string();
+            send_json_response(stream, "HTTP/1.1 403 Forbidden", &body).await;
+        }
+    }
+}
+
 struct PreparedLlmRequest<'a> {
     effective_body: Cow<'a, [u8]>,
     injected_headers: HashMap<String, String>,
@@ -1255,8 +1277,28 @@ async fn prepare_and_authorize_llm_request<'a>(
     raw_body: &'a [u8],
     dlp_block_hint: Option<&str>,
 ) -> Option<PreparedLlmRequest<'a>> {
+    let encoding = match parse_supported_content_encoding(headers) {
+        Ok(enc) => enc,
+        Err(msg) => {
+            send_dlp_body_decode_error(stream, DlpBodyDecodeError::UnsupportedEncoding(msg)).await;
+            return None;
+        }
+    };
+    let was_gzip = encoding == ContentEncodingKind::Gzip;
+    let canonical_raw_body: Cow<'a, [u8]> = if was_gzip && !raw_body.is_empty() {
+        match gunzip_bounded_async(raw_body).await {
+            Ok(plain) => Cow::Owned(plain),
+            Err(msg) => {
+                send_dlp_body_decode_error(stream, DlpBodyDecodeError::InvalidGzip(msg)).await;
+                return None;
+            }
+        }
+    } else {
+        Cow::Borrowed(raw_body)
+    };
+
     let (effective_req_body, redacted_event) = if let Some(sanitized) = gw_conn
-        .maybe_sanitize_llm_tool_history_body(&identity.org_id, raw_body)
+        .maybe_sanitize_llm_tool_history_body(&identity.org_id, canonical_raw_body.as_ref())
         .await
     {
         (
@@ -1264,19 +1306,17 @@ async fn prepare_and_authorize_llm_request<'a>(
             Some((sanitized.labels, sanitized.redacted_fields)),
         )
     } else {
-        (Cow::Borrowed(raw_body), None)
+        (canonical_raw_body, None)
     };
-    let inspect_body_text = match decode_dlp_body_text(headers, effective_req_body.as_ref()) {
-        Ok(t) => t,
-        Err(err) => {
-            let body = json!({
-                "egress": "blocked_exfiltration",
-                "placeholder": "DLP:UNINSPECTABLE_GZIP_BODY",
-                "message": format!("Blocked gzip request body that failed bounded DLP inspection: {err}")
-            })
-            .to_string();
-            send_json_response(stream, "HTTP/1.1 403 Forbidden", &body).await;
-            return None;
+    let inspect_body_text: Cow<'_, str> = if was_gzip {
+        String::from_utf8_lossy(effective_req_body.as_ref())
+    } else {
+        match decode_dlp_body_text(headers, effective_req_body.as_ref()) {
+            Ok(t) => t,
+            Err(err) => {
+                send_dlp_body_decode_error(stream, err).await;
+                return None;
+            }
         }
     };
     match gw_conn
@@ -1284,7 +1324,7 @@ async fn prepare_and_authorize_llm_request<'a>(
         .await
     {
         Ok(EgressVerdict::AllowedAndSanitized {
-            injected_headers,
+            mut injected_headers,
             injected_path,
             ..
         }) => {
@@ -1338,6 +1378,17 @@ async fn prepare_and_authorize_llm_request<'a>(
                         effective_body = Cow::Owned(masked);
                     }
                 }
+            }
+
+            if was_gzip {
+                injected_headers.retain(|k, _| !k.eq_ignore_ascii_case("content-encoding"));
+            }
+            if let Some(cl_key) = injected_headers
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case("content-length"))
+                .cloned()
+            {
+                injected_headers.insert(cl_key, effective_body.len().to_string());
             }
 
             Some(PreparedLlmRequest {
@@ -1526,8 +1577,9 @@ async fn handle_claude_bridge_request(
             ) {
                 prep.effective_body = Cow::Owned(rewritten);
             }
-            let upstream_headers =
-                claude_bridge::build_anthropic_upstream_headers(&parsed.headers, &bridge_cfg);
+            let mut upstream_headers =
+                claude_bridge::build_anthropic_upstream_headers(&prep.injected_headers, &bridge_cfg);
+            upstream_headers.retain(|k, _| !k.eq_ignore_ascii_case("content-encoding"));
             let host_hdr = bridge_cfg.host_header();
             let fwd_req = ForwardHttpRequest {
                 target: UpstreamDialTarget {
@@ -1718,6 +1770,15 @@ async fn handle_base_url_reverse_proxy(
             prep.effective_body.as_ref(),
         ) {
             prep.effective_body = Cow::Owned(with_usage);
+            if let Some(cl_key) = prep
+                .injected_headers
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case("content-length"))
+                .cloned()
+            {
+                prep.injected_headers
+                    .insert(cl_key, prep.effective_body.len().to_string());
+            }
         }
     }
 
@@ -1940,8 +2001,33 @@ async fn handle_forward_http_proxy(
     stream: &mut TcpStream,
     identity: &AgentIdentity,
     parsed: &ParsedProxyRequest,
-    req_body_text: &str,
 ) {
+    let encoding = match parse_supported_content_encoding(&parsed.headers) {
+        Ok(enc) => enc,
+        Err(msg) => {
+            send_dlp_body_decode_error(stream, DlpBodyDecodeError::UnsupportedEncoding(msg)).await;
+            return;
+        }
+    };
+    let req_body_text: Cow<'_, str> = if parsed.body.is_empty() {
+        Cow::Borrowed("")
+    } else if encoding == ContentEncodingKind::Gzip {
+        match gunzip_bounded_async(&parsed.body).await {
+            Ok(plain) => Cow::Owned(String::from_utf8_lossy(&plain).into_owned()),
+            Err(msg) => {
+                send_dlp_body_decode_error(stream, DlpBodyDecodeError::InvalidGzip(msg)).await;
+                return;
+            }
+        }
+    } else {
+        match decode_dlp_body_text(&parsed.headers, &parsed.body) {
+            Ok(t) => t,
+            Err(err) => {
+                send_dlp_body_decode_error(stream, err).await;
+                return;
+            }
+        }
+    };
     let method = parsed.method.clone();
     let raw_target = parsed.raw_target.clone();
     let headers = parsed.headers.clone();
@@ -1954,7 +2040,7 @@ async fn handle_forward_http_proxy(
         .get(..7)
         .filter(|s| s.eq_ignore_ascii_case("http://"))
         .map(|_| &trimmed_target[7..])
-        .and_then(|rest| rest.split('/').next())
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
         .map(|auth| split_host_and_port(auth, 80).0)
         .filter(|d| !d.is_empty());
     if let Some(ref ud) = uri_domain {
@@ -1996,7 +2082,7 @@ async fn handle_forward_http_proxy(
     let body_opt = if req_body.is_empty() {
         None
     } else {
-        Some(req_body_text)
+        Some(req_body_text.as_ref())
     };
     let (status_line, body) = match gw_conn
         .inspect_and_inject_with_body(identity, &spec, body_opt)

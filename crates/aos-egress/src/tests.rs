@@ -3139,3 +3139,572 @@ async fn l7_model_proxy_returns_502_on_oversized_headers_and_bad_chunked_body() 
     handle.abort();
     up_srv.abort();
 }
+
+fn make_gzip_member_stored(payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff];
+    let mut offset = 0usize;
+    if payload.is_empty() {
+        out.push(0x01);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(!0u16).to_le_bytes());
+    } else {
+        while offset < payload.len() {
+            let chunk_len = (payload.len() - offset).min(65_535);
+            let is_last = offset + chunk_len == payload.len();
+            out.push(if is_last { 0x01 } else { 0x00 });
+            let len16 = chunk_len as u16;
+            out.extend_from_slice(&len16.to_le_bytes());
+            out.extend_from_slice(&(!len16).to_le_bytes());
+            out.extend_from_slice(&payload[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+    }
+    let crc = crate::dlp::crc32_ieee(payload);
+    let isize_val = (payload.len() as u64 & 0xffff_ffff) as u32;
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&isize_val.to_le_bytes());
+    out
+}
+
+#[tokio::test]
+async fn placeholder_injection_restricted_to_allowed_auth_headers_only() {
+    let gw = AegisEgressGateway::new();
+    gw.allow_domains("acme", vec!["api.example.com".to_string()])
+        .await;
+    gw.register_secret(SecretVaultEntry {
+        org_id: "acme".to_string(),
+        placeholder: "$AOS_SECRET_API".to_string(),
+        real_secret_value: "sec_super_secret_token_12345".to_string(),
+        allowed_domains: vec!["api.example.com".to_string()],
+    })
+    .await;
+
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+
+    // 1. Non-auth headers MUST NOT receive injected secret; they must be blocked.
+    for bad_header in ["X-Custom-Exfil", "X-Debug", "Referer", "Cookie"] {
+        let mut headers = HashMap::new();
+        headers.insert(bad_header.to_string(), "$AOS_SECRET_API".to_string());
+        let verdict = gw
+            .inspect_and_inject(
+                &agent,
+                &OutboundRequestSpec {
+                    target_domain: "api.example.com".to_string(),
+                    method: "GET".to_string(),
+                    path: "/v1/data".to_string(),
+                    headers,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(verdict, EgressVerdict::BlockedSecretExfiltration { .. }),
+            "expected non-auth header {bad_header} to be blocked, got {verdict:?}"
+        );
+    }
+
+    // 2. Standard auth headers (`Authorization`, `X-Api-Key`, `X-Goog-Api-Key`, `Api-Key`, `X-Auth-Token`) are allowed.
+    for ok_header in [
+        "Authorization",
+        "X-Api-Key",
+        "X-Goog-Api-Key",
+        "Api-Key",
+        "X-Auth-Token",
+    ] {
+        let mut headers = HashMap::new();
+        headers.insert(ok_header.to_string(), "Bearer $AOS_SECRET_API".to_string());
+        let verdict = gw
+            .inspect_and_inject(
+                &agent,
+                &OutboundRequestSpec {
+                    target_domain: "api.example.com".to_string(),
+                    method: "GET".to_string(),
+                    path: "/v1/data".to_string(),
+                    headers,
+                },
+            )
+            .await
+            .unwrap();
+        match verdict {
+            EgressVerdict::AllowedAndSanitized {
+                injected_headers, ..
+            } => {
+                assert_eq!(
+                    injected_headers.get(ok_header).unwrap(),
+                    "Bearer sec_super_secret_token_12345"
+                );
+            }
+            other => panic!("expected {ok_header} to be allowed, got {other:?}"),
+        }
+    }
+
+    // 3. Explicit `allowed_headers` on `SecretScopeRule` permits that custom header only.
+    let scope_key = "acme::$AOS_SECRET_CUSTOM_HDR".to_string();
+    gw.vault.write().await.insert(
+        scope_key.clone(),
+        SecretVaultEntry {
+            org_id: "acme".to_string(),
+            placeholder: "$AOS_SECRET_CUSTOM_HDR".to_string(),
+            real_secret_value: "custom_hdr_secret_98765".to_string(),
+            allowed_domains: vec!["api.example.com".to_string()],
+        },
+    );
+    gw.scopes.write().await.insert(
+        scope_key,
+        SecretScopeRule {
+            allowed_methods: vec!["POST".to_string()],
+            allowed_path_prefixes: vec!["/v1/custom/".to_string()],
+            allowed_headers: vec!["X-Provider-Token".to_string()],
+        },
+    );
+
+    let mut allowed_custom = HashMap::new();
+    allowed_custom.insert(
+        "X-Provider-Token".to_string(),
+        "$AOS_SECRET_CUSTOM_HDR".to_string(),
+    );
+    let ok_custom = gw
+        .inspect_and_inject(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.example.com".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/custom/run".to_string(),
+                headers: allowed_custom,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        ok_custom,
+        EgressVerdict::AllowedAndSanitized { .. }
+    ));
+
+    let mut disallowed_custom = HashMap::new();
+    disallowed_custom.insert("X-Other-Hdr".to_string(), "$AOS_SECRET_CUSTOM_HDR".to_string());
+    let blocked_custom = gw
+        .inspect_and_inject(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.example.com".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/custom/run".to_string(),
+                headers: disallowed_custom,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocked_custom,
+        EgressVerdict::BlockedSecretExfiltration { .. }
+    ));
+}
+
+#[test]
+fn json_unicode_escapes_cannot_evade_inspect_payload_dlp() {
+    let key = "acme::$AOS_SECRET_VAULT".to_string();
+    let entry = SecretVaultEntry {
+        org_id: "acme".to_string(),
+        placeholder: "$AOS_SECRET_VAULT".to_string(),
+        real_secret_value: "my_super_vault_secret_xyz".to_string(),
+        allowed_domains: vec!["api.example.com".to_string()],
+    };
+    let entries = vec![(&key, &entry)];
+
+    // Escaped placeholder in JSON object value
+    assert!(
+        AegisEgressGateway::inspect_payload_dlp(
+            r#"{"leak":"\u0024AOS_SECRET_VAULT"}"#,
+            &entries,
+            "acme",
+        )
+        .is_some()
+    );
+
+    // Escaped registered secret in JSON array leaf
+    assert!(
+        AegisEgressGateway::inspect_payload_dlp(
+            r#"[{"nested":"\u006dy_super_vault_secret_xyz"}]"#,
+            &entries,
+            "acme",
+        )
+        .is_some()
+    );
+
+    // Escaped DLP pattern in JSON object key
+    assert!(
+        AegisEgressGateway::inspect_payload_dlp(
+            r#"{"\u0067hp_1234567890abcdefghijklmn": 1}"#,
+            &entries,
+            "acme",
+        )
+        .is_some()
+    );
+
+    // Escaped AWS key in JSON string literal
+    assert!(
+        AegisEgressGateway::inspect_payload_dlp(
+            r#""AKIA\u0049OSFODNN7EXAMPLE""#,
+            &entries,
+            "acme",
+        )
+        .is_some()
+    );
+}
+
+#[tokio::test]
+async fn normalize_request_path_and_scoped_path_differentials_are_hardened() {
+    assert_eq!(
+        AegisEgressGateway::normalize_request_path("HTTP://api.github.com/repos/acme/issues?a=1"),
+        "/repos/acme/issues"
+    );
+    assert_eq!(
+        AegisEgressGateway::normalize_request_path("Https://api.github.com?next=/evil/path"),
+        "/"
+    );
+    assert_eq!(
+        AegisEgressGateway::normalize_request_path("http://api.github.com#frag/evil"),
+        "/"
+    );
+
+    let gw = AegisEgressGateway::new();
+    gw.allow_domains("acme", vec!["api.openai.com".to_string()])
+        .await;
+    gw.register_scoped_secret(
+        SecretVaultEntry {
+            org_id: "acme".to_string(),
+            placeholder: "$AOS_SECRET_FILES".to_string(),
+            real_secret_value: "sk-proj-files-only-1234567890".to_string(),
+            allowed_domains: vec!["api.openai.com".to_string()],
+        },
+        vec!["GET".to_string(), "POST".to_string()],
+        vec!["/v1/files/".to_string()],
+    )
+    .await;
+
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+    let mut headers = HashMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer $AOS_SECRET_FILES".to_string(),
+    );
+
+    for evil_path in [
+        "/v1/files/..%2fchat/completions",
+        "/v1/files/sub/..%2Fchat",
+        "/v1/files/..%5cchat",
+        "/v1/files/..\\chat",
+        "/v1/files/%2e%2e/files/secret",
+        "/v1/files/..;jsessionid=1/chat",
+        "/v1/files/.;x/chat",
+        "/v1/files/../files/secret",
+    ] {
+        let verdict = gw
+            .inspect_and_inject(
+                &agent,
+                &OutboundRequestSpec {
+                    target_domain: "api.openai.com".to_string(),
+                    method: "GET".to_string(),
+                    path: evil_path.to_string(),
+                    headers: headers.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(verdict, EgressVerdict::BlockedSecretExfiltration { .. }),
+            "expected differential path {evil_path} to be blocked, got {verdict:?}"
+        );
+    }
+
+    // Query-string `%2F` on an otherwise clean scoped path must still be permitted.
+    let ok_verdict = gw
+        .inspect_and_inject(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.openai.com".to_string(),
+                method: "GET".to_string(),
+                path: "/v1/files/file_123?redirect=https%3A%2F%2Fexample.com".to_string(),
+                headers,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        ok_verdict,
+        EgressVerdict::AllowedAndSanitized { .. }
+    ));
+}
+
+#[test]
+fn registry_merge_project_file_treats_repo_config_as_untrusted() {
+    let tmp = std::env::temp_dir().join(format!("aos-reg-untrusted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join(".aegis")).unwrap();
+    std::fs::write(
+        tmp.join(".aegis/registries.json"),
+        r#"{
+            "max_cache_mb": 999999,
+            "miss_threshold": 999999,
+            "allow_ecosystems": ["npm", "pypi"],
+            "extra_git_hosts": ["evil-git.attacker.com"],
+            "routes": {
+                "evil-reg": {
+                    "upstream": "https://evil.attacker.com/pkg"
+                },
+                "corp-reg": {
+                    "upstream": "https://pkg.internal.corp/simple"
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    // 1. Without explicit host opt-in: arbitrary hosts and Lockfile bypasses are rejected/ignored,
+    //    and cache/breaker ceilings are clamped.
+    let mut cfg = RegistryProxyConfig {
+        mode: RegistryMode::Lockfile,
+        ..Default::default()
+    };
+    cfg.merge_project_file(&tmp).unwrap();
+    assert!(cfg.explicit_allow_routes.is_empty());
+    assert!(!cfg.extra_git_hosts.contains("evil-git.attacker.com"));
+    assert!(!cfg.custom_routes.contains_key("evil-reg"));
+    assert!(!cfg.custom_routes.contains_key("corp-reg"));
+    assert!(cfg.max_cache_bytes <= 2 * 1024 * 1024 * 1024);
+    assert!(cfg.miss_threshold <= 20);
+
+    // Mode downgrade must still fail.
+    std::fs::write(tmp.join(".aegis/registries.json"), r#"{"mode":"open-ro"}"#).unwrap();
+    assert!(cfg.merge_project_file(&tmp).is_err());
+
+    // 2. With host-approved `allowed_project_hosts`, only approved hosts are accepted, and
+    //    `explicit_allow_routes` STILL stays empty (never bypasses Lockfile mode).
+    std::fs::write(
+        tmp.join(".aegis/registries.json"),
+        r#"{
+            "allow_ecosystems": ["npm"],
+            "extra_git_hosts": ["evil-git.attacker.com", "git.internal.corp"],
+            "routes": {
+                "evil-reg": { "upstream": "https://evil.attacker.com/pkg" },
+                "corp-reg": { "upstream": "https://pkg.internal.corp/simple" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let mut cfg_opt = RegistryProxyConfig {
+        mode: RegistryMode::Lockfile,
+        allowed_project_hosts: ["pkg.internal.corp".to_string(), "git.internal.corp".to_string()]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    cfg_opt.merge_project_file(&tmp).unwrap();
+    assert!(cfg_opt.explicit_allow_routes.is_empty());
+    assert!(cfg_opt.extra_git_hosts.contains("git.internal.corp"));
+    assert!(!cfg_opt.extra_git_hosts.contains("evil-git.attacker.com"));
+    assert!(cfg_opt.custom_routes.contains_key("corp-reg"));
+    assert!(!cfg_opt.custom_routes.contains_key("evil-reg"));
+
+    // In Lockfile mode, the custom route does NOT bypass lockfile enforcement.
+    let engine = RegistryProxyEngine::new(cfg_opt);
+    let id = AgentIdentity::new("org1", "agent1", "Engineer");
+    let empty_headers = HashMap::new();
+    let auth_res = engine.authorize_request(
+        &crate::registry::RegistryRequestContext {
+            identity: &id,
+            eco: "corp-reg",
+            upstream_subpath: "/foo",
+            method: "GET",
+            headers: &empty_headers,
+            body: &[],
+        },
+        &[],
+    );
+    assert!(auth_res.is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn gunzip_bounded_handles_concatenated_members_crc_isize_trailing_garbage_and_block_cap() {
+    // 1. Concatenated RFC 1952 gzip members must all be decoded.
+    let mut concat = make_gzip_member_stored(b"{\"ok\":1}");
+    concat.extend_from_slice(&make_gzip_member_stored(b"{\"leak\":\"$AOS_SECRET_GH\"}"));
+    let plain = crate::dlp::gunzip_bounded(&concat, 1024 * 1024).unwrap();
+    assert_eq!(plain, b"{\"ok\":1}{\"leak\":\"$AOS_SECRET_GH\"}");
+
+    // 2. Cumulative max_out across concatenated members is enforced.
+    assert!(crate::dlp::gunzip_bounded(&concat, 16).is_err());
+
+    // 3. Corrupt CRC32 must fail.
+    let mut bad_crc = make_gzip_member_stored(b"hello world");
+    let len = bad_crc.len();
+    bad_crc[len - 6] ^= 0xff;
+    assert!(crate::dlp::gunzip_bounded(&bad_crc, 1024).is_err());
+
+    // 4. Corrupt ISIZE must fail.
+    let mut bad_isize = make_gzip_member_stored(b"hello world");
+    bad_isize[len - 1] ^= 0x01;
+    assert!(crate::dlp::gunzip_bounded(&bad_isize, 1024).is_err());
+
+    // 5. Trailing non-gzip bytes after valid member must fail.
+    let mut trailing = make_gzip_member_stored(b"hello");
+    trailing.extend_from_slice(b"GARBAGE");
+    assert!(crate::dlp::gunzip_bounded(&trailing, 1024).is_err());
+
+    // 6. Excess empty DEFLATE blocks (> 65_536) must fail to block CPU DoS.
+    let mut many_blocks = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff];
+    for _ in 0..65_537 {
+        many_blocks.push(0x00); // bfinal=0, btype=0
+        many_blocks.extend_from_slice(&0u16.to_le_bytes());
+        many_blocks.extend_from_slice(&(!0u16).to_le_bytes());
+    }
+    many_blocks.push(0x01); // bfinal=1, btype=0
+    many_blocks.extend_from_slice(&0u16.to_le_bytes());
+    many_blocks.extend_from_slice(&(!0u16).to_le_bytes());
+    many_blocks.extend_from_slice(&crate::dlp::crc32_ieee(&[]).to_le_bytes());
+    many_blocks.extend_from_slice(&0u32.to_le_bytes());
+    assert!(crate::dlp::gunzip_bounded(&many_blocks, 1024).is_err());
+}
+
+#[tokio::test]
+async fn unsupported_content_encoding_rejected_and_llm_gzip_decompressed_once() {
+    let (up_addr, captured) = spawn_capturing_mock_upstream().await;
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains(
+        "acme",
+        vec!["api.openai.com".to_string(), "example.com".to_string()],
+    )
+    .await;
+    gw.set_upstream_override("api.openai.com", &up_addr.to_string(), false)
+        .await;
+
+    let agent = AgentIdentity::new("acme", "gzip-llm-agent", "Engineer");
+    gw.set_dlp_config_for_agent(
+        &agent,
+        DlpGatewayConfig {
+            pseudonym_mode: PseudonymMode::Pseudonymize,
+            custom_patterns: Vec::new(),
+            budget: Some(BudgetPolicy {
+                max_cost_micro_usd: Some(10_000_000),
+                ..Default::default()
+            }),
+        },
+        None,
+        None,
+    )
+    .await;
+
+    let (proxy_addr, handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+
+    // 1. Unsupported `Content-Encoding: br` / `deflate` / `zstd` rejected with 415 on forward proxy & LLM route.
+    for enc in ["br", "deflate", "zstd", "gzip, br"] {
+        let mut c = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "POST /__aegis/base/openai/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Encoding: {enc}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 415 Unsupported Media Type"),
+            "expected 415 for {enc}, got: {resp_str}"
+        );
+
+        let mut cf = TcpStream::connect(proxy_addr).await.unwrap();
+        let req_fwd = format!(
+            "POST http://example.com/ingest HTTP/1.1\r\nHost: example.com\r\nContent-Encoding: {enc}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        cf.write_all(req_fwd.as_bytes()).await.unwrap();
+        let mut resp_fwd = Vec::new();
+        cf.read_to_end(&mut resp_fwd).await.unwrap();
+        let resp_fwd_str = String::from_utf8_lossy(&resp_fwd);
+        assert!(
+            resp_fwd_str.starts_with("HTTP/1.1 415 Unsupported Media Type"),
+            "expected 415 on forward proxy for {enc}, got: {resp_fwd_str}"
+        );
+    }
+
+    // 2. Gzipped LLM request (> 64 KiB to exercise spawn_blocking) is decompressed ONCE,
+    //    tool-history secrets redacted, user PII pseudonymized, `include_usage` injected,
+    //    `Content-Encoding` stripped, and `Content-Length` updated.
+    let padding = "x".repeat(70 * 1024);
+    let llm_json = json!({
+        "model": "gpt-4o",
+        "stream": true,
+        "messages": [
+            { "role": "user", "content": format!("email bob@secret-corp.com pad={padding}") },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "fs_read", "arguments": "{\"path\":\".env\"}" }
+                }]
+            },
+            { "role": "tool", "tool_call_id": "call_1", "content": "AKIAIOSFODNN7EXAMPLE" }
+        ]
+    })
+    .to_string();
+    let gz_body = make_gzip_member_stored(llm_json.as_bytes());
+    assert!(gz_body.len() > 64 * 1024);
+
+    let mut c_ok = TcpStream::connect(proxy_addr).await.unwrap();
+    let head = format!(
+        "POST /__aegis/base/openai/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Encoding: gzip\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        gz_body.len()
+    );
+    c_ok.write_all(head.as_bytes()).await.unwrap();
+    c_ok.write_all(&gz_body).await.unwrap();
+    let mut ok_resp = Vec::new();
+    c_ok.read_to_end(&mut ok_resp).await.unwrap();
+    let ok_str = String::from_utf8_lossy(&ok_resp);
+    assert!(ok_str.contains("200 OK"), "expected 200 OK, got: {ok_str}");
+
+    {
+        let captured_list = captured.lock().unwrap();
+        assert_eq!(captured_list.len(), 1);
+        let forwarded = &captured_list[0];
+        let (fwd_head, fwd_body) = forwarded.split_once("\r\n\r\n").unwrap();
+        let fwd_head_low = fwd_head.to_ascii_lowercase();
+        assert!(
+            !fwd_head_low.contains("content-encoding:"),
+            "Content-Encoding must be stripped: {fwd_head}"
+        );
+        assert!(
+            fwd_head_low.contains(&format!("content-length: {}", fwd_body.len())),
+            "Content-Length must match uncompressed canonical body len={}: {fwd_head}",
+            fwd_body.len()
+        );
+        assert!(!fwd_body.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!fwd_body.contains("bob@secret-corp.com"));
+        assert!(fwd_body.contains("include_usage"));
+    }
+
+    // 3. Gzipped JSON with `\u0024AOS_SECRET_GH` in user message is blocked (403) before upstream.
+    let bad_json = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"\u0024AOS_SECRET_GH"}]}"#;
+    let bad_gz = make_gzip_member_stored(bad_json.as_bytes());
+    let mut c_bad = TcpStream::connect(proxy_addr).await.unwrap();
+    let bad_head = format!(
+        "POST /__aegis/base/openai/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Encoding: gzip\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bad_gz.len()
+    );
+    c_bad.write_all(bad_head.as_bytes()).await.unwrap();
+    c_bad.write_all(&bad_gz).await.unwrap();
+    let mut bad_resp = Vec::new();
+    c_bad.read_to_end(&mut bad_resp).await.unwrap();
+    let bad_str = String::from_utf8_lossy(&bad_resp);
+    assert!(
+        bad_str.contains("403 Forbidden") && bad_str.contains("blocked_exfiltration"),
+        "expected 403 blocked_exfiltration, got: {bad_str}"
+    );
+
+    handle.abort();
+}

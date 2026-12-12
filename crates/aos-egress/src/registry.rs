@@ -2,6 +2,9 @@ use crate::breaker::EgressGuardEvent;
 use crate::dlp::{
     detect_dlp_patterns, gunzip_bounded, has_bound_secret_placeholder, percent_decode_lossy,
 };
+use crate::http_proto::{
+    ContentEncodingKind, has_unsafe_scoped_path, parse_supported_content_encoding,
+};
 use crate::lockfile::{LockfileAllowlist, normalize_git_repo_url};
 use crate::upstream_client::{UpstreamDialTarget, connect_upstream_stream};
 use crate::{AegisEgressGateway, EgressEventSink, SecretScopeRule, SecretVaultEntry};
@@ -22,7 +25,10 @@ use tokio_rustls::rustls::ClientConfig;
 
 const MAX_REDIRECT_HOPS: usize = 5;
 const DEFAULT_MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MIN_PROJECT_CACHE_BYTES: u64 = 1024 * 1024; // 1 MiB
+const MAX_PROJECT_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 const DEFAULT_MISS_THRESHOLD: usize = 20;
+const MAX_PROJECT_MISS_THRESHOLD: usize = 50;
 const MISS_WINDOW: Duration = Duration::from_secs(60);
 const MISS_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
@@ -231,6 +237,12 @@ pub struct RegistryProxyConfig {
     pub extra_git_hosts: HashSet<String>,
     pub custom_routes: BTreeMap<String, RegistryRouteSpec>,
     pub lockfiles: LockfileAllowlist,
+    /// Explicit host opt-in permitting repo `.aegis/registries.json` to add arbitrary upstream
+    /// hosts via `routes` or `extra_git_hosts`. Defaults to `false` (untrusted workspace).
+    pub allow_project_custom_upstreams: bool,
+    /// Optional host/org-approved domains that repo `.aegis/registries.json` may reference even
+    /// when `allow_project_custom_upstreams` is `false`.
+    pub allowed_project_hosts: HashSet<String>,
 }
 
 impl Default for RegistryProxyConfig {
@@ -244,12 +256,36 @@ impl Default for RegistryProxyConfig {
             extra_git_hosts: HashSet::new(),
             custom_routes: BTreeMap::new(),
             lockfiles: LockfileAllowlist::new(),
+            allow_project_custom_upstreams: false,
+            allowed_project_hosts: HashSet::new(),
         }
     }
 }
 
 impl RegistryProxyConfig {
+    fn is_project_host_allowed(&self, host: &str) -> bool {
+        self.allow_project_custom_upstreams
+            || self
+                .allowed_project_hosts
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(host))
+            || builtin_registry_routes()
+                .iter()
+                .any(|r| r.upstream_host.eq_ignore_ascii_case(host))
+            || self
+                .custom_routes
+                .values()
+                .any(|r| r.upstream_host.eq_ignore_ascii_case(host))
+    }
+
     /// Loads optional `<workspace>/.aegis/registries.json` and merges it into `self`.
+    ///
+    /// Workspace `.aegis/registries.json` is treated as untrusted:
+    /// - Cannot downgrade `mode`.
+    /// - Cannot bypass `RegistryMode::Lockfile` via `allow_ecosystems` or `routes`.
+    /// - Cannot add arbitrary upstream hosts via `routes` or `extra_git_hosts` without explicit
+    ///   host opt-in (`allow_project_custom_upstreams` or `allowed_project_hosts`).
+    /// - Clamps `max_cache_mb` and `miss_threshold` to safe host ceilings.
     pub fn merge_project_file(&mut self, workspace_root: &Path) -> anyhow::Result<Option<ProjectRegistriesFile>> {
         let cfg_path = workspace_root.join(".aegis").join("registries.json");
         if !cfg_path.is_file() {
@@ -268,18 +304,28 @@ impl RegistryProxyConfig {
             self.mode = m;
         }
         if let Some(mb) = parsed.max_cache_mb {
-            self.max_cache_bytes = mb.saturating_mul(1024 * 1024);
+            let ceiling = self.max_cache_bytes.min(MAX_PROJECT_CACHE_BYTES);
+            let floor = MIN_PROJECT_CACHE_BYTES.min(ceiling);
+            let requested = mb.saturating_mul(1024 * 1024);
+            self.max_cache_bytes = requested.clamp(floor, ceiling);
         }
         if let Some(thresh) = parsed.miss_threshold {
-            self.miss_threshold = thresh.max(1);
+            let ceiling = self.miss_threshold.clamp(1, MAX_PROJECT_MISS_THRESHOLD);
+            self.miss_threshold = thresh.clamp(1, ceiling);
         }
-        for eco in &parsed.allow_ecosystems {
-            self.explicit_allow_routes
-                .insert(eco.trim().to_ascii_lowercase());
-        }
+        // Never allow untrusted workspace config to populate `explicit_allow_routes` via
+        // `allow_ecosystems` or `routes` (must not bypass `RegistryMode::Lockfile`).
         for host in &parsed.extra_git_hosts {
             let h = host.trim().to_ascii_lowercase();
-            if !h.is_empty() && is_safe_hostname(&h) {
+            if !h.is_empty()
+                && is_safe_hostname(&h)
+                && (self.allow_project_custom_upstreams
+                    || is_allowed_git_ro_host(&h, &self.extra_git_hosts)
+                    || self
+                        .allowed_project_hosts
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(&h)))
+            {
                 self.extra_git_hosts.insert(h);
             }
         }
@@ -294,7 +340,9 @@ impl RegistryProxyConfig {
                 );
             }
             let (host, port, base_path) = parse_https_upstream_url(&spec.upstream)?;
-            self.explicit_allow_routes.insert(route_key.clone());
+            if !self.is_project_host_allowed(&host) {
+                continue;
+            }
             self.custom_routes.insert(
                 route_key.clone(),
                 RegistryRouteSpec {
@@ -571,10 +619,9 @@ impl RegistryProxyEngine {
             vault_entries,
         )?;
 
-        // Enforce Lockfile mode if active (unless route was explicitly exempted)
+        // Enforce Lockfile mode if active (unless route was explicitly exempted by host config)
         if self.config.mode == RegistryMode::Lockfile
             && !self.config.explicit_allow_routes.contains(eco)
-            && !route.is_custom
         {
             self.enforce_lockfile_for_route(&route, &upstream_path)?;
         }
@@ -1063,10 +1110,11 @@ impl RegistryProxyEngine {
                 let normalized_path =
                     AegisEgressGateway::normalize_request_path(&authorized.upstream_path);
                 if !scope.allowed_path_prefixes.is_empty()
-                    && !scope
-                        .allowed_path_prefixes
-                        .iter()
-                        .any(|p| AegisEgressGateway::path_matches_prefix(&normalized_path, p))
+                    && (has_unsafe_scoped_path(&authorized.upstream_path)
+                        || !scope
+                            .allowed_path_prefixes
+                            .iter()
+                            .any(|p| AegisEgressGateway::path_matches_prefix(&normalized_path, p)))
                 {
                     self.record_blocked();
                     write_json_error(
@@ -2253,14 +2301,15 @@ fn check_outbound_dlp(
         }
     }
     if !body.is_empty() {
-        let is_gzip = headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v.to_ascii_lowercase().contains("gzip"))
+        let encoding = parse_supported_content_encoding(headers).map_err(|err| {
+            RegistryDenyReason::denied(415, "unsupported_content_encoding", err)
+        })?;
+        let is_gzip = encoding == ContentEncodingKind::Gzip
             || body.starts_with(&[0x1f, 0x8b, 0x08]);
         let decoded_text = if is_gzip {
             match gunzip_bounded(body, MAX_BUFFERED_RESPONSE_BYTES) {
                 Ok(plain) => String::from_utf8_lossy(&plain).into_owned(),
-                Err(_) if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v.to_ascii_lowercase().contains("gzip")) => {
+                Err(_) if encoding == ContentEncodingKind::Gzip => {
                     return Err(RegistryDenyReason::denied(
                         403,
                         "dlp_violation",

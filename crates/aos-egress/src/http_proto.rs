@@ -56,23 +56,32 @@ pub(crate) async fn write_proxy_json_error(
     let _ = stream.shutdown().await;
 }
 
-/// Normalizes an HTTP request target (`origin-form` `/repos/acme/pulls` or proxy `absolute-form`
-/// `http://api.github.com/repos/acme/pulls?page=1`) into a canonical URL path starting with `/`,
-/// resolving `.` and `..` traversal segments (including percent-encoded `%2e` / `%2f`).
-pub(crate) fn normalize_request_path(raw_target: &str) -> String {
+fn extract_raw_path(raw_target: &str) -> &str {
     let mut s = raw_target.trim();
-    if let Some(rest) = s
-        .strip_prefix("http://")
-        .or_else(|| s.strip_prefix("https://"))
-    {
-        s = match rest.find('/') {
-            Some(idx) => &rest[idx..],
-            None => "/",
+    if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        let rest = &s[7..];
+        s = match rest.find(['/', '?', '#']) {
+            Some(idx) if rest.as_bytes()[idx] == b'/' => &rest[idx..],
+            _ => "/",
+        };
+    } else if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        let rest = &s[8..];
+        s = match rest.find(['/', '?', '#']) {
+            Some(idx) if rest.as_bytes()[idx] == b'/' => &rest[idx..],
+            _ => "/",
         };
     }
     if let Some(q) = s.find(['?', '#']) {
         s = &s[..q];
     }
+    s
+}
+
+/// Normalizes an HTTP request target (`origin-form` `/repos/acme/pulls` or proxy `absolute-form`
+/// `http://api.github.com/repos/acme/pulls?page=1`) into a canonical URL path starting with `/`,
+/// resolving `.` and `..` traversal segments (including percent-encoded `%2e` / `%2f`).
+pub(crate) fn normalize_request_path(raw_target: &str) -> String {
+    let s = extract_raw_path(raw_target);
     // Decode percent-encoded dots and slashes (`%2e`, `%2f`) to prevent traversal bypasses.
     let decoded = s
         .replace("%2e", ".")
@@ -101,6 +110,33 @@ pub(crate) fn normalize_request_path(raw_target: &str) -> String {
     }
 }
 
+/// Rejects path-normalization differentials when secret `allowed_path_prefixes` are enforced:
+/// encoded slashes/backslashes (`%2f`/`%5c`), raw `\`, NUL bytes, `..` / `%2e` traversal segments,
+/// and semicolon matrix dot-segments (`..;`, `.;`).
+pub(crate) fn has_unsafe_scoped_path(raw_target: &str) -> bool {
+    let raw_path = extract_raw_path(raw_target);
+    if raw_path.contains('\\') || raw_path.contains('\0') {
+        return true;
+    }
+    let lower = raw_path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return true;
+    }
+    for seg in raw_path.split('/') {
+        let decoded_seg = seg.replace("%2e", ".").replace("%2E", ".");
+        if decoded_seg == "." || decoded_seg == ".." {
+            return true;
+        }
+        if seg.split(';').any(|part| {
+            let p = part.replace("%2e", ".").replace("%2E", ".");
+            p == "." || p == ".."
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn path_matches_prefix(normalized_path: &str, prefix: &str) -> bool {
     if prefix.is_empty() || prefix == "/" {
         return normalized_path.starts_with('/');
@@ -117,12 +153,20 @@ pub(crate) fn path_matches_prefix(normalized_path: &str, prefix: &str) -> bool {
 /// Extracts the origin-form path and query string (`/path?query`) from a proxy request target.
 pub(crate) fn extract_origin_path_and_query(raw_target: &str) -> String {
     let s = raw_target.trim();
-    if let Some(rest) = s
-        .strip_prefix("http://")
-        .or_else(|| s.strip_prefix("https://"))
-    {
-        match rest.find('/') {
-            Some(idx) => rest[idx..].to_string(),
+    let abs_rest = if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        Some(&s[7..])
+    } else if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        Some(&s[8..])
+    } else {
+        None
+    };
+    if let Some(rest) = abs_rest {
+        match rest.find(['/', '?', '#']) {
+            Some(idx) => match rest.as_bytes()[idx] {
+                b'/' => rest[idx..].to_string(),
+                b'?' => format!("/{}", &rest[idx..]),
+                _ => "/".to_string(),
+            },
             None => "/".to_string(),
         }
     } else if s.starts_with('/') {
@@ -153,26 +197,68 @@ pub(crate) fn split_host_and_port(authority: &str, default_port: u16) -> (String
     (trimmed.trim_matches(['[', ']']).to_string(), default_port)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentEncodingKind {
+    Identity,
+    Gzip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DlpBodyDecodeError {
+    UnsupportedEncoding(&'static str),
+    InvalidGzip(&'static str),
+}
+
+pub(crate) fn parse_supported_content_encoding(
+    headers: &HashMap<String, String>,
+) -> Result<ContentEncodingKind, &'static str> {
+    let Some(raw) = header_ci(headers, "Content-Encoding") else {
+        return Ok(ContentEncodingKind::Identity);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(ContentEncodingKind::Identity);
+    }
+    let tokens: Vec<&str> = trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() == 1 {
+        if tokens[0].eq_ignore_ascii_case("identity") {
+            return Ok(ContentEncodingKind::Identity);
+        }
+        if tokens[0].eq_ignore_ascii_case("gzip") {
+            return Ok(ContentEncodingKind::Gzip);
+        }
+    }
+    Err("unsupported Content-Encoding (only absent, identity, or gzip are supported)")
+}
+
 pub(crate) fn decode_dlp_body_text<'a>(
     headers: &HashMap<String, String>,
     raw_body: &'a [u8],
-) -> Result<Cow<'a, str>, &'static str> {
+) -> Result<Cow<'a, str>, DlpBodyDecodeError> {
+    let encoding = parse_supported_content_encoding(headers)
+        .map_err(DlpBodyDecodeError::UnsupportedEncoding)?;
     if raw_body.is_empty() {
         return Ok(Cow::Borrowed(""));
     }
-    let has_gzip_hdr = header_ci(headers, "Content-Encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
-    let has_gzip_magic = raw_body.starts_with(&[0x1f, 0x8b, 0x08]);
-    if has_gzip_hdr {
-        let plain = gunzip_bounded(raw_body, MAX_PROXY_BODY_BYTES)?;
-        return Ok(Cow::Owned(String::from_utf8_lossy(&plain).into_owned()));
-    }
-    if has_gzip_magic {
-        if let Ok(plain) = gunzip_bounded(raw_body, MAX_PROXY_BODY_BYTES) {
-            return Ok(Cow::Owned(String::from_utf8_lossy(&plain).into_owned()));
+    match encoding {
+        ContentEncodingKind::Gzip => {
+            let plain = gunzip_bounded(raw_body, MAX_PROXY_BODY_BYTES)
+                .map_err(DlpBodyDecodeError::InvalidGzip)?;
+            Ok(Cow::Owned(String::from_utf8_lossy(&plain).into_owned()))
+        }
+        ContentEncodingKind::Identity => {
+            if raw_body.starts_with(&[0x1f, 0x8b, 0x08]) {
+                if let Ok(plain) = gunzip_bounded(raw_body, MAX_PROXY_BODY_BYTES) {
+                    return Ok(Cow::Owned(String::from_utf8_lossy(&plain).into_owned()));
+                }
+            }
+            Ok(String::from_utf8_lossy(raw_body))
         }
     }
-    Ok(String::from_utf8_lossy(raw_body))
 }
 
 enum ProxyLineRead {

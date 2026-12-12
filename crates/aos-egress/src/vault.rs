@@ -5,7 +5,7 @@ use crate::dlp::{
     detect_dlp_patterns, has_bound_secret_placeholder, percent_decode_lossy,
     replace_query_key_param, sanitize_llm_tool_history_json,
 };
-use crate::http_proto::{normalize_request_path, path_matches_prefix};
+use crate::http_proto::{has_unsafe_scoped_path, normalize_request_path, path_matches_prefix};
 use anyhow::bail;
 use aos_core::AgentIdentity;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,8 @@ pub struct SecretVaultEntry {
 pub struct SecretScopeRule {
     pub allowed_methods: Vec<String>,
     pub allowed_path_prefixes: Vec<String>,
+    #[serde(default)]
+    pub allowed_headers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +85,7 @@ pub(crate) async fn register_scoped_secret_entry(
         SecretScopeRule {
             allowed_methods,
             allowed_path_prefixes,
+            allowed_headers: Vec::new(),
         },
     );
 }
@@ -148,20 +151,60 @@ pub(crate) fn inspect_payload_dlp(
         }
         None
     };
-    if let Some(hit) = check_raw_or_decoded(text) {
+    let check_text_surface = |candidate: &str| -> Option<String> {
+        if let Some(hit) = check_raw_or_decoded(candidate) {
+            return Some(hit);
+        }
+        if candidate.contains('%') {
+            if let Cow::Owned(decoded) = percent_decode_lossy(candidate) {
+                if let Some(hit) = check_raw_or_decoded(&decoded) {
+                    return Some(hit);
+                }
+            }
+        }
+        detect_dlp_patterns(candidate)
+            .into_iter()
+            .next()
+            .map(str::to_string)
+    };
+
+    if let Some(hit) = check_text_surface(text) {
         return Some(hit);
     }
-    if text.contains('%') {
-        if let Cow::Owned(decoded) = percent_decode_lossy(text) {
-            if let Some(hit) = check_raw_or_decoded(&decoded) {
-                return Some(hit);
+
+    // When payload appears to be JSON, parse and scan decoded string leaves and object keys so
+    // `\u00XX` Unicode escapes cannot evade registered secret, placeholder, or DLP detection.
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"') {
+        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let mut stack = vec![&json_val];
+            while let Some(node) = stack.pop() {
+                match node {
+                    serde_json::Value::String(s) => {
+                        if let Some(hit) = check_text_surface(s) {
+                            return Some(hit);
+                        }
+                    }
+                    serde_json::Value::Array(arr) => {
+                        for item in arr {
+                            stack.push(item);
+                        }
+                    }
+                    serde_json::Value::Object(map) => {
+                        for (k, v) in map {
+                            if let Some(hit) = check_text_surface(k) {
+                                return Some(hit);
+                            }
+                            stack.push(v);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
-    detect_dlp_patterns(text)
-        .into_iter()
-        .next()
-        .map(str::to_string)
+
+    None
 }
 
 pub(crate) async fn maybe_sanitize_llm_tool_history(
@@ -219,6 +262,17 @@ fn is_standard_auth_header(header_key: &str) -> bool {
     header_key.eq_ignore_ascii_case("authorization")
         || header_key.eq_ignore_ascii_case("x-api-key")
         || header_key.eq_ignore_ascii_case("x-goog-api-key")
+        || header_key.eq_ignore_ascii_case("api-key")
+        || header_key.eq_ignore_ascii_case("x-auth-token")
+}
+
+fn is_allowed_injection_header(header_key: &str, scope: Option<&SecretScopeRule>) -> bool {
+    is_standard_auth_header(header_key)
+        || scope.is_some_and(|s| {
+            s.allowed_headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(header_key))
+        })
 }
 
 fn is_authorized_provider_auth_dlp_hit(
@@ -302,6 +356,7 @@ fn check_secret_domain_and_scope(
     scope: Option<&SecretScopeRule>,
     target_domain: &str,
     method: &str,
+    raw_path: &str,
     normalized_path: &str,
 ) -> Option<EgressVerdict> {
     if aos_core::ablated("secret_binding") || aos_core::ablated("secret_vault") {
@@ -330,10 +385,11 @@ fn check_secret_domain_and_scope(
             });
         }
         if !scope.allowed_path_prefixes.is_empty()
-            && !scope
-                .allowed_path_prefixes
-                .iter()
-                .any(|p| path_matches_prefix(normalized_path, p))
+            && (has_unsafe_scoped_path(raw_path)
+                || !scope
+                    .allowed_path_prefixes
+                    .iter()
+                    .any(|p| path_matches_prefix(normalized_path, p)))
         {
             return Some(EgressVerdict::BlockedSecretExfiltration {
                 placeholder: secret_entry.placeholder.clone(),
@@ -396,6 +452,7 @@ pub(crate) async fn inspect_and_inject_request(
             scopes.get(vault_key),
             &req.target_domain,
             &req.method,
+            &req.path,
             &normalized_path,
         ) {
             return Ok(blocked);
@@ -437,6 +494,16 @@ pub(crate) async fn inspect_and_inject_request(
                 continue;
             }
             if header_val.contains(&secret_entry.placeholder) {
+                let scope = scopes.get(vault_key);
+                if !is_allowed_injection_header(header_key, scope) {
+                    return Ok(EgressVerdict::BlockedSecretExfiltration {
+                        placeholder: secret_entry.placeholder.clone(),
+                        unauthorized_domain: format!(
+                            "{} (disallowed header '{}')",
+                            req.target_domain, header_key
+                        ),
+                    });
+                }
                 if secret_entry
                     .real_secret_value
                     .chars()
@@ -446,9 +513,10 @@ pub(crate) async fn inspect_and_inject_request(
                 }
                 if let Some(blocked) = check_secret_domain_and_scope(
                     secret_entry,
-                    scopes.get(vault_key),
+                    scope,
                     &req.target_domain,
                     &req.method,
+                    &req.path,
                     &normalized_path,
                 ) {
                     return Ok(blocked);
@@ -475,24 +543,16 @@ pub(crate) async fn inspect_and_inject_request(
                         && !secret_entry.real_secret_value.is_empty()
                         && header_dlp_shadow.contains(&secret_entry.real_secret_value)
                     {
-                        let domain_ok = secret_entry
-                            .allowed_domains
-                            .iter()
-                            .any(|d| d.eq_ignore_ascii_case(&req.target_domain));
-                        let scope_ok = scopes.get(vault_key).is_none_or(|scope| {
-                            let method_ok = scope.allowed_methods.is_empty()
-                                || scope
-                                    .allowed_methods
-                                    .iter()
-                                    .any(|m| m.eq_ignore_ascii_case(&req.method));
-                            let path_ok = scope.allowed_path_prefixes.is_empty()
-                                || scope
-                                    .allowed_path_prefixes
-                                    .iter()
-                                    .any(|p| path_matches_prefix(&normalized_path, p));
-                            method_ok && path_ok
-                        });
-                        if domain_ok && scope_ok {
+                        if check_secret_domain_and_scope(
+                            secret_entry,
+                            scopes.get(vault_key),
+                            &req.target_domain,
+                            &req.method,
+                            &req.path,
+                            &normalized_path,
+                        )
+                        .is_none()
+                        {
                             header_dlp_shadow =
                                 header_dlp_shadow.replace(&secret_entry.real_secret_value, "");
                         } else {

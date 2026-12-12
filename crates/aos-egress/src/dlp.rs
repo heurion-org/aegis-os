@@ -672,160 +672,178 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+const MAX_DEFLATE_BLOCKS: usize = 65_536;
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0usize;
+        while j < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        let idx = ((crc ^ u32::from(b)) & 0xff) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+    }
+    !crc
+}
+
+struct BitReader<'a> {
+    src: &'a [u8],
+    byte_pos: usize,
+    bit_buf: u64,
+    bit_cnt: u8,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(src: &'a [u8]) -> Self {
+        Self {
+            src,
+            byte_pos: 0,
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
+    }
+    fn fill(&mut self, need: u8) {
+        while self.bit_cnt < need && self.byte_pos < self.src.len() {
+            self.bit_buf |= u64::from(self.src[self.byte_pos]) << self.bit_cnt;
+            self.bit_cnt += 8;
+            self.byte_pos += 1;
+        }
+    }
+    fn read_bits(&mut self, n: u8) -> Result<u32, &'static str> {
+        if n == 0 {
+            return Ok(0);
+        }
+        self.fill(n);
+        if self.bit_cnt < n {
+            return Err("unexpected EOF in DEFLATE stream");
+        }
+        let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
+        self.bit_buf >>= n;
+        self.bit_cnt -= n;
+        Ok(val)
+    }
+    fn align_byte(&mut self) {
+        let drop = self.bit_cnt % 8;
+        self.bit_buf >>= drop;
+        self.bit_cnt -= drop;
+    }
+    fn read_aligned_bytes(&mut self, dst: &mut [u8]) -> Result<(), &'static str> {
+        self.align_byte();
+        let mut idx = 0usize;
+        while idx < dst.len() && self.bit_cnt >= 8 {
+            dst[idx] = (self.bit_buf & 0xff) as u8;
+            self.bit_buf >>= 8;
+            self.bit_cnt -= 8;
+            idx += 1;
+        }
+        let rem = dst.len() - idx;
+        if rem > 0 {
+            if self.byte_pos + rem > self.src.len() {
+                return Err("unexpected EOF in stored DEFLATE block");
+            }
+            dst[idx..].copy_from_slice(&self.src[self.byte_pos..self.byte_pos + rem]);
+            self.byte_pos += rem;
+        }
+        Ok(())
+    }
+    fn consumed_bytes(&mut self) -> usize {
+        self.align_byte();
+        self.byte_pos.saturating_sub(usize::from(self.bit_cnt / 8))
+    }
+}
+
+struct HuffTree {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffTree {
+    fn from_lengths(lengths: &[u8]) -> Result<Self, &'static str> {
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len as usize > 15 {
+                return Err("invalid Huffman code length");
+            }
+            if len > 0 {
+                counts[len as usize] += 1;
+            }
+        }
+        let mut offsets = [0u16; 16];
+        let mut sum = 0u16;
+        for bits in 1..=15 {
+            offsets[bits] = sum;
+            sum = sum.saturating_add(counts[bits]);
+        }
+        let mut symbols = vec![0u16; sum as usize];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let idx = offsets[len as usize] as usize;
+                offsets[len as usize] += 1;
+                symbols[idx] = sym as u16;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, &'static str> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for len in 1..=15 {
+            code |= br.read_bits(1)? as i32;
+            let count = i32::from(self.counts[len]);
+            if code - count < first {
+                return self
+                    .symbols
+                    .get((index + (code - first)) as usize)
+                    .copied()
+                    .ok_or("corrupt Huffman symbol");
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        Err("invalid Huffman code")
+    }
+}
+
+static FIXED_HUFF_TREES: std::sync::OnceLock<(HuffTree, HuffTree)> = std::sync::OnceLock::new();
+
+fn fixed_huff_trees() -> &'static (HuffTree, HuffTree) {
+    FIXED_HUFF_TREES.get_or_init(|| {
+        let mut lit_lens = [0u8; 288];
+        lit_lens[0..144].fill(8);
+        lit_lens[144..256].fill(9);
+        lit_lens[256..280].fill(7);
+        lit_lens[280..288].fill(8);
+        let dist_lens = [5u8; 32];
+        (
+            HuffTree::from_lengths(&lit_lens).expect("fixed literal Huffman table is valid"),
+            HuffTree::from_lengths(&dist_lens).expect("fixed distance Huffman table is valid"),
+        )
+    })
+}
+
 /// Bounded RFC 1952 + RFC 1951 gzip decompressor used by outbound DLP inspection so
 /// `Content-Encoding: gzip` request payloads cannot hide secrets or trigger decompression bombs.
 pub(crate) fn gunzip_bounded(data: &[u8], max_out: usize) -> Result<Vec<u8>, &'static str> {
-    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 0x08 {
-        return Err("invalid gzip header");
-    }
-    let flg = data[3];
-    if (flg & 0xe0) != 0 {
-        return Err("unsupported gzip header flags");
-    }
-    let mut pos = 10usize;
-    if (flg & 0x04) != 0 {
-        if pos + 2 > data.len() {
-            return Err("truncated gzip FEXTRA");
-        }
-        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-        pos = pos.checked_add(2 + xlen).ok_or("gzip FEXTRA overflow")?;
-        if pos > data.len() {
-            return Err("truncated gzip FEXTRA body");
-        }
-    }
-    for flag_bit in [0x08u8, 0x10u8] {
-        if (flg & flag_bit) != 0 {
-            let Some(nul_rel) = data[pos..].iter().position(|&b| b == 0) else {
-                return Err("unterminated gzip header string");
-            };
-            pos += nul_rel + 1;
-        }
-    }
-    if (flg & 0x02) != 0 {
-        pos += 2;
-        if pos > data.len() {
-            return Err("truncated gzip FHCRC");
-        }
-    }
-    if pos + 8 > data.len() {
-        return Err("truncated gzip body");
-    }
-
-    struct BitReader<'a> {
-        src: &'a [u8],
-        byte_pos: usize,
-        bit_buf: u64,
-        bit_cnt: u8,
-    }
-    impl<'a> BitReader<'a> {
-        fn new(src: &'a [u8]) -> Self {
-            Self {
-                src,
-                byte_pos: 0,
-                bit_buf: 0,
-                bit_cnt: 0,
-            }
-        }
-        fn fill(&mut self, need: u8) {
-            while self.bit_cnt < need && self.byte_pos < self.src.len() {
-                self.bit_buf |= u64::from(self.src[self.byte_pos]) << self.bit_cnt;
-                self.bit_cnt += 8;
-                self.byte_pos += 1;
-            }
-        }
-        fn read_bits(&mut self, n: u8) -> Result<u32, &'static str> {
-            if n == 0 {
-                return Ok(0);
-            }
-            self.fill(n);
-            if self.bit_cnt < n {
-                return Err("unexpected EOF in DEFLATE stream");
-            }
-            let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
-            self.bit_buf >>= n;
-            self.bit_cnt -= n;
-            Ok(val)
-        }
-        fn align_byte(&mut self) {
-            let drop = self.bit_cnt % 8;
-            self.bit_buf >>= drop;
-            self.bit_cnt -= drop;
-        }
-        fn read_aligned_bytes(&mut self, dst: &mut [u8]) -> Result<(), &'static str> {
-            self.align_byte();
-            let mut idx = 0usize;
-            while idx < dst.len() && self.bit_cnt >= 8 {
-                dst[idx] = (self.bit_buf & 0xff) as u8;
-                self.bit_buf >>= 8;
-                self.bit_cnt -= 8;
-                idx += 1;
-            }
-            let rem = dst.len() - idx;
-            if rem > 0 {
-                if self.byte_pos + rem > self.src.len() {
-                    return Err("unexpected EOF in stored DEFLATE block");
-                }
-                dst[idx..].copy_from_slice(&self.src[self.byte_pos..self.byte_pos + rem]);
-                self.byte_pos += rem;
-            }
-            Ok(())
-        }
-    }
-
-    struct HuffTree {
-        counts: [u16; 16],
-        symbols: Vec<u16>,
-    }
-    impl HuffTree {
-        fn from_lengths(lengths: &[u8]) -> Result<Self, &'static str> {
-            let mut counts = [0u16; 16];
-            for &len in lengths {
-                if len as usize > 15 {
-                    return Err("invalid Huffman code length");
-                }
-                if len > 0 {
-                    counts[len as usize] += 1;
-                }
-            }
-            let mut offsets = [0u16; 16];
-            let mut sum = 0u16;
-            for bits in 1..=15 {
-                offsets[bits] = sum;
-                sum = sum.saturating_add(counts[bits]);
-            }
-            let mut symbols = vec![0u16; sum as usize];
-            for (sym, &len) in lengths.iter().enumerate() {
-                if len > 0 {
-                    let idx = offsets[len as usize] as usize;
-                    offsets[len as usize] += 1;
-                    symbols[idx] = sym as u16;
-                }
-            }
-            Ok(Self { counts, symbols })
-        }
-        fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, &'static str> {
-            let mut code = 0i32;
-            let mut first = 0i32;
-            let mut index = 0i32;
-            for len in 1..=15 {
-                code |= br.read_bits(1)? as i32;
-                let count = i32::from(self.counts[len]);
-                if code - count < first {
-                    return self
-                        .symbols
-                        .get((index + (code - first)) as usize)
-                        .copied()
-                        .ok_or("corrupt Huffman symbol");
-                }
-                index += count;
-                first += count;
-                first <<= 1;
-                code <<= 1;
-            }
-            Err("invalid Huffman code")
-        }
-    }
-
     const LEN_BASE: [u16; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
         131, 163, 195, 227, 258,
@@ -845,133 +863,199 @@ pub(crate) fn gunzip_bounded(data: &[u8], max_out: usize) -> Result<Vec<u8>, &'s
         16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
     ];
 
-    let deflate_slice = &data[pos..data.len() - 8];
-    let mut br = BitReader::new(deflate_slice);
+    let (fixed_lit, fixed_dist) = fixed_huff_trees();
     let mut out = Vec::new();
+    let mut member_offset = 0usize;
+    let mut block_count = 0usize;
 
     loop {
-        let bfinal = br.read_bits(1)?;
-        let btype = br.read_bits(2)?;
-        match btype {
-            0 => {
-                let mut hdr = [0u8; 4];
-                br.read_aligned_bytes(&mut hdr)?;
-                let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
-                let nlen = u16::from_le_bytes([hdr[2], hdr[3]]);
-                if (len as u16) != !nlen {
-                    return Err("corrupt stored DEFLATE block length");
-                }
-                if out.len().saturating_add(len) > max_out {
-                    return Err("gzip output exceeds cap");
-                }
-                let old_len = out.len();
-                out.resize(old_len + len, 0);
-                br.read_aligned_bytes(&mut out[old_len..])?;
-            }
-            1 | 2 => {
-                let (lit_tree, dist_tree) = if btype == 1 {
-                    let mut lit_lens = vec![0u8; 288];
-                    for l in &mut lit_lens[0..144] {
-                        *l = 8;
-                    }
-                    for l in &mut lit_lens[144..256] {
-                        *l = 9;
-                    }
-                    for l in &mut lit_lens[256..280] {
-                        *l = 7;
-                    }
-                    for l in &mut lit_lens[280..288] {
-                        *l = 8;
-                    }
-                    let dist_lens = vec![5u8; 32];
-                    (
-                        HuffTree::from_lengths(&lit_lens)?,
-                        HuffTree::from_lengths(&dist_lens)?,
-                    )
-                } else {
-                    let hlit = br.read_bits(5)? as usize + 257;
-                    let hdist = br.read_bits(5)? as usize + 1;
-                    let hclen = br.read_bits(4)? as usize + 4;
-                    if hlit > 286 || hdist > 30 {
-                        return Err("invalid dynamic Huffman table size");
-                    }
-                    let mut cl_lens = [0u8; 19];
-                    for i in 0..hclen {
-                        cl_lens[CL_ORDER[i]] = br.read_bits(3)? as u8;
-                    }
-                    let cl_tree = HuffTree::from_lengths(&cl_lens)?;
-                    let total = hlit + hdist;
-                    let mut lengths = Vec::with_capacity(total);
-                    while lengths.len() < total {
-                        let sym = cl_tree.decode(&mut br)?;
-                        match sym {
-                            0..=15 => lengths.push(sym as u8),
-                            16 => {
-                                let prev = *lengths.last().ok_or("invalid repeat code 16")?;
-                                let rep = br.read_bits(2)? as usize + 3;
-                                lengths.extend(std::iter::repeat_n(prev, rep));
-                            }
-                            17 => {
-                                let rep = br.read_bits(3)? as usize + 3;
-                                lengths.extend(std::iter::repeat_n(0u8, rep));
-                            }
-                            18 => {
-                                let rep = br.read_bits(7)? as usize + 11;
-                                lengths.extend(std::iter::repeat_n(0u8, rep));
-                            }
-                            _ => return Err("invalid code length symbol"),
-                        }
-                    }
-                    if lengths.len() != total {
-                        return Err("dynamic Huffman length table overflow");
-                    }
-                    (
-                        HuffTree::from_lengths(&lengths[..hlit])?,
-                        HuffTree::from_lengths(&lengths[hlit..])?,
-                    )
-                };
-
-                loop {
-                    let sym = lit_tree.decode(&mut br)?;
-                    if sym < 256 {
-                        if out.len() >= max_out {
-                            return Err("gzip output exceeds cap");
-                        }
-                        out.push(sym as u8);
-                    } else if sym == 256 {
-                        break;
-                    } else {
-                        let len_idx = (sym - 257) as usize;
-                        if len_idx >= LEN_BASE.len() {
-                            return Err("invalid DEFLATE length symbol");
-                        }
-                        let length = usize::from(LEN_BASE[len_idx])
-                            + br.read_bits(LEN_EXTRA[len_idx])? as usize;
-                        let dist_sym = dist_tree.decode(&mut br)? as usize;
-                        if dist_sym >= DIST_BASE.len() {
-                            return Err("invalid DEFLATE distance symbol");
-                        }
-                        let dist = usize::from(DIST_BASE[dist_sym])
-                            + br.read_bits(DIST_EXTRA[dist_sym])? as usize;
-                        if dist == 0 || dist > out.len() {
-                            return Err("invalid DEFLATE back-reference distance");
-                        }
-                        if out.len().saturating_add(length) > max_out {
-                            return Err("gzip output exceeds cap");
-                        }
-                        for _ in 0..length {
-                            let b = out[out.len() - dist];
-                            out.push(b);
-                        }
-                    }
-                }
-            }
-            _ => return Err("invalid DEFLATE block type"),
+        let member = &data[member_offset..];
+        if member.len() < 18 || member[0] != 0x1f || member[1] != 0x8b || member[2] != 0x08 {
+            return Err("invalid gzip header");
         }
-        if bfinal == 1 {
+        let flg = member[3];
+        if (flg & 0xe0) != 0 {
+            return Err("unsupported gzip header flags");
+        }
+        let mut pos = 10usize;
+        if (flg & 0x04) != 0 {
+            if pos + 2 > member.len() {
+                return Err("truncated gzip FEXTRA");
+            }
+            let xlen = u16::from_le_bytes([member[pos], member[pos + 1]]) as usize;
+            pos = pos.checked_add(2 + xlen).ok_or("gzip FEXTRA overflow")?;
+            if pos > member.len() {
+                return Err("truncated gzip FEXTRA body");
+            }
+        }
+        for flag_bit in [0x08u8, 0x10u8] {
+            if (flg & flag_bit) != 0 {
+                let Some(nul_rel) = member[pos..].iter().position(|&b| b == 0) else {
+                    return Err("unterminated gzip header string");
+                };
+                pos += nul_rel + 1;
+            }
+        }
+        if (flg & 0x02) != 0 {
+            pos += 2;
+            if pos > member.len() {
+                return Err("truncated gzip FHCRC");
+            }
+        }
+        if pos + 8 > member.len() {
+            return Err("truncated gzip body");
+        }
+
+        let member_out_start = out.len();
+        let mut br = BitReader::new(&member[pos..]);
+
+        loop {
+            block_count += 1;
+            if block_count > MAX_DEFLATE_BLOCKS {
+                return Err("gzip DEFLATE block limit exceeded");
+            }
+            let bfinal = br.read_bits(1)?;
+            let btype = br.read_bits(2)?;
+            match btype {
+                0 => {
+                    let mut hdr = [0u8; 4];
+                    br.read_aligned_bytes(&mut hdr)?;
+                    let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+                    let nlen = u16::from_le_bytes([hdr[2], hdr[3]]);
+                    if (len as u16) != !nlen {
+                        return Err("corrupt stored DEFLATE block length");
+                    }
+                    if out.len().saturating_add(len) > max_out {
+                        return Err("gzip output exceeds cap");
+                    }
+                    let old_len = out.len();
+                    out.resize(old_len + len, 0);
+                    br.read_aligned_bytes(&mut out[old_len..])?;
+                }
+                1 | 2 => {
+                    let owned_trees;
+                    let (lit_tree, dist_tree): (&HuffTree, &HuffTree) = if btype == 1 {
+                        (fixed_lit, fixed_dist)
+                    } else {
+                        let hlit = br.read_bits(5)? as usize + 257;
+                        let hdist = br.read_bits(5)? as usize + 1;
+                        let hclen = br.read_bits(4)? as usize + 4;
+                        if hlit > 286 || hdist > 30 {
+                            return Err("invalid dynamic Huffman table size");
+                        }
+                        let mut cl_lens = [0u8; 19];
+                        for i in 0..hclen {
+                            cl_lens[CL_ORDER[i]] = br.read_bits(3)? as u8;
+                        }
+                        let cl_tree = HuffTree::from_lengths(&cl_lens)?;
+                        let total = hlit + hdist;
+                        let mut lengths = Vec::with_capacity(total);
+                        while lengths.len() < total {
+                            let sym = cl_tree.decode(&mut br)?;
+                            match sym {
+                                0..=15 => lengths.push(sym as u8),
+                                16 => {
+                                    let prev = *lengths.last().ok_or("invalid repeat code 16")?;
+                                    let rep = br.read_bits(2)? as usize + 3;
+                                    if lengths.len() + rep > total {
+                                        return Err("dynamic Huffman length table overflow");
+                                    }
+                                    lengths.extend(std::iter::repeat_n(prev, rep));
+                                }
+                                17 => {
+                                    let rep = br.read_bits(3)? as usize + 3;
+                                    if lengths.len() + rep > total {
+                                        return Err("dynamic Huffman length table overflow");
+                                    }
+                                    lengths.extend(std::iter::repeat_n(0u8, rep));
+                                }
+                                18 => {
+                                    let rep = br.read_bits(7)? as usize + 11;
+                                    if lengths.len() + rep > total {
+                                        return Err("dynamic Huffman length table overflow");
+                                    }
+                                    lengths.extend(std::iter::repeat_n(0u8, rep));
+                                }
+                                _ => return Err("invalid code length symbol"),
+                            }
+                        }
+                        if lengths.len() != total {
+                            return Err("dynamic Huffman length table overflow");
+                        }
+                        owned_trees = (
+                            HuffTree::from_lengths(&lengths[..hlit])?,
+                            HuffTree::from_lengths(&lengths[hlit..])?,
+                        );
+                        (&owned_trees.0, &owned_trees.1)
+                    };
+
+                    loop {
+                        let sym = lit_tree.decode(&mut br)?;
+                        if sym < 256 {
+                            if out.len() >= max_out {
+                                return Err("gzip output exceeds cap");
+                            }
+                            out.push(sym as u8);
+                        } else if sym == 256 {
+                            break;
+                        } else {
+                            let len_idx = (sym - 257) as usize;
+                            if len_idx >= LEN_BASE.len() {
+                                return Err("invalid DEFLATE length symbol");
+                            }
+                            let length = usize::from(LEN_BASE[len_idx])
+                                + br.read_bits(LEN_EXTRA[len_idx])? as usize;
+                            let dist_sym = dist_tree.decode(&mut br)? as usize;
+                            if dist_sym >= DIST_BASE.len() {
+                                return Err("invalid DEFLATE distance symbol");
+                            }
+                            let dist = usize::from(DIST_BASE[dist_sym])
+                                + br.read_bits(DIST_EXTRA[dist_sym])? as usize;
+                            let member_written = out.len() - member_out_start;
+                            if dist == 0 || dist > member_written {
+                                return Err("invalid DEFLATE back-reference distance");
+                            }
+                            if out.len().saturating_add(length) > max_out {
+                                return Err("gzip output exceeds cap");
+                            }
+                            for _ in 0..length {
+                                let b = out[out.len() - dist];
+                                out.push(b);
+                            }
+                        }
+                    }
+                }
+                _ => return Err("invalid DEFLATE block type"),
+            }
+            if bfinal == 1 {
+                break;
+            }
+        }
+
+        let consumed = br.consumed_bytes();
+        let trailer_pos = pos + consumed;
+        if trailer_pos + 8 > member.len() {
+            return Err("truncated gzip trailer");
+        }
+        let expected_crc =
+            u32::from_le_bytes(member[trailer_pos..trailer_pos + 4].try_into().unwrap());
+        let expected_isize =
+            u32::from_le_bytes(member[trailer_pos + 4..trailer_pos + 8].try_into().unwrap());
+        let member_plain = &out[member_out_start..];
+        if crc32_ieee(member_plain) != expected_crc {
+            return Err("gzip CRC32 mismatch");
+        }
+        let actual_isize = (member_plain.len() as u64 & 0xffff_ffff) as u32;
+        if actual_isize != expected_isize {
+            return Err("gzip ISIZE mismatch");
+        }
+
+        member_offset += trailer_pos + 8;
+        if member_offset == data.len() {
             break;
         }
     }
+
     Ok(out)
 }
 
