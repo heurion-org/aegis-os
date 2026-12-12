@@ -56,7 +56,7 @@ pub(super) async fn mcp_ui_session_bootstrap(
         return json_response(
             StatusCode::UNAUTHORIZED,
             json!({
-                "error": "Invalid, expired, or already-used MCP UI bootstrap code. Re-run `aegis-os mcp ui` or authenticate with an operator token."
+                "error": "Invalid, expired, or already-used console bootstrap code. Re-run `aegis-os console` or `aegis-os mcp ui`, or authenticate with an operator token."
             }),
         );
     };
@@ -84,7 +84,17 @@ pub(super) async fn mcp_ui_session_bootstrap(
     }) {
         query_parts.push("allow_local_http=1".to_string());
     }
-    let redirect_target = format!("/mcp-ui?{}", query_parts.join("&"));
+    let next_target = params
+        .get("next")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let base_query = query_parts.join("&");
+    let redirect_target = match next_target.as_str() {
+        "dashboard" => format!("/dashboard?{base_query}"),
+        "approve" | "approvals" => format!("/approve?{base_query}"),
+        "devices" => format!("/dashboard?tab=devices&{base_query}"),
+        _ => format!("/mcp-ui?{base_query}"),
+    };
     let cookie_val =
         format!("aegis_mcp_ui={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200");
 
@@ -214,6 +224,69 @@ pub(super) async fn agent_card(
     )
 }
 
+fn sanitize_memory_guard_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    if rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains('/') {
+        return None;
+    }
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (inner_host, after_close) = after_open.split_once(']')?;
+        if inner_host != "::1" {
+            return None;
+        }
+        if after_close.is_empty() {
+            ("[::1]", None)
+        } else if let Some(port_str) = after_close.strip_prefix(':') {
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            ("[::1]", Some(port))
+        } else {
+            return None;
+        }
+    } else if let Some((h, port_str)) = authority.split_once(':') {
+        let port: u16 = port_str.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        match h.to_ascii_lowercase().as_str() {
+            "127.0.0.1" => ("127.0.0.1", Some(port)),
+            "localhost" => ("localhost", Some(port)),
+            _ => return None,
+        }
+    } else {
+        match authority.to_ascii_lowercase().as_str() {
+            "127.0.0.1" => ("127.0.0.1", None),
+            "localhost" => ("localhost", None),
+            _ => return None,
+        }
+    };
+    Some(match port_opt {
+        Some(port) => format!("http://{host}:{port}"),
+        None => format!("http://{host}"),
+    })
+}
+
+fn resolved_memory_guard_url(k: &AegisRuntimeKernel) -> Option<String> {
+    let raw = std::env::var("AOS_MEMORY_URL")
+        .ok()
+        .or_else(|| k.memory_url.clone())?;
+    sanitize_memory_guard_url(&raw)
+}
+
 pub(super) async fn api_status(
     State(state): State<DaemonState>,
     Extension(ctx): Extension<AuthContext>,
@@ -259,7 +332,9 @@ pub(super) async fn api_status(
                 "api_keys": [],
                 "tenants": [],
                 "secrets": [],
-                "telemetry": Value::Null
+                "telemetry": Value::Null,
+                "devices_count": 0,
+                "memory_guard_url": Value::Null
             }),
         );
     }
@@ -331,6 +406,47 @@ pub(super) async fn api_status(
     } else {
         None
     };
+    let devices_count = if effective_org == "*" {
+        let mut orgs = std::collections::BTreeSet::new();
+        orgs.insert("default-org".to_string());
+        orgs.insert("aegis-os".to_string());
+        orgs.insert("acme".to_string());
+        for p in &peers {
+            orgs.insert(p.org_id.clone());
+        }
+        for w in &workspaces {
+            orgs.insert(w.org_id.clone());
+        }
+        for k_rec in &api_keys {
+            if let Some(org) = k_rec.get("org_id").and_then(|v| v.as_str()) {
+                orgs.insert(org.to_string());
+            }
+        }
+        for t in &tenants {
+            orgs.insert(t.org_id.clone());
+        }
+        let mut count = 0usize;
+        for org in orgs {
+            count += k
+                .relay
+                .store
+                .list_devices(&org)
+                .await
+                .into_iter()
+                .filter(|d| d.revoked_at_ms.is_none())
+                .count();
+        }
+        count
+    } else {
+        k.relay
+            .store
+            .list_devices(&effective_org)
+            .await
+            .into_iter()
+            .filter(|d| d.revoked_at_ms.is_none())
+            .count()
+    };
+    let memory_guard_url = resolved_memory_guard_url(k);
     json_response(
         StatusCode::OK,
         json!({
@@ -345,7 +461,9 @@ pub(super) async fn api_status(
             "api_keys": api_keys,
             "tenants": tenants,
             "secrets": secrets,
-            "telemetry": telemetry
+            "telemetry": telemetry,
+            "devices_count": devices_count,
+            "memory_guard_url": memory_guard_url
         }),
     )
 }

@@ -185,6 +185,8 @@ fn origin_matches_host(origin: &str, expected_host: &str) -> bool {
 
 fn is_mcp_ui_cookie_route(method: &str, req_path: &str) -> bool {
     req_path.starts_with("/v1/mcp/")
+        || (method == "GET" && req_path == "/v1/devices")
+        || (method == "DELETE" && req_path.starts_with("/v1/devices/"))
         || (method == "GET"
             && (req_path == "/v1/status"
                 || req_path == "/api/status"
@@ -507,7 +509,9 @@ pub(super) async fn guard_and_auth_middleware(
     let is_mcp_ui_api_route = req_path == "/v1/status"
         || req_path == "/api/status"
         || req_path.starts_with("/v1/approvals/")
-        || req_path.starts_with("/v1/mcp/");
+        || req_path.starts_with("/v1/mcp/")
+        || req_path == "/v1/devices"
+        || req_path.starts_with("/v1/devices/");
     if is_mcp_ui_session && is_mcp_ui_api_route {
         if state.local_addr.ip().is_loopback() && !has_trusted_proxy {
             if let Some(host_hdr) = headers.get("host") {
@@ -554,7 +558,9 @@ pub(super) async fn guard_and_auth_middleware(
         || (is_mcp_ui_session
             && (req_path == "/v1/status"
                 || req_path == "/api/status"
-                || req_path.starts_with("/v1/approvals/")));
+                || req_path.starts_with("/v1/approvals/")
+                || (method == "GET" && req_path == "/v1/devices")
+                || (method == "DELETE" && req_path.starts_with("/v1/devices/"))));
 
     // Enforce 2 MiB limit before authentication / on non-handoff routes; only authenticated
     // handoff routes may stream up to MAX_HTTP_BODY_BYTES (64 MiB).

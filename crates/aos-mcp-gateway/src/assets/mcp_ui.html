@@ -278,14 +278,17 @@
         <span class="brand-sub">AEGIS MCP HUB</span>
       </div>
       <nav class="nav-links" aria-label="Primary Navigation">
-        <a id="nav-mcp-link" href="mcp-ui" class="nav-link nav-link-active">
-          <span data-zh>MCP 官方市场</span><span data-en>MCP Registry</span>
+        <a id="nav-dash-link" href="dashboard" class="nav-link">
+          <span data-zh>总览</span><span data-en>Overview</span>
         </a>
         <a id="nav-approve-link" href="approve" class="nav-link">
-          <span data-zh>边界审批 (/approve)</span><span data-en>Approvals (/approve)</span>
+          <span data-zh>审批</span><span data-en>Approvals</span>
         </a>
-        <a id="nav-dash-link" href="dashboard" class="nav-link">
-          <span data-zh>控制台</span><span data-en>Console</span>
+        <a id="nav-mcp-link" href="mcp-ui" class="nav-link nav-link-active">
+          <span data-zh>MCP Hub</span><span data-en>MCP Hub</span>
+        </a>
+        <a id="nav-devices-link" href="dashboard?tab=devices#devices" class="nav-link">
+          <span data-zh>设备</span><span data-en>Devices</span>
         </a>
       </nav>
       <div class="nav-right">
@@ -612,13 +615,16 @@
 
     function updateNavLinks() {
       const orgQ = currentOrg ? '?org=' + encodeURIComponent(currentOrg) + '&mode=' + encodeURIComponent(mode) : '?mode=' + encodeURIComponent(mode);
+      const dashOrgQ = currentOrg ? '?org=' + encodeURIComponent(currentOrg) : '';
       const frag = authKey ? '#key=' + encodeURIComponent(authKey) : '';
       const approveEl = document.getElementById('nav-approve-link');
       const dashEl = document.getElementById('nav-dash-link');
       const mcpEl = document.getElementById('nav-mcp-link');
+      const devEl = document.getElementById('nav-devices-link');
       if (approveEl) approveEl.href = apiBase + '/approve' + orgQ + frag;
-      if (dashEl) dashEl.href = apiBase + '/dashboard';
+      if (dashEl) dashEl.href = apiBase + '/dashboard' + dashOrgQ + frag;
       if (mcpEl) mcpEl.href = apiBase + '/mcp-ui' + orgQ;
+      if (devEl) devEl.href = apiBase + '/dashboard?tab=devices' + (currentOrg ? '&org=' + encodeURIComponent(currentOrg) : '') + '#devices';
     }
 
     function authHeaders() {

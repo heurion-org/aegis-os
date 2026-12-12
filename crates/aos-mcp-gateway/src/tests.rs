@@ -10651,3 +10651,264 @@ async fn phase5a3_status_filtering_deny_without_totp_and_git_modes() {
     // Browser UI JS also allows deny without TOTP.
     assert!(approver::APPROVE_PAGE_HTML.contains("decision !== 'deny'"));
 }
+
+#[tokio::test]
+async fn batch6_2_unified_console_next_redirect_and_devices_cookie_guard() {
+    async fn raw_http_hdrs(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        extra_hdrs: &[(&str, &str)],
+    ) -> (String, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\n");
+        let has_host = extra_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+        if !has_host {
+            req.push_str(&format!("Host: {addr}\r\n"));
+        }
+        for (k, v) in extra_hdrs {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("Content-Length: 0\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf)
+            .await
+            .unwrap();
+        let raw = String::from_utf8_lossy(&buf).to_string();
+        let (head, b) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        (head.to_string(), b.to_string())
+    }
+
+    let prev_mem_url = std::env::var_os("AOS_MEMORY_URL");
+    std::env::set_var("AOS_MEMORY_URL", "http://127.0.0.1:4321");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+    let addr = kernel
+        .clone()
+        .start_http_daemon_with_auth("127.0.0.1:0", repo.clone(), DaemonAuth::Required)
+        .await
+        .unwrap();
+    let op = kernel.operator_token();
+
+    // 1. `/mcp-ui/session?code=...&next=dashboard` redirects 303 to `/dashboard?...` with Path=/ cookie.
+    let code_dash = kernel.issue_mcp_ui_bootstrap_code(60).await;
+    let (dash_head, _) = raw_http_hdrs(
+        addr,
+        "GET",
+        &format!("/mcp-ui/session?code={code_dash}&org=acme&mode=local&next=dashboard"),
+        &[],
+    )
+    .await;
+    assert!(dash_head.contains("303"), "{dash_head}");
+    assert!(
+        dash_head
+            .to_ascii_lowercase()
+            .contains("location: /dashboard?mode=local&org=acme\r\n"),
+        "{dash_head}"
+    );
+    let set_cookie_line = dash_head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap_or("");
+    assert!(
+        set_cookie_line.contains("aegis_mcp_ui=uis_")
+            && set_cookie_line.contains("HttpOnly")
+            && set_cookie_line.contains("SameSite=Strict")
+            && set_cookie_line.contains("Path=/")
+            && set_cookie_line.contains("Max-Age=43200"),
+        "{dash_head}"
+    );
+    let cookie_pair = set_cookie_line
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // 1b. `?next=approve` and `?next=devices` redirect cleanly without duplicating query keys.
+    let code_app = kernel.issue_mcp_ui_bootstrap_code(60).await;
+    let (app_head, _) = raw_http_hdrs(
+        addr,
+        "GET",
+        &format!("/mcp-ui/session?code={code_app}&org=acme&mode=local&next=approve"),
+        &[],
+    )
+    .await;
+    assert!(app_head.contains("303"), "{app_head}");
+    assert!(
+        app_head
+            .to_ascii_lowercase()
+            .contains("location: /approve?mode=local&org=acme\r\n"),
+        "{app_head}"
+    );
+
+    let code_dev = kernel.issue_mcp_ui_bootstrap_code(60).await;
+    let (dev_head, _) = raw_http_hdrs(
+        addr,
+        "GET",
+        &format!("/mcp-ui/session?code={code_dev}&org=acme&mode=local&next=devices"),
+        &[],
+    )
+    .await;
+    assert!(dev_head.contains("303"), "{dev_head}");
+    assert!(
+        dev_head
+            .to_ascii_lowercase()
+            .contains("location: /dashboard?tab=devices&mode=local&org=acme\r\n"),
+        "{dev_head}"
+    );
+
+    // 2. `/mcp-ui/session?code=...&next=https://evil.example` safely falls back to `/mcp-ui?...`.
+    let code_evil = kernel.issue_mcp_ui_bootstrap_code(60).await;
+    let (evil_head, _) = raw_http_hdrs(
+        addr,
+        "GET",
+        &format!("/mcp-ui/session?code={code_evil}&org=acme&mode=local&next=https://evil.example"),
+        &[],
+    )
+    .await;
+    assert!(evil_head.contains("303"), "{evil_head}");
+    assert!(
+        evil_head
+            .to_ascii_lowercase()
+            .contains("location: /mcp-ui?mode=local&org=acme\r\n"),
+        "{evil_head}"
+    );
+
+    // 2b. Invalid bootstrap code hint mentions `aegis-os console` and `aegis-os mcp ui`.
+    let (bad_code_head, bad_code_body) = raw_http_hdrs(
+        addr,
+        "GET",
+        "/mcp-ui/session?code=invalid_code&next=dashboard",
+        &[],
+    )
+    .await;
+    assert!(bad_code_head.contains("401"), "{bad_code_head}");
+    assert!(bad_code_body.contains("aegis-os console"), "{bad_code_body}");
+    assert!(bad_code_body.contains("aegis-os mcp ui"), "{bad_code_body}");
+
+    // 3. Unauthenticated `GET /v1/devices` still returns 401.
+    let (unauth_dev_head, _) = raw_http_hdrs(addr, "GET", "/v1/devices", &[]).await;
+    assert!(unauth_dev_head.contains("401"), "{unauth_dev_head}");
+
+    // Register a test device in `acme` and verify cookie-authenticated `GET /v1/devices`,
+    // CSRF guard on `/v1/devices`, `DELETE /v1/devices/:id`, and `/v1/status` enrichments.
+    let dev_key = crate::relay::DeviceIdentityKey::generate().unwrap();
+    let pop_transcript = crate::relay::crypto::device_register_pop_transcript(
+        "acme",
+        &dev_key.device_id(),
+        &dev_key.public_key_sec1(),
+    );
+    let pop_sig = base64::engine::general_purpose::STANDARD.encode(dev_key.sign(&pop_transcript).unwrap());
+    let rec = kernel
+        .relay
+        .store
+        .register_device_with_pop(
+            "acme",
+            crate::relay::RelayPlanTier::Pro,
+            "macbook-pro",
+            "macos",
+            &dev_key.public_key_b64(),
+            None,
+            Some(&pop_sig),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Check `/v1/status` exposes `devices_count` and sanitized `memory_guard_url`.
+    let (st_head, st_json) = raw_http(addr, "GET", "/v1/status?org_id=acme", Some(&op), None).await;
+    assert!(st_head.contains("200 OK"), "{st_head}: {st_json}");
+    assert_eq!(st_json["devices_count"], 1);
+    assert_eq!(st_json["memory_guard_url"], "http://127.0.0.1:4321");
+
+    // Unsafe `AOS_MEMORY_URL` with userinfo/query/path or non-loopback host must NOT be exposed.
+    for unsafe_url in [
+        "http://user:secret@127.0.0.1:4321",
+        "http://127.0.0.1:4321/api?token=leak",
+        "https://evil.example:4321",
+        "http://evil.example:4321",
+    ] {
+        std::env::set_var("AOS_MEMORY_URL", unsafe_url);
+        let (_, bad_st) = raw_http(addr, "GET", "/v1/status?org_id=acme", Some(&op), None).await;
+        assert_eq!(
+            bad_st["memory_guard_url"],
+            Value::Null,
+            "unsafe URL '{unsafe_url}' must not be exposed"
+        );
+    }
+    std::env::set_var("AOS_MEMORY_URL", "http://[::1]:4321");
+    let (_, v6_st) = raw_http(addr, "GET", "/v1/status?org_id=acme", Some(&op), None).await;
+    assert_eq!(v6_st["memory_guard_url"], "http://[::1]:4321");
+
+    // Cookie-authenticated `GET /v1/devices` succeeds (200), while cross-origin/cross-site is 403.
+    let (cookie_dev_head, cookie_dev_body) = raw_http_hdrs(
+        addr,
+        "GET",
+        "/v1/devices?org_id=acme",
+        &[("Cookie", &cookie_pair)],
+    )
+    .await;
+    assert!(cookie_dev_head.contains("200 OK"), "{cookie_dev_head}");
+    let dev_val: Value = serde_json::from_str(&cookie_dev_body).unwrap();
+    assert_eq!(dev_val["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(dev_val["devices"][0]["device_id"], rec.device_id);
+
+    let (csrf_dev_head, _) = raw_http_hdrs(
+        addr,
+        "GET",
+        "/v1/devices?org_id=acme",
+        &[("Cookie", &cookie_pair), ("Origin", "http://evil.example")],
+    )
+    .await;
+    assert!(csrf_dev_head.contains("403"), "{csrf_dev_head}");
+
+    let (del_dev_head, del_dev_body) = raw_http_hdrs(
+        addr,
+        "DELETE",
+        &format!("/v1/devices/{}?org_id=acme", rec.device_id),
+        &[("Cookie", &cookie_pair)],
+    )
+    .await;
+    assert!(del_dev_head.contains("200 OK"), "{del_dev_head}: {del_dev_body}");
+
+    let (_, after_del_st) = raw_http(addr, "GET", "/v1/status?org_id=acme", Some(&op), None).await;
+    assert_eq!(after_del_st["devices_count"], 0);
+
+    // 4. Unified nav & Devices/Memory Guard UI assertions across all 3 HTML surfaces.
+    let dash = paas::render_dashboard_html(&repo);
+    assert!(!dash.chars().any(|c| ('\u{1F300}'..='\u{1FAFF}').contains(&c)));
+    for html in [
+        dash.as_str(),
+        approver::APPROVE_PAGE_HTML,
+        include_str!("assets/mcp_ui.html"),
+    ] {
+        for needle in [
+            "Overview",
+            "Approvals",
+            "MCP Hub",
+            "Devices",
+            "dashboard?tab=devices",
+            "#devices",
+        ] {
+            assert!(html.contains(needle), "HTML surface missing unified nav needle '{needle}'");
+        }
+    }
+    assert!(dash.contains("id=\"devices\""));
+    assert!(dash.contains("/v1/devices"));
+    assert!(dash.contains("memory-guard-badge"));
+    assert!(dash.contains("memory_guard_url"));
+
+    match prev_mem_url {
+        Some(v) => std::env::set_var("AOS_MEMORY_URL", v),
+        None => std::env::remove_var("AOS_MEMORY_URL"),
+    }
+}

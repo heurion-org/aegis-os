@@ -541,19 +541,17 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
         <span class="brand-sep">/</span>
         <span class="brand-sub">AEGIS OS</span>
       </div>
-      <nav class="nav-links" aria-label="Console Navigation">
-        <a href="https://heurion.org/" class="nav-link">Heurion.org</a>
-        <a href="https://heurion.org/aegis-os/" class="nav-link"><span data-zh>概览</span><span data-en>Overview</span></a>
-        <a id="dash-link" href="dashboard" class="nav-link"><span data-zh>控制台与配额</span><span data-en>Console &amp; Pricing</span></a>
-        <a id="mcp-ui-link" href="mcp-ui" class="nav-link"><span data-zh>MCP 市场</span><span data-en>MCP Registry</span></a>
-        <a id="app-link" href="app" class="nav-link"><span data-zh>远程终端 (/app)</span><span data-en>Remote (/app)</span></a>
-        <a href="https://github.com/heurion-org/aegis-os" target="_blank" rel="noopener" class="nav-link">GitHub ↗</a>
+      <nav class="nav-links" aria-label="Primary Navigation">
+        <a id="nav-dash-link" href="dashboard" class="nav-link"><span data-zh>总览</span><span data-en>Overview</span></a>
+        <a id="nav-approve-link" href="approve" class="nav-link nav-link-active"><span data-zh>审批</span><span data-en>Approvals</span></a>
+        <a id="nav-mcp-link" href="mcp-ui" class="nav-link"><span data-zh>MCP Hub</span><span data-en>MCP Hub</span></a>
+        <a id="nav-devices-link" href="dashboard?tab=devices#devices" class="nav-link"><span data-zh>设备</span><span data-en>Devices</span></a>
       </nav>
       <div class="nav-right">
         <span class="badge" id="mode-badge">Connecting…</span>
         <span class="badge badge-warn" id="pin-badge" style="display:none"><span data-zh>需 6 位 PIN / TOTP</span><span data-en>PIN / TOTP Required</span></span>
         <button type="button" class="lang-switch" id="lang-toggle" onclick="toggleLang()">中文</button>
-        <a id="dash-cta" class="nav-cta" href="dashboard"><span data-zh>控制台 →</span><span data-en>Console / Pro →</span></a>
+        <a id="dash-cta" class="nav-cta" href="dashboard"><span data-zh>控制台 →</span><span data-en>Console →</span></a>
       </div>
     </div>
   </header>
@@ -672,24 +670,31 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   let targetOrg = qs.get('org') || sessionStorage.getItem('aegis_org_id') || '';
   const mode = qs.get('mode') || 'cloud';
   const apiBase = location.pathname.startsWith('/aegis-cloud') ? '/aegis-cloud' : '';
-  ['dash-link', 'dash-cta', 'foot-dash-link'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.href = apiBase + '/dashboard';
-  });
   let authKey = hashParams.get('ticket') || hashParams.get('key') || sessionStorage.getItem('aegis_approve_key') || '';
   if (hashParams.get('ticket') || hashParams.get('key')) {
     sessionStorage.setItem('aegis_approve_key', authKey);
     history.replaceState(null, '', location.pathname + location.search);
   }
-  const appLinkEl = document.getElementById('app-link');
-  if (appLinkEl) {
-    appLinkEl.href = apiBase + '/app' + (authKey ? '#key=' + encodeURIComponent(authKey) : '');
-  }
-  const mcpUiLinkEl = document.getElementById('mcp-ui-link');
-  if (mcpUiLinkEl) {
+  const navDashEl = document.getElementById('nav-dash-link');
+  const navApproveEl = document.getElementById('nav-approve-link');
+  const navMcpEl = document.getElementById('nav-mcp-link');
+  const navDevicesEl = document.getElementById('nav-devices-link');
+  const dashCtaEl = document.getElementById('dash-cta');
+  const footDashEl = document.getElementById('foot-dash-link');
+  function updateNavLinks() {
     const orgQuery = targetOrg ? '?org=' + encodeURIComponent(targetOrg) + '&mode=' + encodeURIComponent(mode) : '?mode=' + encodeURIComponent(mode);
-    mcpUiLinkEl.href = apiBase + '/mcp-ui' + orgQuery + (authKey ? '#key=' + encodeURIComponent(authKey) : '');
+    const dashOrg = targetOrg ? '?org=' + encodeURIComponent(targetOrg) : '';
+    const frag = authKey ? '#key=' + encodeURIComponent(authKey) : '';
+    if (navDashEl) navDashEl.href = apiBase + '/dashboard' + dashOrg + frag;
+    if (dashCtaEl) dashCtaEl.href = apiBase + '/dashboard' + dashOrg + frag;
+    if (footDashEl) footDashEl.href = apiBase + '/dashboard' + dashOrg + frag;
+    if (navApproveEl) navApproveEl.href = apiBase + '/approve' + orgQuery + frag;
+    if (navMcpEl) navMcpEl.href = apiBase + '/mcp-ui' + orgQuery + frag;
+    if (navDevicesEl) {
+      navDevicesEl.href = apiBase + '/dashboard?tab=devices' + (targetOrg ? '&org=' + encodeURIComponent(targetOrg) : '') + '#devices';
+    }
   }
+  updateNavLinks();
 
   let requireTotp = false;
   let currentLang = localStorage.getItem('aegis_lang') || 'en';
@@ -724,16 +729,6 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
 
   function apiFetch(url, opts) {
     return fetch(url, Object.assign({ credentials: 'same-origin', headers: headers() }, opts || {}));
-  }
-
-  function updateNavLinks() {
-    if (appLinkEl) {
-      appLinkEl.href = apiBase + '/app' + (authKey ? '#key=' + encodeURIComponent(authKey) : '');
-    }
-    if (mcpUiLinkEl) {
-      const orgQuery = targetOrg ? '?org=' + encodeURIComponent(targetOrg) + '&mode=' + encodeURIComponent(mode) : '?mode=' + encodeURIComponent(mode);
-      mcpUiLinkEl.href = apiBase + '/mcp-ui' + orgQuery + (authKey ? '#key=' + encodeURIComponent(authKey) : '');
-    }
   }
 
   function unlockWithToken() {

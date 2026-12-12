@@ -481,13 +481,10 @@
       </div>
 
       <nav class="nav-links" aria-label="Primary Navigation">
-        <a href="https://heurion.org/" class="nav-link"><span data-zh>主站</span><span data-en>Heurion.org</span></a>
-        <a href="https://heurion.org/aegis-os/" class="nav-link"><span data-zh>概览</span><span data-en>Overview</span></a>
-        <a id="nav-approve-link" href="approve" class="nav-link"><span data-zh>边界审批 (/approve)</span><span data-en>Approvals (/approve)</span></a>
-        <a id="nav-mcp-link" href="mcp-ui" class="nav-link"><span data-zh>MCP 市场</span><span data-en>MCP Registry</span></a>
-        <a id="nav-dash-link" href="dashboard" class="nav-link nav-link-active"><span data-zh>我的控制台</span><span data-en>My Console</span></a>
-        <a id="nav-app-link" href="app" class="nav-link"><span data-zh>远程终端 (/app)</span><span data-en>Remote (/app)</span></a>
-        <a href="https://github.com/heurion-org/aegis-os" target="_blank" rel="noopener" class="nav-link">GitHub ↗</a>
+        <a id="nav-dash-link" href="dashboard" class="nav-link nav-link-active"><span data-zh>总览</span><span data-en>Overview</span></a>
+        <a id="nav-approve-link" href="approve" class="nav-link"><span data-zh>审批</span><span data-en>Approvals</span></a>
+        <a id="nav-mcp-link" href="mcp-ui" class="nav-link"><span data-zh>MCP Hub</span><span data-en>MCP Hub</span></a>
+        <a id="nav-devices-link" href="dashboard?tab=devices#devices" class="nav-link"><span data-zh>设备</span><span data-en>Devices</span></a>
       </nav>
 
       <div class="nav-right">
@@ -820,6 +817,37 @@
         </article>
       </div>
     </section>
+
+    <!-- 03 / PAIRED DEVICES & LOCAL GUARD -->
+    <section id="devices" class="sec-block" tabindex="-1">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-head-left">
+            <span class="sec-num">03 / PAIRED DEVICES</span>
+            <h2 class="sec-title">
+              <span data-zh>已配对设备与本地守护</span>
+              <span data-en>Paired Devices &amp; Local Guard</span>
+            </h2>
+          </div>
+          <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+            <span id="memory-guard-badge" class="badge badge-ok" style="display:none;"></span>
+            <span id="devices-count-badge" class="badge">0 DEVICES</span>
+            <button type="button" class="btn btn-ghost" onclick="refreshDevices()">
+              <span data-zh>刷新设备</span><span data-en>Refresh Devices</span>
+            </button>
+          </div>
+        </div>
+        <p id="devices-status-msg" style="font-family:var(--font-mono); font-size:0.74rem; margin-bottom:0.75rem; display:none;"></p>
+        <div class="card" style="padding:1.25rem 1.4rem;">
+          <div id="devices-list">
+            <p style="font-size:0.84rem; color:var(--ink-muted); margin:0;">
+              <span data-zh>正在加载已配对设备…</span>
+              <span data-en>Loading paired devices…</span>
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="foot" role="contentinfo">
@@ -850,14 +878,52 @@
     const qs = new URLSearchParams(location.search);
     const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
     const k = hashParams.get('key') || sessionStorage.getItem('aegis_approve_key') || '';
-    for (const id of ['nav-app-link', 'nav-app-mobile']) {
-      const el = document.getElementById(id);
-      if (el) el.href = apiBase + '/app' + (k ? '#key=' + encodeURIComponent(k) : '');
-    }
-    for (const [id, path] of [['nav-approve-link', '/approve'], ['foot-approve-link', '/approve'], ['nav-mcp-link', '/mcp-ui'], ['nav-dash-link', '/dashboard'], ['foot-dash-link', '/dashboard']]) {
+    const mobileAppEl = document.getElementById('nav-app-mobile');
+    if (mobileAppEl) mobileAppEl.href = apiBase + '/app' + (k ? '#key=' + encodeURIComponent(k) : '');
+    for (const [id, path] of [['nav-approve-link', '/approve'], ['foot-approve-link', '/approve'], ['nav-mcp-link', '/mcp-ui'], ['nav-dash-link', '/dashboard'], ['foot-dash-link', '/dashboard'], ['nav-devices-link', '/dashboard?tab=devices#devices']]) {
       const el = document.getElementById(id);
       if (el) el.href = apiBase + path;
     }
+
+    function isDevicesTabRequested() {
+      const p = new URLSearchParams(location.search);
+      return p.get('tab') === 'devices' || location.hash === '#devices';
+    }
+
+    function updateNavActiveState(devicesActive) {
+      const dashNav = document.getElementById('nav-dash-link');
+      const devNav = document.getElementById('nav-devices-link');
+      if (dashNav) dashNav.classList.toggle('nav-link-active', !devicesActive);
+      if (devNav) devNav.classList.toggle('nav-link-active', devicesActive);
+    }
+
+    function focusDevicesPanel(smooth) {
+      const el = document.getElementById('devices');
+      if (!el) return;
+      updateNavActiveState(true);
+      el.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
+      try {
+        el.focus({ preventScroll: true });
+      } catch (_) {
+        el.focus();
+      }
+    }
+
+    const navDevicesEl = document.getElementById('nav-devices-link');
+    if (navDevicesEl) {
+      navDevicesEl.addEventListener('click', (e) => {
+        e.preventDefault();
+        history.replaceState(null, '', apiBase + '/dashboard?tab=devices#devices');
+        focusDevicesPanel(true);
+      });
+    }
+    window.addEventListener('hashchange', () => {
+      if (isDevicesTabRequested()) {
+        focusDevicesPanel(true);
+      } else {
+        updateNavActiveState(false);
+      }
+    });
 
     const ESC_PAGE_SIZE = 3;
     const LEASE_PAGE_SIZE = 5;
@@ -950,6 +1016,8 @@
       applyLang(currentLang === 'zh' ? 'en' : 'zh');
       renderEscalations(lastEscalations);
       renderLeasesAndWorkspaces(lastLeasesData);
+      renderDevices(lastDevicesList);
+      renderMemoryGuardBadge(lastMemoryGuardUrl);
       refreshAll();
     }
     applyLang(currentLang);
@@ -1134,10 +1202,8 @@
       if (ident && (ident.startsWith('aop_') || ident.startsWith('ak_live_') || ident.startsWith('ast_'))) {
         authKey = ident;
         sessionStorage.setItem('aegis_approve_key', authKey);
-        for (const id of ['nav-app-link', 'nav-app-mobile']) {
-          const el = document.getElementById(id);
-          if (el) el.href = apiBase + '/app#key=' + encodeURIComponent(authKey);
-        }
+        const mobEl = document.getElementById('nav-app-mobile');
+        if (mobEl) mobEl.href = apiBase + '/app#key=' + encodeURIComponent(authKey);
         msgEl.style.color = 'var(--accent)';
         msgEl.textContent = currentLang === 'zh' ? '已保存会话令牌，正在加载状态…' : 'Session token saved; loading status…';
         refreshAll();
@@ -1857,6 +1923,156 @@
       }
     }
 
+    let lastDevicesList = [];
+    let lastMemoryGuardUrl = '';
+
+    function renderMemoryGuardBadge(memoryGuardUrl) {
+      lastMemoryGuardUrl = typeof memoryGuardUrl === 'string' ? memoryGuardUrl.trim() : '';
+      const badge = document.getElementById('memory-guard-badge');
+      if (!badge) return;
+      if (!lastMemoryGuardUrl) {
+        badge.style.display = 'none';
+        badge.textContent = '';
+        return;
+      }
+      badge.style.display = 'inline-flex';
+      badge.textContent = (currentLang === 'zh' ? 'Local Memory Guard: ' : 'Local Memory Guard: ') + lastMemoryGuardUrl;
+    }
+
+    function formatDeviceLastSeen(ms) {
+      const n = Number(ms || 0);
+      if (!n || n <= 0) return currentLang === 'zh' ? '从未活跃' : 'Never';
+      try {
+        return new Date(n).toLocaleString();
+      } catch (_) {
+        return String(n);
+      }
+    }
+
+    function renderDevices(devices) {
+      lastDevicesList = Array.isArray(devices) ? devices : [];
+      const root = document.getElementById('devices-list');
+      const countBadge = document.getElementById('devices-count-badge');
+      const activeCount = lastDevicesList.filter(d => !d.revoked_at_ms).length;
+      if (countBadge) {
+        countBadge.className = activeCount > 0 ? 'badge badge-ok' : 'badge';
+        countBadge.textContent = activeCount + ' ACTIVE / ' + lastDevicesList.length + ' TOTAL';
+      }
+      if (!root) return;
+      root.replaceChildren();
+      if (!lastDevicesList.length) {
+        const p = document.createElement('p');
+        p.style.cssText = 'font-size:0.84rem; color:var(--ink-muted); margin:0;';
+        p.textContent = currentLang === 'zh'
+          ? '当前组织下暂无已配对设备。可通过 `aegis-os relay pair` 配对本地工作站或移动端设备。'
+          : 'No paired devices registered under this org yet. Pair a workstation or mobile device via `aegis-os relay pair`.';
+        root.appendChild(p);
+        return;
+      }
+      for (const d of lastDevicesList) {
+        const row = document.createElement('div');
+        row.className = 'item-row';
+
+        const leftDiv = document.createElement('div');
+        leftDiv.style.minWidth = '0';
+
+        const titleLine = document.createElement('div');
+        titleLine.style.cssText = 'display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;';
+        const nameStrong = document.createElement('strong');
+        nameStrong.style.cssText = 'font-size:0.88rem; color:var(--ink);';
+        nameStrong.textContent = d.name || d.device_id || 'device';
+        titleLine.appendChild(nameStrong);
+
+        const roleBadge = document.createElement('span');
+        roleBadge.className = d.is_root ? 'badge badge-ok' : 'badge';
+        roleBadge.textContent = d.is_root ? 'ROOT' : 'LEAF';
+        titleLine.appendChild(roleBadge);
+
+        if (d.revoked_at_ms) {
+          const revBadge = document.createElement('span');
+          revBadge.className = 'badge badge-err';
+          revBadge.textContent = 'REVOKED';
+          titleLine.appendChild(revBadge);
+        }
+        leftDiv.appendChild(titleLine);
+
+        const metaDiv = document.createElement('div');
+        metaDiv.style.cssText = 'font-size:0.75rem; color:var(--ink-muted); margin-top:0.2rem; word-break:break-all;';
+        const idCode = document.createElement('code');
+        idCode.textContent = d.device_id || '';
+        metaDiv.appendChild(idCode);
+        const platText = d.platform ? ' · ' + d.platform : '';
+        const seenLabel = (currentLang === 'zh' ? ' · 最近活跃: ' : ' · Last seen: ') + formatDeviceLastSeen(d.last_seen_ms);
+        metaDiv.appendChild(document.createTextNode(platText + seenLabel));
+        leftDiv.appendChild(metaDiv);
+
+        row.appendChild(leftDiv);
+
+        const rightDiv = document.createElement('div');
+        rightDiv.style.cssText = 'display:flex; align-items:center; gap:0.45rem; flex-shrink:0;';
+        if (!d.revoked_at_ms && d.device_id) {
+          const revBtn = document.createElement('button');
+          revBtn.type = 'button';
+          revBtn.className = 'btn btn-danger';
+          revBtn.style.cssText = 'padding:0.24rem 0.65rem; font-size:0.74rem;';
+          revBtn.textContent = currentLang === 'zh' ? '吊销设备' : 'Revoke';
+          revBtn.onclick = () => revokeDevice(d.device_id);
+          rightDiv.appendChild(revBtn);
+        }
+        row.appendChild(rightDiv);
+
+        root.appendChild(row);
+      }
+    }
+
+    async function refreshDevices() {
+      const msgEl = document.getElementById('devices-status-msg');
+      try {
+        const devUrl = apiBase + '/v1/devices' + (currentOrgId && currentOrgId !== '*' ? '?org_id=' + encodeURIComponent(currentOrgId) : '');
+        const res = await apiFetch(devUrl);
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) {
+            renderDevices([]);
+            return;
+          }
+          throw new Error('HTTP ' + res.status);
+        }
+        const data = await res.json();
+        if (msgEl) msgEl.style.display = 'none';
+        renderDevices(Array.isArray(data.devices) ? data.devices : []);
+      } catch (e) {
+        if (msgEl) {
+          msgEl.style.display = 'block';
+          msgEl.style.color = 'var(--danger)';
+          msgEl.textContent = (currentLang === 'zh' ? '加载设备失败：' : 'Failed to load devices: ') + e.message;
+        }
+      }
+    }
+
+    async function revokeDevice(deviceId) {
+      if (!deviceId) return;
+      const msgEl = document.getElementById('devices-status-msg');
+      try {
+        const url = apiBase + '/v1/devices/' + encodeURIComponent(deviceId) +
+          (currentOrgId && currentOrgId !== '*' ? '?org_id=' + encodeURIComponent(currentOrgId) : '');
+        const res = await apiFetch(url, { method: 'DELETE' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        if (msgEl) {
+          msgEl.style.display = 'block';
+          msgEl.style.color = 'var(--accent)';
+          msgEl.textContent = (currentLang === 'zh' ? '已吊销设备：' : 'Revoked device: ') + deviceId;
+        }
+        await refreshDevices();
+      } catch (e) {
+        if (msgEl) {
+          msgEl.style.display = 'block';
+          msgEl.style.color = 'var(--danger)';
+          msgEl.textContent = (currentLang === 'zh' ? '吊销设备失败：' : 'Revoke device failed: ') + e.message;
+        }
+      }
+    }
+
     async function refreshAll() {
       const connBadge = document.getElementById('conn-badge');
       const totpBadge = document.getElementById('totp-status-badge');
@@ -1884,6 +2100,8 @@
           }
           const fp = document.getElementById('friction-panel');
           if (fp) fp.style.display = 'none';
+          renderMemoryGuardBadge(null);
+          renderDevices([]);
           return;
         }
         if (!res.ok) {
@@ -1893,6 +2111,7 @@
         if (data.org_id && data.org_id !== '*') {
           currentOrgId = data.org_id;
         }
+        renderMemoryGuardBadge(data.memory_guard_url);
         const activeOrg = currentOrgId ||
           (Array.isArray(data.pending_escalations) && data.pending_escalations[0] && data.pending_escalations[0].org_id) ||
           (Array.isArray(data.peers) && data.peers[0] && data.peers[0].org_id) ||
@@ -1935,6 +2154,7 @@
 
         renderEscalations(Array.isArray(data.pending_escalations) ? data.pending_escalations : []);
         renderLeasesAndWorkspaces(data);
+        await refreshDevices();
         await refreshFrictionPanel();
       } catch (e) {
         if (connBadge) {
@@ -1944,6 +2164,11 @@
       }
     }
 
+    if (isDevicesTabRequested()) {
+      focusDevicesPanel(false);
+    } else {
+      updateNavActiveState(false);
+    }
     refreshAll();
     setInterval(refreshAll, 5000);
   </script>
