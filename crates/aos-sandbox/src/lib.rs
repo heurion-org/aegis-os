@@ -1536,14 +1536,20 @@ impl NativeOsSandboxInstance {
             self.config.org_agent_pub_dir.to_string_lossy().to_string(),
             self.config.org_agent_pub_dir.to_string_lossy().to_string(),
         ]);
+        let agent_home_str = self.config.agent_home_dir.to_string_lossy().into_owned();
+        args.extend([
+            "--dir".to_string(),
+            "/run/aegis".to_string(),
+            "--dir".to_string(),
+            "/run/aegis/agent".to_string(),
+            "--bind".to_string(),
+            agent_home_str,
+            "/run/aegis/agent".to_string(),
+        ]);
         let agent_tmp = self.config.agent_home_dir.join("tmp");
         if agent_tmp.is_dir() {
             let agent_tmp_str = agent_tmp.to_string_lossy().into_owned();
             args.extend([
-                "--dir".to_string(),
-                "/run/aegis".to_string(),
-                "--dir".to_string(),
-                "/run/aegis/agent".to_string(),
                 "--dir".to_string(),
                 "/run/aegis/agent/tmp".to_string(),
                 "--bind".to_string(),
@@ -1827,6 +1833,7 @@ fn is_reserved_sandbox_env_key(k: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: `sandbox_check` is exported by macOS `libsystem_sandbox` with the C ABI `(pid_t, *const c_char, c_int) -> c_int`.
 unsafe extern "C" {
     fn sandbox_check(pid: libc::pid_t, operation: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
 }
@@ -3355,7 +3362,7 @@ mod tests {
             tier: IsolationTier::NativeOsSandbox,
             limits: ResourceLimits::default(),
             workspace_dir: ws,
-            agent_home_dir: home,
+            agent_home_dir: home.clone(),
             org_shared_ro_dir: tmp.path().join("ro"),
             org_agent_pub_dir: tmp.path().join("pub"),
             egress_proxy_addr: None,
@@ -3369,12 +3376,18 @@ mod tests {
             .windows(2)
             .position(|w| w == ["--tmpfs", "/run"])
             .expect("expected --tmpfs /run in bwrap args");
+        let home_str = home.to_string_lossy().to_string();
+        let home_bind_pos = args
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[1] == home_str && w[2] == "/run/aegis/agent")
+            .expect("expected --bind <agent_home> /run/aegis/agent");
         let home_tmp_str = home_tmp.to_string_lossy().to_string();
         let bind_pos = args
             .windows(3)
             .position(|w| w[0] == "--bind" && w[1] == home_tmp_str && w[2] == "/run/aegis/agent/tmp")
             .expect("expected --bind <agent_home>/tmp /run/aegis/agent/tmp");
-        assert!(tmp_run_pos < bind_pos);
+        assert!(tmp_run_pos < home_bind_pos);
+        assert!(home_bind_pos < bind_pos);
     }
 
     #[cfg(target_os = "macos")]

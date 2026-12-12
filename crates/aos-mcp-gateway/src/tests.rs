@@ -10912,3 +10912,190 @@ async fn batch6_2_unified_console_next_redirect_and_devices_cookie_guard() {
         None => std::env::remove_var("AOS_MEMORY_URL"),
     }
 }
+
+#[tokio::test]
+async fn fs_read_and_import_resolve_own_sandbox_agent_home_artifacts_without_exposing_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = dir.path().join("rt");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "# repo\n").unwrap();
+
+    let kernel = Arc::new(AegisRuntimeKernel::new(&rt).await.unwrap());
+    let agent = AgentIdentity::new("acme", "art-agent", "Developer");
+    let env = kernel
+        .ensure_agent_environment(
+            agent.clone(),
+            &repo,
+            IsolationTier::NativeOsSandbox,
+            vec!["*".to_string()],
+        )
+        .await
+        .unwrap();
+
+    let brain_dir = env
+        .sandbox
+        .config()
+        .agent_home_dir
+        .join(".gemini/antigravity-cli/brain/conv-123");
+    let tmp_dir = env.sandbox.config().agent_home_dir.join("tmp");
+    let run_dir = env.sandbox.config().agent_home_dir.join(".run");
+    let claude_dir = env.sandbox.config().agent_home_dir.join(".claude");
+    std::fs::create_dir_all(&brain_dir).unwrap();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(&claude_dir).unwrap();
+
+    let cameo_bytes: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIFfakejpegdata";
+    std::fs::write(brain_dir.join("cameo.jpg"), cameo_bytes).unwrap();
+    std::fs::write(tmp_dir.join("note.txt"), "hello from sandbox tmp\n").unwrap();
+    std::fs::write(run_dir.join("aegis-broker.json"), "{\"token\":\"secret\"}").unwrap();
+    std::fs::write(claude_dir.join(".credentials.json"), "{\"oauth\":\"secret\"}").unwrap();
+
+    // 1. fs_read supports /run/aegis/agent/.gemini/antigravity-cli/brain/... (multimodal image) and /run/aegis/agent/tmp/...
+    let img_res = kernel
+        .call_tool(
+            &agent,
+            "fs_read",
+            json!({ "path": "/run/aegis/agent/.gemini/antigravity-cli/brain/conv-123/cameo.jpg" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_res["encoding"], "image");
+    assert_eq!(img_res["mime_type"], "image/jpeg");
+
+    let tmp_res = kernel
+        .call_tool(
+            &agent,
+            "fs_read",
+            json!({ "path": "/run/aegis/agent/tmp/note.txt" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tmp_res["content"], "hello from sandbox tmp\n");
+
+    // Protected subdirectories inside /run/aegis/agent must remain blocked!
+    assert!(kernel
+        .call_tool(
+            &agent,
+            "fs_read",
+            json!({ "path": "/run/aegis/agent/.run/aegis-broker.json" }),
+        )
+        .await
+        .is_err());
+    assert!(kernel
+        .call_tool(
+            &agent,
+            "fs_read",
+            json!({ "path": "/run/aegis/agent/.claude/.credentials.json" }),
+        )
+        .await
+        .is_err());
+
+    // 2. fs_import_file accepts `host_path` alias and safely maps own artifact path `/run/aegis/agent/.gemini/antigravity-cli/brain/...`
+    let ask = kernel
+        .call_tool(
+            &agent,
+            "fs_import_file",
+            json!({
+                "host_path": "/run/aegis/agent/.gemini/antigravity-cli/brain/conv-123/cameo.jpg",
+                "import_to": "shadow",
+                "dst_path": "assets/cameo.jpg"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask["status"], "approval_required", "{ask}");
+    let esc_id = ask["escalation_id"].as_str().unwrap();
+    kernel
+        .policy
+        .approve_escalation(esc_id, 0, "user")
+        .await
+        .unwrap();
+    let done = kernel
+        .call_tool(
+            &agent,
+            "fs_import_file",
+            json!({
+                "host_path": "/run/aegis/agent/.gemini/antigravity-cli/brain/conv-123/cameo.jpg",
+                "import_to": "shadow",
+                "dst_path": "assets/cameo.jpg"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["status"], "imported_from_host", "{done}");
+    assert_eq!(
+        std::fs::read(env.workspace.shadow_root().join("assets/cameo.jpg")).unwrap(),
+        cameo_bytes
+    );
+
+    // Protected runtime files inside /run/aegis/agent must still be blocked for fs_import_file!
+    assert!(kernel
+        .call_tool(
+            &agent,
+            "fs_import_file",
+            json!({
+                "src_host_path": "/run/aegis/agent/.run/aegis-broker.json",
+                "dst_path": "leak.json"
+            }),
+        )
+        .await
+        .is_err());
+
+    // 3. `~/` artifact paths resolve identically for `fs_read` and `fs_import_file`, while `~/.run/...` stays blocked
+    let tilde_read = kernel
+        .call_tool(
+            &agent,
+            "fs_read",
+            json!({ "path": "~/.gemini/antigravity-cli/brain/conv-123/cameo.jpg" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tilde_read["encoding"], "image");
+    assert!(kernel
+        .call_tool(
+            &agent,
+            "fs_read",
+            json!({ "path": "~/.run/aegis-broker.json" }),
+        )
+        .await
+        .is_err());
+
+    let tilde_ask = kernel
+        .call_tool(
+            &agent,
+            "fs_import_file",
+            json!({
+                "src_host_path": "~/.gemini/antigravity-cli/brain/conv-123/cameo.jpg",
+                "import_to": "shadow",
+                "dst_path": "assets/cameo_tilde.jpg"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tilde_ask["status"], "approval_required", "{tilde_ask}");
+    let tilde_esc_id = tilde_ask["escalation_id"].as_str().unwrap();
+    kernel
+        .policy
+        .approve_escalation(tilde_esc_id, 0, "user")
+        .await
+        .unwrap();
+    let tilde_done = kernel
+        .call_tool(
+            &agent,
+            "fs_import_file",
+            json!({
+                "src_host_path": "~/.gemini/antigravity-cli/brain/conv-123/cameo.jpg",
+                "import_to": "shadow",
+                "dst_path": "assets/cameo_tilde.jpg"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tilde_done["status"], "imported_from_host", "{tilde_done}");
+    assert_eq!(
+        std::fs::read(env.workspace.shadow_root().join("assets/cameo_tilde.jpg")).unwrap(),
+        cameo_bytes
+    );
+}

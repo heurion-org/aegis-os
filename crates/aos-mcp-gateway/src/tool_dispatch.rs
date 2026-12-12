@@ -1004,6 +1004,7 @@ impl AegisRuntimeKernel {
                 let workspace_mode = match scope {
                     FsScope::Shadow => "cow_shadow",
                     FsScope::TmpDir => "agent_tmp",
+                    FsScope::AgentArtifact => "agent_home_artifact",
                 };
                 let read_meta = std::fs::symlink_metadata(&full_path)?;
                 if read_meta.file_type().is_symlink() || !read_meta.is_file() {
@@ -1042,6 +1043,20 @@ impl AegisRuntimeKernel {
                             })?
                             .to_path_buf();
                         (tmp_root, rel)
+                    }
+                    FsScope::AgentArtifact => {
+                        let canon_home =
+                            std::fs::canonicalize(&env.sandbox.config().agent_home_dir)?;
+                        let rel = full_path
+                            .strip_prefix(&canon_home)
+                            .with_context(|| {
+                                format!(
+                                    "Resolved path '{}' escaped agent home directory",
+                                    clean
+                                )
+                            })?
+                            .to_path_buf();
+                        (canon_home, rel)
                     }
                     FsScope::Shadow => {
                         let canon_shadow = std::fs::canonicalize(env.workspace.shadow_root())?;
@@ -1268,6 +1283,9 @@ impl AegisRuntimeKernel {
                 let status = match scope {
                     FsScope::Shadow => "written_to_cow_shadow",
                     FsScope::TmpDir => "written_to_agent_tmp",
+                    FsScope::AgentArtifact => {
+                        bail!("Refusing fs_write on read-only agent artifact scope")
+                    }
                 };
                 Ok(json!({
                     "status": status,
@@ -1539,6 +1557,9 @@ impl AegisRuntimeKernel {
                 let status = match scope {
                     FsScope::Shadow => "deleted_in_cow_shadow",
                     FsScope::TmpDir => "deleted_in_agent_tmp",
+                    FsScope::AgentArtifact => {
+                        bail!("Refusing fs_delete on read-only agent artifact scope")
+                    }
                 };
                 Ok(json!({
                     "status": status,

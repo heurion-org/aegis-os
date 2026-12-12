@@ -110,13 +110,75 @@ pub(crate) fn shadow_path_for_read(root: &Path, host_root: &Path, rel: &str) -> 
 pub(crate) enum FsScope {
     Shadow,
     TmpDir,
+    AgentArtifact,
 }
+
+pub(crate) const AGENT_SANDBOX_HOME_PREFIX: &str = "/run/aegis/agent/";
 
 pub(crate) fn strip_tmpdir_prefix(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     trimmed
         .strip_prefix("$TMPDIR/")
         .or_else(|| trimmed.strip_prefix("${TMPDIR}/"))
+        .or_else(|| trimmed.strip_prefix("/run/aegis/agent/tmp/"))
+}
+
+pub(crate) fn strip_sandbox_agent_home_prefix(raw: &str) -> Option<&str> {
+    raw.trim().strip_prefix(AGENT_SANDBOX_HOME_PREFIX)
+}
+
+/// Safe caller-owned artifact subpaths inside `agent_home_dir` that may be read/imported via
+/// `/run/aegis/agent/...` without exposing protected configs or tokens (`.run/`, `.claude/`,
+/// `.codex/`, `.config/`, `.opencode/`, `.hermes/`, `.ssh/`, `.env*`).
+pub(crate) fn safe_agent_home_artifact_root(rel: &Path) -> Option<PathBuf> {
+    let mut comps = rel.components();
+    let first = comps.next()?.as_os_str().to_str()?;
+    match first {
+        "tmp" => Some(PathBuf::from("tmp")),
+        "imports" => Some(PathBuf::from("imports")),
+        ".gemini" => {
+            let second = comps.next()?.as_os_str().to_str()?;
+            let third = comps.next()?.as_os_str().to_str()?;
+            if second == "antigravity-cli" && third == "brain" && comps.next().is_some() {
+                Some(PathBuf::from(".gemini/antigravity-cli/brain"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_agent_home_artifact_for_read(
+    agent_home_dir: &Path,
+    rel: &Path,
+) -> anyhow::Result<PathBuf> {
+    let Some(allowed_subroot) = safe_agent_home_artifact_root(rel) else {
+        bail!(
+            "Refusing to read '/run/aegis/agent/{}': path is outside allowed sandbox artifact directories (tmp/, imports/, .gemini/antigravity-cli/brain/)",
+            rel.display()
+        );
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if AegisPolicyKernel::is_forbidden_import_source(&rel_str) {
+        bail!(
+            "Blocked by Aegis OS policy: reading protected path '/run/aegis/agent/{}' is forbidden",
+            rel_str
+        );
+    }
+    let full = agent_home_dir.join(rel);
+    let real = std::fs::canonicalize(&full)
+        .with_context(|| format!("File '/run/aegis/agent/{}' not found", rel.display()))?;
+    let canon_home = std::fs::canonicalize(agent_home_dir)?;
+    let canon_allowed = std::fs::canonicalize(agent_home_dir.join(&allowed_subroot))
+        .with_context(|| format!("Sandbox artifact root '{}' not found", allowed_subroot.display()))?;
+    if !real.starts_with(&canon_home) || !real.starts_with(&canon_allowed) {
+        bail!(
+            "Refusing to read '/run/aegis/agent/{}': resolves outside allowed sandbox artifact directory",
+            rel.display()
+        );
+    }
+    Ok(real)
 }
 
 pub(crate) fn ensure_agent_tmp_dir_no_symlink(agent_home_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -146,6 +208,9 @@ pub(crate) fn anchored_root_and_rel(
             let tmp_root = ensure_agent_tmp_dir_no_symlink(agent_home_dir)?;
             let rel = clean.strip_prefix("$TMPDIR/").unwrap_or(clean);
             Ok((tmp_root, PathBuf::from(rel)))
+        }
+        FsScope::AgentArtifact => {
+            bail!("Refusing mutating path resolution on read-only agent artifact scope")
         }
     }
 }
@@ -215,6 +280,17 @@ pub(crate) fn resolve_fs_path_for_read(
         return Ok((
             FsScope::TmpDir,
             format!("$TMPDIR/{}", rel_path.to_string_lossy()),
+            real,
+        ));
+    }
+    if let Some(agent_rel_raw) =
+        strip_sandbox_agent_home_prefix(trimmed).or_else(|| trimmed.strip_prefix("~/"))
+    {
+        let rel = shadow_relative(agent_rel_raw)?;
+        let real = resolve_agent_home_artifact_for_read(agent_home_dir, &rel)?;
+        return Ok((
+            FsScope::AgentArtifact,
+            format!("/run/aegis/agent/{}", rel.to_string_lossy().replace('\\', "/")),
             real,
         ));
     }

@@ -390,7 +390,7 @@ impl AegisRuntimeKernel {
                 },
                 {
                     "name": "fs_import_file",
-                    "description": "[Lease-Gated] Request human approval (SHA-256 pinned) to import one or a batch of regular host files from outside the workspace (e.g. ~/Documents, ~/Downloads) into `<agent_home>/imports/` (default, keeps git diff clean) or explicitly into your CoW shadow (`import_to: 'shadow'`). Pass `src_host_path` (single) OR `files: [{ src_host_path, dst_path? }]` (batch under a single approval). Credential paths and `.env*` secrets are strictly blocked.",
+                    "description": "[Lease-Gated] Request human approval (SHA-256 pinned) to import one or a batch of regular host files from outside the workspace (e.g. ~/Documents, ~/Downloads) or caller-owned sandbox artifact paths (`/run/aegis/agent/.gemini/antigravity-cli/brain/...`, `~/.gemini/antigravity-cli/brain/...`, `/run/aegis/agent/tmp/...`, which are also directly readable via `fs_read` and `proc_exec`) into `<agent_home>/imports/` (default, keeps git diff clean) or explicitly into your CoW shadow (`import_to: 'shadow'`). Pass `src_host_path` (single, alias `host_path`) OR `files: [{ src_host_path, dst_path? }]` (batch under a single approval). Credential paths and `.env*` secrets are strictly blocked.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {

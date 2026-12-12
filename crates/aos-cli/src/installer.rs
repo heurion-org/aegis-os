@@ -2379,8 +2379,10 @@ mod install_tests {
             "{err_ancestor}"
         );
 
+        let unrelated_home = Path::new("/var/empty/unrelated_home");
         let err_shallow =
-            super::purge_runtime_root(Path::new("/tmp"), &home, false, "test").unwrap_err();
+            super::purge_runtime_root(Path::new("/tmp"), unrelated_home, false, "test")
+                .unwrap_err();
         assert!(err_shallow.to_string().contains("shallow"), "{err_shallow}");
 
         assert!(sentinel.exists());

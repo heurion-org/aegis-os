@@ -582,6 +582,7 @@ impl AegisRuntimeKernel {
             let scope_label = match scope {
                 FsScope::Shadow => "CoW shadow workspace",
                 FsScope::TmpDir => "$TMPDIR",
+                FsScope::AgentArtifact => "agent artifact directory",
             };
             bail!(
                 "Target snippet not found in '{}' inside {}",
@@ -630,6 +631,9 @@ impl AegisRuntimeKernel {
         let status = match scope {
             FsScope::Shadow => "edited_in_cow_shadow",
             FsScope::TmpDir => "edited_in_agent_tmp",
+            FsScope::AgentArtifact => {
+                bail!("Refusing fs_edit on read-only agent artifact scope")
+            }
         };
         Ok(json!({
             "status": status,

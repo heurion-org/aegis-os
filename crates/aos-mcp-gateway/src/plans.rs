@@ -927,6 +927,7 @@ impl AegisRuntimeKernel {
 
         let single_src = args
             .get("src_host_path")
+            .or_else(|| args.get("host_path"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -962,6 +963,7 @@ impl AegisRuntimeKernel {
                 for (idx, item) in arr.iter().enumerate() {
                     let src = item
                         .get("src_host_path")
+                        .or_else(|| item.get("host_path"))
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -1020,7 +1022,37 @@ impl AegisRuntimeKernel {
             if raw_src.contains('\0') {
                 bail!("Invalid 'src_host_path' containing NUL byte");
             }
-            let expanded = expand_home_tilde(&raw_src);
+            let (expanded, own_agent_artifact_subroot) =
+                if let Some(agent_rel_raw) = fs_transfer::strip_sandbox_agent_home_prefix(&raw_src)
+                {
+                    let agent_rel = shadow_relative(agent_rel_raw)?;
+                    let Some(allowed_subroot) = fs_transfer::safe_agent_home_artifact_root(&agent_rel)
+                    else {
+                        bail!(
+                            "Blocked by Aegis OS Ring-0 policy: importing protected sandbox path '{}' is forbidden (only host files or own artifact subpaths tmp/, imports/, .gemini/antigravity-cli/brain/ are allowed)",
+                            raw_src
+                        );
+                    };
+                    (
+                        env.sandbox.config().agent_home_dir.join(&agent_rel),
+                        Some(allowed_subroot),
+                    )
+                } else {
+                    let tilde_artifact = raw_src.trim().strip_prefix("~/").and_then(|rest| {
+                        let agent_rel = shadow_relative(rest).ok()?;
+                        let allowed_subroot =
+                            fs_transfer::safe_agent_home_artifact_root(&agent_rel)?;
+                        let candidate = env.sandbox.config().agent_home_dir.join(&agent_rel);
+                        std::fs::symlink_metadata(&candidate)
+                            .ok()
+                            .map(|_| (candidate, allowed_subroot))
+                    });
+                    if let Some((candidate, allowed_subroot)) = tilde_artifact {
+                        (candidate, Some(allowed_subroot))
+                    } else {
+                        (expand_home_tilde(&raw_src), None)
+                    }
+                };
             if !expanded.is_absolute() {
                 bail!("'src_host_path' must be an absolute path (or ~/...): '{}'", raw_src);
             }
@@ -1039,8 +1071,17 @@ impl AegisRuntimeKernel {
                 );
             }
 
-            let sym_meta = std::fs::symlink_metadata(&expanded)
-                .with_context(|| format!("Host source file '{}' not found", expanded.display()))?;
+            let sym_meta = std::fs::symlink_metadata(&expanded).with_context(|| {
+                if own_agent_artifact_subroot.is_some() {
+                    format!(
+                        "Sandbox artifact '{}' not found in agent home ('{}')",
+                        raw_src,
+                        expanded.display()
+                    )
+                } else {
+                    format!("Host source file '{}' not found", expanded.display())
+                }
+            })?;
             if sym_meta.file_type().is_symlink() {
                 bail!(
                     "Refusing to import trailing symlink '{}' from host",
@@ -1071,7 +1112,17 @@ impl AegisRuntimeKernel {
                     canon_src.display()
                 );
             }
-            if canon_src.starts_with(&canon_rt) {
+            if let Some(ref allowed_subroot) = own_agent_artifact_subroot {
+                let canon_home = std::fs::canonicalize(&env.sandbox.config().agent_home_dir)?;
+                let canon_allowed =
+                    std::fs::canonicalize(env.sandbox.config().agent_home_dir.join(allowed_subroot))?;
+                if !canon_src.starts_with(&canon_home) || !canon_src.starts_with(&canon_allowed) {
+                    bail!(
+                        "Blocked by Aegis OS Ring-0 policy: sandbox artifact '{}' resolves outside allowed directory",
+                        raw_src
+                    );
+                }
+            } else if canon_src.starts_with(&canon_rt) {
                 bail!(
                     "Blocked by Aegis OS Ring-0 policy: importing directly from Aegis runtime directory '{}' is forbidden",
                     canon_src.display()
