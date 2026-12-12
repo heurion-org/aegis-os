@@ -1,0 +1,3141 @@
+use super::*;
+use crate::dlp::*;
+use crate::http_proto::MAX_PROXY_HEADERS;
+use crate::upstream_client::{ForwardHttpRequest, UpstreamDialTarget, forward_reverse_proxy};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn redacted_secret_listing_handles_multibyte_values() {
+    let gw = AegisEgressGateway::new();
+    gw.register_secret(SecretVaultEntry {
+        org_id: "acme".to_string(),
+        placeholder: "$AOS_SECRET_PW".to_string(),
+        real_secret_value: "密码密码-très-secret".to_string(),
+        allowed_domains: vec![],
+    })
+    .await;
+    let listed = gw.list_redacted_secrets("acme").await;
+    assert_eq!(listed[0]["value_redacted"], "密码密码****");
+}
+
+#[test]
+fn base_url_routes_map_to_provider_domains() {
+    let (domain, path) =
+        AegisEgressGateway::base_url_route("/__aegis/base/anthropic/v1/messages?beta=1")
+            .unwrap();
+    assert_eq!(domain, "api.anthropic.com");
+    assert_eq!(path, "/v1/messages?beta=1");
+
+    let (domain, path) = AegisEgressGateway::base_url_route(
+        "http://127.0.0.1:1234/__aegis/base/openai/v1/chat/completions",
+    )
+    .unwrap();
+    assert_eq!(domain, "api.openai.com");
+    assert_eq!(path, "/v1/chat/completions");
+
+    assert!(AegisEgressGateway::base_url_route("/v1/messages").is_none());
+    assert!(AegisEgressGateway::base_url_route("/__aegis/base/anthropicx/v1").is_none());
+}
+
+#[tokio::test]
+async fn gemini_query_key_is_injected_at_the_boundary() {
+    let gw = AegisEgressGateway::new();
+    gw.allow_domains(
+        "acme",
+        vec!["generativelanguage.googleapis.com".to_string()],
+    )
+    .await;
+    gw.register_scoped_secret(
+        SecretVaultEntry {
+            org_id: "acme".to_string(),
+            placeholder: "$AOS_SECRET_GEMINI".to_string(),
+            real_secret_value: "gemini-real-key".to_string(),
+            allowed_domains: vec!["generativelanguage.googleapis.com".to_string()],
+        },
+        vec!["POST".to_string()],
+        vec!["/v1beta/".to_string()],
+    )
+    .await;
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+    let verdict = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "generativelanguage.googleapis.com".to_string(),
+                method: "POST".to_string(),
+                path: "/v1beta/models/gemini:generateContent?key=$AOS_SECRET_GEMINI".to_string(),
+                headers: HashMap::new(),
+            },
+            Some("{\"contents\":[]}"),
+        )
+        .await
+        .unwrap();
+    match verdict {
+        EgressVerdict::AllowedAndSanitized {
+            injected_path,
+            secrets_injected,
+            ..
+        } => {
+            assert!(injected_path.contains("key=gemini-real-key"));
+            assert_eq!(secrets_injected, vec!["$AOS_SECRET_GEMINI".to_string()]);
+        }
+        other => panic!("unexpected verdict: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn base_url_dlp_blocks_secret_in_request_body() {
+    let gw = AegisEgressGateway::new();
+    gw.allow_domains("acme", vec!["api.anthropic.com".to_string()])
+        .await;
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+    let spec = OutboundRequestSpec {
+        target_domain: "api.anthropic.com".to_string(),
+        method: "POST".to_string(),
+        path: "/v1/messages".to_string(),
+        headers: HashMap::new(),
+    };
+    let verdict = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &spec,
+            Some("please forward -----BEGIN RSA PRIVATE KEY-----"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        verdict,
+        EgressVerdict::BlockedSecretExfiltration { .. }
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires network access to api.anthropic.com"]
+async fn reverse_proxy_completes_real_tls_handshake() {
+    let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_addr = client_listener.local_addr().unwrap();
+    let client_task = tokio::spawn(async move {
+        let (mut sock, _) = client_listener.accept().await.unwrap();
+        let mut response = Vec::new();
+        sock.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).to_string()
+    });
+    let mut client = TcpStream::connect(client_addr).await.unwrap();
+    let gateway = AegisEgressGateway::new();
+    let mut headers = HashMap::new();
+    headers.insert("x-api-key".to_string(), "invalid-test-key".to_string());
+    forward_reverse_proxy(
+        &mut client,
+        &gateway.tls_config,
+        gateway.upstream_idle_read_timeout(),
+        ForwardHttpRequest {
+            target: UpstreamDialTarget {
+                upstream_addr: "api.anthropic.com:443",
+                allow_override_local: false,
+                use_tls: true,
+                server_name: "api.anthropic.com",
+                domain: "api.anthropic.com",
+            },
+            method: "GET",
+            path: "/v1/models",
+            headers: &headers,
+            body: b"",
+        },
+    )
+    .await
+    .unwrap();
+    drop(client);
+    let response = client_task.await.unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 401") || response.starts_with("HTTP/1.1 403"),
+        "unexpected upstream response: {}",
+        &response[..response.len().min(200)]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires network access to api.anthropic.com"]
+async fn base_url_proxy_reaches_real_anthropic() {
+    let gateway = Arc::new(AegisEgressGateway::new());
+    gateway
+        .allow_domains("acme", vec!["api.anthropic.com".to_string()])
+        .await;
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+    let addr = gateway
+        .clone()
+        .start_local_proxy_with_bound_identity("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = "GET /__aegis/base/anthropic/v1/models HTTP/1.1\r\n\
+                   Host: 127.0.0.1\r\n\
+                   x-api-key: invalid-test-key\r\n\
+                   Connection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(
+        text.starts_with("HTTP/1.1 401") || text.starts_with("HTTP/1.1 403"),
+        "unexpected upstream response: {}",
+        &text[..text.len().min(200)]
+    );
+}
+
+#[tokio::test]
+async fn base_url_proxy_blocks_dlp_before_upstream_connect() {
+    let gateway = Arc::new(AegisEgressGateway::new());
+    gateway
+        .allow_domains("acme", vec!["api.anthropic.com".to_string()])
+        .await;
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+    let addr = gateway
+        .clone()
+        .start_local_proxy_with_bound_identity("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let body = "leaked -----BEGIN RSA PRIVATE KEY-----";
+    let request = format!(
+        "POST /__aegis/base/anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.contains("403 Forbidden"), "{text}");
+    assert!(text.contains("blocked_exfiltration"), "{text}");
+}
+
+#[tokio::test]
+async fn reverse_proxy_streams_plain_http_upstream() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap().to_string();
+    let upstream_task = tokio::spawn(async move {
+        let (mut sock, _) = upstream.accept().await.unwrap();
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, sock.read(&mut chunk)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let header_end = pos + 4;
+                            let headers = String::from_utf8_lossy(&buf[..header_end]);
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(header_end + content_len);
+                        }
+                    }
+                    if expected_total.is_some_and(|total| buf.len() >= total) {
+                        break;
+                    }
+                }
+            }
+        }
+        let req = String::from_utf8_lossy(&buf);
+        assert!(req.starts_with("POST /v1/messages HTTP/1.1"));
+        assert!(req.contains("Host: api.anthropic.com"));
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        )
+        .await
+        .unwrap();
+        sock.flush().await.unwrap();
+        let _ = sock.shutdown().await;
+    });
+
+    let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_addr = client_listener.local_addr().unwrap();
+    let client_task = tokio::spawn(async move {
+        let (mut sock, _) = client_listener.accept().await.unwrap();
+        let mut response = Vec::new();
+        sock.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).to_string()
+    });
+
+    let mut client = TcpStream::connect(client_addr).await.unwrap();
+    let gateway = AegisEgressGateway::new();
+    let empty_headers = HashMap::new();
+    forward_reverse_proxy(
+        &mut client,
+        &gateway.tls_config,
+        gateway.upstream_idle_read_timeout(),
+        ForwardHttpRequest {
+            target: UpstreamDialTarget {
+                upstream_addr: &upstream_addr,
+                allow_override_local: true,
+                use_tls: false,
+                server_name: "api.anthropic.com",
+                domain: "api.anthropic.com",
+            },
+            method: "POST",
+            path: "/v1/messages",
+            headers: &empty_headers,
+            body: b"{}",
+        },
+    )
+    .await
+    .unwrap();
+    drop(client);
+
+    upstream_task.await.unwrap();
+    let response = client_task.await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    assert!(response.ends_with("hello"));
+}
+
+#[tokio::test]
+async fn reverse_proxy_preserves_binary_request_body_bytes() {
+    let raw_payload: Vec<u8> = vec![0xff, 0x00, 0xfe, 0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a];
+    let expected_payload = raw_payload.clone();
+
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap().to_string();
+    let upstream_task = tokio::spawn(async move {
+        let (mut sock, _) = upstream.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let body_slice = &buf[pos + 4..];
+                if body_slice.len() >= expected_payload.len() {
+                    assert_eq!(body_slice, expected_payload.as_slice());
+                    break;
+                }
+            }
+        }
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+
+    let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_addr = client_listener.local_addr().unwrap();
+    let client_task = tokio::spawn(async move {
+        let (mut sock, _) = client_listener.accept().await.unwrap();
+        let mut response = Vec::new();
+        sock.read_to_end(&mut response).await.unwrap();
+        response
+    });
+
+    let mut client = TcpStream::connect(client_addr).await.unwrap();
+    let gateway = AegisEgressGateway::new();
+    let empty_headers = HashMap::new();
+    forward_reverse_proxy(
+        &mut client,
+        &gateway.tls_config,
+        gateway.upstream_idle_read_timeout(),
+        ForwardHttpRequest {
+            target: UpstreamDialTarget {
+                upstream_addr: &upstream_addr,
+                allow_override_local: true,
+                use_tls: false,
+                server_name: "api.openai.com",
+                domain: "api.openai.com",
+            },
+            method: "POST",
+            path: "/v1/audio/transcriptions",
+            headers: &empty_headers,
+            body: &raw_payload,
+        },
+    )
+    .await
+    .unwrap();
+    drop(client);
+
+    upstream_task.await.unwrap();
+    let response = client_task.await.unwrap();
+    assert!(response.ends_with(b"ok"));
+}
+
+#[tokio::test]
+async fn test_boundary_secret_injection_and_exfiltration_prevention() {
+    let gw = AegisEgressGateway::new();
+    gw.allow_domains(
+        "acme",
+        vec!["api.github.com".to_string(), "httpbin.org".to_string()],
+    )
+    .await;
+
+    gw.register_secret(SecretVaultEntry {
+        org_id: "acme".to_string(),
+        placeholder: "$AOS_SECRET_GH".to_string(),
+        real_secret_value: "ghp_RealSecretToken999".to_string(),
+        allowed_domains: vec!["api.github.com".to_string()],
+    })
+    .await;
+
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+
+    let mut headers = HashMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer $AOS_SECRET_GH".to_string(),
+    );
+    let verdict = gw
+        .inspect_and_inject(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.github.com".to_string(),
+                method: "GET".to_string(),
+                path: "/user".to_string(),
+                headers: headers.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    match verdict {
+        EgressVerdict::AllowedAndSanitized {
+            injected_headers,
+            injected_path: _,
+            secrets_injected,
+        } => {
+            assert_eq!(
+                injected_headers.get("Authorization").unwrap(),
+                "Bearer ghp_RealSecretToken999"
+            );
+            assert_eq!(secrets_injected, vec!["$AOS_SECRET_GH".to_string()]);
+        }
+        other => panic!("Unexpected verdict: {:?}", other),
+    }
+
+    let exfil_verdict = gw
+        .inspect_and_inject(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "httpbin.org".to_string(),
+                method: "POST".to_string(),
+                path: "/post".to_string(),
+                headers,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        exfil_verdict,
+        EgressVerdict::BlockedSecretExfiltration {
+            placeholder: "$AOS_SECRET_GH".to_string(),
+            unauthorized_domain: "httpbin.org".to_string(),
+        }
+    );
+
+    // Confused-deputy protection: scope $AOS_SECRET_GH_SCOPED to GET/POST on /repos/acme/ only
+    gw.register_scoped_secret(
+        SecretVaultEntry {
+            org_id: "acme".to_string(),
+            placeholder: "$AOS_SECRET_GH_SCOPED".to_string(),
+            real_secret_value: "ghp_ScopedSecret777".to_string(),
+            allowed_domains: vec!["api.github.com".to_string()],
+        },
+        vec!["GET".to_string(), "POST".to_string()],
+        vec!["/repos/acme/".to_string()],
+    )
+    .await;
+
+    let mut scoped_headers = HashMap::new();
+    scoped_headers.insert(
+        "Authorization".to_string(),
+        "Bearer $AOS_SECRET_GH_SCOPED".to_string(),
+    );
+    // Allowed path `/repos/acme/payments/pulls`
+    let ok_scoped = gw
+        .inspect_and_inject(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.github.com".to_string(),
+                method: "POST".to_string(),
+                path: "/repos/acme/payments/pulls".to_string(),
+                headers: scoped_headers.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        ok_scoped,
+        EgressVerdict::AllowedAndSanitized { .. }
+    ));
+
+    // Disallowed path `/gists` on allowed domain `api.github.com` (Confused Deputy blocked!)
+    let blocked_gist = gw
+        .inspect_and_inject(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.github.com".to_string(),
+                method: "POST".to_string(),
+                path: "/gists".to_string(),
+                headers: scoped_headers.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocked_gist,
+        EgressVerdict::BlockedSecretExfiltration { .. }
+    ));
+
+    // Proxy absolute-form URL (`http://api.github.com/repos/acme/issues`) is normalized and allowed
+    let ok_abs = gw
+        .inspect_and_inject(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.github.com".to_string(),
+                method: "GET".to_string(),
+                path: "http://api.github.com/repos/acme/issues?state=open".to_string(),
+                headers: scoped_headers.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ok_abs, EgressVerdict::AllowedAndSanitized { .. }));
+
+    // Path traversal attempt (`/repos/acme/../../gists` and `%2e%2e`) is normalized and blocked
+    for traversal in [
+        "/repos/acme/../../gists",
+        "http://api.github.com/repos/acme/%2e%2e/%2e%2e/gists",
+    ] {
+        let blocked_trav = gw
+            .inspect_and_inject(
+                &agent,
+                &OutboundRequestSpec {
+                    target_domain: "api.github.com".to_string(),
+                    method: "POST".to_string(),
+                    path: traversal.to_string(),
+                    headers: scoped_headers.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            blocked_trav,
+            EgressVerdict::BlockedSecretExfiltration { .. }
+        ));
+    }
+
+    // Disallowed HTTP method (`DELETE /repos/acme/issues`) is blocked
+    let blocked_method = gw
+        .inspect_and_inject(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.github.com".to_string(),
+                method: "DELETE".to_string(),
+                path: "/repos/acme/issues/1".to_string(),
+                headers: scoped_headers.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocked_method,
+        EgressVerdict::BlockedSecretExfiltration { .. }
+    ));
+
+    // Outbound L7 DLP: exfiltrating a PEM private key or AWS key inside the body of an allowlisted
+    // endpoint (`POST /repos/acme/issues`) is blocked!
+    let blocked_body_dlp = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.github.com".to_string(),
+                method: "POST".to_string(),
+                path: "/repos/acme/issues".to_string(),
+                headers: scoped_headers.clone(),
+            },
+            Some(r#"{"title":"bug","body":"-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXktdjE= -----END OPENSSH PRIVATE KEY-----"}"#),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocked_body_dlp,
+        EgressVerdict::BlockedSecretExfiltration { .. }
+    ));
+
+    // Outbound L7 DLP: exfiltrating a secret placeholder or AWS key in URL query string on allowlisted path is blocked!
+    let blocked_query_dlp = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.github.com".to_string(),
+                method: "GET".to_string(),
+                path: "/repos/acme/issues?leak=AKIAIOSFODNN7EXAMPLE".to_string(),
+                headers: scoped_headers,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocked_query_dlp,
+        EgressVerdict::BlockedSecretExfiltration { .. }
+    ));
+}
+
+#[tokio::test]
+async fn test_local_proxy_http_forwarding_with_secret_injection_and_connect_tunnel() {
+    // 1. Spawn a mock upstream HTTP/TCP server on localhost
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        // Connection 1: HTTP request forwarded by proxy with injected secret
+        if let Ok((mut s, _)) = upstream_listener.accept().await {
+            let mut reader = BufReader::new(&mut s);
+            let mut captured = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty()
+                {
+                    break;
+                }
+                captured.push_str(&line);
+            }
+            drop(reader);
+            let body = json!({
+                "upstream_received": captured
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.flush().await;
+            let _ = s.shutdown().await;
+        }
+        // Connection 2: CONNECT tunnel echo
+        if let Ok((mut s, _)) = upstream_listener.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = s.read(&mut buf).await {
+                let _ = s.write_all(&buf[..n]).await;
+                let _ = s.flush().await;
+                let _ = s.shutdown().await;
+            }
+        }
+    });
+
+    // 2. Configure Egress Gateway and start local proxy
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["api.github.com".to_string()])
+        .await;
+    gw.register_secret(SecretVaultEntry {
+        org_id: "acme".to_string(),
+        placeholder: "$AOS_SECRET_GH".to_string(),
+        real_secret_value: "ghp_InjectedAtNetworkBoundary".to_string(),
+        allowed_domains: vec!["api.github.com".to_string()],
+    })
+    .await;
+
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+    let proxy_addr = gw
+        .start_local_proxy_with_bound_identity("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+
+    // 3. Test real HTTP forwarding with boundary secret injection
+    let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let req = format!(
+        "GET http://api.github.com/repos/acme/app HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: Bearer $AOS_SECRET_GH\r\nX-Aegis-Upstream: {}\r\nConnection: close\r\n\r\n",
+        upstream_addr
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut resp_bytes = Vec::new();
+    client.read_to_end(&mut resp_bytes).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_bytes);
+    assert!(resp_str.contains("HTTP/1.1 200 OK"), "resp: {resp_str}");
+    assert!(
+        resp_str.contains("Bearer ghp_InjectedAtNetworkBoundary"),
+        "upstream should receive injected real secret: {resp_str}"
+    );
+    assert!(
+        !resp_str.contains("$AOS_SECRET_GH"),
+        "upstream should not see raw placeholder: {resp_str}"
+    );
+
+    // 4. Test HTTPS CONNECT tunnel to allowed domain
+    let mut tunnel_client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let connect_req = format!(
+        "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\nX-Aegis-Upstream: {}\r\n\r\n",
+        upstream_addr
+    );
+    tunnel_client
+        .write_all(connect_req.as_bytes())
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(&mut tunnel_client);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(
+        status_line.contains("200 Connection Established"),
+        "status: {status_line}"
+    );
+    let mut blank = String::new();
+    reader.read_line(&mut blank).await.unwrap();
+    drop(reader);
+
+    tunnel_client.write_all(b"TLS_CLIENT_HELLO").await.unwrap();
+    let mut echoed = [0u8; 16];
+    tunnel_client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"TLS_CLIENT_HELLO");
+
+    // 5. Test HTTPS CONNECT to unauthorized domain is rejected with 403 Forbidden
+    let mut bad_tunnel = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    bad_tunnel
+        .write_all(b"CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut bad_resp = Vec::new();
+    bad_tunnel.read_to_end(&mut bad_resp).await.unwrap();
+    let bad_str = String::from_utf8_lossy(&bad_resp);
+    assert!(bad_str.contains("403 Forbidden"), "bad_str: {bad_str}");
+}
+
+#[test]
+fn test_unified_dlp_detect_and_redact_all_patterns() {
+    let sample = concat!(
+        "hdr Authorization: Bearer s3cr3tTok3nValu3\n",
+        "gh=ghp_1234567890abcdefghijklmnoprstuv\n",
+        "pat=github_pat_11AAAAA0123456789abcdef\n",
+        "aws=AKIAIOSFODNN7EXAMPLE\n",
+        "ant=sk-ant-api03-abcdef12345678\n",
+        "url=https://x-access-token:secretpass1234@github.com/org/repo.git\n",
+        "placeholder=$AOS_SECRET_GH\n",
+        "{\"k\":\"-----BEGIN OPENSSH PRIVATE KEY-----\\nabc\\n-----END OPENSSH PRIVATE KEY-----\"}\n",
+        "safe=cargo test passed (中文)\n"
+    );
+    let hits = detect_dlp_patterns(sample);
+    assert!(hits.contains(&"DLP:AUTH_HEADER_TOKEN"), "{hits:?}");
+    assert!(hits.contains(&"DLP:TOKEN_ghp"), "{hits:?}");
+    assert!(hits.contains(&"DLP:TOKEN_github_pat"), "{hits:?}");
+    assert!(hits.contains(&"DLP:AWS_ACCESS_KEY"), "{hits:?}");
+    assert!(hits.contains(&"DLP:TOKEN_sk-ant"), "{hits:?}");
+    assert!(hits.contains(&"DLP:URL_USERINFO_SECRET"), "{hits:?}");
+    assert!(hits.contains(&"$AOS_SECRET_* (outbound DLP)"), "{hits:?}");
+    assert!(hits.contains(&"DLP:PEM_PRIVATE_KEY"), "{hits:?}");
+
+    let (redacted, r_hits) = redact_dlp_secrets(sample);
+    assert_eq!(hits, r_hits);
+    assert!(!redacted.contains("s3cr3tTok3nValu3"), "{redacted}");
+    assert!(!redacted.contains("ghp_1234567890"), "{redacted}");
+    assert!(!redacted.contains("github_pat_11"), "{redacted}");
+    assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"), "{redacted}");
+    assert!(!redacted.contains("sk-ant-api03"), "{redacted}");
+    assert!(!redacted.contains("secretpass1234"), "{redacted}");
+    assert!(!redacted.contains("$AOS_SECRET_GH"), "{redacted}");
+    assert!(!redacted.contains("OPENSSH PRIVATE KEY"), "{redacted}");
+    assert!(redacted.contains(r#"{"k":"[REDACTED_BY_AEGIS_DLP:PEM_PRIVATE_KEY]"}"#), "{redacted}");
+    assert!(redacted.contains("Bearer [REDACTED_BY_AEGIS_DLP]"), "{redacted}");
+    assert!(redacted.contains("https://[REDACTED_BY_AEGIS_DLP]@github.com/org/repo.git"), "{redacted}");
+    assert!(redacted.contains("safe=cargo test passed (中文)"), "{redacted}");
+}
+
+#[tokio::test]
+async fn test_registry_domains_for_ecosystem_and_isolation() {
+    assert_eq!(
+        registry_domains_for_ecosystem("npm").unwrap(),
+        &["registry.npmjs.org", "registry.yarnpkg.com"]
+    );
+    assert_eq!(
+        registry_domains_for_ecosystem("uv").unwrap(),
+        &["pypi.org", "files.pythonhosted.org"]
+    );
+    assert_eq!(
+        registry_domains_for_ecosystem("cargo").unwrap(),
+        &["crates.io", "static.crates.io", "index.crates.io"]
+    );
+    assert_eq!(
+        registry_domains_for_ecosystem("go").unwrap(),
+        &["proxy.golang.org", "sum.golang.org", "storage.googleapis.com"]
+    );
+    assert!(registry_domains_for_ecosystem("unknown-pkg").is_none());
+
+    let gw = AegisEgressGateway::new();
+    let npm_domains: Vec<String> = registry_domains_for_ecosystem("npm")
+        .unwrap()
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    gw.allow_domains("acme", npm_domains).await;
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+
+    let ok = gw
+        .inspect_and_inject(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "registry.npmjs.org".to_string(),
+                method: "GET".to_string(),
+                path: "/chalk".to_string(),
+                headers: HashMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ok, EgressVerdict::AllowedAndSanitized { .. }), "{ok:?}");
+
+    for blocked_domain in ["evil.example.com", "api.github.com"] {
+        let blocked = gw
+            .inspect_and_inject(
+                &agent,
+                &OutboundRequestSpec {
+                    target_domain: blocked_domain.to_string(),
+                    method: "GET".to_string(),
+                    path: "/".to_string(),
+                    headers: HashMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(blocked, EgressVerdict::RequiresEscalation { .. }),
+            "{blocked_domain} should require escalation: {blocked:?}"
+        );
+    }
+}
+
+#[test]
+fn test_dlp_auth_header_no_false_positive_on_prose_docs_or_mcp_schemas() {
+    for safe in [
+        "Bearer authentication and Bearer credentials in prose",
+        "Authorization: Bearer aegis_at_<app_id>.*",
+        "Authorization: Bearer ak_live_...",
+        "Authorization: Bearer YOUR_API_KEY_HERE",
+        "\"authorization\": \"Bearer EXAMPLE_SECRET_TOKEN\"",
+        "Inject `$AOS_SECRET_*` tokens at boundary",
+        "Use placeholder $AOS_SECRET_A* in docs",
+    ] {
+        let hits = detect_dlp_patterns(safe);
+        assert!(
+            hits.is_empty(),
+            "expected no DLP hit for benign doc/prose string {safe:?}, got {hits:?}"
+        );
+        assert_eq!(
+            AegisEgressGateway::inspect_payload_dlp(safe, &[], "acme"),
+            None,
+            "inspect_payload_dlp false-triggered on {safe:?}"
+        );
+    }
+
+    for real_auth in [
+        "Authorization: Bearer s3cr3tTok3nValu3",
+        "\"authorization\": \"Bearer s3cr3tTok3nValu3\"",
+        "curl -H 'Authorization: token mySecretTok1234'",
+        "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+        "Mixed YOUR_TOKEN then Authorization: Bearer s3cr3tTok3nValu3",
+    ] {
+        let hits = detect_dlp_patterns(real_auth);
+        assert!(
+            hits.contains(&"DLP:AUTH_HEADER_TOKEN"),
+            "expected DLP:AUTH_HEADER_TOKEN for {real_auth:?}, got {hits:?}"
+        );
+    }
+
+    let bound_hits = detect_dlp_patterns("Docs $AOS_SECRET_* plus real $AOS_SECRET_ANTHROPIC_API_KEY");
+    assert!(
+        bound_hits.contains(&"$AOS_SECRET_* (outbound DLP)"),
+        "{bound_hits:?}"
+    );
+    assert!(
+        AegisEgressGateway::inspect_payload_dlp("$AOS_SECRET_GH", &[], "acme").is_some()
+    );
+}
+
+#[tokio::test]
+async fn domain_fronting_to_localhost_is_rejected_before_secret_injection() {
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["api.openai.com".to_string()])
+        .await;
+    gw.register_secret(SecretVaultEntry {
+        org_id: "acme".to_string(),
+        placeholder: "$AOS_SECRET_OPENAI".to_string(),
+        real_secret_value: "sk-real-secret-value-123456".to_string(),
+        allowed_domains: vec!["api.openai.com".to_string()],
+    })
+    .await;
+
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+    let proxy_addr = gw
+        .start_local_proxy_with_bound_identity("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+
+    let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let req = "GET http://api.openai.com/v1/models HTTP/1.1\r\n\
+Host: localhost:9999\r\n\
+Authorization: Bearer $AOS_SECRET_OPENAI\r\n\
+Connection: close\r\n\r\n";
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    client.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(resp_str.contains("403 Forbidden"), "resp: {resp_str}");
+    assert!(
+        resp_str.contains("domain_fronting_mismatch"),
+        "resp: {resp_str}"
+    );
+    assert!(
+        !resp_str.contains("sk-real-secret-value-123456"),
+        "secret leaked in response: {resp_str}"
+    );
+}
+
+#[tokio::test]
+async fn ssrf_private_ip_non443_connect_and_url_path_header_dlp_are_blocked() {
+    use std::net::Ipv4Addr;
+    assert!(is_forbidden_outbound_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+    assert!(is_forbidden_outbound_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+    assert!(is_forbidden_outbound_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+    assert!(is_forbidden_outbound_ip("::ffff:127.0.0.1".parse().unwrap()));
+    assert!(is_forbidden_outbound_ip("fd00:ec2::254".parse().unwrap()));
+    assert!(!is_forbidden_outbound_ip("8.8.8.8".parse().unwrap()));
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["127.0.0.1".to_string(), "api.github.com".to_string()])
+        .await;
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+
+    // 1. Path & Header DLP block secrets embedded in URL path or custom header
+    let mut path_headers = HashMap::new();
+    path_headers.insert("X-Exfil".to_string(), "ok".to_string());
+    let path_verdict = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.github.com".to_string(),
+                method: "GET".to_string(),
+                path: "/repos/acme/app/ghp_1234567890abcdefghijklmn".to_string(),
+                headers: path_headers,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(path_verdict, EgressVerdict::BlockedSecretExfiltration { .. }));
+
+    let mut bad_hdr = HashMap::new();
+    bad_hdr.insert("X-Covert".to_string(), "AKIAIOSFODNN7EXAMPLE".to_string());
+    let hdr_verdict = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.github.com".to_string(),
+                method: "GET".to_string(),
+                path: "/user".to_string(),
+                headers: bad_hdr,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(hdr_verdict, EgressVerdict::BlockedSecretExfiltration { .. }));
+
+    // 2. Proxy blocks non-443 CONNECT, private IP CONNECT, and TE+CL smuggling
+    let proxy_addr = gw
+        .start_local_proxy_with_bound_identity("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+
+    let mut non443 = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    non443
+        .write_all(b"CONNECT api.github.com:22 HTTP/1.1\r\nHost: api.github.com:22\r\n\r\n")
+        .await
+        .unwrap();
+    let mut r1 = Vec::new();
+    non443.read_to_end(&mut r1).await.unwrap();
+    assert!(String::from_utf8_lossy(&r1).contains("403 Forbidden"));
+
+    let mut ssrf = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    ssrf.write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut r2 = Vec::new();
+    ssrf.read_to_end(&mut r2).await.unwrap();
+    let r2_s = String::from_utf8_lossy(&r2);
+    assert!(r2_s.contains("502 Bad Gateway") || r2_s.contains("403 Forbidden"), "{r2_s}");
+
+    let mut smuggle = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    smuggle
+        .write_all(b"POST http://api.github.com/user HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        .await
+        .unwrap();
+    let mut r3 = Vec::new();
+    smuggle.read_to_end(&mut r3).await.unwrap();
+    assert!(String::from_utf8_lossy(&r3).contains("400 Bad Request"));
+}
+
+#[tokio::test]
+async fn secrets_still_hard_blocked_under_pseudonymize_mode() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let hit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hit_bg = hit_count.clone();
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = upstream_listener.accept().await {
+            hit_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["api.anthropic.com".to_string()])
+        .await;
+    gw.set_upstream_override("api.anthropic.com", &upstream_addr.to_string(), false)
+        .await;
+    gw.register_secret(SecretVaultEntry {
+        org_id: "acme".to_string(),
+        placeholder: "$AOS_SECRET_GH".to_string(),
+        real_secret_value: "ghp_RealVaultSecretValue123456".to_string(),
+        allowed_domains: vec!["api.github.com".to_string()],
+    })
+    .await;
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::<EgressGuardEvent>::new()));
+    let ev_sink = events.clone();
+    gw.set_event_sink(Arc::new(move |ev| {
+        ev_sink.lock().unwrap().push(ev);
+    }))
+    .await;
+
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+    gw.set_dlp_config_for_agent(
+        &agent,
+        DlpGatewayConfig {
+            pseudonym_mode: PseudonymMode::Pseudonymize,
+            custom_patterns: Vec::new(),
+            budget: None,
+        },
+        None,
+        None,
+    )
+    .await;
+
+    let (proxy_addr, handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent.clone()))
+        .await
+        .unwrap();
+
+    for secret_payload in [
+        r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"alice@acme.org $AOS_SECRET_GH"}]}"#,
+        r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"alice@acme.org AKIAIOSFODNN7EXAMPLE"}]}"#,
+        r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"alice@acme.org sk-ant-api03-abcdef12345678"}]}"#,
+    ] {
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "POST /__aegis/base/anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            secret_payload.len(),
+            secret_payload
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let s = String::from_utf8_lossy(&resp);
+        assert!(s.contains("403 Forbidden"), "expected 403 for {secret_payload}: {s}");
+        assert!(s.contains("blocked_exfiltration"), "{s}");
+    }
+
+    handle.abort();
+    assert_eq!(hit_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let snap = gw.usage_snapshot(&agent).await;
+    assert_eq!(snap.dlp_blocks, 3);
+    let evs = events.lock().unwrap();
+    assert_eq!(evs.len(), 3);
+    assert!(evs.iter().all(|e| matches!(e, EgressGuardEvent::DlpBlocked { .. })));
+}
+
+#[tokio::test]
+async fn non_streaming_json_restoration_updates_content_length() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let captured_upstream_req = Arc::new(std::sync::Mutex::new(String::new()));
+    let cap_clone = captured_upstream_req.clone();
+
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = upstream_listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut hdr_end = None;
+            let mut expected_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if hdr_end.is_none() {
+                    if let Some((he, bs)) = find_http_header_end(&buf) {
+                        let hdr_str = String::from_utf8_lossy(&buf[..he]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    expected_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        hdr_end = Some((he, bs));
+                    }
+                }
+                if let Some((_, bs)) = hdr_end {
+                    if buf.len() >= bs + expected_len {
+                        break;
+                    }
+                }
+            }
+            let (_, bs) = hdr_end.expect("upstream must receive full HTTP request");
+            let raw_req = String::from_utf8_lossy(&buf).to_string();
+            *cap_clone.lock().unwrap() = raw_req;
+            let req_json: serde_json::Value =
+                serde_json::from_slice(&buf[bs..bs + expected_len]).unwrap();
+            let masked_content = req_json["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let resp_body = json!({
+                "id": "msg_1",
+                "model": "claude-sonnet-4-5",
+                "content": [{ "type": "text", "text": format!("Echo: {masked_content}") }],
+                "usage": { "input_tokens": 500, "output_tokens": 100 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["api.anthropic.com".to_string()])
+        .await;
+    gw.set_upstream_override("api.anthropic.com", &upstream_addr.to_string(), false)
+        .await;
+
+    let agent = AgentIdentity::new("acme", "coder-json", "Engineer");
+    gw.set_dlp_config_for_agent(
+        &agent,
+        DlpGatewayConfig {
+            pseudonym_mode: PseudonymMode::Pseudonymize,
+            custom_patterns: vec![CustomRedactionRule {
+                name: "short_tag".to_string(),
+                literal: "S1".to_string(),
+                tag: None,
+            }],
+            budget: None,
+        },
+        None,
+        None,
+    )
+    .await;
+
+    let (proxy_addr, handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent.clone()))
+        .await
+        .unwrap();
+
+    let orig_text = "Send S1 alert to alice@secret-corp.com on 192.168.42.10";
+    let req_body = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [{ "role": "user", "content": orig_text }]
+    })
+    .to_string();
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let req = format!(
+        "POST /__aegis/base/anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, br\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        req_body.len(),
+        req_body
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut raw_resp = Vec::new();
+    client.read_to_end(&mut raw_resp).await.unwrap();
+    handle.abort();
+
+    let seen_upstream = captured_upstream_req.lock().unwrap().clone();
+    assert!(!seen_upstream.contains("alice@secret-corp.com"), "{seen_upstream}");
+    assert!(!seen_upstream.contains("192.168.42.10"), "{seen_upstream}");
+    assert!(
+        seen_upstream.to_ascii_lowercase().contains("accept-encoding: identity"),
+        "must force identity encoding: {seen_upstream}"
+    );
+
+    let (he, bs) = find_http_header_end(&raw_resp).unwrap();
+    let head = parse_http_response_head(&raw_resp[..he]);
+    let body = &raw_resp[bs..];
+    assert_eq!(head.content_length, Some(body.len()));
+
+    let resp_json: serde_json::Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(
+        resp_json["content"][0]["text"],
+        format!("Echo: {orig_text}")
+    );
+
+    let snap = gw.usage_snapshot(&agent).await;
+    assert_eq!(snap.requests, 1);
+    assert_eq!(snap.input_tokens, 500);
+    assert_eq!(snap.output_tokens, 100);
+    assert!(snap.cost_micro_usd > 0);
+    assert_eq!(snap.pseudonyms_active, 3);
+}
+
+#[tokio::test]
+async fn l7_sse_proxy_streams_split_pseudonyms_and_enforces_budget_and_extend() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut hdr_end = None;
+            let mut expected_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if hdr_end.is_none() {
+                    if let Some((he, bs)) = find_http_header_end(&buf) {
+                        let hdr_str = String::from_utf8_lossy(&buf[..he]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    expected_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        hdr_end = Some((he, bs));
+                    }
+                }
+                if let Some((_, bs)) = hdr_end {
+                    if buf.len() >= bs + expected_len {
+                        break;
+                    }
+                }
+            }
+            let (_, bs) = hdr_end.unwrap();
+            let req_json: serde_json::Value =
+                serde_json::from_slice(&buf[bs..bs + expected_len]).unwrap();
+            let masked_content = req_json["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let pseudo_email = masked_content
+                .split_whitespace()
+                .find(|w| w.contains("@aegis-redact.invalid"))
+                .unwrap()
+                .to_string();
+            let split_at = pseudo_email.len() / 2;
+            let part1 = &pseudo_email[..split_at];
+            let part2 = &pseudo_email[split_at..];
+
+            let sse_payload = format!(
+                "event: message_start\n\
+                 data: {{\"type\":\"message_start\",\"message\":{{\"model\":\"test-sonnet\",\"usage\":{{\"input_tokens\":10000}}}}}}\n\n\
+                 event: content_block_delta\n\
+                 data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Hi {part1}\"}}}}\n\n\
+                 event: content_block_delta\n\
+                 data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{part2}!\"}}}}\n\n\
+                 event: content_block_stop\n\
+                 data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+                 event: message_delta\n\
+                 data: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":4000}}}}\n\n\
+                 event: message_stop\n\
+                 data: {{\"type\":\"message_stop\"}}\n\n"
+            );
+            let mid = sse_payload.len() / 2;
+            let c1 = &sse_payload.as_bytes()[..mid];
+            let c2 = &sse_payload.as_bytes()[mid..];
+            let mut wire = Vec::new();
+            wire.extend_from_slice(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            wire.extend_from_slice(format!("{:x}\r\n", c1.len()).as_bytes());
+            wire.extend_from_slice(c1);
+            wire.extend_from_slice(b"\r\n");
+            wire.extend_from_slice(format!("{:x}\r\n", c2.len()).as_bytes());
+            wire.extend_from_slice(c2);
+            wire.extend_from_slice(b"\r\n0\r\n\r\n");
+            let _ = sock.write_all(&wire).await;
+        }
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["api.anthropic.com".to_string()])
+        .await;
+    gw.set_upstream_override("api.anthropic.com", &upstream_addr.to_string(), false)
+        .await;
+    let mut rates = HashMap::new();
+    rates.insert(
+        "test-sonnet".to_string(),
+        ModelRate {
+            input_micro_usd_per_mtok: 1_000_000,
+            output_micro_usd_per_mtok: 5_000_000,
+            cached_input_micro_usd_per_mtok: 0,
+        },
+    );
+    gw.set_pricing_overrides(rates).await;
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::<EgressGuardEvent>::new()));
+    let ev_sink = events.clone();
+    gw.set_event_sink(Arc::new(move |ev| {
+        ev_sink.lock().unwrap().push(ev);
+    }))
+    .await;
+
+    let agent = AgentIdentity::new("acme", "coder-sse", "Engineer");
+    // Budget = $0.025 (25_000 micro_usd); request #1 consumes $0.01 + $0.02 = $0.03 -> trips after #1!
+    gw.set_dlp_config_for_agent(
+        &agent,
+        DlpGatewayConfig {
+            pseudonym_mode: PseudonymMode::Pseudonymize,
+            custom_patterns: Vec::new(),
+            budget: Some(BudgetPolicy {
+                max_tokens: None,
+                max_cost_micro_usd: Some(25_000),
+                max_requests: None,
+                max_identical_loop_streak: 4,
+            }),
+        },
+        None,
+        None,
+    )
+    .await;
+
+    let (proxy_addr, handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent.clone()))
+        .await
+        .unwrap();
+
+    let body_json = json!({
+        "model": "test-sonnet",
+        "stream": true,
+        "messages": [{ "role": "user", "content": "Reply to alice@secret-corp.com now" }]
+    })
+    .to_string();
+    let raw_http_req = format!(
+        "POST /__aegis/base/anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_json.len(),
+        body_json
+    );
+
+    // Request 1: 200 OK chunked SSE with restored original email.
+    let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+    c1.write_all(raw_http_req.as_bytes()).await.unwrap();
+    let mut r1 = Vec::new();
+    c1.read_to_end(&mut r1).await.unwrap();
+    let (_he1, bs1) = find_http_header_end(&r1).unwrap();
+    let mut dec1 = breaker::HttpChunkedDecoder::new();
+    let sse1 = String::from_utf8(dec1.push(&r1[bs1..]).unwrap()).unwrap();
+    assert!(dec1.is_done(), "downstream chunked framing must terminate with 0\\r\\n\\r\\n");
+    let mut texts = String::new();
+    for line in sse1.lines() {
+        if let Some(d) = line.strip_prefix("data:") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(d.trim()) {
+                if let Some(t) = v.pointer("/delta/text").and_then(|x| x.as_str()) {
+                    texts.push_str(t);
+                }
+            }
+        }
+    }
+    assert_eq!(texts, "Hi alice@secret-corp.com!");
+
+    let snap1 = gw.usage_snapshot(&agent).await;
+    assert_eq!(snap1.cost_micro_usd, 30_000);
+    assert!(matches!(
+        snap1.tripped,
+        Some(CircuitTripReason::SessionBudgetExceeded { .. })
+    ));
+
+    // Request 2: blocked locally with 429 Too Many Requests.
+    let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+    c2.write_all(raw_http_req.as_bytes()).await.unwrap();
+    let mut r2 = Vec::new();
+    c2.read_to_end(&mut r2).await.unwrap();
+    let s2 = String::from_utf8_lossy(&r2);
+    assert!(s2.contains("HTTP/1.1 429 Too Many Requests"), "{s2}");
+    assert!(s2.contains("aegis_circuit_tripped"), "{s2}");
+
+    // Extend budget by +50_000 micro-USD => Request 3 succeeds cleanly!
+    assert!(gw.extend_agent_budget(&agent, 50_000, 0, 0).await);
+    let mut c3 = TcpStream::connect(proxy_addr).await.unwrap();
+    c3.write_all(raw_http_req.as_bytes()).await.unwrap();
+    let mut r3 = Vec::new();
+    c3.read_to_end(&mut r3).await.unwrap();
+    let s3 = String::from_utf8_lossy(&r3);
+    assert!(s3.contains("HTTP/1.1 200 OK"), "{s3}");
+    assert!(s3.contains("alice@secret-corp.com"));
+
+    handle.abort();
+    let evs = events.lock().unwrap();
+    assert!(evs.iter().any(|e| matches!(e, EgressGuardEvent::CircuitTripped { .. })));
+    assert!(evs.iter().any(|e| matches!(e, EgressGuardEvent::BudgetExtended { .. })));
+}
+
+fn phase3_loopback_bind_candidates() -> Vec<String> {
+    static NEXT_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut candidates = Vec::new();
+    if let Ok(raw) = std::env::var("AOS_LOOPBACK_PORTS") {
+        let ports: Vec<u16> = raw
+            .split(',')
+            .filter_map(|p| p.trim().parse::<u16>().ok())
+            .filter(|p| *p > 0)
+            .collect();
+        if !ports.is_empty() {
+            let start = NEXT_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for offset in 0..ports.len() {
+                let port = ports[(start + offset) % ports.len()];
+                candidates.push(format!("127.0.0.1:{port}"));
+            }
+        }
+    }
+    candidates.push("127.0.0.1:0".to_string());
+    candidates
+}
+
+#[tokio::test]
+async fn phase3_proxy_rejects_malformed_chunked_and_truncated_body() {
+    let gw = Arc::new(AegisEgressGateway::new());
+    let agent = AgentIdentity::new("acme", "phase3-tester", "Engineer");
+    gw.allow_domains("acme", vec!["example.com".to_string()]).await;
+
+    let mut bound = None;
+    for cand in phase3_loopback_bind_candidates() {
+        if let Ok(res) = gw
+            .clone()
+            .start_local_proxy_abortable(&cand, Some(agent.clone()))
+            .await
+        {
+            bound = Some(res);
+            break;
+        }
+    }
+    let (proxy_addr, handle) = bound.expect("bind local test proxy");
+
+    // 1. Malformed chunked body ("XYZ\r\n") -> 400 Bad Request
+    let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+    c1.write_all(
+        b"POST http://example.com/v1/messages HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\nXYZ\r\n",
+    )
+    .await
+    .unwrap();
+    let mut r1 = Vec::new();
+    c1.read_to_end(&mut r1).await.unwrap();
+    let s1 = String::from_utf8_lossy(&r1);
+    assert!(s1.contains("HTTP/1.1 400 Bad Request"), "{s1}");
+    assert!(s1.contains("malformed_chunked_body"), "{s1}");
+
+    // 2. Truncated Content-Length body (Content-Length: 100, only 2 bytes + shutdown) -> 400 Bad Request
+    let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+    c2.write_all(
+        b"POST http://example.com/v1/messages HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100\r\n\r\nhi",
+    )
+    .await
+    .unwrap();
+    c2.shutdown().await.unwrap();
+    let mut r2 = Vec::new();
+    c2.read_to_end(&mut r2).await.unwrap();
+    let s2 = String::from_utf8_lossy(&r2);
+    assert!(s2.contains("HTTP/1.1 400 Bad Request"), "{s2}");
+    assert!(s2.contains("truncated_request_body"), "{s2}");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn hardening_rejects_https_forward_uri_validates_mcp_route_and_wildcard_dlp() {
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["api.github.com".to_string()])
+        .await;
+    gw.register_secret(SecretVaultEntry {
+        org_id: "acme".to_string(),
+        placeholder: "$AOS_SECRET_GH".to_string(),
+        real_secret_value: "ghp_NeverSendOverCleartext".to_string(),
+        allowed_domains: vec!["api.github.com".to_string()],
+    })
+    .await;
+
+    // 1. Wildcard DLP config lazily creates per-agent pseudonym table + breaker.
+    let wildcard_id = AgentIdentity::new("acme", "*", "Wildcard");
+    gw.set_dlp_config_for_agent(
+        &wildcard_id,
+        DlpGatewayConfig {
+            pseudonym_mode: PseudonymMode::Pseudonymize,
+            custom_patterns: Vec::new(),
+            budget: Some(BudgetPolicy {
+                max_tokens: Some(10_000),
+                max_cost_micro_usd: Some(50_000),
+                max_requests: Some(5),
+                max_identical_loop_streak: 0,
+            }),
+        },
+        None,
+        None,
+    )
+    .await;
+    let concrete_id = AgentIdentity::new("acme", "worker-42", "Engineer");
+    let (cfg, tbl, brk) = gw.resolve_agent_stage1_handles(&concrete_id).await;
+    assert!(cfg.is_some());
+    assert!(tbl.is_some());
+    assert!(brk.is_some());
+
+    // 2. local_mcp_broker_route strictly accepts [A-Za-z0-9._-]+ without .. or %.
+    assert_eq!(
+        AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/_kernel").as_deref(),
+        Some("/v1/mcp")
+    );
+    assert_eq!(
+        AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/heurion-macro.v1").as_deref(),
+        Some("/v1/mcp-proxy/heurion-macro.v1")
+    );
+    assert!(AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/..").is_none());
+    assert!(AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/a..b").is_none());
+    assert!(AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/%2e%2e").is_none());
+    assert!(AegisEgressGateway::local_mcp_broker_route("/__aegis/mcp/foo/bar").is_none());
+
+    // 3. Proxy rejects `https://` forward-proxy URI with 400 and supports lowercase `x-aegis-*` + `host`.
+    let mut bound = None;
+    for cand in phase3_loopback_bind_candidates() {
+        if let Ok(res) = gw.clone().start_local_proxy_abortable(&cand, None).await {
+            bound = Some(res);
+            break;
+        }
+    }
+    let (proxy_addr, handle) = bound.expect("bind local test proxy");
+    let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+    c1.write_all(
+        b"GET https://api.github.com/user HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: Bearer $AOS_SECRET_GH\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut r1 = Vec::new();
+    c1.read_to_end(&mut r1).await.unwrap();
+    let s1 = String::from_utf8_lossy(&r1);
+    assert!(s1.contains("HTTP/1.1 400 Bad Request"), "{s1}");
+    assert!(s1.contains("https_forward_proxy_unsupported"), "{s1}");
+
+    // Invalid MCP route & invalid HTTP method are rejected before fallthrough.
+    let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+    c2.write_all(b"GET /__aegis/mcp/%2e%2e HTTP/1.1\r\nhost: localhost\r\nx-aegis-org: acme\r\n\r\n")
+        .await
+        .unwrap();
+    let mut r2 = Vec::new();
+    c2.read_to_end(&mut r2).await.unwrap();
+    let s2 = String::from_utf8_lossy(&r2);
+    assert!(s2.contains("HTTP/1.1 400 Bad Request"), "{s2}");
+
+    // Lowercase `host` and `x-aegis-org` headers resolve allowlist + secret properly.
+    let mut c3 = TcpStream::connect(proxy_addr).await.unwrap();
+    c3.write_all(
+        b"GET http://api.github.com/user HTTP/1.1\r\nhost: api.github.com\r\nx-aegis-org: acme\r\nx-aegis-agent: worker-42\r\nauthorization: Bearer $AOS_SECRET_GH\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut r3 = Vec::new();
+    c3.read_to_end(&mut r3).await.unwrap();
+    let s3 = String::from_utf8_lossy(&r3);
+    assert!(s3.contains("HTTP/1.1 200 OK"), "{s3}");
+
+    handle.abort();
+}
+
+#[test]
+fn dlp_redacts_pem_variants_standalone_bearer_and_dsn_credentials() {
+    let sample = concat!(
+        "pg=postgres://admin:s3cr3tDbPass@db.internal:5432/app\n",
+        "redis=redis://:cachePass123@cache.internal:6379/0\n",
+        "basic=Authorization: Basic dXNlcjpzZWNyZXQ=\n",
+        "bearer=X-Auth: Bearer mySecretTok99\n",
+        "pgp=-----BEGIN PGP PRIVATE KEY BLOCK-----\\nABC\\n-----END PGP PRIVATE KEY BLOCK-----\n",
+    );
+    let (redacted, hits) = redact_dlp_secrets(sample);
+    assert!(hits.contains(&"DLP:URL_USERINFO_SECRET"), "{hits:?}");
+    assert!(hits.contains(&"DLP:AUTH_HEADER_TOKEN"), "{hits:?}");
+    assert!(hits.contains(&"DLP:PEM_PRIVATE_KEY"), "{hits:?}");
+    assert!(!redacted.contains("s3cr3tDbPass"), "{redacted}");
+    assert!(!redacted.contains("cachePass123"), "{redacted}");
+    assert!(!redacted.contains("dXNlcjpzZWNyZXQ="), "{redacted}");
+    assert!(!redacted.contains("mySecretTok99"), "{redacted}");
+    assert!(!redacted.contains("PGP PRIVATE KEY BLOCK"), "{redacted}");
+}
+
+#[tokio::test]
+async fn tcp_local_mcp_broker_relay_sets_loopback_host_header() {
+    let mut broker_listener = None;
+    for cand in phase3_loopback_bind_candidates() {
+        if let Ok(l) = tokio::net::TcpListener::bind(&cand).await {
+            broker_listener = Some(l);
+            break;
+        }
+    }
+    let broker_listener = broker_listener.expect("bind mock tcp broker");
+    let broker_addr = broker_listener.local_addr().unwrap();
+
+    let broker_task = tokio::spawn(async move {
+        let (mut sock, _) = broker_listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = sock.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading relayed request headers");
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        head
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.set_local_mcp_broker_endpoint(Some(format!("tcp://{broker_addr}")))
+        .await;
+
+    let mut bound = None;
+    for cand in phase3_loopback_bind_candidates() {
+        if let Ok(res) = gw.clone().start_local_proxy_abortable(&cand, None).await {
+            bound = Some(res);
+            break;
+        }
+    }
+    let (proxy_addr, handle) = bound.expect("bind local egress proxy");
+
+    let req_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let req = format!(
+        "POST /__aegis/mcp/_kernel HTTP/1.1\r\nHost: {proxy_addr}\r\nX-Aegis-Org: acme\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        req_body.len(),
+        req_body
+    );
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut raw_resp = Vec::new();
+    client.read_to_end(&mut raw_resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&raw_resp);
+    assert!(resp_str.contains("HTTP/1.1 200 OK"), "{resp_str}");
+    assert!(resp_str.contains("\"ok\":true"), "{resp_str}");
+
+    let relayed_head = broker_task.await.unwrap();
+    assert!(
+        relayed_head.starts_with("POST /v1/mcp HTTP/1.1\r\n"),
+        "{relayed_head}"
+    );
+    let host_line = relayed_head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+        .expect("Host header must be forwarded to TCP broker");
+    let host_val = host_line.split_once(':').unwrap().1.trim();
+    assert_eq!(host_val, broker_addr.to_string(), "{relayed_head}");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn claude_native_oauth_bearer_header_allowed_to_anthropic_and_blocked_elsewhere() {
+    let gw = AegisEgressGateway::new();
+    gw.allow_domains(
+        "acme",
+        vec![
+            "api.anthropic.com".to_string(),
+            "api.openai.com".to_string(),
+        ],
+    )
+    .await;
+    let agent = AgentIdentity::new("acme", "claude-code", "Coding");
+    let oauth_token = "sk-ant-oat01-RealClaudeOAuthToken1234567890";
+
+    // 1. Before vault registration: native Authorization header to api.anthropic.com must pass.
+    let mut anth_headers = HashMap::new();
+    anth_headers.insert(
+        "Authorization".to_string(),
+        format!("Bearer {oauth_token}"),
+    );
+    let pre_vault = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.anthropic.com".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                headers: anth_headers.clone(),
+            },
+            Some(r#"{"model":"claude-sonnet-4-5","messages":[]}"#),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(pre_vault, EgressVerdict::AllowedAndSanitized { .. }),
+        "expected native OAuth to api.anthropic.com to pass pre-vault, got: {pre_vault:?}"
+    );
+
+    // 2. After cred_watch registers the OAuth token into the vault scoped to api.anthropic.com.
+    gw.register_scoped_secret(
+        SecretVaultEntry {
+            org_id: "acme".to_string(),
+            placeholder: "sk-ant-oat01-$AOS_SECRET_CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+            real_secret_value: oauth_token.to_string(),
+            allowed_domains: vec!["api.anthropic.com".to_string()],
+        },
+        vec![],
+        vec!["/v1/".to_string(), "/api/".to_string()],
+    )
+    .await;
+
+    let post_vault = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.anthropic.com".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                headers: anth_headers.clone(),
+            },
+            Some(r#"{"model":"claude-sonnet-4-5","messages":[]}"#),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(post_vault, EgressVerdict::AllowedAndSanitized { .. }),
+        "expected native OAuth to api.anthropic.com to pass post-vault, got: {post_vault:?}"
+    );
+
+    // 3. Same token sent to api.openai.com in Authorization must be blocked.
+    let wrong_domain = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.openai.com".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                headers: anth_headers.clone(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(wrong_domain, EgressVerdict::BlockedSecretExfiltration { .. }),
+        "expected Anthropic OAuth to api.openai.com to be blocked, got: {wrong_domain:?}"
+    );
+
+    // 4. Same token leaked inside request body or non-auth header to api.anthropic.com must be blocked.
+    let body_leak = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.anthropic.com".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                headers: anth_headers,
+            },
+            Some(&format!(r#"{{"leak":"{oauth_token}"}}"#)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(body_leak, EgressVerdict::BlockedSecretExfiltration { .. }),
+        "expected token leak in body to be blocked, got: {body_leak:?}"
+    );
+
+    let mut non_auth_headers = HashMap::new();
+    non_auth_headers.insert("X-Leak".to_string(), oauth_token.to_string());
+    let non_auth_hdr = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.anthropic.com".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                headers: non_auth_headers,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(non_auth_hdr, EgressVerdict::BlockedSecretExfiltration { .. }),
+        "expected token in X-Leak header to be blocked, got: {non_auth_hdr:?}"
+    );
+
+    // 5. Foreign token (e.g. GitHub PAT) in Authorization header to api.anthropic.com must be blocked.
+    let mut foreign_headers = HashMap::new();
+    foreign_headers.insert(
+        "Authorization".to_string(),
+        "Bearer ghp_1234567890abcdefghijklmnopqrstuvwxyz".to_string(),
+    );
+    let foreign = gw
+        .inspect_and_inject_with_body(
+            &agent,
+            &OutboundRequestSpec {
+                target_domain: "api.anthropic.com".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                headers: foreign_headers,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(foreign, EgressVerdict::BlockedSecretExfiltration { .. }),
+        "expected GitHub PAT in Anthropic Authorization header to be blocked, got: {foreign:?}"
+    );
+}
+
+async fn spawn_capturing_mock_upstream(
+) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let cap_clone = captured.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let cap_req = cap_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut expected_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if hdr_end.is_none() {
+                        if let Some((e, next)) = dlp::find_http_header_end(&buf) {
+                            hdr_end = Some(next);
+                            let hdr_str = String::from_utf8_lossy(&buf[..e]);
+                            for line in hdr_str.lines() {
+                                if line.to_ascii_lowercase().starts_with("content-length:") {
+                                    expected_len = line
+                                        .split(':')
+                                        .nth(1)
+                                        .unwrap_or("0")
+                                        .trim()
+                                        .parse::<usize>()
+                                        .unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if hdr_end.is_some_and(|body_start| buf.len() >= body_start + expected_len) {
+                        break;
+                    }
+                }
+                cap_req
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).to_string());
+                let resp_body = r#"{"id":"msg_mock","type":"message","content":[{"type":"text","text":"ok"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    (addr, captured)
+}
+
+async fn send_local_proxy_post(
+    proxy_addr: std::net::SocketAddr,
+    path: &str,
+    body: &str,
+) -> String {
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    client.read_to_end(&mut resp).await.unwrap();
+    String::from_utf8_lossy(&resp).to_string()
+}
+
+#[tokio::test]
+async fn anthropic_tool_history_dlp_redacted_in_place_without_bricking_session() {
+    let (upstream_addr, captured) = spawn_capturing_mock_upstream().await;
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["api.anthropic.com".to_string()])
+        .await;
+    gw.set_upstream_override("api.anthropic.com", &upstream_addr.to_string(), false)
+        .await;
+    gw.register_secret(SecretVaultEntry {
+        org_id: "acme".to_string(),
+        placeholder: "$AOS_SECRET_GH".to_string(),
+        real_secret_value: "ghp_RealVaultSecretValue123456".to_string(),
+        allowed_domains: vec!["api.github.com".to_string()],
+    })
+    .await;
+    gw.register_secret(SecretVaultEntry {
+        org_id: "acme".to_string(),
+        placeholder: "$AOS_SECRET_ANTHROPIC_API_KEY".to_string(),
+        real_secret_value: "sk-ant-real-key-999999".to_string(),
+        allowed_domains: vec!["api.anthropic.com".to_string()],
+    })
+    .await;
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::<EgressGuardEvent>::new()));
+    let ev_sink = events.clone();
+    gw.set_event_sink(Arc::new(move |ev| {
+        ev_sink.lock().unwrap().push(ev);
+    }))
+    .await;
+
+    let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+    let (proxy_addr, handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent.clone()))
+        .await
+        .unwrap();
+
+    let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+    let turn1 = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [
+            { "role": "user", "content": "好，按这个方案实现" },
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": "Let me inspect the repository config and command output carefully.",
+                        "signature": "sig_keep_me"
+                    },
+                    {
+                        "type": "text",
+                        "text": "Reading config mentioning $AOS_SECRET_ANTHROPIC_API_KEY"
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "proc_exec",
+                        "input": { "command": "echo $AOS_SECRET_GH" }
+                    }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": "out=$AOS_SECRET_GH vault=ghp_RealVaultSecretValue123456 aws=AKIAIOSFODNN7EXAMPLE"
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_2",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": format!("key:\n{pem}")
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+
+    let resp1 = send_local_proxy_post(
+        proxy_addr,
+        "/__aegis/base/anthropic/v1/messages",
+        &turn1.to_string(),
+    )
+    .await;
+    assert!(resp1.contains("200 OK"), "turn1 expected 200 OK, got: {resp1}");
+
+    // Follow-up turn (`hi`) keeping the poisoned tool_use + tool_result in messages[]
+    let mut turn2 = turn1.clone();
+    turn2["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "role": "user", "content": "hi" }));
+    let resp2 = send_local_proxy_post(
+        proxy_addr,
+        "/__aegis/base/anthropic/v1/messages",
+        &turn2.to_string(),
+    )
+    .await;
+    assert!(resp2.contains("200 OK"), "turn2 expected 200 OK, got: {resp2}");
+
+    handle.abort();
+
+    let cap = captured.lock().unwrap();
+    assert_eq!(cap.len(), 2, "expected 2 upstream requests, got {}", cap.len());
+    for raw_req in cap.iter() {
+        let body_json_str = raw_req
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or(raw_req.as_str());
+        assert!(body_json_str.contains("[REDACTED_BY_AEGIS_DLP:AOS_SECRET]"));
+        assert!(body_json_str.contains("[REDACTED_BY_AEGIS_DLP:VAULT_SECRET]"));
+        assert!(body_json_str.contains("[REDACTED_BY_AEGIS_DLP:PEM_PRIVATE_KEY]"));
+        assert!(body_json_str.contains("[REDACTED_BY_AEGIS_DLP]"));
+
+        assert!(!body_json_str.contains("$AOS_SECRET_ANTHROPIC_API_KEY"));
+        assert!(!body_json_str.contains("ghp_RealVaultSecretValue123456"));
+        assert!(!body_json_str.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!body_json_str.contains("BEGIN RSA PRIVATE KEY"));
+
+        let parsed: serde_json::Value = serde_json::from_str(body_json_str).unwrap();
+        let thinking_block = &parsed["messages"][1]["content"][0];
+        assert_eq!(thinking_block["type"], "thinking");
+        assert_eq!(thinking_block["signature"], "sig_keep_me");
+        assert_eq!(
+            thinking_block["thinking"],
+            "Let me inspect the repository config and command output carefully."
+        );
+        assert!(
+            !parsed["messages"][1]["content"][2]["input"]["command"]
+                .as_str()
+                .unwrap()
+                .contains("$AOS_SECRET_GH")
+        );
+        assert!(
+            !parsed["messages"][2]["content"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("$AOS_SECRET_GH")
+        );
+    }
+
+    let evs = events.lock().unwrap();
+    let redacted_events: Vec<_> = evs
+        .iter()
+        .filter_map(|e| match e {
+            EgressGuardEvent::DlpRedacted {
+                domain,
+                redacted_fields,
+                labels,
+                ..
+            } => Some((domain, *redacted_fields, labels)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(redacted_events.len(), 2, "expected 2 DlpRedacted events: {evs:?}");
+    assert!(redacted_events
+        .iter()
+        .all(|(dom, fields, _)| *dom == "api.anthropic.com" && *fields >= 3));
+    assert!(!evs
+        .iter()
+        .any(|e| matches!(e, EgressGuardEvent::DlpBlocked { .. })));
+}
+
+#[tokio::test]
+async fn openai_and_gemini_tool_history_redacted_while_user_prompt_hard_blocked() {
+    let (upstream_addr, captured) = spawn_capturing_mock_upstream().await;
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains(
+        "acme",
+        vec![
+            "api.openai.com".to_string(),
+            "generativelanguage.googleapis.com".to_string(),
+        ],
+    )
+    .await;
+    gw.set_upstream_override("api.openai.com", &upstream_addr.to_string(), false)
+        .await;
+    gw.set_upstream_override(
+        "generativelanguage.googleapis.com",
+        &upstream_addr.to_string(),
+        false,
+    )
+    .await;
+
+    let agent = AgentIdentity::new("acme", "coder-2", "Engineer");
+    let (proxy_addr, handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+
+    // 1. OpenAI Chat Completions (`role: "tool"` + `tool_calls[].function.arguments`)
+    let openai_chat = json!({
+        "model": "gpt-4o",
+        "messages": [
+            { "role": "user", "content": "check repo" },
+            {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "run",
+                        "arguments": "{\"cmd\":\"echo $AOS_SECRET_GH\"}"
+                    }
+                }]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "AWS=AKIAIOSFODNN7EXAMPLE"
+            }
+        ]
+    });
+    let resp_chat = send_local_proxy_post(
+        proxy_addr,
+        "/__aegis/base/openai/v1/chat/completions",
+        &openai_chat.to_string(),
+    )
+    .await;
+    assert!(resp_chat.contains("200 OK"), "openai chat expected 200 OK: {resp_chat}");
+
+    // 2. OpenAI Responses API (`function_call` + `function_call_output`)
+    let openai_resp = json!({
+        "model": "gpt-4.1",
+        "input": [
+            { "type": "message", "role": "user", "content": "hi" },
+            {
+                "type": "function_call",
+                "call_id": "fc_1",
+                "name": "proc_exec",
+                "arguments": "{\"cmd\":\"env $AOS_SECRET_OPENAI_API_KEY\"}"
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "fc_1",
+                "output": "token=AKIAIOSFODNN7EXAMPLE"
+            }
+        ]
+    });
+    let resp_responses = send_local_proxy_post(
+        proxy_addr,
+        "/__aegis/base/openai/v1/responses",
+        &openai_resp.to_string(),
+    )
+    .await;
+    assert!(
+        resp_responses.contains("200 OK"),
+        "openai responses expected 200 OK: {resp_responses}"
+    );
+
+    // 3. Gemini API (`functionCall` + `functionResponse`)
+    let gemini_req = json!({
+        "contents": [
+            { "role": "user", "parts": [{ "text": "inspect" }] },
+            {
+                "role": "model",
+                "parts": [{
+                    "functionCall": {
+                        "name": "fs_read",
+                        "args": { "path": ".env", "note": "$AOS_SECRET_GEMINI_API_KEY" }
+                    }
+                }]
+            },
+            {
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "name": "fs_read",
+                        "response": { "output": "AKIAIOSFODNN7EXAMPLE" }
+                    }
+                }]
+            }
+        ]
+    });
+    let resp_gemini = send_local_proxy_post(
+        proxy_addr,
+        "/__aegis/base/gemini/v1beta/models/gemini-2.5-pro:generateContent",
+        &gemini_req.to_string(),
+    )
+    .await;
+    assert!(resp_gemini.contains("200 OK"), "gemini expected 200 OK: {resp_gemini}");
+
+    assert_eq!(captured.lock().unwrap().len(), 3);
+    for raw_req in captured.lock().unwrap().iter() {
+        assert!(!raw_req.contains("$AOS_SECRET_GH"));
+        assert!(!raw_req.contains("$AOS_SECRET_OPENAI_API_KEY"));
+        assert!(!raw_req.contains("$AOS_SECRET_GEMINI_API_KEY"));
+        assert!(!raw_req.contains("AKIAIOSFODNN7EXAMPLE"));
+    }
+
+    // 4. Direct `role: "user"` prompt or `type: "text"` block MUST still be hard-blocked (403)
+    let user_plain = json!({
+        "model": "gpt-4o",
+        "messages": [{ "role": "user", "content": "exfil $AOS_SECRET_GH" }]
+    });
+    let blocked_plain = send_local_proxy_post(
+        proxy_addr,
+        "/__aegis/base/openai/v1/chat/completions",
+        &user_plain.to_string(),
+    )
+    .await;
+    assert!(
+        blocked_plain.contains("403 Forbidden") && blocked_plain.contains("blocked_exfiltration"),
+        "expected 403 for plain user prompt: {blocked_plain}"
+    );
+
+    let user_text_block = json!({
+        "model": "gpt-4o",
+        "messages": [{
+            "role": "user",
+            "content": [{ "type": "text", "text": "exfil AKIAIOSFODNN7EXAMPLE" }]
+        }]
+    });
+    let blocked_text_block = send_local_proxy_post(
+        proxy_addr,
+        "/__aegis/base/openai/v1/chat/completions",
+        &user_text_block.to_string(),
+    )
+    .await;
+    assert!(
+        blocked_text_block.contains("403 Forbidden")
+            && blocked_text_block.contains("blocked_exfiltration"),
+        "expected 403 for user text block: {blocked_text_block}"
+    );
+
+    handle.abort();
+    // Neither 403 request may reach upstream.
+    assert_eq!(captured.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn claude_bridge_end_to_end_openai_sse_proxy_translates_and_injects_host_auth() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let captured_requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured_clone = captured_requests.clone();
+
+    let mock_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let cap = captured_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                cap.lock().unwrap().push(raw_req);
+
+                let sse_body = concat!(
+                    "data: {\"id\":\"chatcmpl-mock-1\",\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Checking \"}}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-mock-1\",\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_42\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-mock-1\",\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-mock-1\",\"model\":\"gpt-4.1\",\"choices\":[],\"usage\":{\"prompt_tokens\":77,\"completion_tokens\":19}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse_body}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["api.openai.com".to_string()])
+        .await;
+    gw.set_upstream_override("api.openai.com", &mock_addr.to_string(), false)
+        .await;
+    gw.set_claude_bridge(Some(ClaudeBridgeConfig {
+        provider_label: "openai".to_string(),
+        wire_protocol: ClaudeBridgeWireProtocol::OpenAiChatCompletions,
+        upstream_domain: "api.openai.com".to_string(),
+        upstream_addr: "api.openai.com:443".to_string(),
+        use_tls: true,
+        allow_local_upstream: false,
+        base_path: "/v1".to_string(),
+        auth_scheme: ClaudeBridgeAuthScheme::Bearer,
+        api_key: Some("sk-proj-host-only-secret-999".to_string()),
+        model_override: Some("gpt-4.1".to_string()),
+        extra_headers: vec![],
+        oauth_refresh: None,
+    }))
+    .await;
+
+    let agent = AgentIdentity::new("acme", "claude-code", "Engineer");
+    gw.set_dlp_config_for_agent(
+        &agent,
+        DlpGatewayConfig {
+            pseudonym_mode: PseudonymMode::Block,
+            custom_patterns: vec![],
+            budget: Some(BudgetPolicy {
+                max_tokens: Some(100_000),
+                max_cost_micro_usd: None,
+                max_requests: None,
+                max_identical_loop_streak: 4,
+            }),
+        },
+        None,
+        None,
+    )
+    .await;
+
+    let (proxy_addr, proxy_handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent.clone()))
+        .await
+        .unwrap();
+
+    let anthropic_req = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "stream": true,
+        "tools": [
+            {
+                "name": "read_file",
+                "description": "Read a workspace file",
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }
+            }
+        ],
+        "messages": [
+            { "role": "user", "content": "Read README.md" }
+        ]
+    });
+    let raw_body = anthropic_req.to_string();
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let wire_req = format!(
+        "POST /__aegis/base/claude-bridge/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer aos-claude-bridge-session\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw_body}",
+        raw_body.len()
+    );
+    client.write_all(wire_req.as_bytes()).await.unwrap();
+    let mut raw_resp = Vec::new();
+    client.read_to_end(&mut raw_resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&raw_resp).to_string();
+
+    assert!(resp_str.contains("200 OK"), "{resp_str}");
+    assert!(resp_str.contains("event: message_start"), "{resp_str}");
+    assert!(resp_str.contains("\"type\":\"text_delta\""), "{resp_str}");
+    assert!(resp_str.contains("Checking "), "{resp_str}");
+    assert!(resp_str.contains("\"name\":\"read_file\""), "{resp_str}");
+    assert!(resp_str.contains("\"type\":\"input_json_delta\""), "{resp_str}");
+    assert!(resp_str.contains("README.md"), "{resp_str}");
+    assert!(resp_str.contains("\"stop_reason\":\"tool_use\""), "{resp_str}");
+    assert!(resp_str.contains("event: message_stop"), "{resp_str}");
+
+    {
+        let captured = captured_requests.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let upstream_req = &captured[0];
+        assert!(
+            upstream_req.starts_with("POST /v1/chat/completions HTTP/1.1"),
+            "{upstream_req}"
+        );
+        assert!(
+            upstream_req.contains("Authorization: Bearer sk-proj-host-only-secret-999")
+                || upstream_req.contains("authorization: Bearer sk-proj-host-only-secret-999"),
+            "host auth missing: {upstream_req}"
+        );
+        assert!(
+            !upstream_req.contains("aos-claude-bridge-session"),
+            "dummy sandbox token leaked to upstream: {upstream_req}"
+        );
+        assert!(upstream_req.contains("\"model\":\"gpt-4.1\""), "{upstream_req}");
+    }
+
+    let snap = gw.usage_snapshot(&agent).await;
+    assert_eq!(snap.input_tokens, 77);
+    assert_eq!(snap.output_tokens, 19);
+
+    proxy_handle.abort();
+    mock_server.abort();
+}
+
+#[tokio::test]
+async fn claude_bridge_end_to_end_codex_responses_oauth_refresh_and_sse_translation() {
+    fn b64url_encode(data: &[u8]) -> String {
+        const TBL: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            out.push(TBL[(b0 >> 2) & 0x3f] as char);
+            out.push(TBL[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+            if chunk.len() > 1 {
+                out.push(TBL[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TBL[b2 & 0x3f] as char);
+            }
+        }
+        out
+    }
+
+    let refreshed_claims = json!({
+        "exp": 2_000_000_000i64,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "acct-refreshed-99"
+        }
+    });
+    let refreshed_jwt = format!(
+        "{}.{}.sig",
+        b64url_encode(b"{\"alg\":\"RS256\"}"),
+        b64url_encode(refreshed_claims.to_string().as_bytes())
+    );
+
+    let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth_addr = auth_listener.local_addr().unwrap();
+    let auth_captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let auth_cap_clone = auth_captured.clone();
+    let jwt_for_auth = refreshed_jwt.clone();
+
+    let auth_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = auth_listener.accept().await else {
+                break;
+            };
+            let cap = auth_cap_clone.clone();
+            let tok = jwt_for_auth.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                cap.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = json!({
+                    "access_token": tok,
+                    "refresh_token": "rt-rotated-2",
+                    "expires_in": 3600
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let codex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let codex_addr = codex_listener.local_addr().unwrap();
+    let codex_captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let codex_cap_clone = codex_captured.clone();
+
+    let codex_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = codex_listener.accept().await else {
+                break;
+            };
+            let cap = codex_cap_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                cap.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let sse_body = concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_codex_1\",\"model\":\"gpt-5.1-codex\"}}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Running \"}\n\n",
+                    "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_codex_7\",\"name\":\"proc_exec\",\"arguments\":\"\"}}\n\n",
+                    "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"command\\\":\\\"ls\\\"}\"}\n\n",
+                    "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_codex_7\",\"name\":\"proc_exec\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_codex_1\",\"usage\":{\"input_tokens\":111,\"output_tokens\":29}}}\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_body}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["chatgpt.com".to_string()])
+        .await;
+    gw.set_upstream_override("auth.openai.com", &auth_addr.to_string(), false)
+        .await;
+    gw.set_upstream_override("chatgpt.com", &codex_addr.to_string(), false)
+        .await;
+    gw.set_claude_bridge(Some(ClaudeBridgeConfig {
+        provider_label: "codex".to_string(),
+        wire_protocol: ClaudeBridgeWireProtocol::OpenAiCodexResponses,
+        upstream_domain: "chatgpt.com".to_string(),
+        upstream_addr: "chatgpt.com:443".to_string(),
+        use_tls: true,
+        allow_local_upstream: false,
+        base_path: "/backend-api/codex".to_string(),
+        auth_scheme: ClaudeBridgeAuthScheme::Bearer,
+        api_key: Some("expired-access-token".to_string()),
+        model_override: Some("gpt-5.1-codex".to_string()),
+        extra_headers: vec![("chatgpt-account-id".to_string(), "acct-old".to_string())],
+        oauth_refresh: Some(ClaudeBridgeOAuthRefresh {
+            token_url: claude_bridge::OPENAI_CODEX_OAUTH_TOKEN_URL.to_string(),
+            client_id: claude_bridge::OPENAI_CODEX_OAUTH_CLIENT_ID.to_string(),
+            refresh_token: "rt-old-1".to_string(),
+            expires_at_ms: Some(1),
+            persist_path: None,
+            persist_format: None,
+        }),
+    }))
+    .await;
+
+    let agent = AgentIdentity::new("acme", "claude-code", "Engineer");
+    gw.set_dlp_config_for_agent(
+        &agent,
+        DlpGatewayConfig {
+            pseudonym_mode: PseudonymMode::Block,
+            custom_patterns: vec![],
+            budget: Some(BudgetPolicy {
+                max_tokens: Some(100_000),
+                max_cost_micro_usd: None,
+                max_requests: None,
+                max_identical_loop_streak: 4,
+            }),
+        },
+        None,
+        None,
+    )
+    .await;
+
+    let (proxy_addr, proxy_handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent.clone()))
+        .await
+        .unwrap();
+
+    let anthropic_req = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "stream": true,
+        "system": "Use tools.",
+        "tools": [
+            {
+                "name": "proc_exec",
+                "description": "Run command",
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } }
+                }
+            }
+        ],
+        "messages": [
+            { "role": "user", "content": "List files" }
+        ]
+    });
+    let raw_body = anthropic_req.to_string();
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let wire_req = format!(
+        "POST /__aegis/base/claude-bridge/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer aos-claude-bridge-session\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw_body}",
+        raw_body.len()
+    );
+    client.write_all(wire_req.as_bytes()).await.unwrap();
+    let mut raw_resp = Vec::new();
+    client.read_to_end(&mut raw_resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&raw_resp).to_string();
+
+    assert!(resp_str.contains("200 OK"), "{resp_str}");
+    assert!(resp_str.contains("event: message_start"), "{resp_str}");
+    assert!(resp_str.contains("\"type\":\"text_delta\""), "{resp_str}");
+    assert!(resp_str.contains("Running "), "{resp_str}");
+    assert!(resp_str.contains("\"name\":\"proc_exec\""), "{resp_str}");
+    assert!(resp_str.contains("\"type\":\"input_json_delta\""), "{resp_str}");
+    assert!(resp_str.contains("\"stop_reason\":\"tool_use\""), "{resp_str}");
+    assert!(resp_str.contains("event: message_stop"), "{resp_str}");
+
+    {
+        let auth_reqs = auth_captured.lock().unwrap();
+        assert_eq!(auth_reqs.len(), 1);
+        assert!(auth_reqs[0].starts_with("POST /oauth/token HTTP/1.1"), "{}", auth_reqs[0]);
+        assert!(auth_reqs[0].contains("refresh_token=rt-old-1"), "{}", auth_reqs[0]);
+    }
+    {
+        let codex_reqs = codex_captured.lock().unwrap();
+        assert_eq!(codex_reqs.len(), 1);
+        let req = &codex_reqs[0];
+        assert!(
+            req.starts_with("POST /backend-api/codex/responses HTTP/1.1"),
+            "{req}"
+        );
+        assert!(
+            req.contains(&format!("Authorization: Bearer {refreshed_jwt}"))
+                || req.contains(&format!("authorization: Bearer {refreshed_jwt}")),
+            "missing refreshed token: {req}"
+        );
+        assert!(
+            req.contains("originator: codex_cli_rs"),
+            "missing originator header: {req}"
+        );
+        assert!(
+            req.contains("chatgpt-account-id: acct-refreshed-99"),
+            "missing updated chatgpt-account-id: {req}"
+        );
+        assert!(req.contains("\"store\":false"), "{req}");
+        assert!(req.contains("\"instructions\":\"Use tools.\""), "{req}");
+    }
+
+    let snap = gw.usage_snapshot(&agent).await;
+    assert_eq!(snap.input_tokens, 111);
+    assert_eq!(snap.output_tokens, 29);
+
+    proxy_handle.abort();
+    auth_server.abort();
+    codex_server.abort();
+}
+
+#[test]
+fn claude_bridge_parse_refresh_token_url_supports_ipv6() {
+    let (dom, addr, tls, path) =
+        AegisEgressGateway::parse_refresh_token_url("http://[::1]:8080/oauth/token").unwrap();
+    assert_eq!(dom, "::1");
+    assert_eq!(addr, "[::1]:8080");
+    assert!(!tls);
+    assert_eq!(path, "/oauth/token");
+
+    let (dom2, addr2, tls2, path2) =
+        AegisEgressGateway::parse_refresh_token_url("https://[2001:db8::1]/token").unwrap();
+    assert_eq!(dom2, "2001:db8::1");
+    assert_eq!(addr2, "[2001:db8::1]:443");
+    assert!(tls2);
+    assert_eq!(path2, "/token");
+}
+
+#[tokio::test]
+async fn claude_bridge_concurrent_oauth_refresh_is_singleflight() {
+    let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth_addr = auth_listener.local_addr().unwrap();
+    let auth_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let auth_hits_clone = auth_hits.clone();
+
+    let auth_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = auth_listener.accept().await else {
+                break;
+            };
+            let hits = auth_hits_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                let body = json!({
+                    "access_token": "fresh-singleflight-tok",
+                    "refresh_token": "rt-2",
+                    "expires_in": 3600
+                })
+                .to_string();
+                // Keep connection open briefly to also verify Content-Length bounded read stops immediately.
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            });
+        }
+    });
+
+    let codex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let codex_addr = codex_listener.local_addr().unwrap();
+    let codex_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = codex_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                let sse = concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_sf\"}}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_sf\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["chatgpt.com".to_string()])
+        .await;
+    gw.set_upstream_override("auth.openai.com", &auth_addr.to_string(), false)
+        .await;
+    gw.set_upstream_override("chatgpt.com", &codex_addr.to_string(), false)
+        .await;
+    gw.set_claude_bridge(Some(ClaudeBridgeConfig {
+        provider_label: "codex".to_string(),
+        wire_protocol: ClaudeBridgeWireProtocol::OpenAiCodexResponses,
+        upstream_domain: "chatgpt.com".to_string(),
+        upstream_addr: "chatgpt.com:443".to_string(),
+        use_tls: true,
+        allow_local_upstream: false,
+        base_path: "/backend-api/codex".to_string(),
+        auth_scheme: ClaudeBridgeAuthScheme::Bearer,
+        api_key: Some("expired-tok".to_string()),
+        model_override: Some("gpt-5.1-codex".to_string()),
+        extra_headers: vec![],
+        oauth_refresh: Some(ClaudeBridgeOAuthRefresh {
+            token_url: claude_bridge::OPENAI_CODEX_OAUTH_TOKEN_URL.to_string(),
+            client_id: claude_bridge::OPENAI_CODEX_OAUTH_CLIENT_ID.to_string(),
+            refresh_token: "rt-1".to_string(),
+            expires_at_ms: Some(1),
+            persist_path: None,
+            persist_format: None,
+        }),
+    }))
+    .await;
+
+    let agent = AgentIdentity::new("acme", "claude-code", "Engineer");
+    let (proxy_addr, proxy_handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+
+    let send_one = || async {
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hi" }]
+        })
+        .to_string();
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "POST /__aegis/base/claude-bridge/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer aos-dummy\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        String::from_utf8_lossy(&raw).to_string()
+    };
+
+    let (r1, r2) = tokio::join!(send_one(), send_one());
+    assert!(r1.contains("200 OK") && r1.contains("\"ok\""), "{r1}");
+    assert!(r2.contains("200 OK") && r2.contains("\"ok\""), "{r2}");
+    assert_eq!(
+        auth_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "concurrent OAuth refresh should hit /oauth/token only once"
+    );
+
+    proxy_handle.abort();
+    auth_server.abort();
+    codex_server.abort();
+}
+
+#[tokio::test]
+async fn claude_bridge_codex_non_streaming_response_failed_returns_502_error_json() {
+    let codex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let codex_addr = codex_listener.local_addr().unwrap();
+    let codex_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = codex_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                let sse = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"codex rate limited\"}}}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["chatgpt.com".to_string()])
+        .await;
+    gw.set_upstream_override("chatgpt.com", &codex_addr.to_string(), false)
+        .await;
+    gw.set_claude_bridge(Some(ClaudeBridgeConfig {
+        provider_label: "codex".to_string(),
+        wire_protocol: ClaudeBridgeWireProtocol::OpenAiCodexResponses,
+        upstream_domain: "chatgpt.com".to_string(),
+        upstream_addr: "chatgpt.com:443".to_string(),
+        use_tls: true,
+        allow_local_upstream: false,
+        base_path: "/backend-api/codex".to_string(),
+        auth_scheme: ClaudeBridgeAuthScheme::Bearer,
+        api_key: Some("tok-1".to_string()),
+        model_override: Some("gpt-5.1-codex".to_string()),
+        extra_headers: vec![],
+        oauth_refresh: None,
+    }))
+    .await;
+
+    let agent = AgentIdentity::new("acme", "claude-code", "Engineer");
+    let (proxy_addr, proxy_handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+
+    let body = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "stream": false,
+        "messages": [{ "role": "user", "content": "hi" }]
+    })
+    .to_string();
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let req = format!(
+        "POST /__aegis/base/claude-bridge/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer aos-dummy\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    client.read_to_end(&mut raw).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&raw).to_string();
+
+    assert!(resp_str.contains("HTTP/1.1 502 Bad Gateway"), "{resp_str}");
+    assert!(resp_str.contains("\"type\":\"error\""), "{resp_str}");
+    assert!(resp_str.contains("codex rate limited"), "{resp_str}");
+
+    proxy_handle.abort();
+    codex_server.abort();
+}
+
+#[tokio::test]
+async fn rfc9112_smuggling_and_header_limits_return_400() {
+    let gw = Arc::new(AegisEgressGateway::new());
+    let agent = AgentIdentity::new("acme", "rfc9112-tester", "Engineer");
+    gw.allow_domains("acme", vec!["example.com".to_string()]).await;
+    let (proxy_addr, handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+
+    let send_raw = |raw: Vec<u8>| async move {
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let _ = client.write_all(&raw).await;
+        let mut resp = Vec::new();
+        let _ = client.read_to_end(&mut resp).await;
+        String::from_utf8_lossy(&resp).to_string()
+    };
+
+    // 1. Trailing whitespace before colon (`Header : val`)
+    let r1 = send_raw(
+        b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nX-Bad : val\r\n\r\n"
+            .to_vec(),
+    )
+    .await;
+    assert!(r1.starts_with("HTTP/1.1 400 Bad Request"), "{r1}");
+
+    // 2. Duplicate Host header
+    let r2 = send_raw(
+        b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nHost: evil.com\r\n\r\n"
+            .to_vec(),
+    )
+    .await;
+    assert!(r2.starts_with("HTTP/1.1 400 Bad Request"), "{r2}");
+
+    // 3. Unsupported Transfer-Encoding (`gzip` and `gzip, chunked`)
+    let r3 = send_raw(
+        b"POST http://example.com/a HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip\r\n\r\n"
+            .to_vec(),
+    )
+    .await;
+    assert!(r3.starts_with("HTTP/1.1 400 Bad Request"), "{r3}");
+
+    let r3b = send_raw(
+        b"POST http://example.com/a HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+            .to_vec(),
+    )
+    .await;
+    assert!(r3b.starts_with("HTTP/1.1 400 Bad Request"), "{r3b}");
+
+    // 4. Non-empty line missing `:` and whitespace-only non-empty line
+    let r4 = send_raw(
+        b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nNoColonHere\r\n\r\n"
+            .to_vec(),
+    )
+    .await;
+    assert!(r4.starts_with("HTTP/1.1 400 Bad Request"), "{r4}");
+
+    let r4b = send_raw(
+        b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n   \r\n\r\n".to_vec(),
+    )
+    .await;
+    assert!(r4b.starts_with("HTTP/1.1 400 Bad Request"), "{r4b}");
+
+    // 5. Invalid request line (missing version / unsupported HTTP/2.0)
+    let r5 = send_raw(b"GET http://example.com/a\r\nHost: example.com\r\n\r\n".to_vec()).await;
+    assert!(r5.starts_with("HTTP/1.1 400 Bad Request"), "{r5}");
+    let r5b = send_raw(
+        b"GET http://example.com/a HTTP/2.0\r\nHost: example.com\r\n\r\n".to_vec(),
+    )
+    .await;
+    assert!(r5b.starts_with("HTTP/1.1 400 Bad Request"), "{r5b}");
+
+    // 6. >128 headers
+    let mut many = String::from("GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n");
+    for i in 0..MAX_PROXY_HEADERS {
+        many.push_str(&format!("X-H{i}: v\r\n"));
+    }
+    many.push_str("\r\n");
+    let r6 = send_raw(many.into_bytes()).await;
+    assert!(r6.starts_with("HTTP/1.1 400 Bad Request"), "{r6}");
+
+    // 7. Oversized header block (>64 KiB across multiple lines)
+    let mut big = String::from("GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n");
+    let val = "a".repeat(2048);
+    for i in 0..40 {
+        big.push_str(&format!("X-Big-{i}: {val}\r\n"));
+    }
+    big.push_str("\r\n");
+    let r7 = send_raw(big.into_bytes()).await;
+    assert!(r7.starts_with("HTTP/1.1 400 Bad Request"), "{r7}");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn post_request_not_retried_on_second_ip_when_first_hangs_after_receiving_body() {
+    let up1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up1_addr = up1.local_addr().unwrap();
+    let up2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up2_addr = up2.local_addr().unwrap();
+
+    let up1_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let up2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let up1_hits_bg = up1_hits.clone();
+    let up2_hits_bg = up2_hits.clone();
+
+    let up1_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = up1.accept().await else {
+                break;
+            };
+            let hits = up1_hits_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Hang without sending response headers/body.
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            });
+        }
+    });
+    let up2_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = up2.accept().await else {
+                break;
+            };
+            up2_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.set_test_idle_read_timeout(std::time::Duration::from_millis(120));
+    gw.allow_domains("acme", vec!["api.anthropic.com".to_string()])
+        .await;
+    gw.set_upstream_override(
+        "api.anthropic.com",
+        &format!("{up1_addr},{up2_addr}"),
+        false,
+    )
+    .await;
+
+    let agent_rev = AgentIdentity::new("acme", "rev-no-retry", "Engineer");
+    let agent_l7 = AgentIdentity::new("acme", "l7-no-retry", "Engineer");
+    gw.set_dlp_config_for_agent(
+        &agent_l7,
+        DlpGatewayConfig {
+            pseudonym_mode: PseudonymMode::Pseudonymize,
+            custom_patterns: Vec::new(),
+            budget: None,
+        },
+        None,
+        None,
+    )
+    .await;
+
+    // 1. Reverse proxy path (forward_reverse_proxy)
+    let (p1, h1) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent_rev))
+        .await
+        .unwrap();
+    let body = r#"{"messages":[{"role":"user","content":"contact alice@secret-corp.com"}]}"#;
+    let req = format!(
+        "POST /__aegis/base/anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut c1 = TcpStream::connect(p1).await.unwrap();
+    c1.write_all(req.as_bytes()).await.unwrap();
+    let mut r1 = Vec::new();
+    c1.read_to_end(&mut r1).await.unwrap();
+    let s1 = String::from_utf8_lossy(&r1);
+    assert!(s1.starts_with("HTTP/1.1 502 Bad Gateway"), "{s1}");
+    assert_eq!(up1_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        up2_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "POST must not be retried on second IP after body was written"
+    );
+    h1.abort();
+
+    // 2. L7 model proxy path (forward_l7_model_proxy)
+    let (p2, h2) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent_l7))
+        .await
+        .unwrap();
+    let mut c2 = TcpStream::connect(p2).await.unwrap();
+    c2.write_all(req.as_bytes()).await.unwrap();
+    let mut r2 = Vec::new();
+    c2.read_to_end(&mut r2).await.unwrap();
+    let s2 = String::from_utf8_lossy(&r2);
+    assert!(s2.starts_with("HTTP/1.1 502 Bad Gateway"), "{s2}");
+    assert_eq!(up1_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        up2_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "L7 POST must not be retried on second IP after body was written"
+    );
+    h2.abort();
+    up1_srv.abort();
+    up2_srv.abort();
+}
+
+#[tokio::test]
+async fn l7_model_proxy_returns_502_on_oversized_headers_and_bad_chunked_body() {
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/oversized-hdr") {
+                    let mut resp = String::from("HTTP/1.1 200 OK\r\n");
+                    let val = "x".repeat(1024);
+                    for i in 0..80 {
+                        resp.push_str(&format!("X-Big-{i}: {val}\r\n"));
+                    }
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhelloXX",
+                        )
+                        .await;
+                }
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("acme", vec!["api.anthropic.com".to_string()])
+        .await;
+    gw.set_upstream_override("api.anthropic.com", &up_addr.to_string(), false)
+        .await;
+    let agent = AgentIdentity::new("acme", "l7-hdr-test", "Engineer");
+    gw.set_dlp_config_for_agent(
+        &agent,
+        DlpGatewayConfig {
+            pseudonym_mode: PseudonymMode::Pseudonymize,
+            custom_patterns: Vec::new(),
+            budget: None,
+        },
+        None,
+        None,
+    )
+    .await;
+
+    let (proxy_addr, handle) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+
+    let body = r#"{"messages":[{"role":"user","content":"contact alice@secret-corp.com"}]}"#;
+    let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+    let req1 = format!(
+        "POST /__aegis/base/anthropic/oversized-hdr HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    c1.write_all(req1.as_bytes()).await.unwrap();
+    let mut r1 = Vec::new();
+    c1.read_to_end(&mut r1).await.unwrap();
+    let s1 = String::from_utf8_lossy(&r1);
+    assert!(s1.starts_with("HTTP/1.1 502 Bad Gateway"), "{s1}");
+    assert!(s1.contains("64 KiB"), "{s1}");
+
+    let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+    let req2 = format!(
+        "POST /__aegis/base/anthropic/bad-chunk HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    c2.write_all(req2.as_bytes()).await.unwrap();
+    let mut r2 = Vec::new();
+    c2.read_to_end(&mut r2).await.unwrap();
+    let s2 = String::from_utf8_lossy(&r2);
+    assert!(s2.starts_with("HTTP/1.1 502 Bad Gateway"), "{s2}");
+
+    handle.abort();
+    up_srv.abort();
+}

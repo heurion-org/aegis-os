@@ -1,9 +1,9 @@
 use crate::breaker::EgressGuardEvent;
 use crate::dlp::{
-    detect_dlp_patterns, gunzip_bounded, has_bound_secret_placeholder, is_forbidden_outbound_ip,
-    percent_decode_lossy,
+    detect_dlp_patterns, gunzip_bounded, has_bound_secret_placeholder, percent_decode_lossy,
 };
 use crate::lockfile::{LockfileAllowlist, normalize_git_repo_url};
+use crate::upstream_client::{UpstreamDialTarget, connect_upstream_stream};
 use crate::{AegisEgressGateway, EgressEventSink, SecretScopeRule, SecretVaultEntry};
 use aos_core::AgentIdentity;
 use anyhow::bail;
@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,8 +19,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 use tokio_rustls::rustls::ClientConfig;
-use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::TlsConnector;
 
 const MAX_REDIRECT_HOPS: usize = 5;
 const DEFAULT_MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
@@ -29,8 +26,28 @@ const DEFAULT_MISS_THRESHOLD: usize = 20;
 const MISS_WINDOW: Duration = Duration::from_secs(60);
 const MISS_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_IO_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Request metadata passed to [`RegistryProxyEngine::authorize_request`] and
+/// [`RegistryProxyEngine::handle_http_request`].
+pub struct RegistryRequestContext<'a> {
+    pub identity: &'a AgentIdentity,
+    pub eco: &'a str,
+    pub upstream_subpath: &'a str,
+    pub method: &'a str,
+    pub headers: &'a HashMap<String, String>,
+    pub body: &'a [u8],
+}
+
+/// Shared gateway state references needed by [`RegistryProxyEngine::handle_http_request`].
+pub struct RegistryGatewayDeps<'a> {
+    pub local_host_fallback: &'a str,
+    pub tls_config: &'a Arc<ClientConfig>,
+    pub upstream_overrides: &'a Arc<RwLock<HashMap<String, (String, bool)>>>,
+    pub vault: &'a Arc<RwLock<HashMap<String, SecretVaultEntry>>>,
+    pub scopes: &'a Arc<RwLock<HashMap<String, SecretScopeRule>>>,
+    pub event_sink: &'a Arc<RwLock<Option<EgressEventSink>>>,
+}
 
 /// Policy mode governing the Plane 3 L7 Read-Only Registry & Artifact Proxy (`/__aegis/reg/...`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,17 +465,17 @@ impl RegistryProxyEngine {
     }
 
     /// Evaluates method, path safety, lockfile allowlist, and DLP rules without performing network I/O.
-    #[allow(clippy::too_many_arguments)]
     pub fn authorize_request(
         &self,
-        identity: &AgentIdentity,
-        eco: &str,
-        upstream_subpath: &str,
-        method: &str,
-        headers: &HashMap<String, String>,
-        body: &[u8],
+        req: &RegistryRequestContext<'_>,
         vault_entries: &[(&String, &SecretVaultEntry)],
     ) -> Result<AuthorizedRegistryTarget, RegistryDenyReason> {
+        let identity = req.identity;
+        let eco = req.eco;
+        let upstream_subpath = req.upstream_subpath;
+        let method = req.method;
+        let headers = req.headers;
+        let body = req.body;
         if self.config.mode == RegistryMode::Off {
             return Err(RegistryDenyReason::denied(
                 403,
@@ -909,34 +926,28 @@ impl RegistryProxyEngine {
 
     /// Executes an authorized Plane 3 read-only registry fetch with disk cache, SSRF-safe redirects,
     /// response metadata rewriting, and immutable artifact storage (`0444`).
-    #[allow(clippy::too_many_arguments)]
     pub async fn handle_http_request(
         &self,
         stream: &mut TcpStream,
-        identity: &AgentIdentity,
-        eco: &str,
-        upstream_subpath: &str,
-        method: &str,
-        headers: &HashMap<String, String>,
-        body: &[u8],
-        local_host_fallback: &str,
-        tls_config: &Arc<ClientConfig>,
-        upstream_overrides: &Arc<RwLock<HashMap<String, (String, bool)>>>,
-        vault: &Arc<RwLock<HashMap<String, SecretVaultEntry>>>,
-        scopes: &Arc<RwLock<HashMap<String, SecretScopeRule>>>,
-        event_sink: &Arc<RwLock<Option<EgressEventSink>>>,
+        req: &RegistryRequestContext<'_>,
+        deps: &RegistryGatewayDeps<'_>,
     ) {
+        let identity = req.identity;
+        let eco = req.eco;
+        let upstream_subpath = req.upstream_subpath;
+        let method = req.method;
+        let headers = req.headers;
+        let body = req.body;
+        let local_host_fallback = deps.local_host_fallback;
+        let tls_config = deps.tls_config;
+        let upstream_overrides = deps.upstream_overrides;
+        let vault = deps.vault;
+        let scopes = deps.scopes;
+        let event_sink = deps.event_sink;
+
         let vault_guard = vault.read().await;
         let vault_entries: Vec<(&String, &SecretVaultEntry)> = vault_guard.iter().collect();
-        let authorized = match self.authorize_request(
-            identity,
-            eco,
-            upstream_subpath,
-            method,
-            headers,
-            body,
-            &vault_entries,
-        ) {
+        let authorized = match self.authorize_request(req, &vault_entries) {
             Ok(target) => target,
             Err(deny) => {
                 drop(vault_guard);
@@ -1139,12 +1150,14 @@ impl RegistryProxyEngine {
             None
         };
         match fetch_upstream_with_redirects(
-            &authorized.route,
-            &authorized.upstream_path,
-            method,
-            headers,
-            body,
-            custom_auth.as_ref(),
+            RedirectFetchRequest {
+                initial_route: &authorized.route,
+                initial_path: &authorized.upstream_path,
+                method,
+                client_headers: headers,
+                body,
+                custom_auth: custom_auth.as_ref(),
+            },
             tls_config,
             upstream_overrides,
             direct_stream,
@@ -1599,24 +1612,30 @@ pub fn is_allowed_cdn_redirect(route_host: &str, target_host: &str) -> bool {
     is_allowed_cdn_redirect_for_eco("custom", route_host, target_host)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct RedirectFetchRequest<'a> {
+    initial_route: &'a RegistryRouteSpec,
+    initial_path: &'a str,
+    method: &'a str,
+    client_headers: &'a HashMap<String, String>,
+    body: &'a [u8],
+    custom_auth: Option<&'a (String, String)>,
+}
+
 async fn fetch_upstream_with_redirects(
-    initial_route: &RegistryRouteSpec,
-    initial_path: &str,
-    method: &str,
-    client_headers: &HashMap<String, String>,
-    body: &[u8],
-    custom_auth: Option<&(String, String)>,
+    req: RedirectFetchRequest<'_>,
     tls_config: &Arc<ClientConfig>,
     upstream_overrides: &Arc<RwLock<HashMap<String, (String, bool)>>>,
     mut client_stream: Option<&mut TcpStream>,
 ) -> Result<FetchOutcome, FetchError> {
+    let initial_route = req.initial_route;
+    let client_headers = req.client_headers;
+    let custom_auth = req.custom_auth;
     let mut cur_host = initial_route.upstream_host.clone();
     let mut cur_port = initial_route.upstream_port;
     let mut cur_tls = initial_route.upstream_tls;
-    let mut cur_path = initial_path.to_string();
-    let mut cur_method = method.to_string();
-    let mut cur_body = body;
+    let mut cur_path = req.initial_path.to_string();
+    let mut cur_method = req.method.to_string();
+    let mut cur_body = req.body;
     let mut is_cross_host = false;
     let mut bearer_token_override: Option<String> = None;
 
@@ -1675,14 +1694,16 @@ async fn fetch_upstream_with_redirects(
         }
 
         let outcome = send_single_http_request(
-            &dial_addr,
-            allow_local,
-            use_tls,
-            &cur_host,
-            &cur_method,
-            &cur_path,
-            &req_headers,
-            cur_body,
+            SingleUpstreamRequest {
+                dial_addr: &dial_addr,
+                allow_override_local: allow_local,
+                use_tls,
+                server_name: &cur_host,
+                method: &cur_method,
+                path: &cur_path,
+                headers: &req_headers,
+                body: cur_body,
+            },
             tls_config,
             client_stream.as_deref_mut(),
         )
@@ -1821,14 +1842,16 @@ async fn try_fetch_oci_anonymous_token(
         None => (format_authority(&lower_host, port), true, false),
     };
     let outcome = send_single_http_request(
-        &dial_addr,
-        allow_local,
-        use_tls,
-        &lower_host,
-        "GET",
-        &url_path,
-        &[("Accept".to_string(), "application/json".to_string())],
-        &[],
+        SingleUpstreamRequest {
+            dial_addr: &dial_addr,
+            allow_override_local: allow_local,
+            use_tls,
+            server_name: &lower_host,
+            method: "GET",
+            path: &url_path,
+            headers: &[("Accept".to_string(), "application/json".to_string())],
+            body: &[],
+        },
         tls_config,
         None,
     )
@@ -1847,55 +1870,34 @@ async fn try_fetch_oci_anonymous_token(
         .map(str::to_string)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_single_http_request(
-    dial_addr: &str,
+struct SingleUpstreamRequest<'a> {
+    dial_addr: &'a str,
     allow_override_local: bool,
     use_tls: bool,
-    server_name: &str,
-    method: &str,
-    path: &str,
-    headers: &[(String, String)],
-    body: &[u8],
+    server_name: &'a str,
+    method: &'a str,
+    path: &'a str,
+    headers: &'a [(String, String)],
+    body: &'a [u8],
+}
+
+async fn send_single_http_request(
+    req: SingleUpstreamRequest<'_>,
     tls_config: &Arc<ClientConfig>,
     client_stream: Option<&mut TcpStream>,
 ) -> anyhow::Result<FetchOutcome> {
-    let mut addrs: Vec<SocketAddr> =
-        tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, tokio::net::lookup_host(dial_addr))
-            .await
-            .map_err(|_| anyhow::anyhow!("DNS lookup timed out for '{dial_addr}'"))??
-            .filter(|a| allow_override_local || !is_forbidden_outbound_ip(a.ip()))
-            .collect();
-    if addrs.is_empty() {
-        bail!("no permitted public addresses resolved for '{dial_addr}'");
-    }
-    addrs.sort_by_key(|a| a.is_ipv6());
-
-    let mut tcp = None;
-    let mut last_err = None;
-    for addr in addrs.iter().take(3) {
-        match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => {
-                let _ = s.set_nodelay(true);
-                tcp = Some(s);
-                break;
-            }
-            Ok(Err(e)) => last_err = Some(anyhow::Error::from(e)),
-            Err(_) => {
-                last_err = Some(anyhow::anyhow!("TCP connect to {addr} timed out"));
-            }
-        }
-    }
-    let tcp = match tcp {
-        Some(s) => s,
-        None => {
-            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed connecting to {dial_addr}")));
-        }
+    let target = UpstreamDialTarget {
+        upstream_addr: req.dial_addr,
+        allow_override_local: req.allow_override_local,
+        use_tls: req.use_tls,
+        server_name: req.server_name,
+        domain: req.server_name,
     };
+    let mut upstream = connect_upstream_stream(&target, tls_config, 3).await?;
 
-    let mut raw_req = format!("{method} {path} HTTP/1.1\r\nHost: {server_name}\r\n");
+    let mut raw_req = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", req.method, req.path, req.server_name);
     let mut has_ua = false;
-    for (k, v) in headers {
+    for (k, v) in req.headers {
         if k.eq_ignore_ascii_case("user-agent") {
             has_ua = true;
         }
@@ -1909,25 +1911,21 @@ async fn send_single_http_request(
     if !has_ua {
         raw_req.push_str("User-Agent: aegis-os-registry-proxy/0.16\r\n");
     }
-    if !body.is_empty() {
-        raw_req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    } else if matches!(method, "POST") {
+    if !req.body.is_empty() {
+        raw_req.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
+    } else if matches!(req.method, "POST") {
         raw_req.push_str("Content-Length: 0\r\n");
     }
     raw_req.push_str("Connection: close\r\n\r\n");
 
-    if use_tls {
-        let sni: ServerName<'static> = ServerName::try_from(server_name.to_string())
-            .map_err(|_| anyhow::anyhow!("invalid TLS server name '{server_name}'"))?;
-        let connector = TlsConnector::from(tls_config.clone());
-        let mut tls = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connector.connect(sni, tcp))
-            .await
-            .map_err(|_| anyhow::anyhow!("TLS handshake timed out for '{server_name}'"))??;
-        execute_http_exchange(&mut tls, raw_req.as_bytes(), body, method, client_stream).await
-    } else {
-        let mut plain = tcp;
-        execute_http_exchange(&mut plain, raw_req.as_bytes(), body, method, client_stream).await
-    }
+    execute_http_exchange(
+        &mut *upstream,
+        raw_req.as_bytes(),
+        req.body,
+        req.method,
+        client_stream,
+    )
+    .await
 }
 
 async fn execute_http_exchange<S>(
@@ -1938,7 +1936,7 @@ async fn execute_http_exchange<S>(
     client_stream: Option<&mut TcpStream>,
 ) -> anyhow::Result<FetchOutcome>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
     tokio::time::timeout(UPSTREAM_IO_TIMEOUT, async {
         stream.write_all(req_head).await?;
@@ -2104,7 +2102,7 @@ where
 
 async fn read_to_cap<S>(stream: &mut S, out: &mut Vec<u8>, cap: usize) -> anyhow::Result<()>
 where
-    S: AsyncRead + Unpin,
+    S: AsyncRead + Unpin + ?Sized,
 {
     let mut buf = [0u8; 16384];
     loop {
@@ -3151,79 +3149,51 @@ mod tests {
         let id = AgentIdentity::new("org1", "agent1", "Engineer");
         let empty_headers = HashMap::new();
 
-        // Allowed crate version
-        assert!(engine
-            .authorize_request(
-                &id,
-                "cargo-dl",
-                "/crates/serde/serde-1.0.215.crate",
-                "GET",
-                &empty_headers,
-                &[],
+        let auth = |eco: &str, subpath: &str, method: &str, body: &[u8]| {
+            engine.authorize_request(
+                &RegistryRequestContext {
+                    identity: &id,
+                    eco,
+                    upstream_subpath: subpath,
+                    method,
+                    headers: &empty_headers,
+                    body,
+                },
                 &[],
             )
-            .is_ok());
+        };
+
+        // Allowed crate version
+        assert!(auth("cargo-dl", "/crates/serde/serde-1.0.215.crate", "GET", &[]).is_ok());
 
         // Unpinned crate version denied in lockfile mode
-        assert!(engine
-            .authorize_request(
-                &id,
-                "cargo-dl",
-                "/crates/serde/serde-1.0.214.crate",
-                "GET",
-                &empty_headers,
-                &[],
-                &[],
-            )
-            .is_err());
+        assert!(auth("cargo-dl", "/crates/serde/serde-1.0.214.crate", "GET", &[]).is_err());
 
         // POST / npm publish style mutation strictly denied
-        assert!(engine
-            .authorize_request(
-                &id,
-                "npm",
-                "/lodash",
-                "PUT",
-                &empty_headers,
-                br#"{"publish":true}"#,
-                &[],
-            )
-            .is_err());
+        assert!(auth("npm", "/lodash", "PUT", br#"{"publish":true}"#).is_err());
 
         // git-ro upload-pack allowed for locked repo, git-receive-pack blocked
-        assert!(engine
-            .authorize_request(
-                &id,
-                "git-ro",
-                "/github.com/acme/allowed-lib.git/info/refs?service=git-upload-pack",
-                "GET",
-                &empty_headers,
-                &[],
-                &[],
-            )
-            .is_ok());
-        assert!(engine
-            .authorize_request(
-                &id,
-                "git-ro",
-                "/github.com/acme/allowed-lib.git/info/refs?service=git-receive-pack",
-                "GET",
-                &empty_headers,
-                &[],
-                &[],
-            )
-            .is_err());
-        assert!(engine
-            .authorize_request(
-                &id,
-                "git-ro",
-                "/github.com/acme/allowed-lib.git/git-receive-pack",
-                "POST",
-                &empty_headers,
-                b"PACK\x00\x00\x00\x02",
-                &[],
-            )
-            .is_err());
+        assert!(auth(
+            "git-ro",
+            "/github.com/acme/allowed-lib.git/info/refs?service=git-upload-pack",
+            "GET",
+            &[],
+        )
+        .is_ok());
+        assert!(auth(
+            "git-ro",
+            "/github.com/acme/allowed-lib.git/info/refs?service=git-receive-pack",
+            "GET",
+            &[],
+        )
+        .is_err());
+        assert!(auth(
+            "git-ro",
+            "/github.com/acme/allowed-lib.git/git-receive-pack",
+            "POST",
+            b"PACK\x00\x00\x00\x02",
+        )
+        .is_err());
     }
 
     fn test_bind_addr(slot: usize) -> String {

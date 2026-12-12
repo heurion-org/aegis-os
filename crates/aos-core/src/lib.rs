@@ -19,6 +19,7 @@ pub mod friction;
 pub mod profile;
 pub mod security;
 pub mod session;
+pub mod store;
 
 pub use effect::{
     ArtifactKind, Effect, EffectKind, EffectSource, Reversibility, ResourceScope, WorkspaceDomain,

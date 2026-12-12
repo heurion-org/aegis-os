@@ -1125,100 +1125,53 @@ pub fn translate_openai_error_to_anthropic(status: u16, body: &[u8]) -> Vec<u8> 
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveBlockKind {
+enum AnthropicActiveBlock {
     Thinking,
     Text,
-    ToolUse { oa_index: usize },
+    ToolUse,
 }
 
-#[derive(Debug, Clone)]
-struct PendingOpenAiTool {
-    id: Option<String>,
-    name: Option<String>,
-    restorer: StreamingTextRestorer,
-    buffered_args: String,
-}
-
-impl PendingOpenAiTool {
-    fn new() -> Self {
-        Self {
-            id: None,
-            name: None,
-            restorer: StreamingTextRestorer::new(true),
-            buffered_args: String::new(),
-        }
-    }
-
-    fn push_args(&mut self, partial_json: &str, pseudo_table: Option<&PseudonymSessionTable>) {
-        if partial_json.is_empty() {
-            return;
-        }
-        match pseudo_table {
-            Some(tbl) => {
-                let restored = self.restorer.push_chunk(partial_json, tbl);
-                self.buffered_args.push_str(&restored);
-            }
-            None => self.buffered_args.push_str(partial_json),
-        }
-    }
-
-    fn finish_args(&mut self, pseudo_table: Option<&PseudonymSessionTable>) -> String {
-        if let Some(tbl) = pseudo_table {
-            let tail = self.restorer.finish(tbl);
-            self.buffered_args.push_str(&tail);
-        }
-        std::mem::take(&mut self.buffered_args)
-    }
-}
-
-const MAX_BRIDGE_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
-
-/// Stateful line-buffered SSE translator from OpenAI Chat Completions chunks to Anthropic
-/// Messages SSE events (`message_start`, `content_block_*`, `message_delta`, `message_stop`).
-pub struct OpenAiToAnthropicSseTranslator<'a> {
+/// Shared Anthropic Messages SSE lifecycle emitter (`message_start`, `content_block_start`,
+/// `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`) used by both
+/// Chat Completions and Codex Responses SSE translators.
+struct AnthropicSseEmitter<'a> {
     model: String,
     message_id: String,
     pseudo_table: Option<&'a PseudonymSessionTable>,
-    line_buf: Vec<u8>,
-    discard_until_newline: bool,
     started: bool,
     stopped: bool,
     next_block_index: usize,
-    active_block: Option<(usize, ActiveBlockKind)>,
+    active_block: Option<(usize, AnthropicActiveBlock)>,
     active_restorer: Option<StreamingTextRestorer>,
-    pending_tools: BTreeMap<usize, PendingOpenAiTool>,
-    closed_tool_indices: HashSet<usize>,
     saw_tool_calls: bool,
-    finish_reason: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
     cached_input_tokens: u64,
 }
 
-impl<'a> OpenAiToAnthropicSseTranslator<'a> {
-    pub fn new(fallback_model: String, pseudo_table: Option<&'a PseudonymSessionTable>) -> Self {
+impl<'a> AnthropicSseEmitter<'a> {
+    fn new(
+        message_id: &str,
+        fallback_model: String,
+        pseudo_table: Option<&'a PseudonymSessionTable>,
+    ) -> Self {
         Self {
             model: fallback_model,
-            message_id: "msg_aegis_bridge".to_string(),
+            message_id: message_id.to_string(),
             pseudo_table,
-            line_buf: Vec::new(),
-            discard_until_newline: false,
             started: false,
             stopped: false,
             next_block_index: 0,
             active_block: None,
             active_restorer: None,
-            pending_tools: BTreeMap::new(),
-            closed_tool_indices: HashSet::new(),
             saw_tool_calls: false,
-            finish_reason: None,
             input_tokens: 0,
             output_tokens: 0,
             cached_input_tokens: 0,
         }
     }
 
-    pub fn usage_report(&self) -> UsageReport {
+    fn usage_report(&self) -> UsageReport {
         UsageReport {
             model: self.model.clone(),
             input_tokens: self.input_tokens,
@@ -1267,60 +1220,67 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         }
     }
 
-    fn close_active_block(&mut self, out: &mut Vec<u8>) {
-        if let Some((idx, kind)) = self.active_block.take() {
-            if let Some(mut restorer) = self.active_restorer.take() {
-                if let Some(tbl) = self.pseudo_table {
-                    let tail = restorer.finish(tbl);
-                    if !tail.is_empty() {
-                        let delta = match kind {
-                            ActiveBlockKind::Thinking => json!({
-                                "type": "thinking_delta",
-                                "thinking": tail,
-                            }),
-                            ActiveBlockKind::Text => json!({
-                                "type": "text_delta",
-                                "text": tail,
-                            }),
-                            ActiveBlockKind::ToolUse { .. } => json!({
-                                "type": "input_json_delta",
-                                "partial_json": tail,
-                            }),
-                        };
-                        Self::emit_sse(
-                            out,
-                            "content_block_delta",
-                            &json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": delta,
-                            }),
-                        );
-                    }
-                }
-            }
-            if let ActiveBlockKind::ToolUse { oa_index } = kind {
-                self.closed_tool_indices.insert(oa_index);
-            }
-            Self::emit_sse(
-                out,
-                "content_block_stop",
-                &json!({
-                    "type": "content_block_stop",
-                    "index": idx,
-                }),
-            );
-        }
+    fn emit_block_delta(
+        out: &mut Vec<u8>,
+        idx: usize,
+        kind: AnthropicActiveBlock,
+        text: &str,
+    ) {
+        let delta = match kind {
+            AnthropicActiveBlock::Thinking => json!({
+                "type": "thinking_delta",
+                "thinking": text,
+            }),
+            AnthropicActiveBlock::Text => json!({
+                "type": "text_delta",
+                "text": text,
+            }),
+            AnthropicActiveBlock::ToolUse => json!({
+                "type": "input_json_delta",
+                "partial_json": text,
+            }),
+        };
+        Self::emit_sse(
+            out,
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": idx,
+                "delta": delta,
+            }),
+        );
     }
 
-    fn ensure_thinking_block(&mut self, out: &mut Vec<u8>) -> usize {
-        if let Some((idx, ActiveBlockKind::Thinking)) = self.active_block {
-            return idx;
+    fn close_active_block(
+        &mut self,
+        out: &mut Vec<u8>,
+    ) -> Option<(usize, AnthropicActiveBlock, String)> {
+        let (idx, kind) = self.active_block.take()?;
+        let mut flushed_tail = String::new();
+        if let Some(mut restorer) = self.active_restorer.take() {
+            if let Some(tbl) = self.pseudo_table {
+                let tail = restorer.finish(tbl);
+                if !tail.is_empty() {
+                    Self::emit_block_delta(out, idx, kind, &tail);
+                    flushed_tail = tail;
+                }
+            }
         }
-        self.close_active_block(out);
+        Self::emit_sse(
+            out,
+            "content_block_stop",
+            &json!({
+                "type": "content_block_stop",
+                "index": idx,
+            }),
+        );
+        Some((idx, kind, flushed_tail))
+    }
+
+    fn start_thinking_block(&mut self, out: &mut Vec<u8>) -> usize {
         let idx = self.next_block_index;
         self.next_block_index += 1;
-        self.active_block = Some((idx, ActiveBlockKind::Thinking));
+        self.active_block = Some((idx, AnthropicActiveBlock::Thinking));
         self.active_restorer = Some(StreamingTextRestorer::new(false));
         Self::emit_sse(
             out,
@@ -1337,14 +1297,10 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         idx
     }
 
-    fn ensure_text_block(&mut self, out: &mut Vec<u8>) -> usize {
-        if let Some((idx, ActiveBlockKind::Text)) = self.active_block {
-            return idx;
-        }
-        self.close_active_block(out);
+    fn start_text_block(&mut self, out: &mut Vec<u8>) -> usize {
         let idx = self.next_block_index;
         self.next_block_index += 1;
-        self.active_block = Some((idx, ActiveBlockKind::Text));
+        self.active_block = Some((idx, AnthropicActiveBlock::Text));
         self.active_restorer = Some(StreamingTextRestorer::new(false));
         Self::emit_sse(
             out,
@@ -1361,24 +1317,18 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         idx
     }
 
-    fn open_tool_block(
+    fn start_tool_block(
         &mut self,
         out: &mut Vec<u8>,
-        oa_index: usize,
-        id: Option<&str>,
+        tool_id: &str,
         name: &str,
         restorer: StreamingTextRestorer,
     ) -> usize {
-        self.close_active_block(out);
         let idx = self.next_block_index;
         self.next_block_index += 1;
-        self.active_block = Some((idx, ActiveBlockKind::ToolUse { oa_index }));
+        self.active_block = Some((idx, AnthropicActiveBlock::ToolUse));
         self.active_restorer = Some(restorer);
         self.saw_tool_calls = true;
-        let tool_id = id
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("toolu_bridge_{oa_index}"));
         Self::emit_sse(
             out,
             "content_block_start",
@@ -1396,80 +1346,51 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         idx
     }
 
-    fn emit_stop(&mut self, out: &mut Vec<u8>) {
-        if self.stopped {
-            return;
+    fn emit_standalone_tool_block(
+        &mut self,
+        out: &mut Vec<u8>,
+        tool_id: &str,
+        name: &str,
+        args: &str,
+    ) {
+        let idx = self.next_block_index;
+        self.next_block_index += 1;
+        self.saw_tool_calls = true;
+        Self::emit_sse(
+            out,
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": tool_id,
+                    "name": name,
+                    "input": {},
+                }
+            }),
+        );
+        if !args.is_empty() {
+            Self::emit_block_delta(out, idx, AnthropicActiveBlock::ToolUse, args);
         }
-        self.ensure_started(out);
-        self.close_active_block(out);
-        let pending = std::mem::take(&mut self.pending_tools);
-        for (oa_index, mut tool) in pending {
-            if self.closed_tool_indices.contains(&oa_index) {
-                continue;
-            }
-            let idx = self.next_block_index;
-            self.next_block_index += 1;
-            self.saw_tool_calls = true;
-            self.closed_tool_indices.insert(oa_index);
-            let tool_id = tool
-                .id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("toolu_bridge_{oa_index}"));
-            let tool_name = tool.name.as_deref().unwrap_or("");
-            Self::emit_sse(
-                out,
-                "content_block_start",
-                &json!({
-                    "type": "content_block_start",
-                    "index": idx,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": tool_id,
-                        "name": tool_name,
-                        "input": {},
-                    }
-                }),
-            );
-            let args = tool.finish_args(self.pseudo_table);
-            if !args.is_empty() {
-                Self::emit_sse(
-                    out,
-                    "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": {
-                            "type": "input_json_delta",
-                            "partial_json": args,
-                        }
-                    }),
-                );
-            }
-            Self::emit_sse(
-                out,
-                "content_block_stop",
-                &json!({
-                    "type": "content_block_stop",
-                    "index": idx,
-                }),
-            );
-        }
-        let mapped_stop = match self.finish_reason.as_deref() {
-            Some("length") => "max_tokens",
-            Some("tool_calls") | Some("function_call") => "tool_use",
-            Some(_) => "end_turn",
-            None if self.saw_tool_calls => "tool_use",
-            None => "end_turn",
-        };
+        Self::emit_sse(
+            out,
+            "content_block_stop",
+            &json!({
+                "type": "content_block_stop",
+                "index": idx,
+            }),
+        );
+    }
+
+    fn emit_message_stop(&mut self, out: &mut Vec<u8>, stop_reason: &str) {
         Self::emit_sse(
             out,
             "message_delta",
             &json!({
                 "type": "message_delta",
                 "delta": {
-                    "stop_reason": mapped_stop,
+                    "stop_reason": stop_reason,
                     "stop_sequence": Value::Null,
                 },
                 "usage": {
@@ -1481,6 +1402,179 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         );
         Self::emit_sse(out, "message_stop", &json!({ "type": "message_stop" }));
         self.stopped = true;
+    }
+}
+
+fn push_sse_lines(
+    line_buf: &mut Vec<u8>,
+    discard_until_newline: &mut bool,
+    bytes: &[u8],
+    mut on_line: impl FnMut(&str),
+) {
+    let mut slice = bytes;
+    if *discard_until_newline {
+        if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+            *discard_until_newline = false;
+            slice = &slice[pos + 1..];
+        } else {
+            return;
+        }
+    }
+    line_buf.extend_from_slice(slice);
+    while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+        let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
+        let line_str = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+        on_line(&line_str);
+    }
+    if line_buf.len() > MAX_BRIDGE_SSE_LINE_BYTES {
+        line_buf.clear();
+        *discard_until_newline = true;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingOpenAiTool {
+    id: Option<String>,
+    name: Option<String>,
+    restorer: StreamingTextRestorer,
+    buffered_args: String,
+}
+
+impl PendingOpenAiTool {
+    fn new() -> Self {
+        Self {
+            id: None,
+            name: None,
+            restorer: StreamingTextRestorer::new(true),
+            buffered_args: String::new(),
+        }
+    }
+
+    fn push_args(&mut self, partial_json: &str, pseudo_table: Option<&PseudonymSessionTable>) {
+        if partial_json.is_empty() {
+            return;
+        }
+        match pseudo_table {
+            Some(tbl) => {
+                let restored = self.restorer.push_chunk(partial_json, tbl);
+                self.buffered_args.push_str(&restored);
+            }
+            None => self.buffered_args.push_str(partial_json),
+        }
+    }
+
+    fn finish_args(&mut self, pseudo_table: Option<&PseudonymSessionTable>) -> String {
+        if let Some(tbl) = pseudo_table {
+            let tail = self.restorer.finish(tbl);
+            self.buffered_args.push_str(&tail);
+        }
+        std::mem::take(&mut self.buffered_args)
+    }
+}
+
+const MAX_BRIDGE_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Stateful line-buffered SSE translator from OpenAI Chat Completions chunks to Anthropic
+/// Messages SSE events (`message_start`, `content_block_*`, `message_delta`, `message_stop`).
+pub struct OpenAiToAnthropicSseTranslator<'a> {
+    emitter: AnthropicSseEmitter<'a>,
+    line_buf: Vec<u8>,
+    discard_until_newline: bool,
+    active_tool_oa_index: Option<usize>,
+    pending_tools: BTreeMap<usize, PendingOpenAiTool>,
+    closed_tool_indices: HashSet<usize>,
+    finish_reason: Option<String>,
+}
+
+impl<'a> OpenAiToAnthropicSseTranslator<'a> {
+    pub fn new(fallback_model: String, pseudo_table: Option<&'a PseudonymSessionTable>) -> Self {
+        Self {
+            emitter: AnthropicSseEmitter::new("msg_aegis_bridge", fallback_model, pseudo_table),
+            line_buf: Vec::new(),
+            discard_until_newline: false,
+            active_tool_oa_index: None,
+            pending_tools: BTreeMap::new(),
+            closed_tool_indices: HashSet::new(),
+            finish_reason: None,
+        }
+    }
+
+    pub fn usage_report(&self) -> UsageReport {
+        self.emitter.usage_report()
+    }
+
+    fn close_active_block(&mut self, out: &mut Vec<u8>) {
+        if let Some((_, AnthropicActiveBlock::ToolUse, _)) = self.emitter.close_active_block(out) {
+            if let Some(oa_index) = self.active_tool_oa_index.take() {
+                self.closed_tool_indices.insert(oa_index);
+            }
+        }
+    }
+
+    fn ensure_thinking_block(&mut self, out: &mut Vec<u8>) -> usize {
+        if let Some((idx, AnthropicActiveBlock::Thinking)) = self.emitter.active_block {
+            return idx;
+        }
+        self.close_active_block(out);
+        self.emitter.start_thinking_block(out)
+    }
+
+    fn ensure_text_block(&mut self, out: &mut Vec<u8>) -> usize {
+        if let Some((idx, AnthropicActiveBlock::Text)) = self.emitter.active_block {
+            return idx;
+        }
+        self.close_active_block(out);
+        self.emitter.start_text_block(out)
+    }
+
+    fn open_tool_block(
+        &mut self,
+        out: &mut Vec<u8>,
+        oa_index: usize,
+        id: Option<&str>,
+        name: &str,
+        restorer: StreamingTextRestorer,
+    ) -> usize {
+        self.close_active_block(out);
+        self.active_tool_oa_index = Some(oa_index);
+        let tool_id = id
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("toolu_bridge_{oa_index}"));
+        self.emitter.start_tool_block(out, &tool_id, name, restorer)
+    }
+
+    fn emit_stop(&mut self, out: &mut Vec<u8>) {
+        if self.emitter.stopped {
+            return;
+        }
+        self.emitter.ensure_started(out);
+        self.close_active_block(out);
+        let pending = std::mem::take(&mut self.pending_tools);
+        for (oa_index, mut tool) in pending {
+            if self.closed_tool_indices.contains(&oa_index) {
+                continue;
+            }
+            self.closed_tool_indices.insert(oa_index);
+            let tool_id = tool
+                .id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("toolu_bridge_{oa_index}"));
+            let args = tool.finish_args(self.emitter.pseudo_table);
+            let tool_name = tool.name.as_deref().unwrap_or("");
+            self.emitter
+                .emit_standalone_tool_block(out, &tool_id, tool_name, &args);
+        }
+        let mapped_stop = match self.finish_reason.as_deref() {
+            Some("length") => "max_tokens",
+            Some("tool_calls") | Some("function_call") => "tool_use",
+            Some(_) => "end_turn",
+            None if self.emitter.saw_tool_calls => "tool_use",
+            None => "end_turn",
+        };
+        self.emitter.emit_message_stop(out, mapped_stop);
     }
 
     fn process_line(&mut self, line: &str, out: &mut Vec<u8>) {
@@ -1500,8 +1594,8 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
             return;
         };
         if let Some(id) = chunk.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            if !self.started {
-                self.message_id = id.to_string();
+            if !self.emitter.started {
+                self.emitter.message_id = id.to_string();
             }
         }
         if let Some(m) = chunk
@@ -1509,26 +1603,26 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            if !self.started {
-                self.model = m.to_string();
+            if !self.emitter.started {
+                self.emitter.model = m.to_string();
             }
         }
         if let Some(usage) = chunk.get("usage") {
             if let Some(inp) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-                self.input_tokens = inp;
+                self.emitter.input_tokens = inp;
             }
             if let Some(out_tok) = usage.get("completion_tokens").and_then(Value::as_u64) {
-                self.output_tokens = out_tok;
+                self.emitter.output_tokens = out_tok;
             }
             if let Some(cached) = usage
                 .pointer("/prompt_tokens_details/cached_tokens")
                 .and_then(Value::as_u64)
             {
-                self.cached_input_tokens = cached;
+                self.emitter.cached_input_tokens = cached;
             }
         }
 
-        self.ensure_started(out);
+        self.emitter.ensure_started(out);
 
         let Some(choice) = chunk
             .get("choices")
@@ -1546,19 +1640,13 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
                 .filter(|s| !s.is_empty())
             {
                 let idx = self.ensure_thinking_block(out);
-                let restored = self.restore_active_delta(thinking);
+                let restored = self.emitter.restore_active_delta(thinking);
                 if !restored.is_empty() {
-                    Self::emit_sse(
+                    AnthropicSseEmitter::emit_block_delta(
                         out,
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": {
-                                "type": "thinking_delta",
-                                "thinking": restored,
-                            }
-                        }),
+                        idx,
+                        AnthropicActiveBlock::Thinking,
+                        &restored,
                     );
                 }
             }
@@ -1569,19 +1657,13 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
                 .filter(|s| !s.is_empty())
             {
                 let idx = self.ensure_text_block(out);
-                let restored = self.restore_active_delta(text);
+                let restored = self.emitter.restore_active_delta(text);
                 if !restored.is_empty() {
-                    Self::emit_sse(
+                    AnthropicSseEmitter::emit_block_delta(
                         out,
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": {
-                                "type": "text_delta",
-                                "text": restored,
-                            }
-                        }),
+                        idx,
+                        AnthropicActiveBlock::Text,
+                        &restored,
                     );
                 }
             }
@@ -1611,24 +1693,20 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty());
 
-                    if let Some((idx, ActiveBlockKind::ToolUse { oa_index: cur })) =
-                        self.active_block
+                    if let (
+                        Some((idx, AnthropicActiveBlock::ToolUse)),
+                        Some(cur),
+                    ) = (self.emitter.active_block, self.active_tool_oa_index)
                     {
                         if cur == oa_index {
                             if let Some(pj) = partial_json {
-                                let restored = self.restore_active_delta(pj);
+                                let restored = self.emitter.restore_active_delta(pj);
                                 if !restored.is_empty() {
-                                    Self::emit_sse(
+                                    AnthropicSseEmitter::emit_block_delta(
                                         out,
-                                        "content_block_delta",
-                                        &json!({
-                                            "type": "content_block_delta",
-                                            "index": idx,
-                                            "delta": {
-                                                "type": "input_json_delta",
-                                                "partial_json": restored,
-                                            }
-                                        }),
+                                        idx,
+                                        AnthropicActiveBlock::ToolUse,
+                                        &restored,
                                     );
                                 }
                             }
@@ -1649,9 +1727,9 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
                             }
                         }
                         if let Some(pj) = partial_json {
-                            entry.push_args(pj, self.pseudo_table);
+                            entry.push_args(pj, self.emitter.pseudo_table);
                         }
-                        self.saw_tool_calls = true;
+                        self.emitter.saw_tool_calls = true;
                         continue;
                     }
 
@@ -1672,9 +1750,9 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
                                 }
                             }
                             if let Some(pj) = partial_json {
-                                entry.push_args(pj, self.pseudo_table);
+                                entry.push_args(pj, self.emitter.pseudo_table);
                             }
-                            self.saw_tool_calls = true;
+                            self.emitter.saw_tool_calls = true;
                             entry.name.is_some()
                         };
                         if ready_to_open {
@@ -1689,17 +1767,11 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
                                 );
                                 let buffered = std::mem::take(&mut pending.buffered_args);
                                 if !buffered.is_empty() {
-                                    Self::emit_sse(
+                                    AnthropicSseEmitter::emit_block_delta(
                                         out,
-                                        "content_block_delta",
-                                        &json!({
-                                            "type": "content_block_delta",
-                                            "index": idx,
-                                            "delta": {
-                                                "type": "input_json_delta",
-                                                "partial_json": buffered,
-                                            }
-                                        }),
+                                        idx,
+                                        AnthropicActiveBlock::ToolUse,
+                                        &buffered,
                                     );
                                 }
                             }
@@ -1714,19 +1786,13 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
                             StreamingTextRestorer::new(true),
                         );
                         if let Some(pj) = partial_json {
-                            let restored = self.restore_active_delta(pj);
+                            let restored = self.emitter.restore_active_delta(pj);
                             if !restored.is_empty() {
-                                Self::emit_sse(
+                                AnthropicSseEmitter::emit_block_delta(
                                     out,
-                                    "content_block_delta",
-                                    &json!({
-                                        "type": "content_block_delta",
-                                        "index": idx,
-                                        "delta": {
-                                            "type": "input_json_delta",
-                                            "partial_json": restored,
-                                        }
-                                    }),
+                                    idx,
+                                    AnthropicActiveBlock::ToolUse,
+                                    &restored,
                                 );
                             }
                         }
@@ -1743,26 +1809,14 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut slice = bytes;
-        if self.discard_until_newline {
-            if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-                self.discard_until_newline = false;
-                slice = &slice[pos + 1..];
-            } else {
-                return Vec::new();
-            }
-        }
-        self.line_buf.extend_from_slice(slice);
         let mut out = Vec::new();
-        while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = self.line_buf.drain(..=pos).collect();
-            let line_str = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
-            self.process_line(&line_str, &mut out);
-        }
-        if self.line_buf.len() > MAX_BRIDGE_SSE_LINE_BYTES {
-            self.line_buf.clear();
-            self.discard_until_newline = true;
-        }
+        let mut line_buf = std::mem::take(&mut self.line_buf);
+        let mut discard = self.discard_until_newline;
+        push_sse_lines(&mut line_buf, &mut discard, bytes, |line| {
+            self.process_line(line, &mut out);
+        });
+        self.line_buf = line_buf;
+        self.discard_until_newline = discard;
         out
     }
 
@@ -2016,13 +2070,6 @@ pub fn translate_anthropic_request_to_codex_responses(
     ))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CodexActiveBlockKind {
-    Thinking,
-    Text,
-    ToolUse { item_key: String },
-}
-
 #[derive(Debug, Clone)]
 struct BufferedCodexTool {
     item_key: String,
@@ -2049,149 +2096,62 @@ enum CodexAccBlock {
 /// Stateful line-buffered SSE translator from OpenAI ChatGPT/Codex Responses API events to
 /// Anthropic Messages SSE events (and buffered Anthropic JSON for non-streaming requests).
 pub struct CodexResponsesToAnthropicSseTranslator<'a> {
-    model: String,
-    message_id: String,
-    pseudo_table: Option<&'a PseudonymSessionTable>,
+    emitter: AnthropicSseEmitter<'a>,
     line_buf: Vec<u8>,
     discard_until_newline: bool,
-    started: bool,
-    stopped: bool,
-    next_block_index: usize,
-    active_block: Option<(usize, CodexActiveBlockKind)>,
-    active_restorer: Option<StreamingTextRestorer>,
+    active_tool_item_key: Option<String>,
     item_to_block: HashMap<String, usize>,
     closed_items: HashSet<String>,
     buffered_tool_order: VecDeque<String>,
     buffered_tools: HashMap<String, BufferedCodexTool>,
     accumulated_blocks: BTreeMap<usize, CodexAccBlock>,
-    saw_tool_calls: bool,
     saw_text_delta_in_block: bool,
     upstream_error: Option<String>,
     stop_reason: Option<String>,
-    input_tokens: u64,
-    output_tokens: u64,
-    cached_input_tokens: u64,
 }
 
 impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
     pub fn new(fallback_model: String, pseudo_table: Option<&'a PseudonymSessionTable>) -> Self {
         Self {
-            model: fallback_model,
-            message_id: "msg_aegis_codex".to_string(),
-            pseudo_table,
+            emitter: AnthropicSseEmitter::new("msg_aegis_codex", fallback_model, pseudo_table),
             line_buf: Vec::new(),
             discard_until_newline: false,
-            started: false,
-            stopped: false,
-            next_block_index: 0,
-            active_block: None,
-            active_restorer: None,
+            active_tool_item_key: None,
             item_to_block: HashMap::new(),
             closed_items: HashSet::new(),
             buffered_tool_order: VecDeque::new(),
             buffered_tools: HashMap::new(),
             accumulated_blocks: BTreeMap::new(),
-            saw_tool_calls: false,
             saw_text_delta_in_block: false,
             upstream_error: None,
             stop_reason: None,
-            input_tokens: 0,
-            output_tokens: 0,
-            cached_input_tokens: 0,
         }
     }
 
     pub fn usage_report(&self) -> UsageReport {
-        UsageReport {
-            model: self.model.clone(),
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
-            cached_input_tokens: self.cached_input_tokens,
-        }
-    }
-
-    fn emit_sse(out: &mut Vec<u8>, event_name: &str, data: &Value) {
-        if let Ok(json_str) = serde_json::to_string(data) {
-            out.extend_from_slice(format!("event: {event_name}\ndata: {json_str}\n\n").as_bytes());
-        }
-    }
-
-    fn ensure_started(&mut self, out: &mut Vec<u8>) {
-        if self.started {
-            return;
-        }
-        self.started = true;
-        Self::emit_sse(
-            out,
-            "message_start",
-            &json!({
-                "type": "message_start",
-                "message": {
-                    "id": self.message_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "model": self.model,
-                    "content": [],
-                    "stop_reason": Value::Null,
-                    "stop_sequence": Value::Null,
-                    "usage": {
-                        "input_tokens": self.input_tokens,
-                        "output_tokens": 0,
-                    }
-                }
-            }),
-        );
-    }
-
-    fn restore_active_delta(&mut self, raw: &str) -> String {
-        match (self.active_restorer.as_mut(), self.pseudo_table) {
-            (Some(restorer), Some(tbl)) => restorer.push_chunk(raw, tbl),
-            _ => raw.to_string(),
-        }
+        self.emitter.usage_report()
     }
 
     fn push_thinking_delta(&mut self, out: &mut Vec<u8>, idx: usize, delta: &str) {
-        let restored = self.restore_active_delta(delta);
+        let restored = self.emitter.restore_active_delta(delta);
         if restored.is_empty() {
             return;
         }
         if let Some(CodexAccBlock::Thinking(buf)) = self.accumulated_blocks.get_mut(&idx) {
             buf.push_str(&restored);
         }
-        Self::emit_sse(
-            out,
-            "content_block_delta",
-            &json!({
-                "type": "content_block_delta",
-                "index": idx,
-                "delta": {
-                    "type": "thinking_delta",
-                    "thinking": restored,
-                }
-            }),
-        );
+        AnthropicSseEmitter::emit_block_delta(out, idx, AnthropicActiveBlock::Thinking, &restored);
     }
 
     fn push_text_delta(&mut self, out: &mut Vec<u8>, idx: usize, delta: &str) {
-        let restored = self.restore_active_delta(delta);
+        let restored = self.emitter.restore_active_delta(delta);
         if restored.is_empty() {
             return;
         }
         if let Some(CodexAccBlock::Text(buf)) = self.accumulated_blocks.get_mut(&idx) {
             buf.push_str(&restored);
         }
-        Self::emit_sse(
-            out,
-            "content_block_delta",
-            &json!({
-                "type": "content_block_delta",
-                "index": idx,
-                "delta": {
-                    "type": "text_delta",
-                    "text": restored,
-                }
-            }),
-        );
+        AnthropicSseEmitter::emit_block_delta(out, idx, AnthropicActiveBlock::Text, &restored);
     }
 
     fn push_tool_delta(&mut self, out: &mut Vec<u8>, idx: usize, delta: &str) {
@@ -2203,152 +2163,79 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
         {
             *saw_delta = true;
         }
-        let restored = self.restore_active_delta(delta);
+        let restored = self.emitter.restore_active_delta(delta);
         if restored.is_empty() {
             return;
         }
         if let Some(CodexAccBlock::ToolUse { args, .. }) = self.accumulated_blocks.get_mut(&idx) {
             args.push_str(&restored);
         }
-        Self::emit_sse(
-            out,
-            "content_block_delta",
-            &json!({
-                "type": "content_block_delta",
-                "index": idx,
-                "delta": {
-                    "type": "input_json_delta",
-                    "partial_json": restored,
-                }
-            }),
-        );
+        AnthropicSseEmitter::emit_block_delta(out, idx, AnthropicActiveBlock::ToolUse, &restored);
     }
 
     fn close_active_block(&mut self, out: &mut Vec<u8>) {
-        if let Some((idx, kind)) = self.active_block.take() {
-            if let Some(mut restorer) = self.active_restorer.take() {
-                if let Some(tbl) = self.pseudo_table {
-                    let tail = restorer.finish(tbl);
-                    if !tail.is_empty() {
-                        let delta_json = match kind {
-                            CodexActiveBlockKind::Thinking => {
-                                if let Some(CodexAccBlock::Thinking(buf)) =
-                                    self.accumulated_blocks.get_mut(&idx)
-                                {
-                                    buf.push_str(&tail);
-                                }
-                                json!({
-                                    "type": "thinking_delta",
-                                    "thinking": tail,
-                                })
-                            }
-                            CodexActiveBlockKind::Text => {
-                                if let Some(CodexAccBlock::Text(buf)) =
-                                    self.accumulated_blocks.get_mut(&idx)
-                                {
-                                    buf.push_str(&tail);
-                                }
-                                json!({
-                                    "type": "text_delta",
-                                    "text": tail,
-                                })
-                            }
-                            CodexActiveBlockKind::ToolUse { .. } => {
-                                if let Some(CodexAccBlock::ToolUse {
-                                    args, saw_delta, ..
-                                }) = self.accumulated_blocks.get_mut(&idx)
-                                {
-                                    args.push_str(&tail);
-                                    *saw_delta = true;
-                                }
-                                json!({
-                                    "type": "input_json_delta",
-                                    "partial_json": tail,
-                                })
-                            }
-                        };
-                        Self::emit_sse(
-                            out,
-                            "content_block_delta",
-                            &json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": delta_json,
-                            }),
-                        );
+        if let Some((idx, kind, tail)) = self.emitter.close_active_block(out) {
+            if !tail.is_empty() {
+                match kind {
+                    AnthropicActiveBlock::Thinking => {
+                        if let Some(CodexAccBlock::Thinking(buf)) =
+                            self.accumulated_blocks.get_mut(&idx)
+                        {
+                            buf.push_str(&tail);
+                        }
+                    }
+                    AnthropicActiveBlock::Text => {
+                        if let Some(CodexAccBlock::Text(buf)) =
+                            self.accumulated_blocks.get_mut(&idx)
+                        {
+                            buf.push_str(&tail);
+                        }
+                    }
+                    AnthropicActiveBlock::ToolUse => {
+                        if let Some(CodexAccBlock::ToolUse {
+                            args, saw_delta, ..
+                        }) = self.accumulated_blocks.get_mut(&idx)
+                        {
+                            args.push_str(&tail);
+                            *saw_delta = true;
+                        }
                     }
                 }
             }
             match kind {
-                CodexActiveBlockKind::Text => {
+                AnthropicActiveBlock::Text => {
                     self.saw_text_delta_in_block = false;
                 }
-                CodexActiveBlockKind::ToolUse { item_key } => {
-                    self.closed_items.insert(item_key);
+                AnthropicActiveBlock::ToolUse => {
+                    if let Some(item_key) = self.active_tool_item_key.take() {
+                        self.closed_items.insert(item_key);
+                    }
                 }
-                CodexActiveBlockKind::Thinking => {}
+                AnthropicActiveBlock::Thinking => {}
             }
-            Self::emit_sse(
-                out,
-                "content_block_stop",
-                &json!({
-                    "type": "content_block_stop",
-                    "index": idx,
-                }),
-            );
         }
     }
 
     fn ensure_thinking_block(&mut self, out: &mut Vec<u8>) -> usize {
-        if let Some((idx, CodexActiveBlockKind::Thinking)) = self.active_block {
+        if let Some((idx, AnthropicActiveBlock::Thinking)) = self.emitter.active_block {
             return idx;
         }
         self.close_active_block(out);
-        let idx = self.next_block_index;
-        self.next_block_index += 1;
-        self.active_block = Some((idx, CodexActiveBlockKind::Thinking));
-        self.active_restorer = Some(StreamingTextRestorer::new(false));
+        let idx = self.emitter.start_thinking_block(out);
         self.accumulated_blocks
             .insert(idx, CodexAccBlock::Thinking(String::new()));
-        Self::emit_sse(
-            out,
-            "content_block_start",
-            &json!({
-                "type": "content_block_start",
-                "index": idx,
-                "content_block": {
-                    "type": "thinking",
-                    "thinking": "",
-                }
-            }),
-        );
         idx
     }
 
     fn ensure_text_block(&mut self, out: &mut Vec<u8>) -> usize {
-        if let Some((idx, CodexActiveBlockKind::Text)) = self.active_block {
+        if let Some((idx, AnthropicActiveBlock::Text)) = self.emitter.active_block {
             return idx;
         }
         self.close_active_block(out);
-        let idx = self.next_block_index;
-        self.next_block_index += 1;
-        self.active_block = Some((idx, CodexActiveBlockKind::Text));
-        self.active_restorer = Some(StreamingTextRestorer::new(false));
         self.saw_text_delta_in_block = false;
+        let idx = self.emitter.start_text_block(out);
         self.accumulated_blocks
             .insert(idx, CodexAccBlock::Text(String::new()));
-        Self::emit_sse(
-            out,
-            "content_block_start",
-            &json!({
-                "type": "content_block_start",
-                "index": idx,
-                "content_block": {
-                    "type": "text",
-                    "text": "",
-                }
-            }),
-        );
         idx
     }
 
@@ -2363,17 +2250,14 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
             return existing;
         }
         self.close_active_block(out);
-        let idx = self.next_block_index;
-        self.next_block_index += 1;
+        self.active_tool_item_key = Some(item_key.to_string());
+        let idx = self.emitter.start_tool_block(
+            out,
+            call_id,
+            name,
+            StreamingTextRestorer::new(true),
+        );
         self.item_to_block.insert(item_key.to_string(), idx);
-        self.active_block = Some((
-            idx,
-            CodexActiveBlockKind::ToolUse {
-                item_key: item_key.to_string(),
-            },
-        ));
-        self.active_restorer = Some(StreamingTextRestorer::new(true));
-        self.saw_tool_calls = true;
         self.accumulated_blocks.insert(
             idx,
             CodexAccBlock::ToolUse {
@@ -2382,20 +2266,6 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                 args: String::new(),
                 saw_delta: false,
             },
-        );
-        Self::emit_sse(
-            out,
-            "content_block_start",
-            &json!({
-                "type": "content_block_start",
-                "index": idx,
-                "content_block": {
-                    "type": "tool_use",
-                    "id": call_id,
-                    "name": name,
-                    "input": {},
-                }
-            }),
         );
         idx
     }
@@ -2426,12 +2296,12 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
             if explicit == "max_tokens" {
                 return "max_tokens";
             }
-            if self.saw_tool_calls {
+            if self.emitter.saw_tool_calls {
                 return "tool_use";
             }
             return explicit.as_str();
         }
-        if self.saw_tool_calls {
+        if self.emitter.saw_tool_calls {
             "tool_use"
         } else {
             "end_turn"
@@ -2439,46 +2309,29 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
     }
 
     fn emit_stop(&mut self, out: &mut Vec<u8>) {
-        if self.stopped {
+        if self.emitter.stopped {
             return;
         }
-        self.ensure_started(out);
+        self.emitter.ensure_started(out);
         self.close_active_block(out);
         self.drain_buffered_tools(out, true);
         let stop_reason = self.resolved_stop_reason().to_string();
-        Self::emit_sse(
-            out,
-            "message_delta",
-            &json!({
-                "type": "message_delta",
-                "delta": {
-                    "stop_reason": stop_reason,
-                    "stop_sequence": Value::Null,
-                },
-                "usage": {
-                    "input_tokens": self.input_tokens,
-                    "output_tokens": self.output_tokens,
-                    "cache_read_input_tokens": self.cached_input_tokens,
-                }
-            }),
-        );
-        Self::emit_sse(out, "message_stop", &json!({ "type": "message_stop" }));
-        self.stopped = true;
+        self.emitter.emit_message_stop(out, &stop_reason);
     }
 
     fn extract_usage_from_response(&mut self, resp_val: &Value) {
         if let Some(usage) = resp_val.get("usage") {
             if let Some(inp) = usage.get("input_tokens").and_then(Value::as_u64) {
-                self.input_tokens = inp;
+                self.emitter.input_tokens = inp;
             }
             if let Some(out_tok) = usage.get("output_tokens").and_then(Value::as_u64) {
-                self.output_tokens = out_tok;
+                self.emitter.output_tokens = out_tok;
             }
             if let Some(cached) = usage
                 .pointer("/input_tokens_details/cached_tokens")
                 .and_then(Value::as_u64)
             {
-                self.cached_input_tokens = cached;
+                self.emitter.cached_input_tokens = cached;
             }
         }
     }
@@ -2504,8 +2357,8 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
             "response.created" => {
                 if let Some(resp) = ev.get("response") {
                     if let Some(id) = resp.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        if !self.started {
-                            self.message_id = id.to_string();
+                        if !self.emitter.started {
+                            self.emitter.message_id = id.to_string();
                         }
                     }
                     if let Some(m) = resp
@@ -2513,17 +2366,17 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        if !self.started {
-                            self.model = m.to_string();
+                        if !self.emitter.started {
+                            self.emitter.model = m.to_string();
                         }
                     }
                 }
-                self.ensure_started(out);
+                self.emitter.ensure_started(out);
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if let Some(delta) = ev.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
-                    self.ensure_started(out);
+                    self.emitter.ensure_started(out);
                     let idx = self.ensure_thinking_block(out);
                     self.push_thinking_delta(out, idx, delta);
                 }
@@ -2531,7 +2384,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
             "response.output_text.delta" => {
                 if let Some(delta) = ev.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
-                    self.ensure_started(out);
+                    self.emitter.ensure_started(out);
                     let idx = self.ensure_text_block(out);
                     self.saw_text_delta_in_block = true;
                     self.push_text_delta(out, idx, delta);
@@ -2542,7 +2395,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                     if let Some(full_text) =
                         ev.get("text").and_then(Value::as_str).filter(|s| !s.is_empty())
                     {
-                        self.ensure_started(out);
+                        self.emitter.ensure_started(out);
                         let idx = self.ensure_text_block(out);
                         self.saw_text_delta_in_block = true;
                         self.push_text_delta(out, idx, full_text);
@@ -2552,7 +2405,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
             "response.output_item.added" => {
                 if let Some(item) = ev.get("item") {
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        self.ensure_started(out);
+                        self.emitter.ensure_started(out);
                         let item_id = item
                             .get("id")
                             .or_else(|| item.get("call_id"))
@@ -2575,10 +2428,10 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty());
                         if matches!(
-                            self.active_block,
-                            Some((_, CodexActiveBlockKind::ToolUse { .. }))
+                            self.emitter.active_block,
+                            Some((_, AnthropicActiveBlock::ToolUse))
                         ) {
-                            self.saw_tool_calls = true;
+                            self.emitter.saw_tool_calls = true;
                             self.buffered_tool_order.push_back(item_id.to_string());
                             self.buffered_tools.insert(
                                 item_id.to_string(),
@@ -2604,7 +2457,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
             "response.function_call_arguments.delta" => {
                 if let Some(delta) = ev.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
-                    self.ensure_started(out);
+                    self.emitter.ensure_started(out);
                     let item_id = ev
                         .get("item_id")
                         .or_else(|| ev.get("call_id"))
@@ -2619,10 +2472,13 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                             return;
                         }
                     }
-                    let active_match = match &self.active_block {
-                        Some((idx, CodexActiveBlockKind::ToolUse { item_key })) => {
-                            if item_id.is_none() || item_id == Some(item_key.as_str()) {
-                                Some(*idx)
+                    let active_match = match (
+                        self.emitter.active_block,
+                        self.active_tool_item_key.as_deref(),
+                    ) {
+                        (Some((idx, AnthropicActiveBlock::ToolUse)), Some(item_key)) => {
+                            if item_id.is_none() || item_id == Some(item_key) {
+                                Some(idx)
                             } else {
                                 None
                             }
@@ -2637,7 +2493,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
             "response.output_item.done" => {
                 if let Some(item) = ev.get("item") {
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        self.ensure_started(out);
+                        self.emitter.ensure_started(out);
                         let item_id = item
                             .get("id")
                             .or_else(|| item.get("call_id"))
@@ -2669,11 +2525,14 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                             return;
                         }
 
-                        let active_match = match &self.active_block {
-                            Some((idx, CodexActiveBlockKind::ToolUse { item_key }))
+                        let active_match = match (
+                            self.emitter.active_block,
+                            self.active_tool_item_key.as_deref(),
+                        ) {
+                            (Some((idx, AnthropicActiveBlock::ToolUse)), Some(item_key))
                                 if item_key == item_id =>
                             {
-                                Some(*idx)
+                                Some(idx)
                             }
                             _ => None,
                         };
@@ -2693,8 +2552,8 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                             self.close_active_block(out);
                             self.drain_buffered_tools(out, false);
                         } else if !matches!(
-                            self.active_block,
-                            Some((_, CodexActiveBlockKind::ToolUse { .. }))
+                            self.emitter.active_block,
+                            Some((_, AnthropicActiveBlock::ToolUse))
                         ) {
                             let idx = self.open_tool_block(out, item_id, call_id, name);
                             if let Some(fa) = full_args {
@@ -2704,7 +2563,10 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                             self.drain_buffered_tools(out, false);
                         }
                     } else if item.get("type").and_then(Value::as_str) == Some("message")
-                        && matches!(self.active_block, Some((_, CodexActiveBlockKind::Text)))
+                        && matches!(
+                            self.emitter.active_block,
+                            Some((_, AnthropicActiveBlock::Text))
+                        )
                     {
                         self.close_active_block(out);
                     }
@@ -2730,7 +2592,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or("Codex upstream error");
                 self.upstream_error = Some(msg.to_string());
-                Self::emit_sse(
+                AnthropicSseEmitter::emit_sse(
                     out,
                     "error",
                     &json!({
@@ -2747,26 +2609,14 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut slice = bytes;
-        if self.discard_until_newline {
-            if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-                self.discard_until_newline = false;
-                slice = &slice[pos + 1..];
-            } else {
-                return Vec::new();
-            }
-        }
-        self.line_buf.extend_from_slice(slice);
         let mut out = Vec::new();
-        while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = self.line_buf.drain(..=pos).collect();
-            let line_str = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
-            self.process_line(&line_str, &mut out);
-        }
-        if self.line_buf.len() > MAX_BRIDGE_SSE_LINE_BYTES {
-            self.line_buf.clear();
-            self.discard_until_newline = true;
-        }
+        let mut line_buf = std::mem::take(&mut self.line_buf);
+        let mut discard = self.discard_until_newline;
+        push_sse_lines(&mut line_buf, &mut discard, bytes, |line| {
+            self.process_line(line, &mut out);
+        });
+        self.line_buf = line_buf;
+        self.discard_until_newline = discard;
         out
     }
 
@@ -2814,7 +2664,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
         }
         let report = self.usage_report();
         let resp = json!({
-            "id": self.message_id,
+            "id": self.emitter.message_id,
             "type": "message",
             "role": "assistant",
             "model": report.model,

@@ -700,22 +700,38 @@ pub(crate) fn build_egress_event_sink(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct StartEgressRequest<'a> {
+    pub identity: &'a AgentIdentity,
+    pub workspace_root: &'a Path,
+    pub runtime_dir: &'a Path,
+    pub session_dir: &'a Path,
+    pub agent_home: &'a Path,
+    pub host_home: &'a Path,
+    pub command: &'a [String],
+    pub harvested_secrets: &'a std::collections::HashMap<String, String>,
+    pub dlp_cfg: &'a DlpGatewayConfig,
+    pub pricing_overrides: &'a std::collections::HashMap<String, ModelRate>,
+    pub registry_mode: aos_egress::RegistryMode,
+    pub registry_allow: &'a [String],
+    pub claude_bridge: Option<&'a aos_egress::ClaudeBridgeConfig>,
+}
+
 pub(super) async fn start_egress(
-    identity: &AgentIdentity,
-    workspace_root: &Path,
-    runtime_dir: &Path,
-    session_dir: &Path,
-    agent_home: &Path,
-    host_home: &Path,
-    command: &[String],
-    harvested_secrets: &std::collections::HashMap<String, String>,
-    dlp_cfg: &DlpGatewayConfig,
-    pricing_overrides: &std::collections::HashMap<String, ModelRate>,
-    registry_mode: aos_egress::RegistryMode,
-    registry_allow: &[String],
-    claude_bridge: Option<&aos_egress::ClaudeBridgeConfig>,
+    req: StartEgressRequest<'_>,
 ) -> anyhow::Result<(EgressGuard, String, String)> {
+    let identity = req.identity;
+    let workspace_root = req.workspace_root;
+    let runtime_dir = req.runtime_dir;
+    let session_dir = req.session_dir;
+    let agent_home = req.agent_home;
+    let host_home = req.host_home;
+    let command = req.command;
+    let harvested_secrets = req.harvested_secrets;
+    let dlp_cfg = req.dlp_cfg;
+    let pricing_overrides = req.pricing_overrides;
+    let registry_mode = req.registry_mode;
+    let registry_allow = req.registry_allow;
+    let claude_bridge = req.claude_bridge;
     let gateway = Arc::new(AegisEgressGateway::new());
     if !pricing_overrides.is_empty() {
         gateway.set_pricing_overrides(pricing_overrides.clone()).await;

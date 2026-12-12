@@ -15,55 +15,81 @@ pub(super) struct PtyShareOptions {
     pub headless_detached: bool,
 }
 
+pub(super) struct CommandLaunchContext<'a> {
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub cwd: &'a Path,
+    pub envs: &'a [(String, String)],
+    pub inherit_fds: &'a [libc::c_int],
+    pub session_dir: &'a Path,
+    pub agent_home: &'a Path,
+    pub host_home: &'a Path,
+    pub orig_command: &'a [String],
+    pub host_project: &'a Path,
+    pub shadow: &'a Path,
+    pub telemetry: Option<&'a ExitTelemetryContext>,
+}
+
+pub(super) struct CommandExitContext<'a> {
+    pub session_dir: &'a Path,
+    pub agent_home: &'a Path,
+    pub host_home: &'a Path,
+    pub orig_command: &'a [String],
+    pub host_project: &'a Path,
+    pub shadow: &'a Path,
+    pub telemetry: Option<&'a ExitTelemetryContext>,
+}
+
+pub(super) async fn finalize_command_exit(code: i32, ctx: &CommandExitContext<'_>) -> i32 {
+    sync_credentials(ctx.agent_home, ctx.host_home, ctx.orig_command);
+    let pending = print_exit_summary(ctx.session_dir, ctx.host_project, ctx.shadow, ctx.telemetry).await;
+    let effective = if code == 0 && pending > 0 { 10 } else { code };
+    update_session_state(ctx.session_dir, "exited", Some(effective));
+    effective
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_plain_command(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    envs: &[(String, String)],
-    session_dir: &Path,
-    agent_home: &Path,
-    host_home: &Path,
-    orig_command: &[String],
-    project: &Path,
-    telemetry: Option<&ExitTelemetryContext>,
-) -> anyhow::Result<i32> {
-    let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(cwd).env_clear().kill_on_drop(true);
-    for (key, value) in envs {
+pub(super) async fn run_plain_command(ctx: CommandLaunchContext<'_>) -> anyhow::Result<i32> {
+    let mut cmd = Command::new(ctx.program);
+    cmd.args(ctx.args)
+        .current_dir(ctx.cwd)
+        .env_clear()
+        .kill_on_drop(true);
+    for (key, value) in ctx.envs {
         cmd.env(key, value);
     }
     let mut child = cmd.spawn()?;
     let pid = child.id().unwrap_or(0);
     let mut wait = Box::pin(child.wait());
-    loop {
+    let status = loop {
         tokio::select! {
             status = &mut wait => {
-                let code = exit_code(status?);
-                sync_credentials(agent_home, host_home, orig_command);
-                let pending = print_exit_summary(session_dir, project, cwd, telemetry).await;
-                let effective = if code == 0 && pending > 0 { 10 } else { code };
-                update_session_state(session_dir, "exited", Some(effective));
-                return Ok(effective);
+                break status?;
             }
             signal = tokio::signal::ctrl_c() => {
                 if signal.is_err() {
-                    break;
+                    break wait.await?;
                 }
                 if pid > 0 {
                     unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT); }
                 }
             }
         }
-    }
-    let status = wait.await?;
+    };
     let code = exit_code(status);
-    sync_credentials(agent_home, host_home, orig_command);
-    let pending = print_exit_summary(session_dir, project, cwd, telemetry).await;
-    let effective = if code == 0 && pending > 0 { 10 } else { code };
-    update_session_state(session_dir, "exited", Some(effective));
-    Ok(effective)
+    Ok(finalize_command_exit(
+        code,
+        &CommandExitContext {
+            session_dir: ctx.session_dir,
+            agent_home: ctx.agent_home,
+            host_home: ctx.host_home,
+            orig_command: ctx.orig_command,
+            host_project: ctx.host_project,
+            shadow: ctx.shadow,
+            telemetry: ctx.telemetry,
+        },
+    )
+    .await)
 }
 
 pub(crate) struct RawTerminalGuard {
@@ -99,31 +125,19 @@ impl Drop for RawTerminalGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_pty_command(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    envs: &[(String, String)],
-    inherit_fds: &[libc::c_int],
-    session_dir: &Path,
-    agent_home: &Path,
-    host_home: &Path,
-    orig_command: &[String],
-    host_project: &Path,
-    shadow: &Path,
-    telemetry: Option<&ExitTelemetryContext>,
+    ctx: CommandLaunchContext<'_>,
     share_opts: &PtyShareOptions,
 ) -> anyhow::Result<i32> {
     let winsize = terminal_size();
     let (hub, mut wait_handle) = PtyHub::spawn(
-        program,
-        args,
-        cwd,
-        envs,
-        inherit_fds,
+        ctx.program,
+        ctx.args,
+        ctx.cwd,
+        ctx.envs,
+        ctx.inherit_fds,
         winsize,
-        Some(session_dir),
+        Some(ctx.session_dir),
     )?;
 
     let relay_handle: Option<RelayHostHandle> = if share_opts.local_only {
@@ -278,11 +292,19 @@ pub(super) async fn run_pty_command(
     hub.shutdown();
 
     let code = exit_code(status);
-    sync_credentials(agent_home, host_home, orig_command);
-    let pending = print_exit_summary(session_dir, host_project, shadow, telemetry).await;
-    let effective = if code == 0 && pending > 0 { 10 } else { code };
-    update_session_state(session_dir, "exited", Some(effective));
-    Ok(effective)
+    Ok(finalize_command_exit(
+        code,
+        &CommandExitContext {
+            session_dir: ctx.session_dir,
+            agent_home: ctx.agent_home,
+            host_home: ctx.host_home,
+            orig_command: ctx.orig_command,
+            host_project: ctx.host_project,
+            shadow: ctx.shadow,
+            telemetry: ctx.telemetry,
+        },
+    )
+    .await)
 }
 
 pub(super) fn exit_code(status: ExitStatus) -> i32 {
