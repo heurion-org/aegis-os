@@ -1822,3 +1822,39 @@ fn normalize_task_enforcement_retires_advisory_and_maps_unsandboxed_to_direct() 
     assert_eq!(normalize_task_enforcement(Some("unsandboxed")), "direct");
     assert_eq!(normalize_task_enforcement(Some("direct")), "direct");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resolve_repo_root_async_rejects_symlinked_repo_and_bounds_pipe_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_root = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, ws_root.join("linked_repo")).unwrap();
+
+    let ws = DesktopWorkspace {
+        id: "ws-sym".to_string(),
+        name: "ws".to_string(),
+        org_id: "org-test".to_string(),
+        path: ws_root.clone(),
+        is_git_repo: false,
+        child_repos: Vec::new(),
+        mode: "local".to_string(),
+        sync_policy: SyncPolicy::default(),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    let err = resolve_repo_root_async(&ws, Some("linked_repo"))
+        .await
+        .expect_err("symlinked repo must be rejected");
+    assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+    let oversized = format!("{}\nsecond\n", "a".repeat(70 * 1024));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tasks::read_bounded_pipe_lines(oversized.as_bytes(), false, tx).await;
+    let first = rx.recv().await.unwrap().1;
+    let second = rx.recv().await.unwrap().1;
+    assert!(first.ends_with("...[truncated]"));
+    assert!(first.len() <= 64 * 1024 + 32);
+    assert_eq!(second, "second");
+}

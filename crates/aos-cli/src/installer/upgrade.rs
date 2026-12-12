@@ -179,6 +179,9 @@ pub(super) fn read_local_repo_version(repo_dir: &Path) -> Option<String> {
     None
 }
 
+const MAX_GITHUB_API_BYTES: u64 = 1024 * 1024;
+const MAX_RELEASE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+
 pub(super) async fn fetch_latest_github_release_tag() -> anyhow::Result<String> {
     let api_base = std::env::var("AEGIS_GITHUB_API_BASE")
         .ok()
@@ -189,6 +192,7 @@ pub(super) async fn fetch_latest_github_release_tag() -> anyhow::Result<String> 
         api_base.trim_end_matches('/')
     );
     tokio::task::spawn_blocking(move || {
+        use std::io::Read;
         let agent = ureq::AgentBuilder::new()
             .timeout(std::time::Duration::from_secs(6))
             .build();
@@ -198,7 +202,14 @@ pub(super) async fn fetch_latest_github_release_tag() -> anyhow::Result<String> 
             .set("Accept", "application/vnd.github+json")
             .call()
             .with_context(|| format!("querying {}", url))?;
-        let json_val: Value = resp.into_json()?;
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take(MAX_GITHUB_API_BYTES + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_GITHUB_API_BYTES {
+            anyhow::bail!("GitHub release payload exceeded {MAX_GITHUB_API_BYTES} bytes limit");
+        }
+        let json_val: Value = serde_json::from_slice(&buf)?;
         let tag = json_val
             .get("tag_name")
             .and_then(|v| v.as_str())
@@ -272,22 +283,42 @@ pub(super) fn atomic_install_binary(src: &Path, dst: &Path) -> anyhow::Result<()
         anyhow::anyhow!("destination binary path has no parent: {}", dst.display())
     })?;
     std::fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(".aegis-os.upgrade.{}.tmp", std::process::id()));
-    std::fs::copy(src, &tmp).with_context(|| {
+    let tmp = parent.join(format!(
+        ".aegis-os.upgrade.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut src_file = std::fs::File::open(src)
+        .with_context(|| format!("opening source binary {}", src.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o755);
+    }
+    let mut dst_tmp = opts.open(&tmp).with_context(|| {
         format!(
-            "copying upgraded binary to {} (ensure {} is writable)",
+            "creating temp binary {} (ensure {} is writable)",
             tmp.display(),
             parent.display()
         )
     })?;
+    if let Err(err) = std::io::copy(&mut src_file, &mut dst_tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!("copying upgraded binary to {}", tmp.display())
+        });
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        if let Err(err) = dst_tmp.set_permissions(std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
     }
-    if let Ok(file) = std::fs::File::open(&tmp) {
-        let _ = file.sync_all();
-    }
+    let _ = dst_tmp.sync_all();
+    drop(dst_tmp);
     if let Err(err) = std::fs::rename(&tmp, dst) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err).with_context(|| {
@@ -300,7 +331,13 @@ pub(super) fn atomic_install_binary(src: &Path, dst: &Path) -> anyhow::Result<()
 pub(super) fn find_on_path(bin_name: &str) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_env) {
-        let cand = dir.join(bin_name);
+        if !dir.is_absolute() {
+            continue;
+        }
+        let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+            continue;
+        };
+        let cand = canon_dir.join(bin_name);
         if cand.is_file() {
             return Some(cand);
         }
@@ -309,15 +346,53 @@ pub(super) fn find_on_path(bin_name: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn download_to_file(agent: &ureq::Agent, url: &str, dest: &Path) -> anyhow::Result<()> {
+    use std::io::Read;
+    let parent = dest.parent().ok_or_else(|| {
+        anyhow::anyhow!("download destination has no parent: {}", dest.display())
+    })?;
+    std::fs::create_dir_all(parent)?;
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to overwrite symlinked download target {}", dest.display());
+        }
+    }
     let resp = agent
         .get(url)
         .set("User-Agent", concat!("aegis-os/", env!("CARGO_PKG_VERSION")))
         .call()
         .with_context(|| format!("HTTP GET {}", url))?;
-    let mut reader = resp.into_reader();
-    let mut out = std::fs::File::create(dest)?;
-    std::io::copy(&mut reader, &mut out)?;
+    let tmp = parent.join(format!(
+        ".aegis-os.dl.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = opts.open(&tmp)?;
+    let mut reader = resp.into_reader().take(MAX_RELEASE_DOWNLOAD_BYTES + 1);
+    let written = match std::io::copy(&mut reader, &mut out) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    };
+    if written > MAX_RELEASE_DOWNLOAD_BYTES {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::bail!(
+            "download from {url} exceeded {MAX_RELEASE_DOWNLOAD_BYTES} bytes limit"
+        );
+    }
     out.sync_all()?;
+    drop(out);
+    if let Err(err) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -471,7 +546,13 @@ pub(super) fn sync_secondary_path_binaries(source_bin: &Path, primary_target: &P
     let target_canon = std::fs::canonicalize(primary_target).ok();
     let mut seen = std::collections::BTreeSet::new();
     for dir in search_dirs {
-        let cand = dir.join("aegis-os");
+        if !dir.is_absolute() {
+            continue;
+        }
+        let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+            continue;
+        };
+        let cand = canon_dir.join("aegis-os");
         let cand_s = cand.to_string_lossy();
         if cand == primary_target
             || is_volatile_tmp_path(&cand)
@@ -1191,4 +1272,32 @@ pub(crate) async fn run_upgrade(opts: UpgradeOptions<'_>) -> anyhow::Result<()> 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_install_binary_installs_executable_without_predictable_pid_temp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src-bin");
+        let dst_dir = tmp.path().join("bin");
+        let dst = dst_dir.join("aegis-os");
+        std::fs::write(&src, b"#!/bin/sh\necho ok\n").unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        // Even if a predictable PID temp path is pre-planted as a symlink, install must succeed cleanly.
+        let pid_tmp = dst_dir.join(format!(".aegis-os.upgrade.{}.tmp", std::process::id()));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", &pid_tmp).unwrap();
+
+        atomic_install_binary(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"#!/bin/sh\necho ok\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
 }

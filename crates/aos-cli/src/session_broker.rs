@@ -30,6 +30,13 @@ pub const CONTROL_SOCKET_IN_SANDBOX: &str = "/run/aegis/control/control.sock";
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BROKER_CONNECTIONS: usize = 256;
 const MAX_DESKTOP_NOTIFICATIONS: usize = 4;
+const MAX_MCP_HEADER_LINES: usize = 128;
+const MAX_MCP_HEADER_LINE_BYTES: usize = 8192;
+const MAX_MCP_SSE_EVENTS: usize = 4096;
+const MAX_MCP_SSE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MCP_CLIENT_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MCP_CLIENT_SSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const MCP_SERVER_SSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 async fn should_continue_after_accept_error(err: &std::io::Error) -> bool {
     if matches!(
@@ -742,25 +749,55 @@ async fn exchange_mcp_streaming<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    stream.write_all(request.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await?;
+    tokio::time::timeout(MCP_CLIENT_HEADER_TIMEOUT, async {
+        stream.write_all(request.as_bytes()).await?;
+        if !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out sending request to session broker"))??;
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = reader.read_line(&mut status_line).await?;
+    let mut status_raw = Vec::new();
+    let n = tokio::time::timeout(
+        MCP_CLIENT_HEADER_TIMEOUT,
+        (&mut reader)
+            .take((MAX_MCP_HEADER_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut status_raw),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out reading session broker status line"))??;
     if n == 0 {
         anyhow::bail!("session broker closed connection before status line");
     }
-    let status = status_line.trim().to_string();
+    if status_raw.len() > MAX_MCP_HEADER_LINE_BYTES {
+        anyhow::bail!("session broker status line exceeded max limit");
+    }
+    let status = String::from_utf8_lossy(&status_raw).trim().to_string();
     let mut content_type = String::new();
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let hn = reader.read_line(&mut line).await?;
+        let mut line_raw = Vec::new();
+        let hn = tokio::time::timeout(
+            MCP_CLIENT_HEADER_TIMEOUT,
+            (&mut reader)
+                .take((MAX_MCP_HEADER_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut line_raw),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out reading session broker response headers"))??;
+        if line_raw.len() > MAX_MCP_HEADER_LINE_BYTES {
+            anyhow::bail!("session broker response header exceeded max line limit");
+        }
+        let line = String::from_utf8_lossy(&line_raw);
         if hn == 0 || line.trim().is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_MCP_HEADER_LINES {
+            anyhow::bail!("session broker response exceeded max header count");
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-type") {
@@ -773,25 +810,44 @@ where
     }
     if !status.contains(" 200 ") && !status.contains(" 201 ") {
         let mut err_buf = Vec::new();
-        let _ = reader.take(64 * 1024).read_to_end(&mut err_buf).await;
+        let _ = tokio::time::timeout(
+            MCP_CLIENT_HEADER_TIMEOUT,
+            reader.take(64 * 1024).read_to_end(&mut err_buf),
+        )
+        .await;
         let value: Value = serde_json::from_slice(&err_buf).unwrap_or(Value::Null);
         anyhow::bail!("session broker returned {}: {}", status, value);
     }
 
     if content_type.contains("text/event-stream") {
         let mut data_lines: Vec<String> = Vec::new();
+        let mut data_bytes: usize = 0;
+        let mut total_bytes: usize = 0;
+        let mut event_count: usize = 0;
         let mut final_resp: Option<Value> = None;
         loop {
             let mut raw = Vec::new();
-            let rn = (&mut reader)
-                .take((MAX_BODY_BYTES + 1) as u64)
-                .read_until(b'\n', &mut raw)
-                .await?;
+            let rn = tokio::time::timeout(
+                MCP_CLIENT_SSE_IDLE_TIMEOUT,
+                (&mut reader)
+                    .take((MAX_BODY_BYTES + 1) as u64)
+                    .read_until(b'\n', &mut raw),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("session broker SSE stream timed out"))??;
             if rn > 0 && raw.len() > MAX_BODY_BYTES {
                 anyhow::bail!("session broker SSE line exceeded max body limit");
             }
+            total_bytes = total_bytes.saturating_add(rn);
+            if total_bytes > MAX_MCP_SSE_TOTAL_BYTES {
+                anyhow::bail!("session broker SSE stream exceeded max total byte limit");
+            }
             if rn == 0 {
                 if !data_lines.is_empty() {
+                    event_count += 1;
+                    if event_count > MAX_MCP_SSE_EVENTS {
+                        anyhow::bail!("session broker SSE stream exceeded max event limit");
+                    }
                     let payload = data_lines.join("\n");
                     if let Ok(val) = serde_json::from_str::<Value>(&payload) {
                         if val.get("result").is_some() || val.get("error").is_some() {
@@ -803,11 +859,18 @@ where
                 }
                 break;
             }
-            let line = String::from_utf8_lossy(&raw).trim_end_matches(&['\r', '\n'][..]).to_string();
+            let line = String::from_utf8_lossy(&raw)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string();
             if line.is_empty() {
                 if !data_lines.is_empty() {
+                    event_count += 1;
+                    if event_count > MAX_MCP_SSE_EVENTS {
+                        anyhow::bail!("session broker SSE stream exceeded max event limit");
+                    }
                     let payload = data_lines.join("\n");
                     data_lines.clear();
+                    data_bytes = 0;
                     if let Ok(val) = serde_json::from_str::<Value>(&payload) {
                         if val.get("result").is_some() || val.get("error").is_some() {
                             final_resp = Some(val);
@@ -822,7 +885,12 @@ where
                 continue;
             }
             if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                let piece = rest.strip_prefix(' ').unwrap_or(rest);
+                data_bytes = data_bytes.saturating_add(piece.len() + 1);
+                if data_bytes > MAX_BODY_BYTES {
+                    anyhow::bail!("session broker SSE event payload exceeded max body limit");
+                }
+                data_lines.push(piece.to_string());
             }
         }
         return Ok(final_resp.unwrap_or(Value::Null));
@@ -1336,16 +1404,20 @@ where
                 .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
             if accepts_sse {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                stream.write_all(head.as_bytes()).await?;
-                for n in &notes {
-                    let frame = format!("data: {}\n\n", serde_json::to_string(n)?);
-                    stream.write_all(frame.as_bytes()).await?;
-                }
-                if !response.is_null() {
-                    let frame = format!("data: {}\n\n", serde_json::to_string(&response)?);
-                    stream.write_all(frame.as_bytes()).await?;
-                }
-                stream.flush().await?;
+                tokio::time::timeout(MCP_SERVER_SSE_WRITE_TIMEOUT, async {
+                    stream.write_all(head.as_bytes()).await?;
+                    for n in &notes {
+                        let frame = format!("data: {}\n\n", serde_json::to_string(n)?);
+                        stream.write_all(frame.as_bytes()).await?;
+                    }
+                    if !response.is_null() {
+                        let frame = format!("data: {}\n\n", serde_json::to_string(&response)?);
+                        stream.write_all(frame.as_bytes()).await?;
+                    }
+                    stream.flush().await
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out writing SSE response for /v1/mcp"))??;
                 Ok(())
             } else {
                 write_json(&mut stream, "200 OK", response).await
@@ -1437,12 +1509,23 @@ where
                 .get("action")
                 .and_then(|v| v.as_str())
                 .unwrap_or("workspace_commit")
+                .trim()
                 .to_string();
-            if action == "*" || action == "host_exec" || action.starts_with("host_exec") {
+            let action_lower = action.to_ascii_lowercase();
+            let has_glob = action.contains('*')
+                || action.contains('?')
+                || action.contains('[')
+                || action.contains(']');
+            if action.is_empty()
+                || has_glob
+                || action_lower == "host_exec"
+                || action_lower.starts_with("host_exec")
+                || action_lower.contains("host_exec")
+            {
                 return write_json(
                     &mut stream,
                     "403 Forbidden",
-                    json!({"error": "Direct lease grant for 'host_exec' or '*' is forbidden; approve a SHA-256 pinned escalation"}),
+                    json!({"error": "Direct lease grant for 'host_exec' or glob patterns ('*', '?') is forbidden; approve a SHA-256 pinned escalation"}),
                 )
                 .await;
             }
@@ -1451,7 +1534,11 @@ where
                 .and_then(|v| v.as_str())
                 .unwrap_or("*")
                 .to_string();
-            let ttl_secs = payload.get("ttl_secs").and_then(|v| v.as_i64()).unwrap_or(3600);
+            let ttl_secs = payload
+                .get("ttl_secs")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(3600)
+                .clamp(1, 86_400);
             let now_ms = chrono::Utc::now().timestamp_millis();
             let lease = LeaseGrant {
                 lease_id: format!("lease-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
@@ -1460,13 +1547,15 @@ where
                 action_pattern: action,
                 resource_pattern: resource,
                 created_at_ms: now_ms,
-                expires_at_ms: now_ms + ttl_secs.max(1) * 1000,
+                expires_at_ms: now_ms + ttl_secs * 1000,
                 granted_by: "session-human-token".to_string(),
                 kind: LeaseKind::Ttl,
                 task_id: None,
             };
-            let lease = state.kernel.policy.grant_lease(lease).await?;
-            write_json(&mut stream, "200 OK", json!({"lease": lease})).await
+            match state.kernel.policy.grant_lease(lease).await {
+                Ok(lease) => write_json(&mut stream, "200 OK", json!({"lease": lease})).await,
+                Err(e) => write_json(&mut stream, "403 Forbidden", json!({"error": e.to_string()})).await,
+            }
         }
         ("DELETE", path) if path.starts_with("/v1/leases/") => {
             let id = path.trim_start_matches("/v1/leases/").trim_matches('/');
@@ -1523,8 +1612,12 @@ where
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             if accepts_sse {
                 let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                stream.write_all(sse_head.as_bytes()).await?;
-                stream.flush().await?;
+                tokio::time::timeout(MCP_SERVER_SSE_WRITE_TIMEOUT, async {
+                    stream.write_all(sse_head.as_bytes()).await?;
+                    stream.flush().await
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out writing SSE header"))??;
 
                 let mut rpc_fut = std::pin::pin!(state.mcp_proxy_pool.handle_jsonrpc_streaming(
                     &state.identity,
@@ -1535,21 +1628,37 @@ where
                     dry_run_only,
                     Some(tx),
                 ));
+                let mut client_broken = false;
                 let outcome = loop {
                     tokio::select! {
                         res = &mut rpc_fut => break res,
                         maybe_n = rx.recv() => {
                             if let Some(n) = maybe_n {
                                 let frame = format!("data: {}\n\n", serde_json::to_string(&n)?);
-                                let _ = stream.write_all(frame.as_bytes()).await;
-                                let _ = stream.flush().await;
+                                let write_res = tokio::time::timeout(MCP_SERVER_SSE_WRITE_TIMEOUT, async {
+                                    stream.write_all(frame.as_bytes()).await?;
+                                    stream.flush().await
+                                })
+                                .await;
+                                if !matches!(write_res, Ok(Ok(()))) {
+                                    client_broken = true;
+                                    break Err(anyhow::anyhow!("SSE client disconnected or write timed out"));
+                                }
                             }
                         }
                     }
                 };
+                if client_broken {
+                    return Ok(());
+                }
                 while let Ok(n) = rx.try_recv() {
                     let frame = format!("data: {}\n\n", serde_json::to_string(&n)?);
-                    let _ = stream.write_all(frame.as_bytes()).await;
+                    tokio::time::timeout(
+                        MCP_SERVER_SSE_WRITE_TIMEOUT,
+                        stream.write_all(frame.as_bytes()),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out writing SSE notification"))??;
                 }
                 let final_json = match outcome {
                     Ok(Some(resp)) => resp,
@@ -1565,9 +1674,16 @@ where
                 };
                 if !final_json.is_null() {
                     let frame = format!("data: {}\n\n", serde_json::to_string(&final_json)?);
-                    stream.write_all(frame.as_bytes()).await?;
+                    tokio::time::timeout(
+                        MCP_SERVER_SSE_WRITE_TIMEOUT,
+                        stream.write_all(frame.as_bytes()),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out writing SSE final response"))??;
                 }
-                stream.flush().await?;
+                tokio::time::timeout(MCP_SERVER_SSE_WRITE_TIMEOUT, stream.flush())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out flushing SSE stream"))??;
                 Ok(())
             } else {
                 let wants_envelope = headers
@@ -2064,7 +2180,6 @@ fn effect_for_tool_with_session(
             path.trim_start_matches("./")
         )
     };
-    let scope = scope_for_path_with_session(&scope_path, session, session_dir);
     let kind = match tool_l.as_str() {
         "read" | "read_file" | "fs_read" | "view" | "view_file" | "glob" | "grep" | "ls"
         | "list" => EffectKind::FsRead,
@@ -2093,6 +2208,11 @@ fn effect_for_tool_with_session(
             EffectKind::NetRequest
         }
         _ => return None,
+    };
+    let scope = if matches!(kind, EffectKind::ProcExec | EffectKind::NetRequest) && path.is_empty() {
+        ResourceScope::Shadow
+    } else {
+        scope_for_path_with_session(&scope_path, session, session_dir)
     };
     let artifact_kind = match kind {
         EffectKind::BinaryWrite => ArtifactKind::Binary,
@@ -2155,47 +2275,98 @@ fn is_credential_or_ring0_path(raw: &str, norm_s: &str) -> bool {
     false
 }
 
+fn canonicalize_strict_lossy(p: &Path) -> Option<PathBuf> {
+    let raw = p.to_str()?;
+    if raw.is_empty() || raw.contains('\0') || raw == "~" || raw.starts_with("~/") {
+        return None;
+    }
+    let norm = crate::routing::normalize(p);
+    if !norm.is_absolute() {
+        return None;
+    }
+    let mut existing = norm.clone();
+    let mut tail = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&existing) {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let name = existing.file_name()?.to_os_string();
+                tail.push(name);
+                if !existing.pop() {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut base = std::fs::canonicalize(&existing).ok()?;
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    Some(base)
+}
+
 fn scope_for_path_with_session(
     path: &str,
     session: &BrokerSession,
     session_dir: &Path,
 ) -> ResourceScope {
     if path.is_empty() {
-        return ResourceScope::Shadow;
+        return ResourceScope::HostHome;
     }
-    let norm = crate::routing::canonicalize_lossy(Path::new(path));
+    let Some(norm) = canonicalize_strict_lossy(Path::new(path)) else {
+        if is_credential_or_ring0_path(path, path) {
+            return ResourceScope::Credential;
+        }
+        return ResourceScope::HostHome;
+    };
     let norm_s = norm.to_string_lossy();
 
     // Check credentials and Ring-0 runtime state BEFORE shadow/workspace prefixes so
     // lexical traversal like `/workspace/../../.ssh/id_rsa` or `agent_home/.gemini/oauth_creds.json`
     // can never be classified as Shadow or ProjectRo.
-    if is_credential_or_ring0_path(path, &norm_s) {
+    if is_credential_or_ring0_path(path, &norm_s)
+        || norm_s == "/run/aegis/control"
+        || norm_s.starts_with("/run/aegis/control/")
+    {
         return ResourceScope::Credential;
     }
 
-    let shadow_norm = crate::routing::canonicalize_lossy(Path::new(&session.shadow));
+    let shadow_norm = canonicalize_strict_lossy(Path::new(&session.shadow));
     let session_upper_norm =
-        crate::routing::canonicalize_lossy(&session_dir.join("cow_workspace/upper_workspace"));
-    let agent_home_norm = crate::routing::canonicalize_lossy(Path::new(&session.agent_home));
-    let workspace_norm = crate::routing::canonicalize_lossy(Path::new(&session.workspace));
+        canonicalize_strict_lossy(&session_dir.join("cow_workspace/upper_workspace"));
+    let agent_home_norm = canonicalize_strict_lossy(Path::new(&session.agent_home));
+    let workspace_norm = canonicalize_strict_lossy(Path::new(&session.workspace));
 
     let in_tmp_scratch = (norm_s.starts_with("/tmp/") || norm_s.starts_with("/private/tmp/"))
         && !norm_s.contains("/aegis-os-runtime/")
         && !norm_s.contains("/orgs/");
+    let in_run_aegis_shadow = norm_s == "/run/aegis/agent"
+        || norm_s.starts_with("/run/aegis/agent/")
+        || norm_s == "/run/aegis/preview"
+        || norm_s.starts_with("/run/aegis/preview/");
 
-    if norm.starts_with(&shadow_norm)
-        || norm.starts_with(&session_upper_norm)
-        || norm.starts_with(&agent_home_norm)
+    if shadow_norm.as_ref().is_some_and(|s| norm.starts_with(s))
+        || session_upper_norm
+            .as_ref()
+            .is_some_and(|s| norm.starts_with(s))
+        || agent_home_norm.as_ref().is_some_and(|s| norm.starts_with(s))
         || in_tmp_scratch
-        || norm_s.starts_with("/run/aegis/")
-        || (cfg!(target_os = "linux") && norm.starts_with(&workspace_norm))
+        || in_run_aegis_shadow
+        || (cfg!(target_os = "linux")
+            && workspace_norm.as_ref().is_some_and(|s| norm.starts_with(s)))
     {
         return ResourceScope::Shadow;
     }
-    if path.starts_with("/aegis/host") || norm.starts_with(&workspace_norm) {
+    if path.starts_with("/aegis/host")
+        || norm_s == "/run/aegis/host"
+        || norm_s.starts_with("/run/aegis/host/")
+        || workspace_norm.as_ref().is_some_and(|s| norm.starts_with(s))
+    {
         return ResourceScope::ProjectRo;
     }
-    if norm_s.starts_with("/etc/")
+    if norm_s.starts_with("/run/aegis/")
+        || norm_s.starts_with("/etc/")
         || norm_s.starts_with("/private/etc/")
         || norm_s.starts_with("/usr/")
         || norm_s.starts_with("/var/")
@@ -2245,20 +2416,15 @@ fn notify_pending_escalation(session_dir: &Path, escalation_id: &str, reason: &s
         let _permit = permit;
         #[cfg(target_os = "macos")]
         {
-            let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
-            let script = format!(
-                "display notification \"{}\" with title \"{}\"",
-                escape(&message),
-                escape(title)
-            );
+            let script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run";
             let _ = std::process::Command::new("osascript")
-                .args(["-e", &script])
+                .args(["-e", script, "--", title, &message])
                 .status();
         }
         #[cfg(target_os = "linux")]
         {
             let _ = std::process::Command::new("notify-send")
-                .args([title, &message])
+                .args(["--", title, &message])
                 .status();
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -3930,5 +4096,70 @@ print("BROKER_PROBE_DONE")
         let mode = std::fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(std::fs::read_to_string(&tok_path).unwrap(), "tok_secret_600");
+    }
+
+    #[test]
+    fn scope_for_path_narrows_run_aegis_and_fails_closed_on_unresolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let shadow = tmp.path().join("shadow");
+        let agent_home = tmp.path().join("agent_home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::create_dir_all(&agent_home).unwrap();
+        let session = BrokerSession {
+            session_id: "ses_scope".to_string(),
+            mode: "implement".to_string(),
+            enforcement: "enforced".to_string(),
+            workspace: ws.to_string_lossy().to_string(),
+            shadow: shadow.to_string_lossy().to_string(),
+            agent_home: agent_home.to_string_lossy().to_string(),
+        };
+
+        assert_eq!(
+            scope_for_path_with_session("/run/aegis/agent/notes.md", &session, tmp.path()),
+            ResourceScope::Shadow
+        );
+        assert_eq!(
+            scope_for_path_with_session("/run/aegis/preview/index.html", &session, tmp.path()),
+            ResourceScope::Shadow
+        );
+        assert_eq!(
+            scope_for_path_with_session("/run/aegis/control/human.token", &session, tmp.path()),
+            ResourceScope::Credential
+        );
+        assert_eq!(
+            scope_for_path_with_session("/run/aegis/other/file", &session, tmp.path()),
+            ResourceScope::System
+        );
+        assert_eq!(
+            scope_for_path_with_session("", &session, tmp.path()),
+            ResourceScope::HostHome
+        );
+        assert_eq!(
+            scope_for_path_with_session("~/.ssh/id_rsa", &session, tmp.path()),
+            ResourceScope::Credential
+        );
+        assert_eq!(
+            scope_for_path_with_session("~/unexpanded.txt", &session, tmp.path()),
+            ResourceScope::HostHome
+        );
+
+        #[cfg(unix)]
+        {
+            let dangling = ws.join("dangling_link");
+            std::os::unix::fs::symlink("/nonexistent_target_xyz/secret", &dangling).unwrap();
+            let eff = effect_for_tool_with_session(
+                "write_file",
+                &json!({ "path": dangling.to_string_lossy() }),
+                &session,
+                tmp.path(),
+            )
+            .unwrap();
+            assert_eq!(eff.scope, ResourceScope::HostHome);
+        }
+
+        let empty_fs = effect_for_tool_with_session("write_file", &json!({}), &session, tmp.path()).unwrap();
+        assert_eq!(empty_fs.scope, ResourceScope::HostHome);
     }
 }

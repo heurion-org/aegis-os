@@ -321,6 +321,26 @@ pub(crate) fn ensure_memory_server(listen: &str, no_server: bool) -> anyhow::Res
     Ok(base_url)
 }
 
+pub(crate) fn validate_memory_client(client: &str) -> anyhow::Result<&str> {
+    match client {
+        "claude" | "cursor" | "opencode" => Ok(client),
+        _ => anyhow::bail!(
+            "unsupported memory MCP client '{client}' (expected 'claude', 'cursor', or 'opencode')"
+        ),
+    }
+}
+
+fn parse_valid_pid(raw: &str) -> anyhow::Result<u32> {
+    let pid: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid pid '{}'", raw.trim()))?;
+    if pid <= 1 {
+        anyhow::bail!("refusing unsafe pid {pid}");
+    }
+    Ok(pid)
+}
+
 pub(crate) fn write_mcp_config(
     client: &str,
     config_path: Option<&Path>,
@@ -328,6 +348,7 @@ pub(crate) fn write_mcp_config(
     env_path: &Path,
     env_key: &str,
 ) -> anyhow::Result<PathBuf> {
+    let client = validate_memory_client(client)?;
     let public_key = default_secrets_dir().join("ed25519-public.jwk");
     let args = vec![
         "memory".to_string(),
@@ -341,27 +362,45 @@ pub(crate) fn write_mcp_config(
     let config_path = config_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_client_config(client));
+    if let Ok(meta) = std::fs::symlink_metadata(&config_path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to overwrite symlinked MCP config '{}'",
+                config_path.display()
+            );
+        }
+    }
     let mut config = if config_path.exists() {
         serde_json::from_str::<Value>(&std::fs::read_to_string(&config_path)?)?
     } else {
         json!({})
     };
+    let root_obj = config
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("MCP config '{}' must be a JSON object", config_path.display()))?;
     if client == "opencode" {
         let mut command = vec!["aegis-os".to_string()];
         command.extend(args.iter().cloned());
-        config["mcp"] = json!({
-            "uomp": {
-                "type": "local",
-                "command": command,
-                "environment": env
-            }
+        let mcp_val = root_obj.entry("mcp").or_insert_with(|| json!({}));
+        if !mcp_val.is_object() {
+            *mcp_val = json!({});
+        }
+        let mcp_obj = mcp_val.as_object_mut().unwrap();
+        let servers_val = mcp_obj.entry("servers").or_insert_with(|| json!({}));
+        if !servers_val.is_object() {
+            *servers_val = json!({});
+        }
+        servers_val["uomp"] = json!({
+            "type": "local",
+            "command": command,
+            "environment": env
         });
     } else {
-        config["mcpServers"] = config
-            .get("mcpServers")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        config["mcpServers"]["uomp"] = json!({
+        let servers_val = root_obj.entry("mcpServers").or_insert_with(|| json!({}));
+        if !servers_val.is_object() {
+            *servers_val = json!({});
+        }
+        servers_val["uomp"] = json!({
             "command": "aegis-os",
             "args": args,
             "env": env
@@ -370,7 +409,7 @@ pub(crate) fn write_mcp_config(
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
+    aos_core::session::write_bytes_atomic_synced(&config_path, &serde_json::to_vec_pretty(&config)?)?;
     Ok(config_path)
 }
 
@@ -381,6 +420,7 @@ pub(crate) fn memory_connect(
     listen: Option<&str>,
     no_server: bool,
 ) -> anyhow::Result<()> {
+    let client = validate_memory_client(client)?;
     let store_path = memory_db_path(None);
     let listen = listen.unwrap_or("127.0.0.1:9374");
     let base_url = ensure_memory_server(listen, no_server)?;
@@ -448,6 +488,7 @@ pub(crate) fn memory_setup(
     listen: Option<&str>,
     no_server: bool,
 ) -> anyhow::Result<()> {
+    let client = validate_memory_client(client)?;
     let store_path = memory_db_path(None);
     if let Some(vault) = vault {
         let store = open_memory_store(None)?;
@@ -566,6 +607,7 @@ pub(crate) fn memory_audit(url: &str, admin_token: Option<&str>, limit: usize) -
 }
 
 pub(crate) fn memory_disconnect(client: &str, config_path: Option<&Path>) -> anyhow::Result<()> {
+    let client = validate_memory_client(client)?;
     let env_path = default_data_dir().join("sessions").join(format!("{client}.env"));
     if env_path.exists() {
         let contents = std::fs::read_to_string(&env_path)?;
@@ -590,15 +632,26 @@ pub(crate) fn memory_disconnect(client: &str, config_path: Option<&Path>) -> any
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_client_config(client));
     if config_path.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&config_path) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing to modify symlinked MCP config '{}'",
+                    config_path.display()
+                );
+            }
+        }
         let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
         if client == "opencode" {
             if let Some(mcp) = config.get_mut("mcp").and_then(|value| value.as_object_mut()) {
                 mcp.remove("uomp");
+                if let Some(servers) = mcp.get_mut("servers").and_then(|value| value.as_object_mut()) {
+                    servers.remove("uomp");
+                }
             }
         } else if let Some(servers) = config.get_mut("mcpServers").and_then(|value| value.as_object_mut()) {
             servers.remove("uomp");
         }
-        std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
+        aos_core::session::write_bytes_atomic_synced(&config_path, &serde_json::to_vec_pretty(&config)?)?;
     }
     println!("Disconnected {client}.");
     Ok(())
@@ -651,20 +704,35 @@ pub(crate) fn memory_deny(id: &str, url: &str, admin_token: Option<&str>) -> any
 
 pub(crate) fn memory_stop(pid_file: Option<&Path>) -> anyhow::Result<()> {
     let pid_file = pid_file.map(Path::to_path_buf).unwrap_or_else(default_pid_file);
-    let pid = std::fs::read_to_string(&pid_file)
+    if let Ok(meta) = std::fs::symlink_metadata(&pid_file) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing symlinked pid file '{}'", pid_file.display());
+        }
+    }
+    let pid_raw = std::fs::read_to_string(&pid_file)
         .map_err(|error| anyhow::anyhow!("failed to read {}: {error}", pid_file.display()))?;
+    let pid = parse_valid_pid(&pid_raw)?;
+    let pid_str = pid.to_string();
     let status = std::process::Command::new("kill")
-        .arg(pid.trim())
+        .arg(&pid_str)
         .status()
         .map_err(|error| anyhow::anyhow!("failed to stop memory server: {error}"))?;
     if !status.success() {
-        anyhow::bail!("failed to stop memory server pid {}", pid.trim());
+        anyhow::bail!("failed to stop memory server pid {pid}");
     }
     let _ = std::fs::remove_file(&pid_file);
     let ui_pid_file = default_ui_pid_file();
-    if let Ok(ui_pid) = std::fs::read_to_string(&ui_pid_file) {
-        let _ = std::process::Command::new("kill").arg(ui_pid.trim()).status();
-        let _ = std::fs::remove_file(&ui_pid_file);
+    if let Ok(meta) = std::fs::symlink_metadata(&ui_pid_file) {
+        if !meta.file_type().is_symlink() {
+            if let Ok(ui_pid_raw) = std::fs::read_to_string(&ui_pid_file) {
+                if let Ok(ui_pid) = parse_valid_pid(&ui_pid_raw) {
+                    let _ = std::process::Command::new("kill")
+                        .arg(ui_pid.to_string())
+                        .status();
+                }
+                let _ = std::fs::remove_file(&ui_pid_file);
+            }
+        }
     }
     let _ = std::fs::remove_file(default_ui_url_file());
     println!("Stopped memory server.");
@@ -846,9 +914,6 @@ pub(crate) fn request_bridge_consent(
         )?;
         match status["status"].as_str() {
             Some("approved") => {
-                if let Some(token) = status["token"].as_str() {
-                    return Ok(token.to_string());
-                }
                 let exchanged = http_json_with_headers(
                     "POST",
                     &format!("{}/v1/consent/requests/{request_id}/token", bridge.url),
@@ -1012,10 +1077,14 @@ pub(crate) fn log_mcp_audit(auth: &McpAuth, action: &str, resource: &str, decisi
         "reason": reason
     });
     let authorization = format!("Bearer {token}");
+    let mut headers = vec![("authorization", authorization.as_str())];
+    if let Some(bridge) = auth.bridge.as_ref() {
+        headers.push(("x-uomp-bridge-token", bridge.token.as_str()));
+    }
     let _ = http_json_with_headers(
         "POST",
         &format!("{base_url}/v1/audit"),
-        &[("authorization", authorization.as_str())],
+        &headers,
         Some(body),
     );
 }
@@ -1644,5 +1713,50 @@ mod tests {
         assert!(err.to_string().contains("revoked"));
         assert!(auth.token.is_none());
         assert!(auth.claims.is_none());
+    }
+
+    #[test]
+    fn validate_memory_client_opencode_merge_and_pid_checks() {
+        assert!(validate_memory_client("claude").is_ok());
+        assert!(validate_memory_client("cursor").is_ok());
+        assert!(validate_memory_client("opencode").is_ok());
+        assert!(validate_memory_client("../evil").is_err());
+        assert!(validate_memory_client("unknown").is_err());
+
+        assert!(parse_valid_pid("0").is_err());
+        assert!(parse_valid_pid("1").is_err());
+        assert!(parse_valid_pid("-9").is_err());
+        assert!(parse_valid_pid("123 abc").is_err());
+        assert_eq!(parse_valid_pid("4242\n").unwrap(), 4242);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("opencode.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec_pretty(&json!({
+                "theme": "dark",
+                "mcp": {
+                    "enabled": true,
+                    "servers": {
+                        "other": { "type": "local", "command": ["other"] }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store_p = tmp.path().join("mem.db");
+        let env_p = tmp.path().join("opencode.env");
+        write_mcp_config("opencode", Some(&cfg_path), &store_p, &env_p, "UOMP_BRIDGE_FILE").unwrap();
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(written["theme"], "dark");
+        assert_eq!(written["mcp"]["enabled"], true);
+        assert!(written["mcp"]["servers"]["other"].is_object());
+        assert!(written["mcp"]["servers"]["uomp"].is_object());
+
+        memory_disconnect("opencode", Some(&cfg_path)).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(after["mcp"]["servers"]["other"].is_object());
+        assert!(after["mcp"]["servers"].get("uomp").is_none());
     }
 }

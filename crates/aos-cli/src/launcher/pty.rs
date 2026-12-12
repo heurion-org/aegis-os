@@ -55,6 +55,8 @@ pub(super) async fn run_plain_command(ctx: CommandLaunchContext<'_>) -> anyhow::
         .current_dir(ctx.cwd)
         .env_clear()
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     for (key, value) in ctx.envs {
         cmd.env(key, value);
     }
@@ -68,11 +70,23 @@ pub(super) async fn run_plain_command(ctx: CommandLaunchContext<'_>) -> anyhow::
             }
             signal = tokio::signal::ctrl_c() => {
                 if signal.is_err() {
+                    if pid > 0 {
+                        // SAFETY: `pid > 0` is verified and `child` is its own process group leader.
+                        unsafe {
+                            if libc::kill(-(pid as libc::pid_t), libc::SIGKILL) != 0 {
+                                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                            }
+                        }
+                    }
                     break wait.await?;
                 }
                 if pid > 0 {
                     // SAFETY: `pid > 0` is verified and `child` has not been reaped yet.
-                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT); }
+                    unsafe {
+                        if libc::kill(-(pid as libc::pid_t), libc::SIGINT) != 0 {
+                            libc::kill(pid as libc::pid_t, libc::SIGINT);
+                        }
+                    }
                 }
             }
         }
@@ -179,7 +193,7 @@ pub(super) async fn run_pty_command(
                 Some(h)
             }
             Err(err) if share_opts.share => {
-                hub.shutdown();
+                hub.shutdown_async().await;
                 return Err(err).context("starting E2EE cloud relay for --share");
             }
             Err(err) => {
@@ -188,7 +202,7 @@ pub(super) async fn run_pty_command(
             }
         }
     } else if share_opts.share {
-        hub.shutdown();
+        hub.shutdown_async().await;
         anyhow::bail!(
             "aos run --share requires cloud login (`aegis-os cloud login` or `aegis-os cloud subscribe`)"
         );
@@ -203,7 +217,13 @@ pub(super) async fn run_pty_command(
         None
     };
 
-    let mut out_rx = hub.subscribe_output();
+    let (_, _, initial_replay, mut out_rx) = hub.subscribe_and_snapshot();
+    if local_attached && !initial_replay.is_empty() {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let _ = out.write_all(&initial_replay);
+        let _ = out.flush();
+    }
     let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
     let (detach_tx, mut detach_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -294,7 +314,7 @@ pub(super) async fn run_pty_command(
     if let Some(rh) = relay_handle {
         rh.shutdown().await;
     }
-    hub.shutdown();
+    hub.shutdown_async().await;
 
     let code = exit_code(status);
     Ok(finalize_command_exit(

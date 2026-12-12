@@ -54,7 +54,6 @@ pub(super) const ALLOWED_OPENCODE_AUTH_ENTRY_KEYS: &[&str] = &[
     "refresh",
     "expires",
     "accountId",
-    "enterpriseUrl",
 ];
 
 pub(super) fn walk_no_symlink_components(root: &Path, rel: &str) -> Result<Option<PathBuf>, ()> {
@@ -92,21 +91,12 @@ pub(super) fn read_existing_json_object_with_limit_no_symlink(
     allow_empty: bool,
     max_bytes: u64,
 ) -> Option<(String, serde_json::Map<String, Value>)> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
     let cur = walk_no_symlink_components(root, rel).ok()??;
     let leaf_meta = std::fs::symlink_metadata(&cur).ok()?;
     if !leaf_meta.file_type().is_file() || leaf_meta.len() == 0 || leaf_meta.len() > max_bytes {
         return None;
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&cur)
-        .ok()?;
-    let mut buf = Vec::with_capacity((leaf_meta.len() as usize).min(max_bytes as usize));
-    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    let buf = aos_core::security::read_file_no_symlink_under_root(root, Path::new(rel)).ok()?;
     if buf.is_empty() || (buf.len() as u64) > max_bytes {
         return None;
     }
@@ -155,57 +145,27 @@ pub(super) fn load_or_init_host_json_for_merge(
     rel: &str,
     max_bytes: u64,
 ) -> Option<serde_json::Map<String, Value>> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let rel_path = Path::new(rel);
-    let comps: Vec<&std::ffi::OsStr> = rel_path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s),
-            _ => None,
-        })
-        .collect();
-    if comps.is_empty() || comps.len() != rel_path.components().count() {
-        return None;
-    }
-
-    let mut cur = host_home.to_path_buf();
-    for (idx, seg) in comps.iter().enumerate() {
-        cur.push(seg);
-        let is_last = idx + 1 == comps.len();
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return None;
-                }
-                if !is_last && !meta.file_type().is_dir() {
-                    return None;
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Some(serde_json::Map::new());
-            }
-            Err(_) => return None,
+    if let Some(cur) = walk_no_symlink_components(host_home, rel).ok()? {
+        let leaf_meta = std::fs::symlink_metadata(&cur).ok()?;
+        if !leaf_meta.file_type().is_file() || leaf_meta.len() > max_bytes {
+            return None;
+        }
+        if leaf_meta.len() == 0 {
+            return Some(serde_json::Map::new());
         }
     }
-
-    let leaf_meta = std::fs::symlink_metadata(&cur).ok()?;
-    if !leaf_meta.file_type().is_file() || leaf_meta.len() > max_bytes {
-        return None;
-    }
-    if leaf_meta.len() == 0 {
-        return Some(serde_json::Map::new());
-    }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&cur)
-        .ok()?;
-    let mut buf = Vec::with_capacity((leaf_meta.len() as usize).min(max_bytes as usize));
-    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    let buf = match aos_core::security::read_file_no_symlink_under_root(host_home, Path::new(rel)) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Some(serde_json::Map::new());
+        }
+        Err(_) => return None,
+    };
     if (buf.len() as u64) > max_bytes {
         return None;
+    }
+    if buf.is_empty() {
+        return Some(serde_json::Map::new());
     }
     let raw = String::from_utf8(buf).ok()?;
     match serde_json::from_str::<Value>(&raw).ok()? {
@@ -215,9 +175,6 @@ pub(super) fn load_or_init_host_json_for_merge(
 }
 
 pub(super) fn read_sandbox_scope_id_no_symlink(root: &Path, rel: &str) -> Option<String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
     const MAX_SCOPE_ID_BYTES: u64 = 128;
     let cur = walk_no_symlink_components(root, rel).ok()??;
     let leaf_meta = std::fs::symlink_metadata(&cur).ok()?;
@@ -227,15 +184,7 @@ pub(super) fn read_sandbox_scope_id_no_symlink(root: &Path, rel: &str) -> Option
     {
         return None;
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&cur)
-        .ok()?;
-    let mut buf = Vec::with_capacity(leaf_meta.len() as usize);
-    file.take(MAX_SCOPE_ID_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
+    let buf = aos_core::security::read_file_no_symlink_under_root(root, Path::new(rel)).ok()?;
     if buf.is_empty() || (buf.len() as u64) > MAX_SCOPE_ID_BYTES {
         return None;
     }
@@ -255,8 +204,7 @@ pub(super) fn read_sandbox_scope_id_no_symlink(root: &Path, rel: &str) -> Option
 }
 
 pub(super) fn write_host_bytes_0600_no_symlink(host_home: &Path, rel: &str, bytes: &[u8]) -> bool {
-    use std::io::Read;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
     let rel_path = Path::new(rel);
     let comps: Vec<&std::ffi::OsStr> = rel_path
@@ -295,18 +243,11 @@ pub(super) fn write_host_bytes_0600_no_symlink(host_home: &Path, rel: &str, byte
             return false;
         }
         if dst_meta.len() == bytes.len() as u64 {
-            if let Ok(file) = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&dst)
+            if let Ok(existing) =
+                aos_core::security::read_file_no_symlink_under_root(host_home, rel_path)
             {
-                let mut existing = Vec::with_capacity(bytes.len());
-                if file
-                    .take(bytes.len() as u64 + 1)
-                    .read_to_end(&mut existing)
-                    .is_ok()
-                    && existing.as_slice() == bytes
-                {
+                if existing.as_slice() == bytes {
+                    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
                     return false;
                 }
             }
@@ -324,6 +265,7 @@ pub(super) fn write_host_bytes_0600_no_symlink(host_home: &Path, rel: &str, byte
         .mode(0o600)
         .open(&tmp)
         .and_then(|mut f| {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             f.write_all(bytes)?;
             f.sync_all()
         });
@@ -441,6 +383,28 @@ pub(super) fn is_valid_opencode_auth_entry(entry: &Value) -> bool {
             && matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_))
             && !v.as_str().is_some_and(|s| s.contains("$AOS_SECRET_"))
     })
+}
+
+/// Project an OpenCode `auth.json` entry to `ALLOWED_OPENCODE_AUTH_ENTRY_KEYS`,
+/// rejecting nested/placeholder values on allowed keys and dropping disallowed keys
+/// such as `enterpriseUrl`.
+pub(super) fn project_opencode_auth_entry(entry: &Value) -> Option<Value> {
+    let Value::Object(map) = entry else {
+        return None;
+    };
+    let mut projected = serde_json::Map::new();
+    for (k, v) in map {
+        if !ALLOWED_OPENCODE_AUTH_ENTRY_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        if !matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_))
+            || v.as_str().is_some_and(|s| s.contains("$AOS_SECRET_"))
+        {
+            return None;
+        }
+        projected.insert(k.clone(), v.clone());
+    }
+    (!projected.is_empty()).then_some(Value::Object(projected))
 }
 
 /// Controlled OAuth declassification gate from `agent_home` back to `host_home`.
@@ -631,15 +595,16 @@ pub(crate) fn sync_credentials(agent_home: &Path, host_home: &Path, command: &[S
             let headless_run = command.get(1).is_some_and(|sub| sub == "run");
             let mut changed = false;
             for (prov, entry) in agent_obj {
-                if !is_valid_opencode_auth_entry(&entry) {
+                let Some(projected_entry) = project_opencode_auth_entry(&entry) else {
                     continue;
-                }
-                let is_api_entry = entry.get("type").and_then(|v| v.as_str()) == Some("api");
+                };
+                let is_api_entry =
+                    projected_entry.get("type").and_then(|v| v.as_str()) == Some("api");
                 if headless_run && is_api_entry && host_obj.contains_key(&prov) {
                     continue;
                 }
-                if host_obj.get(&prov) != Some(&entry) {
-                    host_obj.insert(prov, entry);
+                if host_obj.get(&prov) != Some(&projected_entry) {
+                    host_obj.insert(prov, projected_entry);
                     changed = true;
                 }
             }
@@ -874,21 +839,7 @@ pub(crate) fn restore_or_seed_claude_oauth_cache(
 }
 
 pub(super) fn ensure_0700_dir_no_symlink(dir: &Path) -> bool {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return false;
-            }
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-            true
-        }
-        Err(_) => {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.mode(0o700);
-            builder.create(dir).is_ok()
-        }
-    }
+    aos_core::security::create_private_dir_0700(dir).is_ok()
 }
 
 /// Seal active `agy` / `gemini` OAuth tokens into `<runtime_dir>/credentials/agy` (`0700` dir,
@@ -1243,9 +1194,33 @@ pub(super) fn stage_agy_conversation_db(
         if valid_regular(&src_file).is_none() {
             continue;
         }
+        use std::os::unix::fs::OpenOptionsExt;
         let dst_file = db_dst_dir.join(&fname);
-        if std::fs::copy(&src_file, &dst_file).is_ok() {
-            let _ = std::fs::set_permissions(&dst_file, std::fs::Permissions::from_mode(0o600));
+        let tmp_file = db_dst_dir.join(format!(
+            ".{fname}.tmp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let copy_res = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&src_file)
+            .and_then(|mut src_f| {
+                let mut dst_f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_file)?;
+                dst_f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                std::io::copy(&mut src_f, &mut dst_f)?;
+                dst_f.sync_all()
+            });
+        if copy_res.is_ok() {
+            if std::fs::rename(&tmp_file, &dst_file).is_err() {
+                let _ = std::fs::remove_file(&tmp_file);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_file);
         }
     }
 }
@@ -1319,45 +1294,37 @@ pub(crate) fn restore_native_oauth_store_for_agent(
     command: &[String],
     harvested_secrets: &std::collections::HashMap<String, String>,
 ) {
-    use std::os::unix::fs::PermissionsExt;
-    let write_bytes_0600 = |dst: &Path, bytes: &[u8]| {
-        if let Some(parent) = dst.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if std::fs::write(dst, bytes).is_ok() {
-            let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600));
-        }
+    let write_bytes_0600 = |rel: &str, bytes: &[u8]| {
+        let _ = write_host_bytes_0600_no_symlink(agent_home, rel, bytes);
     };
-    let write_0600 = |dst: &Path, obj: &serde_json::Map<String, Value>| {
-        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(obj.clone())) {
-            write_bytes_0600(dst, &bytes);
-        }
+    let write_0600 = |rel: &str, obj: &serde_json::Map<String, Value>| {
+        let _ = write_host_json_0600_no_symlink(agent_home, rel, obj);
     };
     if is_claude_command(command) && !harvested_secrets.contains_key("CLAUDE_CODE_OAUTH_TOKEN") {
         if let Some((_, map)) =
             read_sandbox_json_object_no_symlink(host_home, ".claude/.credentials.json", false)
         {
-            write_0600(&agent_home.join(".claude/.credentials.json"), &map);
+            write_0600(".claude/.credentials.json", &map);
         }
     }
     if is_codex_command(command) && !harvested_secrets.contains_key("OPENAI_API_KEY") {
         if let Some((_, map)) =
             read_sandbox_json_object_no_symlink(host_home, ".codex/auth.json", false)
         {
-            write_0600(&agent_home.join(".codex/auth.json"), &map);
+            write_0600(".codex/auth.json", &map);
         }
     }
     if is_hermes_command(command) {
         if let Some((_, map)) =
             read_sandbox_json_object_no_symlink(host_home, ".hermes/auth.json", false)
         {
-            write_0600(&agent_home.join(".hermes/auth.json"), &map);
+            write_0600(".hermes/auth.json", &map);
         }
     }
     if is_agy_or_gemini_command(command) {
         for rel in AGY_AND_GEMINI_OAUTH_STORE_FILES {
             if let Some((_, map)) = read_sandbox_json_object_no_symlink(host_home, rel, false) {
-                write_0600(&agent_home.join(rel), &map);
+                write_0600(rel, &map);
             }
         }
         for rel_settings in [
@@ -1376,9 +1343,8 @@ pub(crate) fn restore_native_oauth_store_for_agent(
                         rel_settings,
                         MAX_SETTINGS_SYNC_BYTES,
                     ) {
-                        let dst = agent_home.join(rel_settings);
                         dst_map.insert("google_credentials".to_string(), gcreds.clone());
-                        write_0600(&dst, &dst_map);
+                        write_0600(rel_settings, &dst_map);
                     }
                 }
             }
@@ -1387,12 +1353,12 @@ pub(crate) fn restore_native_oauth_store_for_agent(
     if is_agy_command(command) {
         for rel in AGY_PLUGIN_SECRET_FILES {
             if let Some((_, map)) = read_sandbox_json_object_no_symlink(host_home, rel, false) {
-                write_0600(&agent_home.join(rel), &map);
+                write_0600(rel, &map);
             }
         }
         for rel in AGY_USER_SCOPE_FILES {
             if let Some(scope) = read_sandbox_scope_id_no_symlink(host_home, rel) {
-                write_bytes_0600(&agent_home.join(rel), scope.as_bytes());
+                write_bytes_0600(rel, scope.as_bytes());
             }
         }
     }
@@ -1407,7 +1373,6 @@ pub(crate) fn restore_native_oauth_store_for_agent(
                 ".local/share/opencode/auth.json",
                 MAX_CREDENTIAL_SYNC_BYTES,
             ) {
-                let dst = agent_home.join(".local/share/opencode/auth.json");
                 let mut changed = false;
                 for (prov, entry) in host_map {
                     let is_oauth = entry
@@ -1420,7 +1385,7 @@ pub(crate) fn restore_native_oauth_store_for_agent(
                     }
                 }
                 if changed {
-                    write_0600(&dst, &dst_map);
+                    write_0600(".local/share/opencode/auth.json", &dst_map);
                 }
             }
         }

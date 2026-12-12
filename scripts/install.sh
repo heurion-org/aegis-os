@@ -80,10 +80,22 @@ TARGET_BIN="${INSTALL_DIR}/aegis-os"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# Downloads the binary and its signature from one source; both must come from the same place.
+# Downloads the binary, its signature, and SHA256SUMS from one source; all must come from the same place.
 fetch_from() {
-  curl -fsSL "$1/${BIN_NAME}" -o "$WORK/$BIN_NAME" &&
-    curl -fsSL "$1/${BIN_NAME}.sig" -o "$WORK/$BIN_NAME.sig"
+  curl --proto '=https' --tlsv1.2 -fsSL "$1/${BIN_NAME}" -o "$WORK/$BIN_NAME" &&
+    curl --proto '=https' --tlsv1.2 -fsSL "$1/${BIN_NAME}.sig" -o "$WORK/$BIN_NAME.sig" &&
+    curl --proto '=https' --tlsv1.2 -fsSL "$1/SHA256SUMS" -o "$WORK/SHA256SUMS" &&
+    curl --proto '=https' --tlsv1.2 -fsSL "$1/SHA256SUMS.sig" -o "$WORK/SHA256SUMS.sig"
+}
+
+compute_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  fi
 }
 
 SOURCE="${ENDPOINT}/aegis-cloud/releases"
@@ -97,20 +109,29 @@ if ! fetch_from "$SOURCE"; then
   fi
 fi
 
-echo "==> Verifying release signature ..."
+echo "==> Verifying release signature and SHA256SUMS ..."
 printf '%s\n' "$RELEASE_SIGNER" > "$WORK/allowed_signers"
 if ! ssh-keygen -Y verify -f "$WORK/allowed_signers" -I "$RELEASE_PRINCIPAL" -n "$RELEASE_NAMESPACE" \
+  -s "$WORK/SHA256SUMS.sig" < "$WORK/SHA256SUMS" >/dev/null 2>&1 ||
+  ! ssh-keygen -Y verify -f "$WORK/allowed_signers" -I "$RELEASE_PRINCIPAL" -n "$RELEASE_NAMESPACE" \
   -s "$WORK/$BIN_NAME.sig" < "$WORK/$BIN_NAME" >/dev/null 2>&1; then
   echo "Signature verification FAILED for ${BIN_NAME} from ${SOURCE}; refusing to install." >&2
   echo "(Requires OpenSSH 8.1+. If yours is older, install via Homebrew instead: brew tap heurion-org/aegis-os https://github.com/heurion-org/aegis-os.git && brew install aegis-os)" >&2
   exit 1
 fi
+EXPECTED_SHA="$(awk -v target="$BIN_NAME" '$2 == target || $2 == ("*" target) {print $1; exit}' "$WORK/SHA256SUMS")"
+ACTUAL_SHA="$(compute_sha256 "$WORK/$BIN_NAME")"
+if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+  echo "SHA256SUMS verification FAILED for ${BIN_NAME}; refusing to install." >&2
+  exit 1
+fi
 
 # Replace via rename in the same directory: overwriting a signed binary in place makes macOS
 # SIGKILL it on the next exec.
-cp "$WORK/$BIN_NAME" "${TARGET_BIN}.tmp"
-chmod +x "${TARGET_BIN}.tmp"
-mv -f "${TARGET_BIN}.tmp" "$TARGET_BIN"
+TMP_TARGET="$(mktemp "${INSTALL_DIR}/.aegis-os.XXXXXX")"
+cp "$WORK/$BIN_NAME" "$TMP_TARGET"
+chmod +x "$TMP_TARGET"
+mv -f "$TMP_TARGET" "$TARGET_BIN"
 
 # When running a standard install (no custom AEGIS_INSTALL_DIR), also refresh any other writable
 # `aegis-os` binary already present on PATH (e.g. /opt/homebrew/bin/aegis-os or ~/.cargo/bin/aegis-os)
@@ -118,14 +139,22 @@ mv -f "${TARGET_BIN}.tmp" "$TARGET_BIN"
 if [ -z "${AEGIS_INSTALL_DIR:-}" ]; then
   OLD_IFS="$IFS"
   IFS=":"
+  set -f
   for dir in $PATH /opt/homebrew/bin /usr/local/bin "${HOME}/.cargo/bin"; do
     IFS="$OLD_IFS"
-    [ -n "$dir" ] || continue
+    case "$dir" in
+      /*) ;;
+      *) continue ;;
+    esac
     cand="${dir}/aegis-os"
-    if [ "$cand" != "$TARGET_BIN" ] && [ -f "$cand" ] && [ -w "$cand" ] && [ -w "$dir" ]; then
-      cp "$WORK/$BIN_NAME" "${cand}.tmp" 2>/dev/null && chmod +x "${cand}.tmp" 2>/dev/null && mv -f "${cand}.tmp" "$cand" 2>/dev/null || rm -f "${cand}.tmp" 2>/dev/null
+    if [ "$cand" != "$TARGET_BIN" ] && [ -f "$cand" ] && [ ! -L "$cand" ] && [ -w "$cand" ] && [ -w "$dir" ]; then
+      cand_tmp="$(mktemp "${dir}/.aegis-os.XXXXXX" 2>/dev/null || true)"
+      if [ -n "$cand_tmp" ]; then
+        cp "$WORK/$BIN_NAME" "$cand_tmp" 2>/dev/null && chmod +x "$cand_tmp" 2>/dev/null && mv -f "$cand_tmp" "$cand" 2>/dev/null || rm -f "$cand_tmp" 2>/dev/null
+      fi
     fi
   done
+  set +f
   IFS="$OLD_IFS"
 fi
 
@@ -139,13 +168,19 @@ case "$INSTALL_DIR" in
   /tmp/*|/private/tmp/*)
     # Never persist temporary test directories into user shell profiles
     ;;
+  *"
+"*|*""*)
+    echo "Refusing to write unsafe INSTALL_DIR with control characters to shell rc." >&2
+    exit 1
+    ;;
   *)
     case ":${PATH}:" in
       *":${INSTALL_DIR}:"*) ;;
       *)
+        INSTALL_DIR_SQ="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
         for rc in "${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile"; do
-          if [ -f "$rc" ] && ! grep -q "$INSTALL_DIR" "$rc" 2>/dev/null; then
-            printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$rc"
+          if [ -f "$rc" ] && ! grep -Fq -- "$INSTALL_DIR" "$rc" 2>/dev/null; then
+            printf "\nexport PATH='%s':\"\$PATH\"\n" "$INSTALL_DIR_SQ" >> "$rc"
           fi
         done
         ;;

@@ -41,14 +41,18 @@ pub async fn run(config: UiConfig) -> anyhow::Result<()> {
     let listener = match tokio::net::TcpListener::bind(&config.listen).await {
         Ok(listener) => listener,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            if let Ok(url) = std::fs::read_to_string(&config.url_file) {
-                let url = url.trim();
-                if url.starts_with("http://") && ui_health_ok(&config.listen) {
-                    if config.open_on_start {
-                        open_browser(url);
+            if let Ok(meta) = std::fs::symlink_metadata(&config.url_file) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    if let Ok(url) = std::fs::read_to_string(&config.url_file) {
+                        let url = url.trim();
+                        if url.starts_with("http://") && ui_health_ok(&config.listen) {
+                            if config.open_on_start {
+                                open_browser(url);
+                            }
+                            println!("Aegis consent UI already running: {url}");
+                            return Ok(());
+                        }
                     }
-                    println!("Aegis consent UI already running: {url}");
-                    return Ok(());
                 }
             }
             return Err(error.into());
@@ -405,5 +409,14 @@ mod tests {
         assert!(validate_consent_id("../admin").is_err());
         assert!(validate_consent_id("a/b").is_err());
         assert!(validate_consent_id("a b").is_err());
+    }
+
+    #[test]
+    fn consent_html_renders_profile_audience_deny_scopes_and_defaults_keys_unchecked() {
+        assert!(INDEX_HTML.contains("request.profile"));
+        assert!(INDEX_HTML.contains("request.audience"));
+        assert!(INDEX_HTML.contains("denyTags"));
+        assert!(INDEX_HTML.contains("denyKeys"));
+        assert!(INDEX_HTML.contains("kind === 'keys'") || INDEX_HTML.contains("kind !== 'keys'"));
     }
 }

@@ -31,6 +31,16 @@ pub struct ConsentRequest {
     pub expires_at: String,
     pub approved_at: Option<String>,
     pub granted_scopes: Option<MemoryScopes>,
+    pub profile: String,
+    pub audience: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveSessionInfo {
+    pub agent_id: String,
+    pub scopes: MemoryScopes,
+    pub profile: String,
+    pub audience: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -290,21 +300,60 @@ impl AuthStore {
         session_id: &str,
         granted_scopes: &MemoryScopes,
     ) -> anyhow::Result<ApproveConsentOutcome> {
+        self.approve_consent_and_grant_session_tx(
+            request_id,
+            session_id,
+            granted_scopes,
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub fn approve_consent_and_grant_session_tx(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        granted_scopes: &MemoryScopes,
+        profile: Option<&str>,
+        audience: Option<&str>,
+        expires_at: Option<&str>,
+    ) -> anyhow::Result<ApproveConsentOutcome> {
         let scopes_json = serde_json::to_string(granted_scopes)?;
         let tx = ImmediateTx::begin(&self.conn)?;
         let session_updated = self.conn.execute(
-            "UPDATE sessions SET status = 'active', granted_scopes = ?, token_hash = NULL
+            "UPDATE sessions
+             SET status = 'active',
+                 granted_scopes = ?,
+                 token_hash = NULL,
+                 profile = COALESCE(?, profile),
+                 audience = COALESCE(?, audience),
+                 expires_at = COALESCE(?, expires_at)
              WHERE session_id = ? AND status = 'created'",
-            params![scopes_json, session_id],
+            params![scopes_json, profile, audience, expires_at, session_id],
         )?;
         if session_updated == 0 {
             return Ok(ApproveConsentOutcome::SessionConflict);
         }
         let consent_updated = self.conn.execute(
             "UPDATE consent_requests
-             SET status = 'approved', approved_at = ?, granted_scopes = ?, token = NULL, token_delivered = 0
+             SET status = 'approved',
+                 approved_at = ?,
+                 granted_scopes = ?,
+                 profile = COALESCE(?, profile),
+                 audience = COALESCE(?, audience),
+                 expires_at = COALESCE(?, expires_at),
+                 token = NULL,
+                 token_delivered = 0
              WHERE request_id = ? AND status = 'pending'",
-            params![Utc::now().to_rfc3339(), scopes_json, request_id],
+            params![
+                Utc::now().to_rfc3339(),
+                scopes_json,
+                profile,
+                audience,
+                expires_at,
+                request_id
+            ],
         )?;
         if consent_updated == 0 {
             return Ok(ApproveConsentOutcome::ConsentNotPending);
@@ -319,15 +368,40 @@ impl AuthStore {
         granted_scopes: &MemoryScopes,
         token_hash: &str,
     ) -> anyhow::Result<bool> {
+        self.grant_session_tx(session_id, granted_scopes, token_hash, None, None, None)
+    }
+
+    pub fn grant_session_tx(
+        &self,
+        session_id: &str,
+        granted_scopes: &MemoryScopes,
+        token_hash: &str,
+        profile: Option<&str>,
+        audience: Option<&str>,
+        expires_at: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let tx = ImmediateTx::begin(&self.conn)?;
         let updated = self.conn.execute(
-            "UPDATE sessions SET status = 'active', granted_scopes = ?, token_hash = ?
+            "UPDATE sessions
+             SET status = 'active',
+                 granted_scopes = ?,
+                 token_hash = ?,
+                 profile = COALESCE(?, profile),
+                 audience = COALESCE(?, audience),
+                 expires_at = COALESCE(?, expires_at)
              WHERE session_id = ? AND status = 'created'",
             params![
                 serde_json::to_string(granted_scopes)?,
                 token_hash,
+                profile,
+                audience,
+                expires_at,
                 session_id
             ],
         )?;
+        if updated > 0 {
+            tx.commit()?;
+        }
         Ok(updated > 0)
     }
 
@@ -405,29 +479,35 @@ impl AuthStore {
     }
 
     /// Atomically verifies that `session_id` is `'active'`, unexpired, and matches `token_hash`,
-    /// returning the persisted `granted_scopes` from the database so tokens cannot outlive revokes
-    /// or broaden claims beyond DB truth.
-    pub fn verify_active_session(
+    /// returning the persisted `ActiveSessionInfo` from the database so tokens cannot outlive
+    /// revokes or broaden claims beyond DB truth.
+    pub fn verify_active_session_info(
         &self,
         session_id: &str,
         token_hash: &str,
-    ) -> anyhow::Result<Option<MemoryScopes>> {
+    ) -> anyhow::Result<Option<ActiveSessionInfo>> {
         let row = self
             .conn
             .query_row(
-                "SELECT status, expires_at, granted_scopes, token_hash FROM sessions WHERE session_id = ?",
+                "SELECT agent_id, status, expires_at, granted_scopes, token_hash, profile, audience
+                 FROM sessions WHERE session_id = ?",
                 params![session_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(2)?,
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((status, expires_at, granted_raw, stored_hash)) = row else {
+        let Some((agent_id, status, expires_at, granted_raw, stored_hash, profile, audience)) =
+            row
+        else {
             return Ok(None);
         };
         if status != "active" {
@@ -456,7 +536,22 @@ impl AuthStore {
             return Ok(None);
         };
         let scopes: MemoryScopes = serde_json::from_str(&scopes_json)?;
-        Ok(Some(scopes))
+        Ok(Some(ActiveSessionInfo {
+            agent_id,
+            scopes,
+            profile,
+            audience,
+        }))
+    }
+
+    pub fn verify_active_session(
+        &self,
+        session_id: &str,
+        token_hash: &str,
+    ) -> anyhow::Result<Option<MemoryScopes>> {
+        Ok(self
+            .verify_active_session_info(session_id, token_hash)?
+            .map(|info| info.scopes))
     }
 
     pub fn create_consent(
@@ -476,6 +571,8 @@ impl AuthStore {
             expires_at: session.expires_at.clone(),
             approved_at: None,
             granted_scopes: None,
+            profile: "local".to_string(),
+            audience: None,
         };
         self.conn.execute(
             "INSERT INTO consent_requests
@@ -503,7 +600,8 @@ impl AuthStore {
             .conn
             .query_row(
                 "SELECT request_id, session_id, agent_id, agent_name, requested_scopes,
-                        status, created_at, expires_at, approved_at, granted_scopes, task_id
+                        status, created_at, expires_at, approved_at, granted_scopes, task_id,
+                        profile, audience
                  FROM consent_requests WHERE request_id = ?",
                 params![request_id],
                 row_to_consent,
@@ -516,7 +614,8 @@ impl AuthStore {
         self.expire_pending_consents()?;
         let mut stmt = self.conn.prepare(
             "SELECT request_id, session_id, agent_id, agent_name, requested_scopes,
-                    status, created_at, expires_at, approved_at, granted_scopes, task_id
+                    status, created_at, expires_at, approved_at, granted_scopes, task_id,
+                    profile, audience
              FROM consent_requests
              WHERE (?1 IS NULL OR status = ?1)
              ORDER BY created_at DESC",
@@ -577,6 +676,15 @@ impl AuthStore {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn count_audit_for_session(&self, session_id: &str) -> anyhow::Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM audit_logs WHERE session_id = ?",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     pub fn list_audit(&self, limit: usize) -> anyhow::Result<Vec<Value>> {
@@ -782,6 +890,8 @@ fn row_to_consent(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConsentRequest> {
         expires_at: row.get(7)?,
         approved_at: row.get(8)?,
         granted_scopes: granted.and_then(|value| serde_json::from_str(&value).ok()),
+        profile: row.get(11)?,
+        audience: row.get(12)?,
     })
 }
 

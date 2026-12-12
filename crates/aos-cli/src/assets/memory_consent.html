@@ -65,6 +65,10 @@ const I18N = {
     write: 'Write',
     tags: 'Tags',
     keys: 'Specific keys',
+    denyTags: 'Denied tags',
+    denyKeys: 'Denied keys',
+    profile: 'profile',
+    audience: 'audience',
     none: 'No scope requested.',
     task: 'task',
     session: 'session',
@@ -90,6 +94,10 @@ const I18N = {
     write: '写入',
     tags: '标签',
     keys: '具体 Key',
+    denyTags: '拒绝标签',
+    denyKeys: '拒绝 Key',
+    profile: '模式',
+    audience: '受众',
     none: '未请求任何范围。',
     task: '任务',
     session: '会话',
@@ -136,7 +144,9 @@ function keyFor(requestId, action, kind, value) {
 }
 
 function isSelected(requestId, action, kind, value) {
-  return selection.get(keyFor(requestId, action, kind, value)) !== false;
+  const stored = selection.get(keyFor(requestId, action, kind, value));
+  if (stored !== undefined) return stored;
+  return kind !== 'keys';
 }
 
 function collectScopes(request) {
@@ -175,9 +185,11 @@ function scopeBlock(request, action) {
   const scope = (request.requested_scopes || {})[action] || {};
   const tags = scope.tags || [];
   const keys = scope.keys || [];
+  const denyTags = scope.denyTags || scope.deny_tags || [];
+  const denyKeys = scope.denyKeys || scope.deny_keys || [];
   const block = el('div', 'scope');
   block.appendChild(el('div', 'scope-title', t()[action]));
-  if (!tags.length && !keys.length) {
+  if (!tags.length && !keys.length && !denyTags.length && !denyKeys.length) {
     block.appendChild(el('div', 'scope-empty', t().none));
     return block;
   }
@@ -193,6 +205,12 @@ function scopeBlock(request, action) {
     for (const key of keys) checks.appendChild(checkbox(request.request_id, action, 'keys', key));
     block.appendChild(checks);
     block.appendChild(el('div', 'scope-note', t().highKeyHint));
+  }
+  if (denyTags.length) {
+    block.appendChild(el('div', 'meta', t().denyTags + ': ' + denyTags.join(', ')));
+  }
+  if (denyKeys.length) {
+    block.appendChild(el('div', 'meta', t().denyKeys + ': ' + denyKeys.join(', ')));
   }
   return block;
 }
@@ -214,6 +232,7 @@ function card(request) {
   const left = el('div');
   left.appendChild(el('div', 'agent', request.agent_name || request.agent_id || 'agent'));
   left.appendChild(el('div', 'meta', t().task + ' ' + (request.task_id || '-') + ' · ' + t().session + ' ' + (request.session_id || '-')));
+  left.appendChild(el('div', 'meta', t().profile + ' ' + (request.profile || 'local') + (request.audience ? ' · ' + t().audience + ' ' + request.audience : '')));
   const right = el('div', 'meta', t().expires + ' ' + formatExpiry(request.expires_at));
   row.appendChild(left);
   row.appendChild(right);

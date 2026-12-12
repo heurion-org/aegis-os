@@ -1,10 +1,66 @@
-use super::handlers::{find_pending_cow_session, resolve_repo_root};
+use super::handlers::{find_pending_cow_session, resolve_repo_root_async};
 use super::*;
 use crate::adapter_manifest::resolve_agent_for_role;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
+
+const MAX_TASK_PIPE_LINE_BYTES: usize = 64 * 1024;
+
+pub(super) async fn read_bounded_pipe_lines<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    is_stderr: bool,
+    tx: tokio::sync::mpsc::Sender<(bool, String)>,
+) {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut read_any = false;
+        let mut truncated = false;
+        loop {
+            let avail = match reader.fill_buf().await {
+                Ok(b) => b,
+                Err(_) => return,
+            };
+            if avail.is_empty() {
+                if !read_any {
+                    return;
+                }
+                break;
+            }
+            if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                let take_len = nl.min(MAX_TASK_PIPE_LINE_BYTES.saturating_sub(buf.len()));
+                buf.extend_from_slice(&avail[..take_len]);
+                if nl > take_len {
+                    truncated = true;
+                }
+                reader.consume(nl + 1);
+                break;
+            } else {
+                let len = avail.len();
+                let take_len = len.min(MAX_TASK_PIPE_LINE_BYTES.saturating_sub(buf.len()));
+                buf.extend_from_slice(&avail[..take_len]);
+                if len > take_len {
+                    truncated = true;
+                }
+                read_any = true;
+                reader.consume(len);
+            }
+        }
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        let mut line = String::from_utf8_lossy(&buf).into_owned();
+        if truncated {
+            line.push_str("...[truncated]");
+        }
+        if tx.send((is_stderr, line)).await.is_err() {
+            return;
+        }
+    }
+}
 
 pub(super) struct DesktopTaskParams {
     pub(super) task_id: String,
@@ -221,7 +277,12 @@ async fn attach_session_to_task(
     target_dir: &Path,
     session_id: &str,
 ) {
-    let canon = std::fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+    let tdir = target_dir.to_path_buf();
+    let canon = tokio::task::spawn_blocking(move || {
+        std::fs::canonicalize(&tdir).unwrap_or(tdir)
+    })
+    .await
+    .unwrap_or_else(|_| target_dir.to_path_buf());
     state
         .workspace_sessions
         .write()
@@ -431,12 +492,18 @@ pub(super) async fn execute_desktop_task(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if state.aegis_bin.is_some()
-        && enforcement != "direct"
-        && repo_label.is_none()
-        && crate::launcher::detect_umbrella_workspace(&target_dir).is_some()
-    {
-        cmd.env("AOS_ALLOW_UMBRELLA_WORKSPACE", "1");
+    #[cfg(unix)]
+    cmd.process_group(0);
+    if state.aegis_bin.is_some() && enforcement != "direct" && repo_label.is_none() {
+        let tdir_umbrella = target_dir.clone();
+        let is_umbrella = tokio::task::spawn_blocking(move || {
+            crate::launcher::detect_umbrella_workspace(&tdir_umbrella).is_some()
+        })
+        .await
+        .unwrap_or(false);
+        if is_umbrella {
+            cmd.env("AOS_ALLOW_UMBRELLA_WORKSPACE", "1");
+        }
     }
 
     let mut child = match cmd.spawn() {
@@ -456,31 +523,18 @@ pub(super) async fn execute_desktop_task(
         }
     };
 
+    let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(bool, String)>(256);
 
     if let Some(out) = stdout_pipe {
         let tx_out = tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx_out.send((false, line)).await.is_err() {
-                    break;
-                }
-            }
-        });
+        tokio::spawn(read_bounded_pipe_lines(out, false, tx_out));
     }
     if let Some(err) = stderr_pipe {
         let tx_err = tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx_err.send((true, line)).await.is_err() {
-                    break;
-                }
-            }
-        });
+        tokio::spawn(read_bounded_pipe_lines(err, true, tx_err));
     }
     drop(tx);
 
@@ -718,7 +772,18 @@ pub(super) async fn execute_desktop_task(
             .await;
         }
         Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                if pid > 1 {
+                    // SAFETY: `child` was spawned with `.process_group(0)` and `pid > 1`, so
+                    // negating `pid` targets only the child's dedicated process group for SIGKILL.
+                    unsafe {
+                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+            }
             let _ = child.kill().await;
+            let _ = child.wait().await;
             append_task_step(
                 &state,
                 &task_id,
@@ -846,10 +911,11 @@ pub(super) async fn create_task_handler(
     } else {
         (None, req.doc_refs.clone())
     };
-    let (target_dir, repo_label) = match resolve_repo_root(&ws, resolved_req_repo.as_deref()) {
-        Ok(res) => res,
-        Err(resp) => return resp,
-    };
+    let (target_dir, repo_label) =
+        match resolve_repo_root_async(&ws, resolved_req_repo.as_deref()).await {
+            Ok(res) => res,
+            Err(resp) => return resp,
+        };
 
     let enforcement = if state.simulate_tasks {
         "dry_run".to_string()

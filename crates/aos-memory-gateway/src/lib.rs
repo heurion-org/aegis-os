@@ -401,12 +401,37 @@ impl AuditLog {
             return;
         };
         if let Some(path) = &self.path {
-            if let Ok(mut file) = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .await
+            if let Ok(meta) = tokio::fs::symlink_metadata(path).await {
+                if meta.file_type().is_symlink() {
+                    return;
+                }
+            }
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
             {
+                opts.mode(0o600);
+            }
+            if let Ok(mut file) = opts.open(path).await {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let Ok(lmeta) = tokio::fs::symlink_metadata(path).await else {
+                        return;
+                    };
+                    let Ok(fmeta) = file.metadata().await else {
+                        return;
+                    };
+                    if lmeta.file_type().is_symlink()
+                        || lmeta.dev() != fmeta.dev()
+                        || lmeta.ino() != fmeta.ino()
+                    {
+                        return;
+                    }
+                    let _ = file
+                        .set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .await;
+                }
                 let _ = file.write_all(format!("{line}\n").as_bytes()).await;
                 let _ = file.flush().await;
             }
@@ -474,6 +499,9 @@ struct RateLimiter {
     >,
 }
 
+const MAX_RATE_LIMIT_ENTRIES: usize = 4096;
+const CLIENT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl RateLimiter {
     fn new(limit: u32) -> Self {
         Self {
@@ -502,6 +530,15 @@ impl RateLimiter {
                 }
                 !w.is_empty()
             });
+        }
+        if !windows.contains_key(key) && windows.len() >= MAX_RATE_LIMIT_ENTRIES {
+            if let Some(oldest_key) = windows
+                .iter()
+                .min_by_key(|(_, w)| w.back().copied())
+                .map(|(k, _)| k.clone())
+            {
+                windows.remove(&oldest_key);
+            }
         }
         let window = windows.entry(key.to_string()).or_default();
         while let Some(front) = window.front() {
@@ -678,7 +715,12 @@ where
         "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(response.as_bytes()).await?;
+    tokio::time::timeout(CLIENT_WRITE_TIMEOUT, async {
+        stream.write_all(response.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out writing gateway error response to client"))??;
     Ok(())
 }
 
@@ -1005,7 +1047,12 @@ where
         )
         .await;
     }
-    client.write_all(&response).await?;
+    tokio::time::timeout(CLIENT_WRITE_TIMEOUT, async {
+        client.write_all(&response).await?;
+        client.flush().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out writing forwarded response to client"))??;
     Ok(())
 }
 
@@ -1666,5 +1713,39 @@ mod tests {
                 "public route leaked bridge token: {req}"
             );
         }
+    }
+
+    #[test]
+    fn rate_limiter_bounds_map_size_under_key_flood() {
+        let limiter = RateLimiter::new(5);
+        for i in 0..(MAX_RATE_LIMIT_ENTRIES + 500) {
+            assert!(limiter.allow(&format!("10.0.{}.{}", i / 256, i % 256)));
+        }
+        let guard = limiter.windows.lock().unwrap();
+        assert!(guard.len() <= MAX_RATE_LIMIT_ENTRIES);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_log_enforces_0600_and_skips_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("gateway-audit.jsonl");
+        let audit = AuditLog::new(Some(log_path.clone()), "gw-test".to_string());
+        audit
+            .record("ses-1", "agent-1", "GET", "/v1/memory", "allow", 200)
+            .await;
+        let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "keep").unwrap();
+        let sym_path = dir.path().join("sym.jsonl");
+        std::os::unix::fs::symlink(&target, &sym_path).unwrap();
+        let sym_audit = AuditLog::new(Some(sym_path), "gw-test".to_string());
+        sym_audit
+            .record("ses-1", "agent-1", "GET", "/v1/memory", "allow", 200)
+            .await;
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
     }
 }

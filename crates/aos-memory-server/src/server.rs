@@ -243,11 +243,11 @@ async fn claims_from_headers(
     let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
     let st = Arc::clone(state);
     let sid = claims.session_id.clone();
-    let db_scopes = run_blocking("verify_active_session", move || {
+    let info = run_blocking("verify_active_session", move || {
         st.auth
             .lock()
             .unwrap_or_else(|value| value.into_inner())
-            .verify_active_session(&sid, &token_hash)
+            .verify_active_session_info(&sid, &token_hash)
             .map_err(|error| internal_store_error("verify_active_session", error))
     })
     .await?
@@ -258,7 +258,30 @@ async fn claims_from_headers(
             "session is not active",
         )
     })?;
-    claims.scopes = db_scopes;
+    if info.agent_id != claims.agent_id {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "AGENT_MISMATCH",
+            "token agent does not match session",
+        ));
+    }
+    if info.profile != claims.profile {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "PROFILE_MISMATCH",
+            "token profile does not match session",
+        ));
+    }
+    if let Some(ref expected_aud) = info.audience {
+        if claims.audience.trim_end_matches('/') != expected_aud.trim_end_matches('/') {
+            return Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "AUDIENCE_MISMATCH",
+                "token audience does not match session",
+            ));
+        }
+    }
+    claims.scopes = info.scopes;
     Ok(claims)
 }
 
@@ -483,6 +506,10 @@ async fn grant_session(
     check_admin(&state, &headers)?;
     let requested_profile = parse_requested_profile(&body)?;
     let requested_audience = parse_requested_audience(&body)?;
+    let ttl_seconds = body
+        .get("ttl_seconds")
+        .and_then(|v| v.as_i64())
+        .map(|s| s.clamp(60, 86_400));
     let granted: MemoryScopes =
         serde_json::from_value(body.get("granted_scopes").cloned().ok_or_else(|| {
             api_error(
@@ -525,9 +552,17 @@ async fn grant_session(
         let audience = requested_audience
             .or(stored_audience)
             .unwrap_or_else(|| st.public_url.clone());
-        let expires_at_ms = chrono::DateTime::parse_from_rfc3339(&session.expires_at)
-            .map(|value| value.timestamp_millis())
-            .unwrap_or_else(|_| Utc::now().timestamp_millis() + 30 * 60 * 1000);
+        let (effective_expires_at, expires_at_ms, custom_expires_at) =
+            if let Some(ttl) = ttl_seconds {
+                let dt = Utc::now() + chrono::Duration::seconds(ttl);
+                let iso = dt.to_rfc3339();
+                (iso.clone(), dt.timestamp_millis(), Some(iso))
+            } else {
+                let ms = chrono::DateTime::parse_from_rfc3339(&session.expires_at)
+                    .map(|value| value.timestamp_millis())
+                    .unwrap_or_else(|_| Utc::now().timestamp_millis() + 30 * 60 * 1000);
+                (session.expires_at.clone(), ms, None)
+            };
         let token = st
             .issuer
             .issue(&IssueClaims {
@@ -536,12 +571,19 @@ async fn grant_session(
                 expires_at_ms,
                 scopes: granted.clone(),
                 profile: profile.clone(),
-                audience,
+                audience: audience.clone(),
             })
             .map_err(|error| internal_token_error("grant_session.issue", error))?;
         let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
         let updated = auth
-            .grant_session(&id, &granted, &token_hash)
+            .grant_session_tx(
+                &id,
+                &granted,
+                &token_hash,
+                Some(&profile),
+                Some(&audience),
+                custom_expires_at.as_deref(),
+            )
             .map_err(|error| internal_store_error("grant_session", error))?;
         if !updated {
             return Err(api_error(
@@ -550,7 +592,7 @@ async fn grant_session(
                 "session not found",
             ));
         }
-        Ok((token, session.session_id, session.expires_at, profile))
+        Ok((token, session.session_id, effective_expires_at, profile))
     })
     .await?;
     Ok(Json(json!({
@@ -691,16 +733,35 @@ async fn validate_token(
     };
     let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
     let sid = claims.session_id.clone();
+    let expected_agent = claims.agent_id.clone();
+    let expected_profile = claims.profile.clone();
+    let expected_aud = claims.audience.clone();
     let st = Arc::clone(&state);
     let valid = run_blocking("validate_token", move || {
-        Ok(st
+        let Some(info) = st
             .auth
             .lock()
             .unwrap_or_else(|value| value.into_inner())
-            .verify_active_session(&sid, &token_hash)
+            .verify_active_session_info(&sid, &token_hash)
             .ok()
             .flatten()
-            .is_some())
+        else {
+            return Ok(false);
+        };
+        if info.agent_id != expected_agent || info.profile != expected_profile {
+            return Ok(false);
+        }
+        if info.profile == "local"
+            && expected_aud.trim_end_matches('/') != st.public_url.trim_end_matches('/')
+        {
+            return Ok(false);
+        }
+        if let Some(ref db_aud) = info.audience {
+            if expected_aud.trim_end_matches('/') != db_aud.trim_end_matches('/') {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     })
     .await?;
     if valid {
@@ -801,10 +862,9 @@ async fn consent_status(
 ) -> ApiResult {
     check_bridge(&state, &headers)?;
     let st = Arc::clone(&state);
-    let (consent, token) = run_blocking("consent_status", move || {
+    let consent = run_blocking("consent_status", move || {
         let auth = st.auth.lock().unwrap_or_else(|value| value.into_inner());
-        let consent = auth
-            .get_consent(&id)
+        auth.get_consent(&id)
             .map_err(|error| internal_store_error("get_consent", error))?
             .ok_or_else(|| {
                 api_error(
@@ -812,17 +872,12 @@ async fn consent_status(
                     "REQUEST_NOT_FOUND",
                     "consent request not found",
                 )
-            })?;
-        let token = auth
-            .exchange_consent_token(&id, |meta| mint_token_for_consent(&st, meta))
-            .map_err(|error| internal_store_error("exchange_consent_token", error))?;
-        Ok((consent, token))
+            })
     })
     .await?;
     Ok(Json(json!({
         "request_id": consent.request_id,
         "status": consent.status,
-        "token": token,
         "expires_at": consent.expires_at
     })))
 }
@@ -895,6 +950,10 @@ async fn approve_consent(
     check_admin(&state, &headers)?;
     let requested_profile = parse_requested_profile(&body)?;
     let requested_audience = parse_requested_audience(&body)?;
+    let ttl_seconds = body
+        .get("ttl_seconds")
+        .and_then(|v| v.as_i64())
+        .map(|s| s.clamp(60, 86_400));
     let granted_override: Option<MemoryScopes> = body
         .get("granted_scopes")
         .cloned()
@@ -945,12 +1004,17 @@ async fn approve_consent(
         let audience = requested_audience
             .or(stored_audience)
             .unwrap_or_else(|| st.public_url.clone());
-        auth.set_consent_profile(&id, &profile, Some(&audience))
-            .map_err(|error| internal_store_error("set_consent_profile", error))?;
-        auth.set_session_profile(&session.session_id, &profile, Some(&audience))
-            .map_err(|error| internal_store_error("set_session_profile", error))?;
+        let custom_expires_at =
+            ttl_seconds.map(|ttl| (Utc::now() + chrono::Duration::seconds(ttl)).to_rfc3339());
         match auth
-            .approve_consent_and_grant_session(&id, &session.session_id, &granted)
+            .approve_consent_and_grant_session_tx(
+                &id,
+                &session.session_id,
+                &granted,
+                Some(&profile),
+                Some(&audience),
+                custom_expires_at.as_deref(),
+            )
             .map_err(|error| internal_store_error("approve_consent_and_grant_session", error))?
         {
             ApproveConsentOutcome::Approved => {}
@@ -1169,29 +1233,40 @@ async fn stage_write(
         .unwrap_or("medium")
         .trim()
         .to_ascii_lowercase();
-    let sensitivity = match sensitivity_raw.as_str() {
-        "low" => aos_memory::Sensitivity::Low,
-        "medium" => aos_memory::Sensitivity::Medium,
-        "high" => {
-            return Err(api_error(
-                StatusCode::FORBIDDEN,
-                "HIGH_SENSITIVITY_WRITE_DENIED",
-                "high-sensitivity writes are not allowed",
-            ));
-        }
-        _ => {
-            return Err(api_error(
-                StatusCode::BAD_REQUEST,
-                "INVALID_REQUEST",
-                "sensitivity must be 'low' or 'medium'",
-            ));
-        }
-    };
     let description = body
         .get("description")
         .and_then(|value| value.as_str())
         .map(str::to_string);
-    {
+    let st = Arc::clone(&state);
+    let staged = run_blocking("stage_write", move || {
+        let audit_res = format!("memory:key:{key}");
+        let sensitivity = match sensitivity_raw.as_str() {
+            "low" => aos_memory::Sensitivity::Low,
+            "medium" => aos_memory::Sensitivity::Medium,
+            "high" => {
+                log_audit_sync(
+                    &st,
+                    &claims.session_id,
+                    &claims.agent_id,
+                    "write",
+                    &audit_res,
+                    "deny",
+                    "high-sensitivity writes are not allowed",
+                );
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "HIGH_SENSITIVITY_WRITE_DENIED",
+                    "high-sensitivity writes are not allowed",
+                ));
+            }
+            _ => {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_REQUEST",
+                    "sensitivity must be 'low' or 'medium'",
+                ));
+            }
+        };
         let scope = &claims.scopes.write;
         if scope.deny_keys.iter().any(|denied| denied == &key)
             || tags.iter().any(|tag| {
@@ -1201,6 +1276,15 @@ async fn stage_write(
                     .any(|denied| aos_memory::tag_hierarchy_matches(denied, tag))
             })
         {
+            log_audit_sync(
+                &st,
+                &claims.session_id,
+                &claims.agent_id,
+                "write",
+                &audit_res,
+                "deny",
+                "write is denied by token scope",
+            );
             return Err(api_error(
                 StatusCode::FORBIDDEN,
                 "ACCESS_DENIED",
@@ -1216,17 +1300,21 @@ async fn stage_write(
                     .any(|granted| aos_memory::tag_hierarchy_matches(granted, tag))
             });
         if !key_allowed && !tag_allowed {
+            log_audit_sync(
+                &st,
+                &claims.session_id,
+                &claims.agent_id,
+                "write",
+                &audit_res,
+                "deny",
+                "write is outside the token scope",
+            );
             return Err(api_error(
                 StatusCode::FORBIDDEN,
                 "ACCESS_DENIED",
                 "write is outside the token scope",
             ));
         }
-    }
-    let st = Arc::clone(&state);
-    let staged = run_blocking("stage_write", move || {
-        let scope = &claims.scopes.write;
-        let key_allowed = scope.keys.iter().any(|granted| granted == &key);
         let staged = {
             let store = st.store.lock().unwrap_or_else(|value| value.into_inner());
             if let Some(existing) = store
@@ -1234,6 +1322,16 @@ async fn stage_write(
                 .map_err(|error| internal_store_error("stage_write.get", error))?
             {
                 if existing.sensitivity == aos_memory::Sensitivity::High {
+                    drop(store);
+                    log_audit_sync(
+                        &st,
+                        &claims.session_id,
+                        &claims.agent_id,
+                        "write",
+                        &audit_res,
+                        "deny",
+                        "high-sensitivity items cannot be overwritten via staged write",
+                    );
                     return Err(api_error(
                         StatusCode::FORBIDDEN,
                         "HIGH_SENSITIVITY_WRITE_DENIED",
@@ -1246,20 +1344,40 @@ async fn stage_write(
                         .iter()
                         .any(|denied| aos_memory::tag_hierarchy_matches(denied, tag))
                 }) {
+                    drop(store);
+                    log_audit_sync(
+                        &st,
+                        &claims.session_id,
+                        &claims.agent_id,
+                        "write",
+                        &audit_res,
+                        "deny",
+                        "existing item has a denied tag",
+                    );
                     return Err(api_error(
                         StatusCode::FORBIDDEN,
                         "ACCESS_DENIED",
                         "existing item has a denied tag",
                     ));
                 }
-                if !key_allowed
-                    && !existing.tags.iter().any(|tag| {
+                let existing_tags_allowed = !existing.tags.is_empty()
+                    && existing.tags.iter().all(|tag| {
                         scope
                             .tags
                             .iter()
                             .any(|granted| aos_memory::tag_hierarchy_matches(granted, tag))
-                    })
-                {
+                    });
+                if !key_allowed && !existing_tags_allowed {
+                    drop(store);
+                    log_audit_sync(
+                        &st,
+                        &claims.session_id,
+                        &claims.agent_id,
+                        "write",
+                        &audit_res,
+                        "deny",
+                        "existing item is outside the token tag scope",
+                    );
                     return Err(api_error(
                         StatusCode::FORBIDDEN,
                         "ACCESS_DENIED",
@@ -1379,21 +1497,56 @@ async fn deny_staged_write(
     Ok(Json(json!({ "status": "denied", "staged_write": write })))
 }
 
+const MAX_PAYLOAD_CIPHERTEXT_BYTES: usize = 1024 * 1024;
+const MAX_PAYLOADS_PER_SESSION: usize = 64;
+const MAX_PAYLOAD_BYTES_PER_SESSION: usize = 4 * 1024 * 1024;
+const MAX_CLIENT_AUDIT_PER_SESSION: usize = 512;
+const MAX_AUDIT_RESOURCE_BYTES: usize = 256;
+const MAX_AUDIT_REASON_BYTES: usize = 512;
+
 async fn upload_payload(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult {
     let claims = claims_from_headers(&state, &headers).await?;
-    if body
-        .get("ciphertext")
-        .and_then(|value| value.as_str())
-        .is_none()
-    {
+    let has_write_scope =
+        !claims.scopes.write.keys.is_empty() || !claims.scopes.write.tags.is_empty();
+    if !has_write_scope {
+        let st = Arc::clone(&state);
+        let sid = claims.session_id.clone();
+        let aid = claims.agent_id.clone();
+        let _ = run_blocking("upload_payload.audit", move || {
+            log_audit_sync(
+                &st,
+                &sid,
+                &aid,
+                "write",
+                "payload:upload",
+                "deny",
+                "payload upload requires write scope",
+            );
+            Ok(())
+        })
+        .await;
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "ACCESS_DENIED",
+            "payload upload requires write scope",
+        ));
+    }
+    let Some(ciphertext) = body.get("ciphertext").and_then(|value| value.as_str()) else {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "INVALID_REQUEST",
             "ciphertext is required",
+        ));
+    };
+    if ciphertext.len() > MAX_PAYLOAD_CIPHERTEXT_BYTES {
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "PAYLOAD_TOO_LARGE",
+            "payload ciphertext exceeds maximum allowed size",
         ));
     }
     if body
@@ -1407,10 +1560,33 @@ async fn upload_payload(
             "encryption metadata is required",
         ));
     }
+    let approx_bytes = serde_json::to_vec(&body).map(|v| v.len()).unwrap_or(ciphertext.len());
     let st = Arc::clone(&state);
     let payload_id = run_blocking("upload_payload", move || {
         let payload_id = {
             let store = st.store.lock().unwrap_or_else(|value| value.into_inner());
+            let (existing_count, existing_bytes) = store
+                .count_payloads_for_session(&claims.session_id)
+                .map_err(|error| internal_store_error("upload_payload.quota", error))?;
+            if existing_count >= MAX_PAYLOADS_PER_SESSION
+                || existing_bytes.saturating_add(approx_bytes) > MAX_PAYLOAD_BYTES_PER_SESSION
+            {
+                drop(store);
+                log_audit_sync(
+                    &st,
+                    &claims.session_id,
+                    &claims.agent_id,
+                    "write",
+                    "payload:upload",
+                    "deny",
+                    "session payload quota exceeded",
+                );
+                return Err(api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "PAYLOAD_QUOTA_EXCEEDED",
+                    "session payload quota exceeded",
+                ));
+            }
             store
                 .store_payload(&claims.session_id, &claims.agent_id, body)
                 .map_err(|error| internal_store_error("upload_payload", error))?
@@ -1441,7 +1617,19 @@ async fn get_payload(
     let claims = if admin {
         None
     } else {
-        Some(claims_from_headers(&state, &headers).await?)
+        let c = claims_from_headers(&state, &headers).await?;
+        let has_any_scope = !c.scopes.read.keys.is_empty()
+            || !c.scopes.read.tags.is_empty()
+            || !c.scopes.write.keys.is_empty()
+            || !c.scopes.write.tags.is_empty();
+        if !has_any_scope {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "ACCESS_DENIED",
+                "token has no read or write scope",
+            ));
+        }
+        Some(c)
     };
     let st = Arc::clone(&state);
     let envelope = run_blocking("get_payload", move || {
@@ -1545,48 +1733,113 @@ async fn record_audit(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let (session_id, agent_id) = if let Ok(claims) = claims_from_headers(&state, &headers).await {
-        (claims.session_id, claims.agent_id)
-    } else if check_admin(&state, &headers).is_ok() || check_bridge(&state, &headers).is_ok() {
-        (
-            body.get("session_id")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .to_string(),
-            body.get("agent_id")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .to_string(),
-        )
-    } else {
-        return Err(api_error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-            "memory token, admin token, or bridge token required",
-        ));
-    };
+    let is_privileged =
+        check_admin(&state, &headers).is_ok() || check_bridge(&state, &headers).is_ok();
+    let (session_id, agent_id, enforce_quota) =
+        if let Ok(claims) = claims_from_headers(&state, &headers).await {
+            if !is_privileged
+                && claims.scopes.write.keys.is_empty()
+                && claims.scopes.write.tags.is_empty()
+            {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "ACCESS_DENIED",
+                    "recording audit events via bearer token requires write scope",
+                ));
+            }
+            (claims.session_id, claims.agent_id, !is_privileged)
+        } else if is_privileged {
+            (
+                body.get("session_id")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                body.get("agent_id")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                false,
+            )
+        } else {
+            return Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "memory token, admin token, or bridge token required",
+            ));
+        };
     let action = body
         .get("action")
         .and_then(|value| value.as_str())
         .unwrap_or("access")
         .to_string();
+    let valid_action = if is_privileged {
+        matches!(
+            action.as_str(),
+            "access" | "read" | "write" | "search" | "consent" | "revoke"
+        )
+    } else {
+        matches!(action.as_str(), "access" | "read" | "write" | "search")
+    };
+    if !valid_action {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "unsupported audit action",
+        ));
+    }
     let resource = body
         .get("resource")
         .and_then(|value| value.as_str())
         .unwrap_or("")
         .to_string();
+    if resource.len() > MAX_AUDIT_RESOURCE_BYTES {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "audit resource exceeds maximum length",
+        ));
+    }
     let decision = body
         .get("decision")
         .and_then(|value| value.as_str())
         .unwrap_or("allow")
         .to_string();
-    let reason = body
+    if !matches!(decision.as_str(), "allow" | "deny") {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "audit decision must be 'allow' or 'deny'",
+        ));
+    }
+    let mut reason = body
         .get("reason")
         .and_then(|value| value.as_str())
         .unwrap_or("")
         .to_string();
+    if reason.len() > MAX_AUDIT_REASON_BYTES {
+        let mut end = MAX_AUDIT_REASON_BYTES;
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        reason.truncate(end);
+    }
     let st = Arc::clone(&state);
     run_blocking("record_audit", move || {
+        if enforce_quota {
+            let count = st
+                .auth
+                .lock()
+                .unwrap_or_else(|value| value.into_inner())
+                .count_audit_for_session(&session_id)
+                .map_err(|error| internal_store_error("record_audit.quota", error))?;
+            if count >= MAX_CLIENT_AUDIT_PER_SESSION {
+                return Err(api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "AUDIT_QUOTA_EXCEEDED",
+                    "session audit log quota exceeded",
+                ));
+            }
+        }
         log_audit_sync(
             &st,
             &session_id,

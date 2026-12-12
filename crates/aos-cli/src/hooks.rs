@@ -679,6 +679,69 @@ fn fallback_hook_workspace(cli_workspace: &Path, payload: &Value) -> PathBuf {
     cli_workspace.to_path_buf()
 }
 
+fn is_native_read_tool(tool_l: &str) -> bool {
+    matches!(tool_l, "read_file" | "view_file" | "read" | "view")
+}
+
+fn is_native_write_tool(tool_l: &str) -> bool {
+    matches!(
+        tool_l,
+        "write_file"
+            | "write_to_file"
+            | "edit_file"
+            | "write"
+            | "edit"
+            | "multiedit"
+            | "notebookedit"
+            | "notebook_edit"
+            | "create_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "delete"
+            | "delete_file"
+            | "apply_patch"
+    )
+}
+
+fn is_native_net_tool(tool_l: &str) -> bool {
+    matches!(
+        tool_l,
+        "webfetch" | "web_fetch" | "websearch" | "web_search" | "fetch" | "http"
+    )
+}
+
+fn is_broker_covered_tool(tool_l: &str) -> bool {
+    is_native_read_tool(tool_l)
+        || is_native_write_tool(tool_l)
+        || is_native_net_tool(tool_l)
+        || matches!(
+            tool_l,
+            "glob" | "grep" | "ls" | "list" | "bash" | "shell" | "run_command" | "run_workflow"
+        )
+}
+
+fn extract_target_path(args: &Value) -> &str {
+    args.get("Path")
+        .or_else(|| args.get("path"))
+        .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("filePath"))
+        .or_else(|| args.get("AbsolutePath"))
+        .or_else(|| args.get("TargetFile"))
+        .or_else(|| args.get("FilePath"))
+        .or_else(|| args.get("notebook_path"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+fn extract_target_url(args: &Value) -> &str {
+    args.get("url")
+        .or_else(|| args.get("Url"))
+        .or_else(|| args.get("uri"))
+        .or_else(|| args.get("URI"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
 /// Build valid fail-safe hook JSON when the runtime kernel or session broker is unavailable.
 /// Antigravity `PreToolUse` requires a non-empty `decision` field (`"allow"|"deny"|"ask"`);
 /// emitting `{}` causes Antigravity to reject the call with an empty reason.
@@ -750,15 +813,8 @@ fn build_fail_safe_hook_response(
                 );
             }
         }
-        "read_file" | "view_file" | "read" | "view" => {
-            let target_path = pending_args
-                .get("Path")
-                .or_else(|| pending_args.get("path"))
-                .or_else(|| pending_args.get("file_path"))
-                .or_else(|| pending_args.get("AbsolutePath"))
-                .or_else(|| pending_args.get("TargetFile"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+        t if is_native_read_tool(t) => {
+            let target_path = extract_target_path(&pending_args);
             if let routing::Route::Deny { reason } =
                 routing::classify_native_read(Path::new(target_path), org_id)
             {
@@ -768,26 +824,8 @@ fn build_fail_safe_hook_response(
                 );
             }
         }
-        "write_file"
-        | "write_to_file"
-        | "edit_file"
-        | "write"
-        | "edit"
-        | "multiedit"
-        | "notebookedit"
-        | "create_file"
-        | "replace_file_content"
-        | "multi_replace_file_content"
-        | "delete_file"
-        | "apply_patch" => {
-            let target_path = pending_args
-                .get("Path")
-                .or_else(|| pending_args.get("path"))
-                .or_else(|| pending_args.get("file_path"))
-                .or_else(|| pending_args.get("TargetFile"))
-                .or_else(|| pending_args.get("FilePath"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+        t if is_native_write_tool(t) => {
+            let target_path = extract_target_path(&pending_args);
             if let routing::Route::Deny { reason } =
                 routing::classify_native_write(Path::new(target_path), workspace)
             {
@@ -817,12 +855,8 @@ fn build_fail_safe_hook_response(
                 );
             }
         }
-        "webfetch" | "web_fetch" => {
-            let url = pending_args
-                .get("url")
-                .or_else(|| pending_args.get("Url"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+        t if is_native_net_tool(t) => {
+            let url = extract_target_url(&pending_args);
             if let routing::Route::Deny { reason } = routing::classify_native_web_fetch(url) {
                 return format_hook_output_json(
                     hook_decision("deny", &reason),
@@ -1297,40 +1331,8 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                 }
             }
 
-            let broker_covers_tool = matches!(
-                tool_name.to_ascii_lowercase().as_str(),
-                "read"
-                    | "read_file"
-                    | "view_file"
-                    | "view"
-                    | "glob"
-                    | "grep"
-                    | "ls"
-                    | "list"
-                    | "write"
-                    | "write_file"
-                    | "write_to_file"
-                    | "create_file"
-                    | "edit"
-                    | "edit_file"
-                    | "replace_file_content"
-                    | "multi_replace_file_content"
-                    | "multiedit"
-                    | "notebookedit"
-                    | "apply_patch"
-                    | "delete"
-                    | "delete_file"
-                    | "bash"
-                    | "shell"
-                    | "run_command"
-                    | "run_workflow"
-                    | "webfetch"
-                    | "web_fetch"
-                    | "websearch"
-                    | "web_search"
-                    | "fetch"
-                    | "http"
-            );
+            let broker_covers_tool =
+                is_broker_covered_tool(&tool_name.to_ascii_lowercase());
             if broker_covers_tool {
                 let broker_decision = if let Some(bs) = ctx.broker_state {
                     crate::session_broker::evaluate_adapter_inline(bs, tool_name, &tool_args)
@@ -1367,18 +1369,8 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                 }
             }
 
-            if matches!(
-                tool_name.to_ascii_lowercase().as_str(),
-                "read_file" | "view_file" | "read" | "view"
-            ) {
-                let target_path = tool_args
-                    .get("Path")
-                    .or_else(|| tool_args.get("path"))
-                    .or_else(|| tool_args.get("file_path"))
-                    .or_else(|| tool_args.get("AbsolutePath"))
-                    .or_else(|| tool_args.get("TargetFile"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+            if is_native_read_tool(&tool_name.to_ascii_lowercase()) {
+                let target_path = extract_target_path(&tool_args);
                 let route = routing::classify_native_read(
                     Path::new(target_path),
                     &ctx.identity.org_id,
@@ -1396,29 +1388,8 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                 return Ok(format_hook_output_json(out, ctx.is_claude_payload));
             }
 
-            if matches!(
-                tool_name.to_ascii_lowercase().as_str(),
-                "write_file"
-                    | "write_to_file"
-                    | "edit_file"
-                    | "write"
-                    | "edit"
-                    | "multiedit"
-                    | "notebookedit"
-                    | "create_file"
-                    | "replace_file_content"
-                    | "multi_replace_file_content"
-                    | "delete_file"
-                    | "apply_patch"
-            ) {
-                let target_path = tool_args
-                    .get("Path")
-                    .or_else(|| tool_args.get("path"))
-                    .or_else(|| tool_args.get("file_path"))
-                    .or_else(|| tool_args.get("TargetFile"))
-                    .or_else(|| tool_args.get("FilePath"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+            if is_native_write_tool(&tool_name.to_ascii_lowercase()) {
+                let target_path = extract_target_path(&tool_args);
 
                 let mut route = routing::classify_native_write(
                     Path::new(target_path),
@@ -1603,15 +1574,8 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                 return Ok(format_hook_output_json(out, ctx.is_claude_payload));
             }
 
-            if matches!(
-                tool_name.to_ascii_lowercase().as_str(),
-                "webfetch" | "web_fetch"
-            ) {
-                let url = tool_args
-                    .get("url")
-                    .or_else(|| tool_args.get("Url"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+            if is_native_net_tool(&tool_name.to_ascii_lowercase()) {
+                let url = extract_target_url(&tool_args);
                 let route = routing::classify_native_web_fetch(url);
                 if !matches!(route, routing::Route::Pass) {
                     coord::log_routing_decision(
@@ -2340,5 +2304,48 @@ mod fail_safe_hook_tests {
         .await
         .unwrap();
         assert_eq!(view_target_file["decision"], "deny", "{view_target_file}");
+
+        for (tool, args) in [
+            ("delete", json!({ "path": "/Users/alice/.ssh/id_rsa" })),
+            ("notebook_edit", json!({ "notebook_path": "/Users/alice/.ssh/id_rsa" })),
+            ("fetch", json!({ "url": "http://127.0.0.1:8080/secret" })),
+            ("http", json!({ "uri": "http://169.254.169.254/latest/meta-data/" })),
+            ("websearch", json!({ "url": "file:///etc/passwd" })),
+        ] {
+            let fs_resp = build_fail_safe_hook_response(
+                "PreToolUse",
+                &json!({ "tool_name": tool, "tool_input": args }),
+                &ws,
+                "acme",
+                true,
+                true,
+            );
+            assert_eq!(
+                fs_resp["hookSpecificOutput"]["permissionDecision"], "deny",
+                "fail-safe hook must deny {tool}: {fs_resp}"
+            );
+            let eval_resp = evaluate_hook_core(HookEvalContext {
+                event: "PreToolUse",
+                payload: &json!({ "tool_name": tool, "tool_input": args }),
+                runtime_dir: &rt,
+                effective_workspace: &ws,
+                shadow_root: &shadow,
+                workspace_tx: &cow,
+                kernel: &kernel,
+                identity: &identity,
+                is_claude_payload: true,
+                routing_mode: routing::RoutingMode::Enforce,
+                is_enforced_session: true,
+                inline_approve: true,
+                force_wrap_cmd: false,
+                broker_state: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                eval_resp["hookSpecificOutput"]["permissionDecision"], "deny",
+                "evaluate_hook_core must deny {tool}: {eval_resp}"
+            );
+        }
     }
 }

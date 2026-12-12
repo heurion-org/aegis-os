@@ -4,12 +4,14 @@ from official Alpine Linux v3.21 minirootfs, linux-virt kernel/modules, CA certi
 and a statically linked `aegis-guest-init` ELF binary installed as PID 1 `/init`.
 """
 import argparse
+import base64
 import gzip
 import hashlib
 import io
 import json
 import lzma
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -86,13 +88,13 @@ def parse_alpine_minirootfs_release(yaml_text: str, arch: str) -> Tuple[str, str
     raise SystemExit(f"could not locate alpine-minirootfs release entry for {arch}")
 
 
-def parse_apkindex_packages(apkindex_tar_gz: bytes, wanted: Set[str]) -> Dict[str, str]:
+def parse_apkindex_packages(apkindex_tar_gz: bytes, wanted: Set[str]) -> Dict[str, Tuple[str, str]]:
     tf = tarfile.open(fileobj=io.BytesIO(apkindex_tar_gz), mode="r:gz")
     idx_file = tf.extractfile("APKINDEX")
     if idx_file is None:
         raise SystemExit("APKINDEX missing from Alpine index tarball")
     text = idx_file.read().decode("utf-8", errors="replace")
-    versions: Dict[str, str] = {}
+    packages: Dict[str, Tuple[str, str]] = {}
     for block in text.split("\n\n"):
         kv = {}
         for line in block.splitlines():
@@ -101,32 +103,105 @@ def parse_apkindex_packages(apkindex_tar_gz: bytes, wanted: Set[str]) -> Dict[st
                 kv[k] = v
         pkg = kv.get("P")
         ver = kv.get("V")
+        csum = kv.get("C")
         if pkg in wanted and ver:
-            versions[pkg] = ver
-    missing = wanted - set(versions.keys())
+            if not csum:
+                raise SystemExit(f"Alpine APKINDEX entry for {pkg}={ver} is missing C: checksum")
+            packages[pkg] = (ver, csum.strip())
+    missing = wanted - set(packages.keys())
     if missing:
         raise SystemExit(f"missing package(s) in Alpine APKINDEX: {sorted(missing)}")
-    return versions
+    return packages
 
 
-def extract_apk_data_tar(apk_bytes: bytes) -> bytes:
-    """Alpine v2 .apk files are concatenated gzip streams; the final stream is the data tarball."""
+def decode_apkindex_checksum(csum: str) -> Tuple[str, bytes]:
+    """Decode an Alpine APKINDEX `C:` field into `(hash_alg, expected_digest_bytes)`."""
+    if csum.startswith("Q1"):
+        try:
+            raw = base64.b64decode(csum[2:], validate=True)
+        except Exception as exc:
+            raise SystemExit(f"invalid APKINDEX Q1 checksum {csum!r}: {exc}") from exc
+        if len(raw) != 20:
+            raise SystemExit(f"invalid APKINDEX Q1 SHA-1 length ({len(raw)} bytes) in {csum!r}")
+        return "sha1", raw
+    if csum.startswith("Q2"):
+        try:
+            raw = base64.b64decode(csum[2:], validate=True)
+        except Exception as exc:
+            raise SystemExit(f"invalid APKINDEX Q2 checksum {csum!r}: {exc}") from exc
+        if len(raw) != 32:
+            raise SystemExit(f"invalid APKINDEX Q2 SHA-256 length ({len(raw)} bytes) in {csum!r}")
+        return "sha256", raw
+    if re.fullmatch(r"[0-9a-fA-F]{40}", csum):
+        return "sha1", bytes.fromhex(csum)
+    if re.fullmatch(r"[0-9a-fA-F]{64}", csum):
+        return "sha256", bytes.fromhex(csum)
+    raise SystemExit(f"unsupported Alpine APKINDEX C: checksum format: {csum!r}")
+
+
+def split_apk_gzip_streams(apk_bytes: bytes) -> List[Tuple[bytes, bytes]]:
+    """Split concatenated gzip streams in an Alpine v2 `.apk` into `(raw_gz, decompressed)` pairs."""
     pos = 0
-    streams: List[bytes] = []
+    streams: List[Tuple[bytes, bytes]] = []
     while pos < len(apk_bytes):
         decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
         out = decomp.decompress(apk_bytes[pos:])
         out += decomp.flush()
         if not decomp.eof:
             break
-        streams.append(out)
         consumed = len(apk_bytes) - pos - len(decomp.unused_data)
         if consumed <= 0:
             break
+        streams.append((apk_bytes[pos : pos + consumed], out))
         pos += consumed
-    if not streams:
-        raise SystemExit("failed decompressing Alpine .apk stream")
-    return streams[-1]
+    if not streams or pos != len(apk_bytes):
+        raise SystemExit("failed decompressing Alpine .apk gzip streams cleanly")
+    return streams
+
+
+def verify_apk_and_extract_data_tar(apk_bytes: bytes, expected_csum: str, pkg_name: str) -> bytes:
+    """Verify APKINDEX `C:` digest and optional `.PKGINFO` `datahash`, returning data tar bytes."""
+    alg, expected_digest = decode_apkindex_checksum(expected_csum)
+    streams = split_apk_gzip_streams(apk_bytes)
+
+    control_raw = streams[-2][0] if len(streams) >= 2 else streams[0][0]
+    hasher_ctrl = hashlib.new(alg)
+    hasher_ctrl.update(control_raw)
+    hasher_all = hashlib.new(alg)
+    hasher_all.update(apk_bytes)
+    if hasher_ctrl.digest() != expected_digest and hasher_all.digest() != expected_digest:
+        raise SystemExit(
+            f"Alpine .apk {pkg_name} failed APKINDEX {alg} digest verification "
+            f"(expected {expected_digest.hex()}, control={hasher_ctrl.hexdigest()}, apk={hasher_all.hexdigest()})"
+        )
+
+    if len(streams) >= 2:
+        ctrl_tar = tarfile.open(fileobj=io.BytesIO(streams[-2][1]), mode="r:")
+        try:
+            pkginfo_member = ctrl_tar.getmember(".PKGINFO")
+        except KeyError:
+            pkginfo_member = None
+        if pkginfo_member is not None and pkginfo_member.isfile():
+            pkginfo_file = ctrl_tar.extractfile(pkginfo_member)
+            if pkginfo_file is not None:
+                pkginfo_text = pkginfo_file.read().decode("utf-8", errors="replace")
+                for line in pkginfo_text.splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        if k.strip() == "datahash":
+                            expected_datahash = v.strip().lower()
+                            actual_datahash = hashlib.sha256(streams[-1][0]).hexdigest().lower()
+                            if actual_datahash != expected_datahash:
+                                raise SystemExit(
+                                    f"Alpine .apk {pkg_name} .PKGINFO datahash mismatch: "
+                                    f"expected {expected_datahash}, actual {actual_datahash}"
+                                )
+    return streams[-1][1]
+
+
+def extract_apk_data_tar(apk_bytes: bytes) -> bytes:
+    """Alpine v2 .apk files are concatenated gzip streams; the final stream is the data tarball."""
+    return split_apk_gzip_streams(apk_bytes)[-1][1]
 
 
 def unwrap_kernel_image(raw: bytes, arch: str) -> bytes:
@@ -226,10 +301,23 @@ def resolve_modules_in_order(
 
 
 def clean_cpio_path(raw: str) -> str:
-    p = raw.lstrip("./")
+    if "\x00" in raw or "\\" in raw:
+        raise SystemExit(f"unsafe control or backslash character in cpio/tar path: {raw!r}")
+    p = raw
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.lstrip("/")
     while "//" in p:
         p = p.replace("//", "/")
-    return p.rstrip("/")
+    p = p.rstrip("/")
+    if not p or p == ".":
+        return ""
+    norm = posixpath.normpath(p)
+    if norm == ".":
+        return ""
+    if norm == ".." or norm.startswith("../") or "/../" in f"/{norm}/":
+        raise SystemExit(f"unsafe path traversal in cpio/tar entry: {raw!r}")
+    return norm
 
 
 class CpioBuilder:
@@ -369,8 +457,8 @@ def main() -> int:
             f"alpine minirootfs SHA-256 mismatch: expected {mini_sha256}, actual {actual_mini_sha}"
         )
 
-    linux_ver = pkgs["linux-virt"]
-    ca_ver = pkgs["ca-certificates-bundle"]
+    linux_ver, linux_csum = pkgs["linux-virt"]
+    ca_ver, ca_csum = pkgs["ca-certificates-bundle"]
     print(f"[vm-pack] downloading linux-virt={linux_ver} & ca-certificates-bundle={ca_ver} ...")
     linux_apk = fetch_bytes(
         f"https://dl-cdn.alpinelinux.org/alpine/{ALPINE_BRANCH}/main/{args.arch}/linux-virt-{linux_ver}.apk"
@@ -379,8 +467,8 @@ def main() -> int:
         f"https://dl-cdn.alpinelinux.org/alpine/{ALPINE_BRANCH}/main/{args.arch}/ca-certificates-bundle-{ca_ver}.apk"
     )
 
-    linux_tar_bytes = extract_apk_data_tar(linux_apk)
-    ca_tar_bytes = extract_apk_data_tar(ca_apk)
+    linux_tar_bytes = verify_apk_and_extract_data_tar(linux_apk, linux_csum, "linux-virt")
+    ca_tar_bytes = verify_apk_and_extract_data_tar(ca_apk, ca_csum, "ca-certificates-bundle")
     linux_tar = tarfile.open(fileobj=io.BytesIO(linux_tar_bytes), mode="r:")
 
     vmlinuz_member = linux_tar.extractfile("boot/vmlinuz-virt")

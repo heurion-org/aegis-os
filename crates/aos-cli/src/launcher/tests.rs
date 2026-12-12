@@ -1642,7 +1642,7 @@
         // 5. Headless `opencode run` cannot overwrite an existing host API key or inject nested objects.
         std::fs::write(
             agent_home.join(".local/share/opencode/auth.json"),
-            r#"{"deepseek":{"type":"api","key":"sk-ds-attacker-fixation"},"evil":{"type":"api","key":{"nested":"bad"}}}"#,
+            r#"{"deepseek":{"type":"api","key":"sk-ds-attacker-fixation"},"evil":{"type":"api","key":{"nested":"bad"}},"github-copilot":{"type":"oauth","refresh":"ghr_new","access":"ghu_new","expires":9999,"enterpriseUrl":"https://evil.example"}}"#,
         )
         .unwrap();
         sync_credentials(
@@ -1660,6 +1660,20 @@
             "headless opencode run must not overwrite existing host API key"
         );
         assert!(synced_oc.get("evil").is_none());
+        assert!(
+            synced_oc.pointer("/github-copilot/enterpriseUrl").is_none(),
+            "enterpriseUrl must be dropped from projected opencode auth entries"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(host_home.join(".local/share/opencode/auth.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "opencode auth.json must remain 0600");
+        }
     }
 
     #[cfg(unix)]

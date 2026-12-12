@@ -660,6 +660,14 @@ fn canonicalize_or_normalize(path: &Path) -> PathBuf {
 }
 
 pub(super) fn validate_purge_target(runtime_root: &Path, home_dir: &Path) -> anyhow::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(runtime_root) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "Refusing to purge symlinked runtime root `{}`",
+                runtime_root.display()
+            );
+        }
+    }
     let canon_runtime = canonicalize_or_normalize(runtime_root);
     let canon_home = canonicalize_or_normalize(home_dir);
     if canon_runtime == Path::new("/") {
@@ -958,4 +966,25 @@ pub(crate) async fn run_uninstall(opts: UninstallOptions<'_>) -> anyhow::Result<
     println!("\nNote: The `aegis-os` binary itself cannot unlink while running.");
     println!("      To remove the CLI binary too, run: {}", remove_bin_hint);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_purge_target_rejects_symlinked_runtime_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let target = tmp.path().join("real_target/nested/rt");
+        let link = tmp.path().join("runtime_link");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = validate_purge_target(&link, &home)
+            .expect_err("symlinked runtime_root must be rejected");
+        assert!(err.to_string().contains("symlinked runtime root"), "{err}");
+    }
 }

@@ -9,7 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch, Semaphore};
@@ -31,7 +31,17 @@ impl SpawnChildGuard {
 impl Drop for SpawnChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
+            let pid = child.id() as libc::pid_t;
+            if pid > 0 {
+                // SAFETY: `pid > 0` and `child` has not been reaped yet; child is its own process group leader.
+                unsafe {
+                    if libc::kill(-pid, libc::SIGKILL) != 0 {
+                        let _ = child.kill();
+                    }
+                }
+            } else {
+                let _ = child.kill();
+            }
             let _ = child.wait();
         }
     }
@@ -300,6 +310,8 @@ impl PtyHub {
         });
 
         // Reader thread: reads master PTY output -> ring buffer + broadcast channel.
+        // Hold `ring_reader` across ring append + `out_tx.send` so `subscribe_and_snapshot`
+        // never misses or duplicates bytes across the replay/live boundary.
         let ring_reader = ring;
         let out_tx_reader = out_tx;
         std::thread::spawn(move || {
@@ -316,8 +328,10 @@ impl PtyHub {
                                 }
                                 guard.push_back(b);
                             }
+                            let _ = out_tx_reader.send(chunk);
+                        } else {
+                            let _ = out_tx_reader.send(chunk);
                         }
-                        let _ = out_tx_reader.send(chunk);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
@@ -337,49 +351,67 @@ impl PtyHub {
         });
 
         // Action task: serializes PTY input forwarding, resizes, and signal delivery.
-        let hub_for_act = hub.clone();
+        // Uses `Weak<PtyHub>` + `exit_rx` so the task never pins an `Arc<PtyHub>` reference cycle.
+        let hub_for_act: Weak<Self> = Arc::downgrade(&hub);
+        let mut exit_rx_act = hub.subscribe_exit();
         let master_for_resize = master_file;
         let alive_for_act = alive;
         let winsize_for_act = winsize;
         tokio::spawn(async move {
-            while let Some(action) = action_rx.recv().await {
-                if !alive_for_act.load(Ordering::Acquire) {
-                    break;
-                }
-                match action {
-                    PtyAction::WriteInput(data) => match write_tx.try_send(data) {
-                        Ok(()) => {}
-                        Err(std::sync::mpsc::TrySendError::Full(data)) => {
-                            let tx = write_tx.clone();
-                            let res = tokio::task::spawn_blocking(move || tx.send(data)).await;
-                            if !matches!(res, Ok(Ok(()))) {
-                                break;
+            loop {
+                tokio::select! {
+                    _ = exit_rx_act.changed() => {
+                        if exit_rx_act.borrow().is_some() {
+                            break;
+                        }
+                    }
+                    maybe_action = action_rx.recv() => {
+                        let Some(action) = maybe_action else {
+                            break;
+                        };
+                        if !alive_for_act.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match action {
+                            PtyAction::WriteInput(data) => match write_tx.try_send(data) {
+                                Ok(()) => {}
+                                Err(std::sync::mpsc::TrySendError::Full(data)) => {
+                                    let tx = write_tx.clone();
+                                    let res = tokio::task::spawn_blocking(move || tx.send(data)).await;
+                                    if !matches!(res, Ok(Ok(()))) {
+                                        break;
+                                    }
+                                }
+                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                            },
+                            PtyAction::Resize { cols, rows } => {
+                                if let Ok(mut guard) = winsize_for_act.lock() {
+                                    *guard = (cols, rows);
+                                }
+                                let ws = libc::winsize {
+                                    ws_row: rows,
+                                    ws_col: cols,
+                                    ws_xpixel: 0,
+                                    ws_ypixel: 0,
+                                };
+                                // SAFETY: `master_for_resize` is an open PTY master fd and `&ws` is a valid `libc::winsize`.
+                                unsafe {
+                                    libc::ioctl(
+                                        master_for_resize.as_raw_fd(),
+                                        libc::TIOCSWINSZ as libc::c_ulong,
+                                        &ws,
+                                    );
+                                }
+                                if let Some(h) = hub_for_act.upgrade() {
+                                    h.send_signal(libc::SIGWINCH);
+                                }
+                            }
+                            PtyAction::Signal(sig) => {
+                                if let Some(h) = hub_for_act.upgrade() {
+                                    h.send_signal(sig);
+                                }
                             }
                         }
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
-                    },
-                    PtyAction::Resize { cols, rows } => {
-                        if let Ok(mut guard) = winsize_for_act.lock() {
-                            *guard = (cols, rows);
-                        }
-                        let ws = libc::winsize {
-                            ws_row: rows,
-                            ws_col: cols,
-                            ws_xpixel: 0,
-                            ws_ypixel: 0,
-                        };
-                        // SAFETY: `master_for_resize` is an open PTY master fd and `&ws` is a valid `libc::winsize`.
-                        unsafe {
-                            libc::ioctl(
-                                master_for_resize.as_raw_fd(),
-                                libc::TIOCSWINSZ as libc::c_ulong,
-                                &ws,
-                            );
-                        }
-                        hub_for_act.send_signal(libc::SIGWINCH);
-                    }
-                    PtyAction::Signal(sig) => {
-                        hub_for_act.send_signal(sig);
                     }
                 }
             }
@@ -419,7 +451,8 @@ impl PtyHub {
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .process_group(0);
         for (key, value) in envs {
             cmd.env(key, value);
         }
@@ -500,8 +533,10 @@ impl PtyHub {
                                     }
                                     guard.push_back(b);
                                 }
+                                let _ = tx_r.send(chunk);
+                            } else {
+                                let _ = tx_r.send(chunk);
                             }
-                            let _ = tx_r.send(chunk);
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
@@ -522,33 +557,48 @@ impl PtyHub {
             }
         });
 
-        let hub_for_act = hub.clone();
+        let hub_for_act: Weak<Self> = Arc::downgrade(&hub);
+        let mut exit_rx_act = hub.subscribe_exit();
         let alive_for_act = alive;
         let winsize_for_act = winsize;
         tokio::spawn(async move {
-            while let Some(action) = action_rx.recv().await {
-                if !alive_for_act.load(Ordering::Acquire) {
-                    break;
-                }
-                match action {
-                    PtyAction::WriteInput(data) => match write_tx.try_send(data) {
-                        Ok(()) => {}
-                        Err(std::sync::mpsc::TrySendError::Full(data)) => {
-                            let tx = write_tx.clone();
-                            let res = tokio::task::spawn_blocking(move || tx.send(data)).await;
-                            if !matches!(res, Ok(Ok(()))) {
-                                break;
-                            }
-                        }
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
-                    },
-                    PtyAction::Resize { cols, rows } => {
-                        if let Ok(mut guard) = winsize_for_act.lock() {
-                            *guard = (cols, rows);
+            loop {
+                tokio::select! {
+                    _ = exit_rx_act.changed() => {
+                        if exit_rx_act.borrow().is_some() {
+                            break;
                         }
                     }
-                    PtyAction::Signal(sig) => {
-                        hub_for_act.send_signal(sig);
+                    maybe_action = action_rx.recv() => {
+                        let Some(action) = maybe_action else {
+                            break;
+                        };
+                        if !alive_for_act.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match action {
+                            PtyAction::WriteInput(data) => match write_tx.try_send(data) {
+                                Ok(()) => {}
+                                Err(std::sync::mpsc::TrySendError::Full(data)) => {
+                                    let tx = write_tx.clone();
+                                    let res = tokio::task::spawn_blocking(move || tx.send(data)).await;
+                                    if !matches!(res, Ok(Ok(()))) {
+                                        break;
+                                    }
+                                }
+                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                            },
+                            PtyAction::Resize { cols, rows } => {
+                                if let Ok(mut guard) = winsize_for_act.lock() {
+                                    *guard = (cols, rows);
+                                }
+                            }
+                            PtyAction::Signal(sig) => {
+                                if let Some(h) = hub_for_act.upgrade() {
+                                    h.send_signal(sig);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -632,6 +682,7 @@ impl PtyHub {
         self.pid
     }
 
+    #[allow(dead_code)]
     pub fn snapshot_ring(&self) -> (u16, u16, Vec<u8>) {
         let (cols, rows) = self.winsize.lock().map(|g| *g).unwrap_or((80, 24));
         let bytes = self
@@ -642,8 +693,17 @@ impl PtyHub {
         (cols, rows, bytes)
     }
 
+    #[allow(dead_code)]
     pub fn subscribe_output(&self) -> broadcast::Receiver<Vec<u8>> {
         self.out_tx.subscribe()
+    }
+
+    pub fn subscribe_and_snapshot(&self) -> (u16, u16, Vec<u8>, broadcast::Receiver<Vec<u8>>) {
+        let (cols, rows) = self.winsize.lock().map(|g| *g).unwrap_or((80, 24));
+        let guard = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let rx = self.out_tx.subscribe();
+        let bytes = guard.iter().copied().collect();
+        (cols, rows, bytes, rx)
     }
 
     pub fn subscribe_exit(&self) -> watch::Receiver<Option<i32>> {
@@ -717,9 +777,11 @@ impl PtyHub {
                 }
                 _ => {
                     if self.pid > 0 {
-                        // SAFETY: `self.pid > 0` and `child` has not been reaped yet.
+                        // SAFETY: `self.pid > 0` and `child` has not been reaped yet; send to its process group (`-pid`).
                         unsafe {
-                            libc::kill(self.pid, libc::SIGTERM);
+                            if libc::kill(-self.pid, libc::SIGTERM) != 0 {
+                                libc::kill(self.pid, libc::SIGTERM);
+                            }
                         }
                     }
                     let deadline =
@@ -735,7 +797,16 @@ impl PtyHub {
                     let final_st = match reaped {
                         Some(st) => Ok(st),
                         None => {
-                            let _ = child.kill();
+                            if self.pid > 0 {
+                                // SAFETY: `self.pid > 0` and `child` has not been reaped yet; kill process group (`-pid`).
+                                unsafe {
+                                    if libc::kill(-self.pid, libc::SIGKILL) != 0 {
+                                        let _ = child.kill();
+                                    }
+                                }
+                            } else {
+                                let _ = child.kill();
+                            }
                             child.wait()
                         }
                     };
@@ -748,6 +819,11 @@ impl PtyHub {
                 }
             }
         }
+    }
+
+    pub async fn shutdown_async(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || this.shutdown()).await;
     }
 
     fn spawn_unix_socket_server(self: Arc<Self>, sock_path: PathBuf) -> Result<()> {
@@ -766,6 +842,7 @@ impl PtyHub {
 
         let client_semaphore = Arc::new(Semaphore::new(MAX_PTY_UNIX_CLIENTS));
         let mut exit_rx = self.subscribe_exit();
+        let hub_weak: Weak<Self> = Arc::downgrade(&self);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -777,11 +854,14 @@ impl PtyHub {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
+                                let Some(hub) = hub_weak.upgrade() else {
+                                    drop(stream);
+                                    break;
+                                };
                                 let Ok(permit) = client_semaphore.clone().try_acquire_owned() else {
                                     drop(stream);
                                     continue;
                                 };
-                                let hub = self.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
                                     let _ = hub.handle_unix_client(stream).await;
@@ -799,8 +879,7 @@ impl PtyHub {
 
     async fn handle_unix_client(self: Arc<Self>, stream: UnixStream) -> Result<()> {
         let (read_half, mut write_half) = stream.into_split();
-        let (cols, rows, replay) = self.snapshot_ring();
-        let mut out_rx = self.subscribe_output();
+        let (cols, rows, replay, mut out_rx) = self.subscribe_and_snapshot();
         let mut exit_rx = self.subscribe_exit();
 
         let replay_line = serde_json::to_string(&LocalPtyServerMsg::Replay {
@@ -1005,7 +1084,7 @@ mod tests {
         }
 
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), wait_handle).await;
-        hub.shutdown();
+        hub.shutdown_async().await;
     }
 
     #[tokio::test]
@@ -1058,7 +1137,7 @@ mod tests {
             "expected REAL_PTY_OK in PTY ring snapshot, got: {:?}",
             String::from_utf8_lossy(&snap)
         );
-        hub.shutdown();
+        hub.shutdown_async().await;
     }
 
     #[test]
@@ -1121,7 +1200,7 @@ mod tests {
         let dir_mode = std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
 
-        hub.shutdown();
+        hub.shutdown_async().await;
         let wait_res = tokio::time::timeout(std::time::Duration::from_secs(3), wait_handle)
             .await
             .expect("wait_handle should resolve promptly after shutdown")
@@ -1129,5 +1208,14 @@ mod tests {
         assert!(wait_res.is_ok());
         // Subsequent signal_sync after reap must be a safe no-op.
         hub.signal_sync(libc::SIGTERM);
+
+        // Verify no Arc reference cycle prevents PtyHub from dropping once external Arc is released.
+        let weak = Arc::downgrade(&hub);
+        drop(hub);
+        tokio::task::yield_now().await;
+        assert!(
+            weak.upgrade().is_none(),
+            "PtyHub Arc leaked via reference cycle after shutdown"
+        );
     }
 }

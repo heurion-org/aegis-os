@@ -179,14 +179,14 @@ impl SqliteMemoryStore {
             return Ok(Vec::new());
         }
         let slash_prefix = if tag.ends_with('/') {
-            format!("{}%", escape_like(tag))
+            format!("{}*", escape_glob(tag))
         } else {
-            format!("{}/%", escape_like(base))
+            format!("{}/{}", escape_glob(base), "*")
         };
         let colon_prefix = if tag.ends_with(':') {
-            format!("{}%", escape_like(tag))
+            format!("{}*", escape_glob(tag))
         } else {
-            format!("{}:%", escape_like(base))
+            format!("{}:{}", escape_glob(base), "*")
         };
         let mut stmt = self.conn.prepare(
             "SELECT key, value, tags, sensitivity, source, created_at, updated_at, description
@@ -194,8 +194,8 @@ impl SqliteMemoryStore {
              WHERE EXISTS (
                  SELECT 1 FROM json_each(tags)
                  WHERE value = ?1
-                    OR value LIKE ?2 ESCAPE '\\'
-                    OR value LIKE ?3 ESCAPE '\\'
+                    OR value GLOB ?2
+                    OR value GLOB ?3
              )
              ORDER BY key
              LIMIT ?4",
@@ -477,6 +477,16 @@ impl SqliteMemoryStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    pub fn count_payloads_for_session(&self, session_id: &str) -> anyhow::Result<(usize, usize)> {
+        let (count, bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(envelope AS BLOB))), 0)
+             FROM payloads WHERE session_id = ?",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((count.max(0) as usize, bytes.max(0) as usize))
+    }
+
     pub fn delete_payload(&self, id: &str) -> anyhow::Result<bool> {
         Ok(self
             .conn
@@ -644,14 +654,13 @@ impl SqliteMemoryStore {
     }
 }
 
-fn escape_like(input: &str) -> String {
+fn escape_glob(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
+            '*' => out.push_str("[*]"),
+            '?' => out.push_str("[?]"),
+            '[' => out.push_str("[[]"),
             _ => out.push(ch),
         }
     }
@@ -985,6 +994,8 @@ mod tests {
         store.set(&item("k.workshop", &["workshop"])).unwrap();
         store.set(&item("k.pct", &["a%b/1"])).unwrap();
         store.set(&item("k.axb", &["axb/1"])).unwrap();
+        store.set(&item("k.glob", &["a*b?c[1]/1"])).unwrap();
+        store.set(&item("k.upper", &["Work/sub"])).unwrap();
 
         let work_keys: Vec<String> = store
             .get_by_tag("work")
@@ -1001,6 +1012,14 @@ mod tests {
             .map(|i| i.key)
             .collect();
         assert_eq!(pct_keys, vec!["k.pct"]);
+
+        let glob_keys: Vec<String> = store
+            .get_by_tag("a*b?c[1]")
+            .unwrap()
+            .into_iter()
+            .map(|i| i.key)
+            .collect();
+        assert_eq!(glob_keys, vec!["k.glob"]);
     }
 
     #[test]

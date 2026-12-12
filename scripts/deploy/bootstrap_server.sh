@@ -11,6 +11,10 @@
 # - authorizes the deploy key for root with `aegis-upgrade` as its forced command only
 set -euo pipefail
 
+if [[ $# -lt 2 ]]; then
+  echo "usage: bootstrap_server.sh <release_signer_line> <deploy_ssh_public_key>" >&2
+  exit 2
+fi
 SIGNER_LINE="$1"
 DEPLOY_PUBKEY="$2"
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -22,9 +26,26 @@ PORT="${PORT:-17080}"
 # port closed to anything but the Docker networks.
 LISTEN="${LISTEN:-0.0.0.0:${PORT}}"
 
+reject_ctrl() {
+  local label="$1" val="$2"
+  if [[ "$val" == *$'\n'* || "$val" == *$'\r'* || "$val" =~ [[:cntrl:]] ]]; then
+    echo "invalid $label: control characters or newlines are forbidden" >&2
+    exit 1
+  fi
+}
+
+reject_ctrl "release signer line" "$SIGNER_LINE"
+reject_ctrl "deploy public key" "$DEPLOY_PUBKEY"
+reject_ctrl "DATA_ROOT" "$DATA_ROOT"
+reject_ctrl "PORT" "$PORT"
+reject_ctrl "LISTEN" "$LISTEN"
+
+SIGNER_RE='^aegis-os-release@heurion\.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA[A-Za-z0-9+/]{44}([[:space:]]+[[:graph:]]+)?$'
+ED25519_RE='^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA[A-Za-z0-9+/]{44}([[:space:]]+[[:graph:]]+)?$'
+
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
-[[ "$SIGNER_LINE" == "aegis-os-release@heurion.org ssh-ed25519 "* ]] || { echo "bad release signer line" >&2; exit 1; }
-[[ "$DEPLOY_PUBKEY" == ssh-ed25519\ * ]] || { echo "deploy key must be ssh-ed25519" >&2; exit 1; }
+[[ "$SIGNER_LINE" =~ $SIGNER_RE ]] || { echo "bad release signer line" >&2; exit 1; }
+[[ "$DEPLOY_PUBKEY" =~ $ED25519_RE ]] || { echo "deploy key must be valid ssh-ed25519" >&2; exit 1; }
 
 install -d -m 0755 "$CONF_DIR"
 install -m 0755 "$HERE/aegis-upgrade" /usr/local/sbin/aegis-upgrade
@@ -69,7 +90,7 @@ AUTH=/root/.ssh/authorized_keys
 install -d -m 0700 /root/.ssh
 touch "$AUTH" && chmod 0600 "$AUTH"
 KEY_BODY="$(echo "$DEPLOY_PUBKEY" | awk '{print $2}')"
-if ! grep -q "$KEY_BODY" "$AUTH"; then
+if ! grep -Fq -- "$KEY_BODY" "$AUTH"; then
   echo "command=\"/usr/local/sbin/aegis-upgrade\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc $DEPLOY_PUBKEY" >> "$AUTH"
   echo "authorized deploy key (forced command: aegis-upgrade)"
 fi

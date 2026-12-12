@@ -180,13 +180,31 @@ pub(super) async fn approvals_web_deny(
     .into_response()
 }
 
+const MIN_APPROVAL_TOKEN_LEN: usize = 16;
+
+pub(crate) fn validate_approval_token(token: &str) -> anyhow::Result<String> {
+    if token.is_empty() {
+        anyhow::bail!("--token must not be empty");
+    }
+    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("--token must not contain whitespace or control characters");
+    }
+    if token.len() < MIN_APPROVAL_TOKEN_LEN {
+        anyhow::bail!(
+            "--token must be at least {MIN_APPROVAL_TOKEN_LEN} characters long (got {})",
+            token.len()
+        );
+    }
+    Ok(token.to_string())
+}
+
 pub(crate) async fn approvals_serve(
     runtime_dir: &Path,
     port: u16,
     token: Option<String>,
 ) -> anyhow::Result<()> {
     let token = match token {
-        Some(t) => t,
+        Some(t) => validate_approval_token(&t)?,
         None => aos_sandbox::bridge::new_secret_token()?,
     };
     let state = ApprovalState {
@@ -424,10 +442,7 @@ pub(crate) async fn approval_decide(runtime_dir: &Path, id: &str, approve: bool)
         ticket["status"] = json!(if approve { "approved" } else { "denied" });
         ticket["decided_by"] = json!("cli-human");
         ticket["decided_at_ms"] = json!(now_ms);
-        std::fs::write(
-            dir.join("approval.json"),
-            serde_json::to_vec_pretty(&ticket)?,
-        )?;
+        aos_core::session::write_json_pretty_atomic_sync(&dir.join("approval.json"), &ticket)?;
         append_audit(
             &dir,
             json!({
@@ -605,5 +620,27 @@ mod tests {
             err.to_string().contains("evidence_hash"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn validate_approval_token_rejects_empty_short_or_whitespace_tokens() {
+        assert!(validate_approval_token("").is_err());
+        assert!(validate_approval_token("short").is_err());
+        assert!(validate_approval_token("123456789012345").is_err());
+        assert!(validate_approval_token("valid_length_with space").is_err());
+        assert!(validate_approval_token("valid_length_with\nnewline").is_err());
+        assert_eq!(
+            validate_approval_token("0123456789abcdef").unwrap(),
+            "0123456789abcdef"
+        );
+    }
+
+    #[tokio::test]
+    async fn approvals_serve_rejects_empty_or_short_explicit_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(approvals_serve(tmp.path(), 0, Some(String::new())).await.is_err());
+        assert!(approvals_serve(tmp.path(), 0, Some("too-short".to_string()))
+            .await
+            .is_err());
     }
 }

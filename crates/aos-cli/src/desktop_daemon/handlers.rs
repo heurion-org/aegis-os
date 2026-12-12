@@ -255,6 +255,12 @@ fn collect_tree_entries(
     if *budget == 0 {
         return;
     }
+    let Ok(cur_meta) = std::fs::symlink_metadata(cur) else {
+        return;
+    };
+    if cur_meta.file_type().is_symlink() || !cur_meta.is_dir() {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(cur) else {
         return;
     };
@@ -312,17 +318,57 @@ pub(super) fn resolve_repo_root(
 ) -> Result<(PathBuf, Option<String>), (StatusCode, Json<Value>)> {
     let trimmed = repo.map(str::trim).filter(|s| !s.is_empty());
     let Some(repo_rel) = trimmed else {
-        return Ok((ws.path.clone(), None));
+        let meta = std::fs::symlink_metadata(&ws.path).map_err(|e| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("workspace root unavailable: {e}") })),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "workspace root must be a real directory (not a symlink)" })),
+            ));
+        }
+        let canon = ws.path.canonicalize().map_err(|e| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("workspace root unavailable: {e}") })),
+            )
+        })?;
+        return Ok((canon, None));
     };
     let candidate = resolve_workspace_file_path(&ws.path, repo_rel)?;
-    if !candidate.is_dir() {
-        return Err((
+    let meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
+        (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": format!("repo directory not found: {repo_rel}") })),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("repo directory not found or is a symlink: {repo_rel}") })),
         ));
     }
     let norm = repo_rel.trim_start_matches("./").trim_end_matches('/').to_string();
     Ok((candidate, Some(norm)))
+}
+
+pub(super) async fn resolve_repo_root_async(
+    ws: &DesktopWorkspace,
+    repo: Option<&str>,
+) -> Result<(PathBuf, Option<String>), (StatusCode, Json<Value>)> {
+    let ws_owned = ws.clone();
+    let repo_owned = repo.map(str::to_string);
+    tokio::task::spawn_blocking(move || resolve_repo_root(&ws_owned, repo_owned.as_deref()))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("resolve_repo_root task failed: {e}") })),
+            )
+        })?
 }
 
 pub(super) async fn workspace_tree_handler(
@@ -340,7 +386,7 @@ pub(super) async fn workspace_tree_handler(
             Json(json!({ "error": "workspace not found" })),
         );
     };
-    let (scan_root, active_repo) = match resolve_repo_root(&ws, q.repo.as_deref()) {
+    let (scan_root, active_repo) = match resolve_repo_root_async(&ws, q.repo.as_deref()).await {
         Ok(res) => res,
         Err(resp) => return resp,
     };
@@ -395,19 +441,47 @@ pub(super) async fn patch_sync_policy_handler(
     AxumPath(ws_id): AxumPath<String>,
     Json(policy): Json<SyncPolicy>,
 ) -> impl IntoResponse {
-    let mut guard = state.workspaces.write().await;
-    let Some(ws) = guard.get_mut(&ws_id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
-        );
+    let previous_policy = {
+        let mut guard = state.workspaces.write().await;
+        let Some(ws) = guard.get_mut(&ws_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "workspace not found" })),
+            );
+        };
+        let prev = ws.sync_policy.clone();
+        ws.sync_policy = policy.clone();
+        prev
     };
-    ws.sync_policy = policy.clone();
-    if let Err(err) = state.save_sync_policy(&ws_id, &policy) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        );
+    let state_save = state.clone();
+    let ws_id_save = ws_id.clone();
+    let policy_save = policy.clone();
+    let save_res = tokio::task::spawn_blocking(move || {
+        state_save.save_sync_policy(&ws_id_save, &policy_save)
+    })
+    .await;
+    match save_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let mut guard = state.workspaces.write().await;
+            if let Some(ws) = guard.get_mut(&ws_id) {
+                ws.sync_policy = previous_policy;
+            }
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            );
+        }
+        Err(err) => {
+            let mut guard = state.workspaces.write().await;
+            if let Some(ws) = guard.get_mut(&ws_id) {
+                ws.sync_policy = previous_policy;
+            }
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            );
+        }
     }
     (
         StatusCode::OK,
@@ -430,7 +504,14 @@ pub(super) async fn workspace_cloud_status_handler(
         );
     };
 
-    let binding = resolve_cloud_binding_for_workspace(&state.runtime_dir, &ws.path);
+    let rt_dir = state.runtime_dir.clone();
+    let ws_path = ws.path.clone();
+    let binding = tokio::task::spawn_blocking(move || {
+        resolve_cloud_binding_for_workspace(&rt_dir, &ws_path)
+    })
+    .await
+    .ok()
+    .flatten();
     let (remote_status, remote_error) = if let Some(ref b) = binding {
         match crate::cloud::client::cloud_http_json_checked(
             "GET",
@@ -482,7 +563,15 @@ pub(super) async fn workspace_cloud_sync_handler(
             Json(json!({ "error": "workspace not found" })),
         );
     };
-    let Some(binding) = resolve_cloud_binding_for_workspace(&state.runtime_dir, &ws.path) else {
+    let rt_dir = state.runtime_dir.clone();
+    let ws_path = ws.path.clone();
+    let binding = tokio::task::spawn_blocking(move || {
+        resolve_cloud_binding_for_workspace(&rt_dir, &ws_path)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(binding) = binding else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "workspace is not bound to Aegis Cloud" })),
@@ -594,33 +683,47 @@ fn resolve_workspace_file_path(
     rel: &str,
 ) -> Result<PathBuf, (StatusCode, Json<Value>)> {
     let clean_rel = validate_workspace_rel_path(rel)?;
+    let root_meta = std::fs::symlink_metadata(ws_root).map_err(|e| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("workspace root unavailable: {e}") })),
+        )
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "workspace root must not be a symlink" })),
+        ));
+    }
     let root_canon = ws_root.canonicalize().map_err(|e| {
         (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("workspace root unavailable: {e}") })),
         )
     })?;
-    let mut cur = ws_root.to_path_buf();
+    let mut cur = root_canon.clone();
+    let mut remaining = Vec::new();
+    let mut hit_missing = false;
     for comp in clean_rel.components() {
+        if hit_missing {
+            remaining.push(comp);
+            continue;
+        }
         cur.push(comp);
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    let canon = cur.canonicalize().map_err(|_| {
-                        (
-                            StatusCode::FORBIDDEN,
-                            Json(json!({ "error": "symlink target escapes workspace root" })),
-                        )
-                    })?;
-                    if !canon.starts_with(&root_canon) {
-                        return Err((
-                            StatusCode::FORBIDDEN,
-                            Json(json!({ "error": "symlink target escapes workspace root" })),
-                        ));
-                    }
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "symlinked path component forbidden" })),
+                    ));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur.pop();
+                remaining.push(comp);
+                hit_missing = true;
+            }
             Err(e) => {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -629,7 +732,23 @@ fn resolve_workspace_file_path(
             }
         }
     }
-    Ok(ws_root.join(&clean_rel))
+    let resolved_base = cur.canonicalize().map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": format!("failed canonicalizing path: {e}") })),
+        )
+    })?;
+    if !resolved_base.starts_with(&root_canon) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "resolved path escapes workspace root" })),
+        ));
+    }
+    let mut out = resolved_base;
+    for comp in remaining {
+        out.push(comp);
+    }
+    Ok(out)
 }
 
 pub(super) async fn read_workspace_file_handler(
@@ -849,7 +968,7 @@ pub(super) async fn workspace_sessions_handler(
         )
             .into_response();
     };
-    let (target_dir, active_repo) = match resolve_repo_root(&ws, q.repo.as_deref()) {
+    let (target_dir, active_repo) = match resolve_repo_root_async(&ws, q.repo.as_deref()).await {
         Ok(res) => res,
         Err(resp) => return resp.into_response(),
     };
@@ -897,11 +1016,14 @@ pub(super) async fn workspace_diff_handler(
         )
             .into_response();
     };
-    let (target_dir, active_repo) = match resolve_repo_root(&ws, q.repo.as_deref()) {
+    let (target_dir, active_repo) = match resolve_repo_root_async(&ws, q.repo.as_deref()).await {
         Ok(res) => res,
         Err(resp) => return resp.into_response(),
     };
-    let is_git_repo = target_dir.join(".git").exists();
+    let tdir_git = target_dir.clone();
+    let is_git_repo = tokio::task::spawn_blocking(move || tdir_git.join(".git").exists())
+        .await
+        .unwrap_or(false);
 
     if let Some((sid, _shadow, diffs, evidence_hash)) =
         find_pending_cow_session(&state, &target_dir, None).await
@@ -1034,14 +1156,27 @@ pub(super) async fn workspace_commit_handler(
         )
             .into_response();
     };
-    let (target_dir, active_repo) = match resolve_repo_root(&ws, req.repo.as_deref()) {
+    let (target_dir, active_repo) = match resolve_repo_root_async(&ws, req.repo.as_deref()).await {
         Ok(res) => res,
         Err(resp) => return resp.into_response(),
     };
-    let clean_paths = match sanitize_repo_rel_paths(&target_dir, active_repo.as_deref(), &req.paths)
+    let tdir_san = target_dir.clone();
+    let repo_san = active_repo.clone();
+    let paths_san = req.paths.clone();
+    let clean_paths = match tokio::task::spawn_blocking(move || {
+        sanitize_repo_rel_paths(&tdir_san, repo_san.as_deref(), &paths_san)
+    })
+    .await
     {
-        Ok(p) => p,
-        Err(resp) => return resp.into_response(),
+        Ok(Ok(p)) => p,
+        Ok(Err(resp)) => return resp.into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("path validation failed: {e}") })),
+            )
+                .into_response();
+        }
     };
 
     if let Some((sid, _shadow, diffs, _hash)) =
@@ -1070,8 +1205,12 @@ pub(super) async fn workspace_commit_handler(
         .await
         {
             Ok(()) => {
-                let canon_target =
-                    std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
+                let tdir_canon = target_dir.clone();
+                let canon_target = tokio::task::spawn_blocking(move || {
+                    std::fs::canonicalize(&tdir_canon).unwrap_or(tdir_canon)
+                })
+                .await
+                .unwrap_or_else(|_| target_dir.clone());
                 let mut sessions_guard = state.workspace_sessions.write().await;
                 if sessions_guard.get(&canon_target).map(String::as_str) == Some(sid.as_str()) {
                     sessions_guard.remove(&canon_target);
@@ -1214,7 +1353,7 @@ pub(super) async fn workspace_rollback_handler(
         )
             .into_response();
     };
-    let (target_dir, active_repo) = match resolve_repo_root(&ws, req.repo.as_deref()) {
+    let (target_dir, active_repo) = match resolve_repo_root_async(&ws, req.repo.as_deref()).await {
         Ok(res) => res,
         Err(resp) => return resp.into_response(),
     };
@@ -1222,10 +1361,19 @@ pub(super) async fn workspace_rollback_handler(
     if let Some((sid, _shadow, diffs, _hash)) =
         find_pending_cow_session(&state, &target_dir, req.session_id.as_deref()).await
     {
-        match crate::launcher::discard(&state.runtime_dir, Some(&sid)) {
-            Ok(()) => {
-                let canon_target =
-                    std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
+        let rt_dir = state.runtime_dir.clone();
+        let sid_discard = sid.clone();
+        let discard_res =
+            tokio::task::spawn_blocking(move || crate::launcher::discard(&rt_dir, Some(&sid_discard)))
+                .await;
+        match discard_res {
+            Ok(Ok(())) => {
+                let tdir_canon = target_dir.clone();
+                let canon_target = tokio::task::spawn_blocking(move || {
+                    std::fs::canonicalize(&tdir_canon).unwrap_or(tdir_canon)
+                })
+                .await
+                .unwrap_or_else(|_| target_dir.clone());
                 let mut sessions_guard = state.workspace_sessions.write().await;
                 if sessions_guard.get(&canon_target).map(String::as_str) == Some(sid.as_str()) {
                     sessions_guard.remove(&canon_target);
@@ -1239,27 +1387,51 @@ pub(super) async fn workspace_rollback_handler(
                 }))
                 .into_response();
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": format!("discard CoW shadow failed: {e}") })),
                 )
                     .into_response();
             }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("discard CoW shadow task failed: {e}") })),
+                )
+                    .into_response();
+            }
         }
     }
 
-    if !target_dir.join(".git").exists() {
+    let tdir_git = target_dir.clone();
+    let is_git_repo = tokio::task::spawn_blocking(move || tdir_git.join(".git").exists())
+        .await
+        .unwrap_or(false);
+    if !is_git_repo {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "no pending CoW shadow session and target directory is not a git repository" })),
         )
             .into_response();
     }
-    let clean_paths = match sanitize_repo_rel_paths(&target_dir, active_repo.as_deref(), &req.paths)
+    let tdir_san = target_dir.clone();
+    let repo_san = active_repo.clone();
+    let paths_san = req.paths.clone();
+    let clean_paths = match tokio::task::spawn_blocking(move || {
+        sanitize_repo_rel_paths(&tdir_san, repo_san.as_deref(), &paths_san)
+    })
+    .await
     {
-        Ok(p) => p,
-        Err(resp) => return resp.into_response(),
+        Ok(Ok(p)) => p,
+        Ok(Err(resp)) => return resp.into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("path validation failed: {e}") })),
+            )
+                .into_response();
+        }
     };
 
     let mut checkout_cmd = tokio::process::Command::new("git");

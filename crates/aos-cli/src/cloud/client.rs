@@ -107,8 +107,31 @@ pub(crate) async fn cloud_http_json_checked(
 }
 
 pub(crate) fn save_store(runtime_dir: &Path, store: &CloudBindingsStore) -> anyhow::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(runtime_dir) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "Refusing to write cloud bindings inside symlinked runtime dir {}",
+                runtime_dir.display()
+            );
+        }
+    }
+    aos_core::security::create_private_dir_0700(runtime_dir)?;
     let p = store_path(runtime_dir);
-    aos_core::session::write_json_pretty_atomic_sync(&p, store)
+    if let Ok(meta) = std::fs::symlink_metadata(&p) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "Refusing to overwrite symlinked cloud bindings file {}",
+                p.display()
+            );
+        }
+    }
+    aos_core::session::write_json_pretty_atomic_sync(&p, store)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -344,6 +367,61 @@ pub fn api_base(endpoint: &str) -> String {
     }
 }
 
+fn curl_config_quote(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('"');
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' | '\0' => {}
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn build_curl_stdin_config(
+    auth_header: Option<&str>,
+    extra_headers: &[String],
+    body_bytes: Option<&[u8]>,
+) -> anyhow::Result<(String, Option<tempfile::NamedTempFile>)> {
+    use std::io::Write;
+    let mut cfg = String::from("header = \"Content-Type: application/json\"\n");
+    if let Some(ah) = auth_header {
+        cfg.push_str("header = ");
+        cfg.push_str(&curl_config_quote(ah));
+        cfg.push('\n');
+    }
+    for h in extra_headers {
+        cfg.push_str("header = ");
+        cfg.push_str(&curl_config_quote(h));
+        cfg.push('\n');
+    }
+    let body_temp = if let Some(bytes) = body_bytes {
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".aegis-curl-body-")
+            .tempfile()
+            .context("Failed to create temporary request body file for curl")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+        }
+        tmp.write_all(bytes)?;
+        tmp.flush()?;
+        let at_path = format!("@{}", tmp.path().display());
+        cfg.push_str("data-binary = ");
+        cfg.push_str(&curl_config_quote(&at_path));
+        cfg.push('\n');
+        Some(tmp)
+    } else {
+        None
+    };
+    Ok((cfg, body_temp))
+}
+
 /// Lightweight HTTP/HTTPS JSON client using native `TcpStream` for `http://` and `curl` fallback for `https://`.
 pub async fn cloud_http_json(
     method: &str,
@@ -496,6 +574,11 @@ pub async fn cloud_http_json(
 
     let out = tokio::task::spawn_blocking(move || -> anyhow::Result<std::process::Output> {
         use std::io::Write;
+        let (config_text, _body_temp) = build_curl_stdin_config(
+            auth_header.as_deref(),
+            &sanitized_headers,
+            body_bytes.as_deref(),
+        )?;
         let mut cmd = std::process::Command::new("curl");
         cmd.args([
             "-sS",
@@ -507,21 +590,10 @@ pub async fn cloud_http_json(
             "60",
             "-X",
             &method_owned,
-            "-H",
-            "Content-Type: application/json",
+            "--config",
+            "-",
         ]);
-        if let Some(ref ah) = auth_header {
-            cmd.args(["-H", ah]);
-        }
-        for h in &sanitized_headers {
-            cmd.args(["-H", h]);
-        }
-        if body_bytes.is_some() {
-            cmd.args(["--data-binary", "@-"]);
-            cmd.stdin(std::process::Stdio::piped());
-        } else {
-            cmd.stdin(std::process::Stdio::null());
-        }
+        cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         cmd.args(["--", &url_owned]);
@@ -529,12 +601,10 @@ pub async fn cloud_http_json(
         let mut child = cmd
             .spawn()
             .context("Failed to execute `curl` for HTTPS cloud endpoint")?;
-        if let Some(bytes) = body_bytes {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(&bytes)
-                    .context("Failed to write request body to `curl` stdin")?;
-            }
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(config_text.as_bytes())
+                .context("Failed to write request config to `curl` stdin")?;
         }
         child
             .wait_with_output()
@@ -1012,5 +1082,44 @@ mod tests {
         let name = p.file_name().unwrap().to_string_lossy();
         assert!(!name.contains(".."));
         assert!(!name.contains('/'));
+    }
+
+    #[test]
+    fn build_curl_stdin_config_quotes_headers_and_writes_0600_body() {
+        let (cfg, tmp) = build_curl_stdin_config(
+            Some("Authorization: Bearer sec\"ret\\tok"),
+            &["X-Custom: val".to_string()],
+            Some(br#"{"ok":true}"#),
+        )
+        .unwrap();
+        assert!(cfg.contains("header = \"Content-Type: application/json\""));
+        assert!(cfg.contains("header = \"Authorization: Bearer sec\\\"ret\\\\tok\""));
+        assert!(cfg.contains("header = \"X-Custom: val\""));
+        let tmp = tmp.expect("body temp file expected");
+        assert!(cfg.contains(&format!("data-binary = \"@{}\"", tmp.path().display())));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn save_store_enforces_0600_and_rejects_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let store = CloudBindingsStore::default();
+        save_store(&rt, &store).unwrap();
+        let p = store_path(&rt);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            std::fs::remove_file(&p).unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("evil"), &p).unwrap();
+            assert!(save_store(&rt, &store).is_err());
+        }
     }
 }

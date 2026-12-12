@@ -227,7 +227,29 @@ fn native_server_auth_consent_memory_staged_payload_audit() {
     );
     assert_eq!(status, 200);
     assert_eq!(body["status"], "approved");
+    assert!(
+        body.get("token").is_none(),
+        "GET status must stay read-only and never mint/return a token"
+    );
+
+    let (status, body) = request(
+        &server,
+        "POST",
+        &format!("/v1/consent/requests/{request_id}/token"),
+        &bridge(),
+        Some(json!({})),
+    );
+    assert_eq!(status, 200);
     let consent_token = body["token"].as_str().unwrap().to_string();
+
+    let (status, _) = request(
+        &server,
+        "POST",
+        &format!("/v1/consent/requests/{request_id}/token"),
+        &bridge(),
+        Some(json!({})),
+    );
+    assert_eq!(status, 409);
 
     let (status, _) = request(
         &server,
@@ -455,7 +477,7 @@ fn validate_token_requires_auth_and_audience_profile_and_token_hash_are_enforced
     // Re-signed local token with right audience & sid, but different bytes than DB token_hash -> 401
     let swapped_tok = issuer
         .issue(&IssueClaims {
-            session_id: sid,
+            session_id: sid.clone(),
             agent_id: "claude".to_string(),
             expires_at_ms: chrono::Utc::now().timestamp_millis() + 65_000,
             scopes: serde_json::from_value(scopes()).unwrap(),
@@ -465,4 +487,159 @@ fn validate_token_requires_auth_and_audience_profile_and_token_hash_are_enforced
         .unwrap();
     let (status, _) = request(&server, "GET", "/v1/memory?tag=notes", &bearer(&swapped_tok), None);
     assert_eq!(status, 401);
+
+    // Read-only session cannot upload payloads or write client audit events
+    let (status, ro_sess) = request(
+        &server,
+        "POST",
+        "/v1/sessions",
+        &admin(),
+        Some(json!({
+            "agent_id": "ro-agent",
+            "requested_scopes": {
+                "read": { "tags": ["notes"], "keys": [], "denyTags": [], "denyKeys": [] },
+                "write": { "tags": [], "keys": [], "denyTags": [], "denyKeys": [] }
+            }
+        })),
+    );
+    assert_eq!(status, 200);
+    let ro_sid = ro_sess["session_id"].as_str().unwrap().to_string();
+    let (status, ro_grant) = request(
+        &server,
+        "POST",
+        &format!("/v1/sessions/{ro_sid}/grant"),
+        &admin(),
+        Some(json!({
+            "granted_scopes": {
+                "read": { "tags": ["notes"], "keys": [], "denyTags": [], "denyKeys": [] },
+                "write": { "tags": [], "keys": [], "denyTags": [], "denyKeys": [] }
+            }
+        })),
+    );
+    assert_eq!(status, 200);
+    let ro_token = ro_grant["token"].as_str().unwrap().to_string();
+
+    let (status, _) = request(
+        &server,
+        "POST",
+        "/v1/payload",
+        &bearer(&ro_token),
+        Some(json!({ "ciphertext": "abc", "encryption": { "alg": "aes-256-gcm" } })),
+    );
+    assert_eq!(status, 403);
+
+    let (status, _) = request(
+        &server,
+        "POST",
+        "/v1/audit",
+        &bearer(&ro_token),
+        Some(json!({ "action": "read", "resource": "x", "decision": "allow" })),
+    );
+    assert_eq!(status, 403);
+
+    // stage_write requires ALL existing tags to match write scope and records deny audit
+    let (status, _) = request(
+        &server,
+        "PUT",
+        "/v1/memory/multi.tag",
+        &bearer(&ro_token),
+        Some(json!({ "value": "x", "tags": ["notes"], "sensitivity": "low" })),
+    );
+    assert_eq!(status, 403);
+    let (status, audit_after) = request(&server, "GET", "/v1/audit?limit=10", &admin(), None);
+    assert_eq!(status, 200);
+    assert!(audit_after["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["decision"] == "deny" && e["resource"] == "memory:key:multi.tag"));
+
+    // Existing item with [notes, other] cannot be overwritten by write scope granting only [notes]
+    let (status, wr_sess) = request(
+        &server,
+        "POST",
+        "/v1/sessions",
+        &admin(),
+        Some(json!({
+            "agent_id": "wr-agent",
+            "requested_scopes": {
+                "read": { "tags": [], "keys": [], "denyTags": [], "denyKeys": [] },
+                "write": { "tags": ["notes"], "keys": [], "denyTags": [], "denyKeys": [] }
+            }
+        })),
+    );
+    assert_eq!(status, 200);
+    let wr_sid = wr_sess["session_id"].as_str().unwrap().to_string();
+    let (status, wr_grant) = request(
+        &server,
+        "POST",
+        &format!("/v1/sessions/{wr_sid}/grant"),
+        &admin(),
+        Some(json!({
+            "granted_scopes": {
+                "read": { "tags": [], "keys": [], "denyTags": [], "denyKeys": [] },
+                "write": { "tags": ["notes"], "keys": [], "denyTags": [], "denyKeys": [] }
+            }
+        })),
+    );
+    assert_eq!(status, 200);
+    let wr_token = wr_grant["token"].as_str().unwrap().to_string();
+
+    // Seed an item with tags ["notes", "private"] via a broader session, then verify `wr_token`
+    // (which only grants ["notes"]) cannot overwrite it.
+    let (status, seed_sess) = request(
+        &server,
+        "POST",
+        "/v1/sessions",
+        &admin(),
+        Some(json!({
+            "agent_id": "seed-agent",
+            "requested_scopes": {
+                "read": { "tags": [], "keys": [], "denyTags": [], "denyKeys": [] },
+                "write": { "tags": ["notes", "private"], "keys": [], "denyTags": [], "denyKeys": [] }
+            }
+        })),
+    );
+    assert_eq!(status, 200);
+    let seed_sid = seed_sess["session_id"].as_str().unwrap().to_string();
+    let (status, seed_grant) = request(
+        &server,
+        "POST",
+        &format!("/v1/sessions/{seed_sid}/grant"),
+        &admin(),
+        Some(json!({
+            "granted_scopes": {
+                "read": { "tags": [], "keys": [], "denyTags": [], "denyKeys": [] },
+                "write": { "tags": ["notes", "private"], "keys": [], "denyTags": [], "denyKeys": [] }
+            }
+        })),
+    );
+    assert_eq!(status, 200);
+    let seed_token = seed_grant["token"].as_str().unwrap().to_string();
+    let (status, staged_seed) = request(
+        &server,
+        "PUT",
+        "/v1/memory/mixed.tags.item",
+        &bearer(&seed_token),
+        Some(json!({ "value": "orig", "tags": ["notes", "private"], "sensitivity": "medium" })),
+    );
+    assert_eq!(status, 200);
+    let staged_seed_id = staged_seed["staged_write_id"].as_str().unwrap().to_string();
+    let (status, _) = request(
+        &server,
+        "POST",
+        &format!("/v1/staged-writes/{staged_seed_id}/approve"),
+        &admin(),
+        Some(json!({})),
+    );
+    assert_eq!(status, 200);
+
+    let (status, _) = request(
+        &server,
+        "PUT",
+        "/v1/memory/mixed.tags.item",
+        &bearer(&wr_token),
+        Some(json!({ "value": "overwrite", "tags": ["notes"], "sensitivity": "low" })),
+    );
+    assert_eq!(status, 403);
 }

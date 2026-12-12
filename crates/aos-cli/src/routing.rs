@@ -161,36 +161,315 @@ pub fn split_segments(cmd: &str) -> Vec<String> {
     segments
 }
 
-fn unquote(word: &str) -> String {
-    word.trim_matches(|c| c == '\'' || c == '"').to_string()
+/// Split a shell command segment into unquoted tokens while respecting single quotes,
+/// double quotes, and backslash escapes outside single quotes.
+fn split_shell_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = segment.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                current.push(c);
+            }
+            in_token = true;
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                match chars.peek().copied() {
+                    Some(next @ ('"' | '\\' | '$' | '`')) => {
+                        chars.next();
+                        current.push(next);
+                    }
+                    Some('\n') => {
+                        chars.next();
+                    }
+                    _ => current.push('\\'),
+                }
+            } else {
+                current.push(c);
+            }
+            in_token = true;
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\\' => match chars.peek().copied() {
+                Some('\n') => {
+                    chars.next();
+                }
+                Some(next) => {
+                    chars.next();
+                    current.push(next);
+                    in_token = true;
+                }
+                None => {
+                    current.push('\\');
+                    in_token = true;
+                }
+            },
+            c if c.is_whitespace() => {
+                if in_token {
+                    words.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            _ => {
+                current.push(c);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        words.push(current);
+    }
+    words
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    if let Some(eq) = word.find('=') {
+        eq > 0
+            && word[..eq]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    } else {
+        false
+    }
+}
+
+/// Skip a transparent wrapper command and any wrapper-specific flags/arguments, returning the
+/// index of the wrapped command (or `tokens.len()`).
+fn advance_past_wrapper(tokens: &[String], idx: usize) -> Option<usize> {
+    let w = tokens.get(idx)?.as_str();
+    let base = basename(w);
+    match base {
+        "(" | "{" => Some(idx + 1),
+        "nohup" => Some(idx + 1),
+        "time" => {
+            let mut j = idx + 1;
+            while j < tokens.len() && matches!(tokens[j].as_str(), "-p" | "--portability") {
+                j += 1;
+            }
+            Some(j)
+        }
+        "command" => {
+            let mut j = idx + 1;
+            while j < tokens.len()
+                && matches!(tokens[j].as_str(), "-p" | "-v" | "-V" | "--")
+            {
+                let done = tokens[j] == "--";
+                j += 1;
+                if done {
+                    break;
+                }
+            }
+            Some(j)
+        }
+        "exec" => {
+            let mut j = idx + 1;
+            while j < tokens.len() {
+                let tok = tokens[j].as_str();
+                if tok == "--" {
+                    j += 1;
+                    break;
+                }
+                if tok == "-a" {
+                    j += 2;
+                    continue;
+                }
+                if matches!(tok, "-c" | "-l") {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            Some(j)
+        }
+        "setsid" => {
+            let mut j = idx + 1;
+            while j < tokens.len() && matches!(tokens[j].as_str(), "-c" | "-f" | "-w" | "--") {
+                let done = tokens[j] == "--";
+                j += 1;
+                if done {
+                    break;
+                }
+            }
+            Some(j)
+        }
+        "nice" => {
+            let mut j = idx + 1;
+            while j < tokens.len() {
+                let tok = tokens[j].as_str();
+                if tok == "--" {
+                    j += 1;
+                    break;
+                }
+                if matches!(tok, "-n" | "--adjustment") {
+                    j += 2;
+                    continue;
+                }
+                if tok.starts_with("--adjustment=")
+                    || (tok.starts_with('-')
+                        && tok.len() > 1
+                        && tok[1..].chars().all(|c| c.is_ascii_digit()))
+                {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            Some(j)
+        }
+        "env" => {
+            let mut j = idx + 1;
+            while j < tokens.len() {
+                let tok = tokens[j].as_str();
+                if tok == "--" {
+                    j += 1;
+                    break;
+                }
+                if matches!(
+                    tok,
+                    "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+                ) {
+                    j += 2;
+                    continue;
+                }
+                if matches!(tok, "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug")
+                    || tok.starts_with("--unset=")
+                    || tok.starts_with("--chdir=")
+                    || tok.starts_with("--split-string=")
+                    || (tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1)
+                {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            Some(j)
+        }
+        "timeout" => {
+            let mut j = idx + 1;
+            while j < tokens.len() {
+                let tok = tokens[j].as_str();
+                if tok == "--" {
+                    j += 1;
+                    break;
+                }
+                if matches!(tok, "-k" | "--kill-after" | "-s" | "--signal") {
+                    j += 2;
+                    continue;
+                }
+                if matches!(
+                    tok,
+                    "--preserve-status" | "--foreground" | "-v" | "--verbose"
+                ) || tok.starts_with("--kill-after=")
+                    || tok.starts_with("--signal=")
+                {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            // Skip required <duration> operand.
+            if j < tokens.len() {
+                j += 1;
+            }
+            Some(j)
+        }
+        "stdbuf" => {
+            let mut j = idx + 1;
+            while j < tokens.len() {
+                let tok = tokens[j].as_str();
+                if tok == "--" {
+                    j += 1;
+                    break;
+                }
+                if matches!(tok, "-i" | "-o" | "-e" | "--input" | "--output" | "--error") {
+                    j += 2;
+                    continue;
+                }
+                if tok.starts_with("--input=")
+                    || tok.starts_with("--output=")
+                    || tok.starts_with("--error=")
+                {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            Some(j)
+        }
+        _ => None,
+    }
 }
 
 /// Leading words of a segment after stripping `VAR=value` assignments and transparent prefixes.
 /// Returns (env_assignments, words).
 fn leading_words(segment: &str) -> (Vec<String>, Vec<String>) {
+    let tokens = split_shell_words(segment);
     let mut env = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut seen_cmd = false;
-    for raw in segment.split_whitespace() {
-        let w = unquote(raw);
-        if !seen_cmd {
-            if let Some(eq) = w.find('=') {
-                if eq > 0 && w[..eq].chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    env.push(w);
-                    continue;
-                }
-            }
-            if matches!(w.as_str(), "time" | "command" | "exec" | "nohup" | "nice" | "env" | "(" | "{") {
-                continue;
-            }
-            seen_cmd = true;
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let w = &tokens[idx];
+        if is_env_assignment(w) {
+            env.push(w.clone());
+            idx += 1;
+            continue;
         }
-        words.push(w);
-        if words.len() >= 4 {
+        if let Some(next_idx) = advance_past_wrapper(&tokens, idx) {
+            idx = next_idx;
+            continue;
+        }
+        break;
+    }
+    let words = if idx < tokens.len() {
+        tokens[idx..].to_vec()
+    } else {
+        Vec::new()
+    };
+    (env, words)
+}
+
+/// Skip global git flags (`-C <dir>`, `-c k=v`, `--git-dir`, `--work-tree`, `--namespace`, etc.)
+/// starting after `git` at `start_idx` and return the subcommand word if present.
+fn git_subcommand(words: &[String], start_idx: usize) -> Option<&str> {
+    let mut i = start_idx;
+    while i < words.len() {
+        let tok = words[i].as_str();
+        if tok == "--" {
+            i += 1;
             break;
         }
+        if !tok.starts_with('-') {
+            break;
+        }
+        i += if matches!(
+            tok,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+        ) {
+            2
+        } else {
+            1
+        };
     }
-    (env, words)
+    words.get(i).map(String::as_str)
 }
 
 fn basename(word: &str) -> &str {
@@ -372,17 +651,9 @@ fn host_boundary_reason(words: &[String], full_cmd: &str, host_root: &Path) -> O
     let cmd = basename(words.first()?.as_str());
     let sub = words.get(1).map(|s| s.as_str()).unwrap_or("");
     let hit = match cmd {
-        "git" => {
-            // Skip global flags like `-C <dir>` / `-c k=v` to find the subcommand.
-            let mut i = 1;
-            while i < words.len() && words[i].starts_with('-') {
-                i += if matches!(words[i].as_str(), "-C" | "-c") { 2 } else { 1 };
-            }
-            words
-                .get(i)
-                .map(|s| GIT_HOST_SUBCOMMANDS.contains(&s.as_str()))
-                .unwrap_or(false)
-        }
+        "git" => git_subcommand(words, 1)
+            .map(|s| GIT_HOST_SUBCOMMANDS.contains(&s))
+            .unwrap_or(false),
         "cargo" => matches!(sub, "install" | "publish" | "uninstall" | "login" | "owner" | "yank"),
         "npm" | "pnpm" | "yarn" | "bun" => {
             matches!(sub, "publish" | "login" | "link" | "unpublish")
@@ -745,6 +1016,13 @@ pub fn sandbox_redirect_reason(cmd: &str, shadow_root: &Path, host_root: &Path) 
 /// `aegis-os … policy approve|lease`, `aegis-os … cloud approve`, `aegis-os … cloud approver enroll`,
 /// `aegis-os … workspace commit`, or direct calls to `/v1/approvals/decide` anywhere in the command line.
 pub fn invokes_approval_cli(cmd: &str) -> bool {
+    invokes_approval_cli_depth(cmd, 0)
+}
+
+fn invokes_approval_cli_depth(cmd: &str, depth: usize) -> bool {
+    if depth >= 4 {
+        return false;
+    }
     if cmd.contains("/v1/approvals/decide")
         || cmd.contains("/v1/approvals/simulate")
         || cmd.contains("/v1/escalations")
@@ -774,71 +1052,107 @@ pub fn invokes_approval_cli(cmd: &str) -> bool {
         "--code",
         "-C",
     ];
-    for chunk in cmd.split([';', '&', '|', '(', ')', '`', '\n']) {
-        let words: Vec<&str> = chunk
-            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
-            .filter(|w| !w.is_empty())
-            .collect();
-        for (i, w) in words.iter().enumerate() {
-            if !matches!(basename(w), "aegis-os" | "aos") {
-                continue;
-            }
-            let mut rest: Vec<&str> = Vec::new();
-            let mut j = i + 1;
-            while j < words.len() {
-                let tok = words[j];
-                if tok.starts_with('-') {
-                    if VALUE_FLAGS.contains(&tok) {
-                        j += 2;
-                    } else {
-                        j += 1;
+    for sub in extract_subshell_segments(cmd) {
+        if invokes_approval_cli_depth(&sub, depth + 1) {
+            return true;
+        }
+    }
+    for seg in split_segments(cmd) {
+        let tokens = split_shell_words(&seg);
+        let (_, head) = leading_words(&seg);
+        for words in [&tokens, &head] {
+            for (i, w) in words.iter().enumerate() {
+                let base = basename(w);
+                if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash") {
+                    let mut k = i + 1;
+                    while k < words.len() {
+                        let tok = words[k].as_str();
+                        if tok == "-c"
+                            || (tok.starts_with('-')
+                                && !tok.starts_with("--")
+                                && tok.ends_with('c'))
+                        {
+                            if let Some(script) = words.get(k + 1) {
+                                if invokes_approval_cli_depth(script, depth + 1) {
+                                    return true;
+                                }
+                            }
+                            break;
+                        }
+                        if !tok.starts_with('-') {
+                            break;
+                        }
+                        k += 1;
                     }
+                }
+                if !matches!(base, "aegis-os" | "aos") {
                     continue;
                 }
-                rest.push(tok);
-                j += 1;
-            }
-            if rest.first().copied() == Some("approve")
-                || rest.first().copied() == Some("commit")
-                || rest.windows(2).any(|pair| {
-                    matches!(
-                        pair,
-                        ["policy", "approve"]
-                            | ["policy", "lease"]
-                            | ["workspace", "commit"]
-                            | ["approvals", "approve"]
-                            | ["approvals", "deny"]
-                            | ["approvals", "serve"]
-                            | ["cloud", "approve"]
-                            | ["cloud", "approver"]
-                            | ["memory", "approve"]
-                            | ["memory", "deny"]
-                            | ["memory", "ui"]
-                            | ["memory", "connect"]
-                            | ["mcp", "install"]
-                            | ["mcp", "add"]
-                            | ["mcp", "remove"]
-                            | ["mcp", "uninstall"]
-                            | ["mcp", "rm"]
-                            | ["mcp", "adopt"]
-                            | ["mcp", "unadopt"]
-                            | ["mcp", "policy"]
-                            | ["mcp", "login"]
-                            | ["mcp", "logout"]
-                            | ["mcp", "outbox"]
-                            | ["mcp", "registry"]
-                            | ["mcp", "sync"]
-                            | ["mcp", "upgrade"]
-                            | ["mcp", "bundle"]
-                            | ["mcp", "taint"]
-                            | ["mcp", "ui"]
-                            | ["mcp", "web"]
-                            | ["mcp", "store"]
-                            | ["mcp", "hub"]
-                    )
-                })
-            {
-                return true;
+                let mut rest: Vec<&str> = Vec::new();
+                let mut j = i + 1;
+                while j < words.len() {
+                    let tok = words[j].as_str();
+                    if tok == "--" {
+                        j += 1;
+                        while j < words.len() {
+                            rest.push(words[j].as_str());
+                            j += 1;
+                        }
+                        break;
+                    }
+                    if tok.starts_with('-') {
+                        if !tok.contains('=') && VALUE_FLAGS.contains(&tok) {
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                        continue;
+                    }
+                    rest.push(tok);
+                    j += 1;
+                }
+                if rest.first().copied() == Some("approve")
+                    || rest.first().copied() == Some("commit")
+                    || rest.windows(2).any(|pair| {
+                        matches!(
+                            pair,
+                            ["policy", "approve"]
+                                | ["policy", "lease"]
+                                | ["workspace", "commit"]
+                                | ["approvals", "approve"]
+                                | ["approvals", "deny"]
+                                | ["approvals", "serve"]
+                                | ["cloud", "approve"]
+                                | ["cloud", "approver"]
+                                | ["memory", "approve"]
+                                | ["memory", "deny"]
+                                | ["memory", "ui"]
+                                | ["memory", "connect"]
+                                | ["mcp", "install"]
+                                | ["mcp", "add"]
+                                | ["mcp", "remove"]
+                                | ["mcp", "uninstall"]
+                                | ["mcp", "rm"]
+                                | ["mcp", "adopt"]
+                                | ["mcp", "unadopt"]
+                                | ["mcp", "policy"]
+                                | ["mcp", "login"]
+                                | ["mcp", "logout"]
+                                | ["mcp", "outbox"]
+                                | ["mcp", "registry"]
+                                | ["mcp", "sync"]
+                                | ["mcp", "upgrade"]
+                                | ["mcp", "bundle"]
+                                | ["mcp", "taint"]
+                                | ["mcp", "ui"]
+                                | ["mcp", "web"]
+                                | ["mcp", "store"]
+                                | ["mcp", "hub"]
+                        )
+                    })
+                {
+                    return true;
+                }
             }
         }
     }
@@ -942,30 +1256,12 @@ pub fn classify_enforced_git_redirect(cmd: &str, host_root: &Path) -> Option<Rou
             .map(|w| basename(w) == "git")
             .unwrap_or(false)
         {
-            let all_words: Vec<String> = seg
-                .split_whitespace()
-                .map(unquote)
-                .filter(|w| !w.is_empty())
-                .collect();
-            if let Some(git_pos) = all_words.iter().position(|w| basename(w) == "git") {
-                let mut i = git_pos + 1;
-                while i < all_words.len() && all_words[i].starts_with('-') {
-                    i += if matches!(
-                        all_words[i].as_str(),
-                        "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
-                    ) {
-                        2
-                    } else {
-                        1
-                    };
-                }
-                if let Some(sub) = all_words.get(i).map(String::as_str) {
-                    if matches!(
-                        sub,
-                        "add" | "commit" | "push" | "tag" | "checkout" | "switch" | "fetch" | "pull"
-                    ) {
-                        matched_sub = Some(sub.to_string());
-                    }
+            if let Some(sub) = git_subcommand(&head_words, 1) {
+                if matches!(
+                    sub,
+                    "add" | "commit" | "push" | "tag" | "checkout" | "switch" | "fetch" | "pull"
+                ) {
+                    matched_sub = Some(sub.to_string());
                 }
             }
         }
@@ -981,7 +1277,7 @@ pub fn classify_enforced_git_redirect(cmd: &str, host_root: &Path) -> Option<Rou
 }
 
 /// Lexically normalize a path (resolve `.` and `..`) without touching the filesystem.
-fn normalize(p: &Path) -> PathBuf {
+pub(crate) fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in p.components() {
         match comp {
@@ -1292,6 +1588,39 @@ fn resolve_workflow_script_text(
 
 /// Classify a native `run_workflow` call (`Script` inline or `ScriptPath` file).
 ///
+fn extract_workflow_string_literals(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let q = chars[i];
+        if q == '\'' || q == '"' {
+            i += 1;
+            let mut lit = String::new();
+            while i < chars.len() {
+                let c = chars[i];
+                if c == '\\' && i + 1 < chars.len() {
+                    lit.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    i += 1;
+                    break;
+                }
+                lit.push(c);
+                i += 1;
+            }
+            if !lit.is_empty() {
+                out.push(lit);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Ad-hoc Python scripts and HTTP fetch helpers executed via `run_workflow` bypass `proc_exec`
 /// and `egress_http_request` and trigger raw native permission prompts; only genuine multi-agent
 /// workflow orchestrations (`agent`/`parallel`/`pipeline`/`phase`) cross the host boundary.
@@ -1317,7 +1646,11 @@ pub fn classify_workflow_script(
 
     let resolved = resolve_workflow_script_text(script, trimmed_path, shadow_root, host_root);
     if let Some(ref text) = resolved {
-        if invokes_approval_cli(text) {
+        if invokes_approval_cli(text)
+            || extract_workflow_string_literals(text)
+                .iter()
+                .any(|lit| invokes_approval_cli(lit))
+        {
             return Route::Deny {
                 reason: "Blocked by Aegis OS: approving escalations, granting leases, committing workspaces via CLI, and enrolling approvers is done by a human in their own terminal, not inside a workflow script.".to_string(),
             };
@@ -2153,6 +2486,23 @@ mod tests {
 
         // Value-taking flags in approval CLI detection.
         assert!(invokes_approval_cli("aegis-os --org acme approve esc-1"));
+        assert!(invokes_approval_cli("aegis-os --org=acme approve esc-1"));
+        assert!(invokes_approval_cli("sh -c \"'aegis-os' 'approve' esc-1\""));
+        assert!(invokes_approval_cli("env -u FOO aegis-os policy approve esc-1"));
         assert!(!invokes_approval_cli("echo ok && git commit -m msg"));
+
+        // Flag-bearing wrappers + dropped 4-word cap in leading_words & git redirect.
+        let (env, words) = leading_words("timeout 5 env -u X nice -n 10 AOS_HOST=1 git -C /tmp --git-dir /tmp/.git push origin main");
+        assert_eq!(env, vec!["AOS_HOST=1".to_string()]);
+        assert!(words.len() > 4);
+        assert_eq!(git_subcommand(&words, 1), Some("push"));
+        assert_eq!(
+            classify_run_command("timeout 5 env -u X git -C /tmp --git-dir /tmp/.git push origin main", sh, ws).kind(),
+            "host_boundary_ask"
+        );
+        assert!(matches!(
+            classify_enforced_git_redirect("env -i PATH=/usr/bin git -C /tmp -c user.name=x commit -m 'hi'", ws),
+            Some(Route::RedirectToSandbox { .. })
+        ));
     }
 }

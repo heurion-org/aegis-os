@@ -60,12 +60,24 @@ pub(crate) fn install_enforced_shims_with_options(
     let mut agents = Vec::new();
     for agent in ["claude", "codex", "agy", "opencode", "hermes"] {
         let mut real = None;
+        let shim_canon = std::fs::canonicalize(&shim_dir).ok();
         if let Some(ref path_env) = path_val {
             for dir in std::env::split_paths(path_env) {
-                if dir == shim_dir || dir.ends_with(".aegis/bin") {
+                if !dir.is_absolute() {
                     continue;
                 }
-                let candidate = dir.join(agent);
+                let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+                    continue;
+                };
+                if dir == shim_dir
+                    || canon_dir == shim_dir
+                    || shim_canon.as_ref() == Some(&canon_dir)
+                    || dir.ends_with(".aegis/bin")
+                    || canon_dir.ends_with(".aegis/bin")
+                {
+                    continue;
+                }
+                let candidate = canon_dir.join(agent);
                 if is_executable_file(&candidate) {
                     real = Some(candidate);
                     break;
@@ -157,7 +169,13 @@ pub(super) fn format_doctor_disk_status(avail_bytes: u64, total_bytes: u64) -> S
 pub(super) fn find_executable_on_path(bin: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let path_env = path_env?;
     for dir in std::env::split_paths(path_env) {
-        let cand = dir.join(bin);
+        if !dir.is_absolute() {
+            continue;
+        }
+        let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+            continue;
+        };
+        let cand = canon_dir.join(bin);
         if is_executable_file(&cand) {
             return Some(cand);
         }
@@ -285,7 +303,13 @@ pub(crate) async fn run_doctor(home_dir: &Path) -> anyhow::Result<()> {
         let mut seen = std::collections::BTreeSet::new();
         println!("\nBinary Resolution on PATH:");
         for dir in std::env::split_paths(&path_env) {
-            let cand = dir.join("aegis-os");
+            if !dir.is_absolute() {
+                continue;
+            }
+            let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+                continue;
+            };
+            let cand = canon_dir.join("aegis-os");
             if cand.is_file() && seen.insert(cand.clone()) {
                 let ver = std::process::Command::new(&cand)
                     .arg("--version")
@@ -380,4 +404,29 @@ pub(crate) async fn run_doctor(home_dir: &Path) -> anyhow::Result<()> {
         println!("  - status: NOT READY (fail-closed; run `aegis-os vm pull` after installing VMM)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_executable_on_path_rejects_relative_and_canonicalizes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("mytool");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rel_path = std::ffi::OsStr::new(".");
+        assert!(find_executable_on_path("mytool", Some(rel_path)).is_none());
+
+        let joined = std::env::join_paths([Path::new("relative_dir"), bin_dir.as_path()]).unwrap();
+        let found = find_executable_on_path("mytool", Some(&joined)).unwrap();
+        assert_eq!(found, std::fs::canonicalize(&exe).unwrap());
+    }
 }
