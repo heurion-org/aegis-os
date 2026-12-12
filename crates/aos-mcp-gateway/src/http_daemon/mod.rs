@@ -875,7 +875,7 @@ mod tests {
             "POST /v1/tenants/keys HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{{",
             MAX_PRE_AUTH_BODY_BYTES + 1
         );
-        stream.write_all(req.as_bytes()).await.unwrap();
+        let _ = stream.write_all(req.as_bytes()).await;
         let mut resp = Vec::new();
         stream.read_to_end(&mut resp).await.unwrap();
         let raw_resp = String::from_utf8_lossy(&resp);
@@ -889,7 +889,8 @@ mod tests {
             oversized_json.len(),
             oversized_json
         );
-        stream2.write_all(req2.as_bytes()).await.unwrap();
+        // On macOS, the server may close the connection right after writing 413 before `write_all` finishes.
+        let _ = stream2.write_all(req2.as_bytes()).await;
         let mut resp2 = Vec::new();
         stream2.read_to_end(&mut resp2).await.unwrap();
         assert!(

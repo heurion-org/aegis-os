@@ -989,7 +989,8 @@ mod tests {
     #[tokio::test]
     async fn atomic_export_respects_overwrite_false() {
         let tmp = tempfile::tempdir().unwrap();
-        let dst = tmp.path().join("out.txt");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let dst = root.join("out.txt");
         std::fs::write(&dst, b"original").unwrap();
         let err = export_file_atomic_from_cas_or_bytes_with_overwrite(
             None,

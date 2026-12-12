@@ -9889,7 +9889,8 @@ async fn p1_pkg_configs_hashed_in_scope_and_pip_ignores_shadow_venv() {
 #[tokio::test]
 async fn p1_fs_transfer_atomic_create_new_when_no_overwrite() {
     let tmp = tempfile::tempdir().unwrap();
-    let dst = tmp.path().join("out.bin");
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let dst = root.join("out.bin");
     fs_transfer::export_file_atomic_from_cas_or_bytes_with_overwrite(
         None,
         b"FIRST".to_vec(),
