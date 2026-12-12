@@ -120,264 +120,291 @@ pub(super) struct HostLifecycleInvocation {
     pub(super) quiet_banner: bool,
 }
 
-pub(super) fn flag_matches(arg: &str, disallowed: &[&str]) -> bool {
-    disallowed.iter().any(|&f| {
-        arg == f || (f.starts_with("--") && arg.starts_with(f) && arg.as_bytes().get(f.len()) == Some(&b'='))
-    })
+fn canonical_host_lifecycle_client_name(name: &str) -> Option<&'static str> {
+    match name {
+        "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        "opencode" => Some("opencode"),
+        "agy" | "antigravity" => Some("agy"),
+        "hermes" => Some("hermes"),
+        _ => None,
+    }
 }
 
-pub(super) fn infer_known_client_name(command: &[String]) -> Option<&'static str> {
-    if is_claude_command(command) {
-        Some("claude")
-    } else if is_codex_command(command) {
-        Some("codex")
-    } else if is_opencode_command(command) {
-        Some("opencode")
-    } else if is_hermes_command(command) {
-        Some("hermes")
-    } else if is_agy_command(command) {
-        Some("agy")
-    } else if command_binary_name(command)
-        .is_some_and(|name| name == "gemini" || name.starts_with("gemini-"))
-    {
-        Some("gemini")
-    } else {
-        None
+pub(super) fn canonical_host_lifecycle_client(command: &[String]) -> Option<&'static str> {
+    let prog = command.first()?;
+    let p = Path::new(prog);
+    if p.components().count() > 1 && !p.is_absolute() {
+        return None;
     }
+    let name = p.file_name().and_then(|s| s.to_str())?;
+    if p.components().count() == 1 && prog != name {
+        return None;
+    }
+    canonical_host_lifecycle_client_name(name)
+}
+
+fn is_safe_lifecycle_value(val: &str) -> bool {
+    !val.is_empty()
+        && !val.starts_with('-')
+        && !val.contains("..")
+        && !val.contains('/')
+        && !val.contains('\\')
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+}
+
+fn check_allowed_flags(
+    args: &[String],
+    bool_flags: &[&str],
+    value_flags: &[&str],
+    max_positionals: usize,
+) -> bool {
+    let mut idx = 0;
+    let mut positionals = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if bool_flags.contains(&arg) {
+            idx += 1;
+            continue;
+        }
+        if value_flags.contains(&arg) {
+            let Some(val) = args.get(idx + 1).map(String::as_str) else {
+                return false;
+            };
+            if !is_safe_lifecycle_value(val) {
+                return false;
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if value_flags.contains(&flag) && is_safe_lifecycle_value(val) {
+                idx += 1;
+                continue;
+            }
+            return false;
+        }
+        if arg.starts_with('-') {
+            return false;
+        }
+        if positionals < max_positionals && is_safe_lifecycle_value(arg) {
+            positionals += 1;
+            idx += 1;
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 /// Classify host CLI self-update / install / uninstall invocations that must write to
 /// host toolchain locations outside Seatbelt / bubblewrap read-only mounts.
-/// Rejects `--` separators and any prompt/session/execution/config-injection flags to prevent
-/// prompt smuggling into unsandboxed host execution.
+/// Uses a strict canonical binary check and per-client allowlist of permitted lifecycle
+/// subcommands and flags to prevent prompt/flag smuggling into unsandboxed host execution.
 pub(super) fn classify_host_lifecycle_subcommand(command: &[String]) -> Option<HostLifecycleInvocation> {
     if command.len() < 2 || command.iter().any(|a| a == "--") {
         return None;
     }
+    let client = canonical_host_lifecycle_client(command)?;
 
-    if is_agy_command(command) {
-        let sub = command[1].as_str();
-        if matches!(sub, "update" | "self-update" | "install")
-            && !command[2..].iter().any(|a| {
-                flag_matches(
-                    a,
+    match client {
+        "agy" => {
+            let sub = command[1].as_str();
+            if matches!(sub, "update" | "self-update" | "install" | "uninstall")
+                && check_allowed_flags(
+                    &command[2..],
                     &[
-                        "-p",
-                        "--print",
-                        "--prompt",
-                        "--prompt-interactive",
-                        "-i",
-                        "-c",
-                        "--continue",
-                        "--conversation",
-                        "--agent",
-                        "--mode",
-                        "--model",
-                        "--settings",
-                        "--add-dir",
-                        "--dangerously-skip-permissions",
-                        "--remote-agent",
-                        "--remote-control",
-                        "acp",
-                        "mcp",
-                        "plugin",
-                        "plugins",
+                        "--skip-path",
+                        "--check",
+                        "--yes",
+                        "-y",
+                        "--force",
+                        "--quiet",
+                        "-q",
+                        "--help",
+                        "-h",
+                        "--version",
+                        "-V",
                     ],
+                    &["--channel"],
+                    0,
                 )
-            })
-        {
-            return Some(HostLifecycleInvocation {
-                client: "agy",
-                subcommand: sub.to_string(),
-                quiet_banner: false,
-            });
-        }
-        return None;
-    }
-
-    if is_claude_command(command) {
-        let sub = command[1].as_str();
-        if matches!(sub, "update" | "upgrade" | "install")
-            && !command[2..].iter().any(|a| {
-                flag_matches(
-                    a,
-                    &[
-                        "-p",
-                        "--print",
-                        "--prompt",
-                        "-c",
-                        "--continue",
-                        "-r",
-                        "--resume",
-                        "--dangerously-skip-permissions",
-                        "--allow-dangerously-skip-permissions",
-                        "--settings",
-                        "--mcp-config",
-                        "--agents",
-                        "--agent",
-                        "--system-prompt",
-                        "--append-system-prompt",
-                        "--plugin-dir",
-                        "--add-dir",
-                        "--tools",
-                        "--allowedTools",
-                        "--allowed-tools",
-                        "-w",
-                        "--worktree",
-                        "--bg",
-                        "--background",
-                    ],
-                )
-            })
-        {
-            return Some(HostLifecycleInvocation {
-                client: "claude",
-                subcommand: sub.to_string(),
-                quiet_banner: false,
-            });
-        }
-        return None;
-    }
-
-    if is_opencode_command(command) {
-        let mut idx = 1;
-        while let Some(arg) = command.get(idx).map(String::as_str) {
-            if arg == "--print-logs" || arg.starts_with("--log-level=") {
-                idx += 1;
-            } else if arg == "--log-level" {
-                idx += 2;
-            } else {
-                break;
-            }
-        }
-        let sub = command.get(idx).map(String::as_str)?;
-        if matches!(sub, "upgrade" | "update" | "uninstall")
-            && !command[1..].iter().any(|a| {
-                flag_matches(
-                    a,
-                    &[
-                        "--prompt",
-                        "-c",
-                        "--continue",
-                        "-s",
-                        "--session",
-                        "--auto",
-                        "--server",
-                        "--standalone",
-                        "run",
-                        "serve",
-                        "acp",
-                        "attach",
-                        "mini",
-                    ],
-                )
-            })
-        {
-            return Some(HostLifecycleInvocation {
-                client: "opencode",
-                subcommand: sub.to_string(),
-                quiet_banner: false,
-            });
-        }
-        return None;
-    }
-
-    if is_hermes_command(command) {
-        let sub_idx = match command.get(1).map(String::as_str) {
-            Some("update" | "uninstall") => Some(1),
-            Some("-p" | "--profile")
-                if command
-                    .get(2)
-                    .is_some_and(|p| !p.is_empty() && !p.starts_with('-'))
-                    && matches!(command.get(3).map(String::as_str), Some("update" | "uninstall")) =>
             {
-                Some(3)
+                return Some(HostLifecycleInvocation {
+                    client: "agy",
+                    subcommand: sub.to_string(),
+                    quiet_banner: false,
+                });
             }
-            Some(arg)
-                if arg.starts_with("--profile=")
-                    && !arg["--profile=".len()..].is_empty()
-                    && matches!(command.get(2).map(String::as_str), Some("update" | "uninstall")) =>
+            None
+        }
+        "claude" => {
+            let sub = command[1].as_str();
+            if matches!(sub, "update" | "upgrade" | "install" | "uninstall")
+                && check_allowed_flags(
+                    &command[2..],
+                    &[
+                        "--version",
+                        "-v",
+                        "-V",
+                        "--help",
+                        "-h",
+                        "--yes",
+                        "-y",
+                        "--force",
+                        "--check",
+                    ],
+                    &["--target", "--channel"],
+                    1,
+                )
             {
-                Some(2)
+                return Some(HostLifecycleInvocation {
+                    client: "claude",
+                    subcommand: sub.to_string(),
+                    quiet_banner: false,
+                });
             }
-            _ => None,
-        }?;
-        let sub = command[sub_idx].as_str();
-        if !command[sub_idx + 1..].iter().any(|a| {
-            flag_matches(
-                a,
+            None
+        }
+        "opencode" => {
+            let mut idx = 1;
+            while let Some(arg) = command.get(idx).map(String::as_str) {
+                if arg == "--print-logs" {
+                    idx += 1;
+                } else if let Some(val) = arg.strip_prefix("--log-level=") {
+                    if !is_safe_lifecycle_value(val) {
+                        return None;
+                    }
+                    idx += 1;
+                } else if arg == "--log-level" {
+                    let val = command.get(idx + 1).map(String::as_str)?;
+                    if !is_safe_lifecycle_value(val) {
+                        return None;
+                    }
+                    idx += 2;
+                } else {
+                    break;
+                }
+            }
+            let sub = command.get(idx).map(String::as_str)?;
+            if matches!(sub, "upgrade" | "update" | "uninstall")
+                && check_allowed_flags(
+                    &command[idx + 1..],
+                    &[
+                        "--print-logs",
+                        "--help",
+                        "-h",
+                        "--version",
+                        "-v",
+                        "-V",
+                        "--yes",
+                        "-y",
+                        "--force",
+                        "--check",
+                    ],
+                    &["--method", "--channel", "--log-level"],
+                    0,
+                )
+            {
+                return Some(HostLifecycleInvocation {
+                    client: "opencode",
+                    subcommand: sub.to_string(),
+                    quiet_banner: false,
+                });
+            }
+            None
+        }
+        "hermes" => {
+            let sub_idx = match command.get(1).map(String::as_str) {
+                Some("update" | "uninstall") => Some(1),
+                Some("-p" | "--profile")
+                    if command.get(2).is_some_and(|p| is_safe_lifecycle_value(p))
+                        && matches!(
+                            command.get(3).map(String::as_str),
+                            Some("update" | "uninstall")
+                        ) =>
+                {
+                    Some(3)
+                }
+                Some(arg)
+                    if arg
+                        .strip_prefix("--profile=")
+                        .is_some_and(is_safe_lifecycle_value)
+                        && matches!(
+                            command.get(2).map(String::as_str),
+                            Some("update" | "uninstall")
+                        ) =>
+                {
+                    Some(2)
+                }
+                _ => None,
+            }?;
+            let sub = command[sub_idx].as_str();
+            if check_allowed_flags(
+                &command[sub_idx + 1..],
                 &[
-                    "-z",
-                    "--resume",
-                    "-c",
-                    "--continue",
-                    "--in",
-                    "--worktree",
-                    "-w",
-                    "--accept-hooks",
-                    "--skills",
-                    "--yolo",
-                    "--tui",
-                    "--cli",
-                    "--dev",
-                    "chat",
-                    "acp",
-                    "serve",
-                    "gateway",
-                    "console",
+                    "--check",
+                    "--gateway",
+                    "--no-gateway-restart",
+                    "--yes",
+                    "-y",
+                    "--force",
+                    "--help",
+                    "-h",
+                    "--version",
+                    "-v",
+                    "-V",
                 ],
-            )
-        }) {
-            return Some(HostLifecycleInvocation {
-                client: "hermes",
-                subcommand: sub.to_string(),
-                quiet_banner: false,
-            });
+                &[],
+                0,
+            ) {
+                return Some(HostLifecycleInvocation {
+                    client: "hermes",
+                    subcommand: sub.to_string(),
+                    quiet_banner: false,
+                });
+            }
+            None
         }
-        return None;
-    }
-
-    if is_codex_command(command) {
-        let sub = command[1].as_str();
-        if matches!(sub, "update" | "upgrade" | "self-update" | "uninstall")
-            && !command[2..].iter().any(|a| {
-                flag_matches(
-                    a,
+        "codex" => {
+            let sub = command[1].as_str();
+            if matches!(sub, "update" | "upgrade" | "self-update" | "uninstall")
+                && check_allowed_flags(
+                    &command[2..],
                     &[
-                        "exec",
-                        "e",
-                        "-p",
-                        "--prompt",
-                        "-c",
-                        "--config",
-                        "--full-auto",
-                        "--dangerously-bypass-approvals-and-sandbox",
-                        "--yolo",
-                        "--cd",
-                        "-C",
-                        "--add-dir",
-                        "mcp",
-                        "mcp-server",
+                        "--check",
+                        "--yes",
+                        "-y",
+                        "--force",
+                        "--help",
+                        "-h",
+                        "--version",
+                        "-v",
+                        "-V",
                     ],
+                    &["--channel"],
+                    0,
                 )
-            })
-        {
-            return Some(HostLifecycleInvocation {
-                client: "codex",
-                subcommand: sub.to_string(),
-                quiet_banner: false,
-            });
+            {
+                return Some(HostLifecycleInvocation {
+                    client: "codex",
+                    subcommand: sub.to_string(),
+                    quiet_banner: false,
+                });
+            }
+            None
         }
+        _ => None,
     }
-
-    None
 }
 
 pub(super) fn classify_pure_info_subcommand(command: &[String]) -> Option<HostLifecycleInvocation> {
     if command.len() != 2 {
         return None;
     }
-    let client = infer_known_client_name(command)?;
+    let client = canonical_host_lifecycle_client(command)?;
     if matches!(
         command[1].as_str(),
         "--version" | "-v" | "-V" | "--help" | "-h"
@@ -403,9 +430,12 @@ pub(super) fn sanitize_host_lifecycle_path(path_os: Option<&std::ffi::OsStr>) ->
 }
 
 pub(super) fn find_in_given_path(bin: &str, path_os: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if bin.is_empty() || bin.contains('/') || bin.contains('\\') {
+        return None;
+    }
     let raw = path_os?;
     for dir in std::env::split_paths(raw) {
-        if is_aegis_shim_dir(&dir) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() || is_aegis_shim_dir(&dir) {
             continue;
         }
         let candidate = dir.join(bin);
@@ -421,16 +451,16 @@ pub(super) fn resolve_host_agent_binary(
     path_os: Option<&std::ffi::OsStr>,
 ) -> anyhow::Result<PathBuf> {
     let p = Path::new(program);
-    if p.components().count() > 1 {
-        if !p.parent().is_some_and(is_aegis_shim_dir) && p.is_file() {
-            return Ok(p.to_path_buf());
-        }
-        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-            if let Some(found) = find_in_given_path(name, path_os) {
-                return Ok(found);
-            }
-        }
-    } else if let Some(found) = find_in_given_path(program, path_os) {
+    if p.components().count() > 1 && !p.is_absolute() {
+        bail!("aos run: refusing relative binary path `{program}` for host lifecycle execution");
+    }
+    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if (p.components().count() == 1 && program != name)
+        || canonical_host_lifecycle_client_name(name).is_none()
+    {
+        bail!("aos run: `{program}` is not a canonical host lifecycle agent binary");
+    }
+    if let Some(found) = find_in_given_path(name, path_os) {
         return Ok(found);
     }
     bail!(

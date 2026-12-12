@@ -1294,6 +1294,11 @@ async fn main() -> anyhow::Result<()> {
                 &jwk,
             )?;
             config.audit_log = audit_log;
+            validate_memory_gateway_tls_args(
+                tls_cert.as_deref(),
+                tls_key.as_deref(),
+                client_ca.as_deref(),
+            )?;
             let tls = match (tls_cert.as_deref(), tls_key.as_deref()) {
                 (Some(cert), Some(key)) => Some(tls_acceptor(cert, key, client_ca.as_deref())?),
                 (None, None) => None,
@@ -1869,6 +1874,20 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_memory_gateway_tls_args(
+    tls_cert: Option<&Path>,
+    tls_key: Option<&Path>,
+    client_ca: Option<&Path>,
+) -> anyhow::Result<()> {
+    if client_ca.is_some() && (tls_cert.is_none() || tls_key.is_none()) {
+        anyhow::bail!("--client-ca requires --tls-cert and --tls-key");
+    }
+    if tls_cert.is_some() != tls_key.is_some() {
+        anyhow::bail!("--tls-cert and --tls-key must be provided together");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod vault_cli_tests {
     use super::*;
@@ -1974,6 +1993,34 @@ mod vault_cli_tests {
             std::fs::read_to_string(existing_base.join("upper_workspace/live.rs")).unwrap(),
             "fn live() {}\n"
         );
+    }
+
+    #[test]
+    fn memory_gateway_rejects_client_ca_without_tls_cert_and_key() {
+        let ca = Path::new("/tmp/ca.pem");
+        let cert = Path::new("/tmp/cert.pem");
+        let key = Path::new("/tmp/key.pem");
+
+        let err_both_missing = validate_memory_gateway_tls_args(None, None, Some(ca))
+            .expect_err("--client-ca without cert/key must fail");
+        assert!(err_both_missing
+            .to_string()
+            .contains("--client-ca requires --tls-cert and --tls-key"));
+
+        let err_missing_key = validate_memory_gateway_tls_args(Some(cert), None, Some(ca))
+            .expect_err("--client-ca without key must fail");
+        assert!(err_missing_key
+            .to_string()
+            .contains("--client-ca requires --tls-cert and --tls-key"));
+
+        let err_missing_cert = validate_memory_gateway_tls_args(None, Some(key), Some(ca))
+            .expect_err("--client-ca without cert must fail");
+        assert!(err_missing_cert
+            .to_string()
+            .contains("--client-ca requires --tls-cert and --tls-key"));
+
+        assert!(validate_memory_gateway_tls_args(None, None, None).is_ok());
+        assert!(validate_memory_gateway_tls_args(Some(cert), Some(key), Some(ca)).is_ok());
     }
 }
 

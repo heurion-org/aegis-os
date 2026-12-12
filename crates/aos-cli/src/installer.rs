@@ -27,7 +27,7 @@ use uninstall::*;
 use upgrade::*;
 pub(crate) use doctor::{install_enforced_shims_with_options, run_doctor};
 pub(crate) use uninstall::{run_uninstall, UninstallOptions};
-pub(crate) use upgrade::{run_upgrade, verify_openssh_signature, UpgradeOptions};
+pub(crate) use upgrade::{run_upgrade, validate_release_tag, verify_openssh_signature, UpgradeOptions};
 
 fn is_aegis_hook_command(cmd: &str) -> bool {
     cmd.contains("agy-hook")
@@ -985,16 +985,15 @@ pub(crate) async fn setup_agy_workspace(
 
     let rt_str = runtime_dir.to_string_lossy();
     let strict_flag = if strict_cow { " --strict-cow" } else { "" };
-    let sh_single_esc = |s: &str| -> String { s.replace('\'', "'\\''") };
     let hook_cmd = |event_name: &str, fallback_json_fmt: &str| -> String {
         format!(
-            "sh -c 'if command -v aegis-os >/dev/null 2>&1; then exec aegis-os --org \"{}\" --agent auto --role \"{}\" --workspace \"..\" --runtime-dir \"{}\" agy-hook --event {}{}; else printf \"{}\\n\"; fi'",
-            sh_single_esc(org),
-            sh_single_esc(role),
-            sh_single_esc(&rt_str),
+            "sh -c 'if command -v aegis-os >/dev/null 2>&1; then exec aegis-os --org \"$1\" --agent auto --role \"$2\" --workspace \"..\" --runtime-dir \"$3\" agy-hook --event {}{}; else printf \"{}\\n\"; fi' sh {} {} {}",
             event_name,
             strict_flag,
-            fallback_json_fmt
+            fallback_json_fmt,
+            shell_single_quote(org),
+            shell_single_quote(role),
+            shell_single_quote(&rt_str),
         )
     };
 
@@ -1938,6 +1937,70 @@ mod install_tests {
                 assert_eq!(parsed, json!({}));
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_agy_workspace_hooks_do_not_execute_shell_injection_in_org_or_role() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        let rt = tmp.path().join("runtime");
+        let bin_dir = tmp.path().join("bin");
+        let pwn_org = tmp.path().join("pwn_org");
+        let pwn_role = tmp.path().join("pwn_role");
+        let args_log = tmp.path().join("aegis_args.log");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_aegis = bin_dir.join("aegis-os");
+        std::fs::write(
+            &fake_aegis,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nprintf '{{\"decision\":\"allow\"}}\\n'\n",
+                super::shell_single_quote(&args_log.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_aegis, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let evil_org = format!("$(touch {})", pwn_org.display());
+        let evil_role = format!("`touch {}`", pwn_role.display());
+        setup_agy_workspace(&ws, &evil_org, "auto", &evil_role, &rt, false)
+            .await
+            .unwrap();
+
+        let hooks_val: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(ws.join(".agents/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let pre_tool_cmd = hooks_val["aegis-os-runtime-guard"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+
+        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", pre_tool_cmd])
+            .env("PATH", path_env)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cmd failed: {pre_tool_cmd} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!pwn_org.exists(), "command substitution in org executed!");
+        assert!(!pwn_role.exists(), "backtick injection in role executed!");
+
+        let recorded_args: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(recorded_args.contains(&evil_org), "org mismatch: {recorded_args:?}");
+        assert!(recorded_args.contains(&evil_role), "role mismatch: {recorded_args:?}");
     }
 
     #[tokio::test]

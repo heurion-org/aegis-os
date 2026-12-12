@@ -833,16 +833,16 @@ fn build_fail_safe_hook_response(
         _ => {}
     }
 
-    if is_claude_payload {
-        json!({})
-    } else if enforced {
+    if enforced {
         format_hook_output_json(
             hook_decision(
                 "ask",
                 "Aegis OS session broker is unavailable; human confirmation required.",
             ),
-            false,
+            is_claude_payload,
         )
+    } else if is_claude_payload {
+        json!({})
     } else {
         json!({ "decision": "allow" })
     }
@@ -2187,8 +2187,8 @@ mod fail_safe_hook_tests {
         );
         assert_eq!(wtf_cred_deny["decision"], "deny");
 
-        // Enforced fallback for unknown/untrusted native tools emits valid "ask" (never `{}`) for AGY,
-        // while Claude Code receives valid `{}` pass-through.
+        // Enforced fallback for unknown/untrusted native tools emits valid "ask" (never `{}`)
+        // for both AGY and Claude Code, while unenforced Claude Code passes through `{}`.
         let agy_enforced_ask = build_fail_safe_hook_response(
             "PreToolUse",
             &json!({ "toolCall": { "name": "read_file", "args": { "Path": "/tmp/nonexistent-ws/src/main.rs" } } }),
@@ -2199,7 +2199,7 @@ mod fail_safe_hook_tests {
         );
         assert_eq!(agy_enforced_ask["decision"], "ask");
 
-        let claude_pass = build_fail_safe_hook_response(
+        let claude_enforced_ask = build_fail_safe_hook_response(
             "PreToolUse",
             &json!({ "tool_name": "Read", "tool_input": { "file_path": "/tmp/nonexistent-ws/src/main.rs" } }),
             ws,
@@ -2207,7 +2207,20 @@ mod fail_safe_hook_tests {
             true,
             true,
         );
-        assert_eq!(claude_pass, json!({}));
+        assert_eq!(
+            claude_enforced_ask["hookSpecificOutput"]["permissionDecision"],
+            "ask"
+        );
+
+        let claude_unenforced_pass = build_fail_safe_hook_response(
+            "PreToolUse",
+            &json!({ "tool_name": "Read", "tool_input": { "file_path": "/tmp/nonexistent-ws/src/main.rs" } }),
+            ws,
+            "aegis-os",
+            true,
+            false,
+        );
+        assert_eq!(claude_unenforced_pass, json!({}));
     }
 
     #[tokio::test]

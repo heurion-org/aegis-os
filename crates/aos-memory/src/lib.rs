@@ -221,12 +221,18 @@ pub fn tag_hierarchy_matches(granted: &str, tag: &str) -> bool {
     if granted.is_empty() || tag.is_empty() {
         return false;
     }
-    if granted == "*" || granted == tag {
+    if granted == "*" {
         return true;
+    }
+    if granted == "/" || granted == ":" {
+        return false;
     }
     if let Some(prefix) = granted.strip_suffix('*') {
         if prefix.is_empty() {
             return true;
+        }
+        if prefix == "/" || prefix == ":" {
+            return false;
         }
         if prefix.ends_with('/') || prefix.ends_with(':') {
             return tag.starts_with(prefix);
@@ -236,8 +242,8 @@ pub fn tag_hierarchy_matches(granted: &str, tag: &str) -> bool {
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with('/') || rest.starts_with(':'));
     }
-    if granted == "/" || granted == ":" {
-        return false;
+    if granted == tag {
+        return true;
     }
     if let Some(rest) = tag.strip_prefix(granted) {
         return granted.ends_with('/')
@@ -400,7 +406,18 @@ pub enum RemoteAccessError {
     ScopeDenied,
 }
 
+fn is_safe_endpoint(request_endpoint: &str) -> bool {
+    !request_endpoint.is_empty()
+        && !request_endpoint.bytes().any(|b| b.is_ascii_control())
+        && !request_endpoint.contains("..")
+        && !request_endpoint.contains('\\')
+        && !request_endpoint.to_ascii_lowercase().contains("%2e")
+}
+
 fn endpoint_matches(allowed: &str, request_endpoint: &str) -> bool {
+    if !is_safe_endpoint(request_endpoint) {
+        return false;
+    }
     let allowed = allowed.trim();
     if allowed.is_empty() {
         return false;
@@ -445,6 +462,9 @@ pub fn validate_remote_identity(
     if claims.expires_at_ms.saturating_sub(now_ms) > max_ttl_ms {
         return Err(RemoteAccessError::TokenTtlTooLong);
     }
+    if !is_safe_endpoint(request_endpoint) {
+        return Err(RemoteAccessError::EndpointNotAllowed);
+    }
     if !profile.allowed_endpoints.is_empty()
         && !profile
             .allowed_endpoints
@@ -479,29 +499,26 @@ pub fn scope_allows(scopes: &MemoryScopes, action: MemoryAction, resource: &str)
         MemoryAction::Write | MemoryAction::Delete => &scopes.write,
     };
     if let Some(key) = resource.strip_prefix("memory:key:") {
-        if scope.deny_keys.iter().any(|denied| denied == key) {
+        if key.is_empty() || scope.deny_keys.iter().any(|denied| denied == key) {
             return false;
         }
+        return scope.keys.iter().any(|granted| granted == key);
     }
     if let Some(tag) = resource.strip_prefix("memory:tag:") {
-        if scope
-            .deny_tags
-            .iter()
-            .any(|denied| tag_hierarchy_matches(denied, tag))
+        if tag.is_empty()
+            || scope
+                .deny_tags
+                .iter()
+                .any(|denied| tag_hierarchy_matches(denied, tag))
         {
             return false;
         }
-        if scope
+        return scope
             .tags
             .iter()
-            .any(|granted| tag_hierarchy_matches(granted, tag))
-        {
-            return true;
-        }
+            .any(|granted| tag_hierarchy_matches(granted, tag));
     }
-    scope_resources(scope)
-        .iter()
-        .any(|pattern| pattern_matches(pattern, resource))
+    false
 }
 
 #[cfg(test)]
@@ -894,5 +911,73 @@ mod tests {
             validate_remote_identity(&profile, &claims, false, "/v1/memory-evil", 1_000_000),
             Err(RemoteAccessError::EndpointNotAllowed)
         );
+        assert_eq!(
+            validate_remote_identity(&profile, &claims, false, "/v1/memory/../admin", 1_000_000),
+            Err(RemoteAccessError::EndpointNotAllowed)
+        );
+        assert_eq!(
+            validate_remote_identity(
+                &profile,
+                &claims,
+                false,
+                "/v1/memory/%2e%2e/admin",
+                1_000_000
+            ),
+            Err(RemoteAccessError::EndpointNotAllowed)
+        );
+        assert_eq!(
+            validate_remote_identity(
+                &profile,
+                &claims,
+                false,
+                "/v1/memory\\admin",
+                1_000_000
+            ),
+            Err(RemoteAccessError::EndpointNotAllowed)
+        );
+        assert_eq!(
+            validate_remote_identity(
+                &profile,
+                &claims,
+                false,
+                "/v1/memory\r\n",
+                1_000_000
+            ),
+            Err(RemoteAccessError::EndpointNotAllowed)
+        );
+    }
+
+    #[test]
+    fn scope_allows_and_tag_hierarchy_enforce_boundaries_and_reject_bare_wildcard_delimiters() {
+        assert!(!tag_hierarchy_matches("/*", "/etc"));
+        assert!(!tag_hierarchy_matches("/*", "/*"));
+        assert!(!tag_hierarchy_matches(":*", ":secret"));
+        assert!(!tag_hierarchy_matches(":*", ":*"));
+        assert!(!tag_hierarchy_matches(":", ":secret"));
+
+        let scopes = MemoryScopes {
+            read: scope(&["notes*"], &["note.exact"]),
+            write: MemoryScope::default(),
+        };
+        assert!(scope_allows(
+            &scopes,
+            MemoryAction::Read,
+            "memory:tag:notes/work"
+        ));
+        assert!(!scope_allows(
+            &scopes,
+            MemoryAction::Read,
+            "memory:tag:notes_secret"
+        ));
+        assert!(scope_allows(
+            &scopes,
+            MemoryAction::Read,
+            "memory:key:note.exact"
+        ));
+        assert!(!scope_allows(
+            &scopes,
+            MemoryAction::Read,
+            "memory:key:note.exact_other"
+        ));
     }
 }

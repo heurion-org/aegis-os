@@ -754,7 +754,14 @@ pub(crate) fn verify_mcp_token(token: &str, jwk: &str) -> anyhow::Result<RemoteT
         },
         jwk,
     )?;
-    Ok(verify_token(token, &config)?)
+    let claims = verify_token(token, &config)?;
+    if claims.profile != "local" {
+        anyhow::bail!("unexpected memory token profile '{}'", claims.profile);
+    }
+    if claims.audience != config.profile.audience {
+        anyhow::bail!("unexpected memory token audience '{}'", claims.audience);
+    }
+    Ok(claims)
 }
 
 pub(crate) fn scopes_for_tool(name: &str, args: &Value) -> Option<MemoryScopes> {
@@ -875,9 +882,39 @@ fn validate_cached_session_token(
     Ok(resp["valid"].as_bool().unwrap_or(false))
 }
 
+fn verify_static_session_in_auth_db(
+    auth_db_path: &Path,
+    session_id: &str,
+    token: &str,
+) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(auth_db_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing symlink at '{}'", auth_db_path.display());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    let store = aos_memory_server::AuthStore::open(auth_db_path)?;
+    use sha2::Digest;
+    let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
+    Ok(store
+        .verify_active_session(session_id, &token_hash)?
+        .is_some())
+}
+
 pub(crate) fn ensure_mcp_claims(
     auth: &mut McpAuth,
     requested: Option<&MemoryScopes>,
+) -> anyhow::Result<RemoteTokenClaims> {
+    ensure_mcp_claims_with_auth_db(auth, requested, &default_auth_db_path())
+}
+
+fn ensure_mcp_claims_with_auth_db(
+    auth: &mut McpAuth,
+    requested: Option<&MemoryScopes>,
+    auth_db_path: &Path,
 ) -> anyhow::Result<RemoteTokenClaims> {
     if let (Some(token), Some(claims)) = (&auth.token, &auth.claims) {
         let fresh = claims.expires_at_ms > chrono::Utc::now().timestamp_millis() + 5_000;
@@ -904,6 +941,20 @@ pub(crate) fn ensure_mcp_claims(
                         auth.token = None;
                         auth.claims = None;
                         anyhow::bail!("cached memory session is revoked or inactive");
+                    }
+                    Err(err) => {
+                        auth.token = None;
+                        auth.claims = None;
+                        return Err(err);
+                    }
+                }
+            } else {
+                match verify_static_session_in_auth_db(auth_db_path, &claims.session_id, token) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        auth.token = None;
+                        auth.claims = None;
+                        anyhow::bail!("memory session is missing, revoked, or expired");
                     }
                     Err(err) => {
                         auth.token = None;
@@ -1472,5 +1523,126 @@ mod tests {
                 write: Default::default(),
             }
         ));
+    }
+
+    #[test]
+    fn verify_mcp_token_enforces_local_profile_and_audience() {
+        let tmp = tempfile::tempdir().unwrap();
+        let issuer =
+            aos_memory_server::TokenIssuer::load_or_generate(tmp.path().join("secrets")).unwrap();
+        let jwk = serde_json::to_string(issuer.public_jwk()).unwrap();
+        let expires_at_ms = chrono::Utc::now().timestamp_millis() + 60_000;
+
+        let valid_tok = issuer
+            .issue(&aos_memory_server::IssueClaims {
+                session_id: "sess-local".to_string(),
+                agent_id: "claude".to_string(),
+                expires_at_ms,
+                scopes: MemoryScopes::default(),
+                profile: "local".to_string(),
+                audience: "local".to_string(),
+            })
+            .unwrap();
+        assert!(verify_mcp_token(&valid_tok, &jwk).is_ok());
+
+        let wrong_profile = issuer
+            .issue(&aos_memory_server::IssueClaims {
+                session_id: "sess-remote".to_string(),
+                agent_id: "claude".to_string(),
+                expires_at_ms,
+                scopes: MemoryScopes::default(),
+                profile: "remote".to_string(),
+                audience: "local".to_string(),
+            })
+            .unwrap();
+        assert!(verify_mcp_token(&wrong_profile, &jwk)
+            .unwrap_err()
+            .to_string()
+            .contains("profile"));
+
+        let wrong_audience = issuer
+            .issue(&aos_memory_server::IssueClaims {
+                session_id: "sess-aud".to_string(),
+                agent_id: "claude".to_string(),
+                expires_at_ms,
+                scopes: MemoryScopes::default(),
+                profile: "local".to_string(),
+                audience: "https://gateway.example.com".to_string(),
+            })
+            .unwrap();
+        assert!(verify_mcp_token(&wrong_audience, &jwk)
+            .unwrap_err()
+            .to_string()
+            .contains("audience"));
+    }
+
+    #[test]
+    fn ensure_mcp_claims_static_mode_checks_auth_db_and_fails_closed_when_revoked_or_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let issuer =
+            aos_memory_server::TokenIssuer::load_or_generate(tmp.path().join("secrets")).unwrap();
+        let jwk = serde_json::to_string(issuer.public_jwk()).unwrap();
+        let auth_db_path = tmp.path().join(".uomp/auth.db");
+
+        let scopes = MemoryScopes {
+            read: aos_memory::MemoryScope {
+                tags: vec!["notes".to_string()],
+                ..Default::default()
+            },
+            write: Default::default(),
+        };
+        let store = aos_memory_server::AuthStore::open(&auth_db_path).unwrap();
+        let session = store
+            .create_session("claude", Some("claude"), &scopes, 30, None)
+            .unwrap();
+        let expires_at_ms = chrono::DateTime::parse_from_rfc3339(&session.expires_at)
+            .unwrap()
+            .timestamp_millis();
+        let token = issuer
+            .issue(&aos_memory_server::IssueClaims {
+                session_id: session.session_id.clone(),
+                agent_id: "claude".to_string(),
+                expires_at_ms,
+                scopes: scopes.clone(),
+                profile: "local".to_string(),
+                audience: "local".to_string(),
+            })
+            .unwrap();
+        use sha2::Digest;
+        let token_hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
+        assert!(store
+            .grant_session(&session.session_id, &scopes, &token_hash)
+            .unwrap());
+
+        let claims = verify_mcp_token(&token, &jwk).unwrap();
+        let mut auth = McpAuth {
+            bridge: None,
+            base_url: None,
+            jwk: jwk.clone(),
+            token: Some(token.clone()),
+            claims: Some(claims.clone()),
+        };
+
+        // 1. Missing auth.db -> fails closed.
+        let missing_db = tmp.path().join("nonexistent/auth.db");
+        assert!(
+            ensure_mcp_claims_with_auth_db(&mut auth, Some(&scopes), &missing_db).is_err(),
+            "missing auth.db must fail closed"
+        );
+        assert!(auth.token.is_none());
+        assert!(auth.claims.is_none());
+
+        // 2. Active session in auth.db -> succeeds.
+        auth.token = Some(token.clone());
+        auth.claims = Some(claims.clone());
+        assert!(ensure_mcp_claims_with_auth_db(&mut auth, Some(&scopes), &auth_db_path).is_ok());
+
+        // 3. Revoked session in auth.db -> fails closed.
+        assert!(store.revoke_session(&session.session_id).unwrap());
+        let err = ensure_mcp_claims_with_auth_db(&mut auth, Some(&scopes), &auth_db_path)
+            .expect_err("revoked session must fail closed");
+        assert!(err.to_string().contains("revoked"));
+        assert!(auth.token.is_none());
+        assert!(auth.claims.is_none());
     }
 }

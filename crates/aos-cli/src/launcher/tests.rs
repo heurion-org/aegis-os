@@ -1777,14 +1777,31 @@
             &["hermes", "-p", "coder", "chat"][..],
             &["hermes", "-p", "--bad", "update"][..],
             &["hermes", "update", "--yolo"][..],
+            &["hermes", "update", "-cy"][..],
+            &["hermes", "-p", "../evil", "update"][..],
             &["codex", "exec", "update"][..],
             &["unknown-tool", "update"][..],
+            // Non-canonical prefix/substring/relative binary names must be rejected.
+            &["./evil-opencode", "upgrade"][..],
+            &["./claude", "update"][..],
+            &["claude-helper", "update"][..],
+            &["/tmp/agy-evil", "update"][..],
+            // Unknown flags, combined short flags, and path-traversal args must be rejected.
+            &["agy", "update", "--unknown-flag"][..],
+            &["agy", "update", "-yh"][..],
+            &["agy", "update", "--channel", "../evil"][..],
+            &["claude", "install", "../../evil"][..],
+            &["opencode", "upgrade", "--method=../evil"][..],
         ] {
             assert!(
                 classify_host_lifecycle_subcommand(&vec_s(argv)).is_none(),
                 "must reject host lifecycle bypass for {argv:?}"
             );
         }
+
+        let agy_alias = classify_host_lifecycle_subcommand(&vec_s(&["antigravity", "update"])).unwrap();
+        assert_eq!(agy_alias.client, "agy");
+        assert_eq!(agy_alias.subcommand, "update");
 
         let ver = classify_pure_info_subcommand(&vec_s(&["agy", "--version"])).unwrap();
         assert_eq!(ver.client, "agy");
@@ -1795,6 +1812,9 @@
         assert!(
             classify_pure_info_subcommand(&vec_s(&["agy", "--version", "-p", "evil"])).is_none()
         );
+        assert!(classify_pure_info_subcommand(&vec_s(&["./evil-opencode", "--version"])).is_none());
+        assert!(classify_pure_info_subcommand(&vec_s(&["claude-helper", "--help"])).is_none());
+        assert!(classify_pure_info_subcommand(&vec_s(&["/tmp/agy-evil", "--version"])).is_none());
 
         let clean = sanitize_host_lifecycle_path(Some(std::ffi::OsStr::new(
             "/Users/u/.aegis/bin:.:relative/dir:/Users/u/.local/bin::/opt/homebrew/bin",
@@ -1812,23 +1832,56 @@
         let tmp = tempfile::tempdir().unwrap();
         let shim_dir = tmp.path().join(".aegis/bin");
         let real_dir = tmp.path().join(".local/bin");
+        let evil_dir = tmp.path().join("evil");
+        let rel_dir = tmp.path().join("rel");
         std::fs::create_dir_all(&shim_dir).unwrap();
         std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&evil_dir).unwrap();
+        std::fs::create_dir_all(&rel_dir).unwrap();
         let shim_agy = shim_dir.join("agy");
         let real_agy = real_dir.join("agy");
+        let evil_agy = evil_dir.join("agy");
+        let evil_sub = real_dir.join("agy-evil");
         std::fs::write(&shim_agy, "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::write(&real_agy, "#!/bin/sh\nexit 0\n").unwrap();
-        let joined_path = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
+        std::fs::write(&evil_agy, "#!/bin/sh\nexit 2\n").unwrap();
+        std::fs::write(&evil_sub, "#!/bin/sh\nexit 3\n").unwrap();
+        let joined_path = std::env::join_paths([
+            Path::new("."),
+            Path::new("relative/bin"),
+            shim_dir.as_path(),
+            real_dir.as_path(),
+        ])
+        .unwrap();
         let resolved =
             resolve_host_agent_binary(&shim_agy.display().to_string(), Some(&joined_path))
                 .unwrap();
         assert_eq!(resolved, real_agy);
+
+        // Non-PATH binary, relative binary path, and non-canonical binary name must be rejected.
+        let non_path_resolved =
+            resolve_host_agent_binary(&evil_agy.display().to_string(), Some(&joined_path)).unwrap();
+        assert_eq!(non_path_resolved, real_agy);
+        assert!(resolve_host_agent_binary("./claude", Some(&joined_path)).is_err());
+        assert!(resolve_host_agent_binary("claude-helper", Some(&joined_path)).is_err());
+        assert!(resolve_host_agent_binary(&evil_sub.display().to_string(), Some(&joined_path)).is_err());
+        assert!(find_in_given_path("agy", Some(std::ffi::OsStr::new(".:relative/dir"))).is_none());
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn run_inner_executes_host_lifecycle_updates_across_all_supported_agents() {
         use std::os::unix::fs::PermissionsExt;
+
+        struct PathGuard(Option<std::ffi::OsString>);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(prev) => std::env::set_var("PATH", prev),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
 
         let tmp = tempfile::tempdir().unwrap();
         let temp_home = std::fs::canonicalize(tmp.path()).unwrap();
@@ -1840,6 +1893,13 @@
         std::fs::create_dir_all(&shim_dir).unwrap();
         std::fs::create_dir_all(&project_dir).unwrap();
         std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        let _path_guard = PathGuard(std::env::var_os("PATH"));
+        let mut path_entries = vec![shim_dir.clone(), real_bin_dir.clone()];
+        if let Some(prev) = &_path_guard.0 {
+            path_entries.extend(std::env::split_paths(prev));
+        }
+        std::env::set_var("PATH", std::env::join_paths(path_entries).unwrap());
 
         for agent in ["agy", "claude", "opencode", "hermes"] {
             let real_bin = real_bin_dir.join(agent);

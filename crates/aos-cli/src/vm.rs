@@ -190,7 +190,7 @@ fn write_regular_file_0644(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn download_bytes(url: &str, max_bytes: usize, optional: bool) -> anyhow::Result<Option<Vec<u8>>> {
+fn download_bytes(url: &str, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(120))
@@ -205,36 +205,102 @@ fn download_bytes(url: &str, max_bytes: usize, optional: bool) -> anyhow::Result
             if buf.len() > max_bytes {
                 bail!("download from {url} exceeded max size ({max_bytes} bytes)");
             }
-            Ok(Some(buf))
+            Ok(buf)
         }
-        Err(ureq::Error::Status(404, _)) if optional => Ok(None),
         Err(err) => bail!("failed downloading {url}: {err}"),
     }
 }
 
-fn normalize_tag(tag: Option<&str>) -> String {
+fn normalize_tag(tag: Option<&str>) -> anyhow::Result<String> {
     let raw = tag
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(env!("CARGO_PKG_VERSION"));
-    if raw.starts_with('v') {
+    let normalized = if raw.starts_with('v') {
         raw.to_string()
     } else {
         format!("v{raw}")
-    }
+    };
+    crate::installer::validate_release_tag(&normalized)?;
+    Ok(normalized)
 }
 
-fn resolve_vm_image_base_url(tag: Option<&str>) -> String {
-    if let Some(custom) = std::env::var_os("AEGIS_VM_IMAGE_BASE_URL")
-        .map(|s| s.to_string_lossy().trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return custom.trim_end_matches('/').to_string();
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("http://"))
+        .map(|_| &url[7..])
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
     }
-    let normalized = normalize_tag(tag);
-    format!(
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((inside, after_bracket)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !after_bracket.is_empty() {
+            let Some(port_str) = after_bracket.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return inside
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port_str)) if !port_str.is_empty() && port_str.parse::<u16>().is_ok() => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_vm_image_base_url(url: &str) -> anyhow::Result<()> {
+    if let Some(rest) = url
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if !authority.is_empty() && !authority.contains('@') {
+            return Ok(());
+        }
+        bail!("invalid AEGIS_VM_IMAGE_BASE_URL '{url}'");
+    }
+    if is_loopback_http_url(url) {
+        return Ok(());
+    }
+    bail!("AEGIS_VM_IMAGE_BASE_URL must use https:// for non-loopback URLs (got '{url}')");
+}
+
+fn resolve_vm_image_base_url_with(
+    tag: Option<&str>,
+    custom_override: Option<&str>,
+) -> anyhow::Result<String> {
+    let normalized = normalize_tag(tag)?;
+    if let Some(custom) = custom_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let trimmed = custom.trim_end_matches('/').to_string();
+        validate_vm_image_base_url(&trimmed)?;
+        return Ok(trimmed);
+    }
+    Ok(format!(
         "https://github.com/heurion-org/aegis-os/releases/download/{normalized}"
-    )
+    ))
+}
+
+fn resolve_vm_image_base_url(tag: Option<&str>) -> anyhow::Result<String> {
+    let custom = std::env::var_os("AEGIS_VM_IMAGE_BASE_URL")
+        .map(|s| s.to_string_lossy().into_owned());
+    resolve_vm_image_base_url_with(tag, custom.as_deref())
 }
 
 fn ensure_safe_rel_name(raw: &str) -> anyhow::Result<&str> {
@@ -291,6 +357,19 @@ pub(crate) fn pull_vm_images(
     from_dir: Option<&Path>,
     force: bool,
 ) -> anyhow::Result<VerifiedVmImages> {
+    pull_vm_images_with_base(runtime_dir, tag, from_dir, force, None)
+}
+
+fn pull_vm_images_with_base(
+    runtime_dir: &Path,
+    tag: Option<&str>,
+    from_dir: Option<&Path>,
+    force: bool,
+    base_url_override: Option<&str>,
+) -> anyhow::Result<VerifiedVmImages> {
+    if tag.is_some() {
+        normalize_tag(tag)?;
+    }
     ensure_not_symlink(runtime_dir)?;
     let images_root = runtime_dir.join("vm-images");
     ensure_not_symlink(&images_root)?;
@@ -302,7 +381,6 @@ pub(crate) fn pull_vm_images(
     }
 
     let arch = host_vm_arch();
-    let stage_dir = tempfile::tempdir().context("creating temporary VM image staging dir")?;
     let sig_stage = tempfile::tempdir().context("creating temporary signature staging dir")?;
 
     let (manifest_bytes, manifest_sig, kernel_bytes, kernel_sig, initrd_bytes, initrd_sig, manifest) =
@@ -342,10 +420,12 @@ pub(crate) fn pull_vm_images(
             let i_sig = read_opt_sig(&i_name)?;
             (m_bytes, m_sig, k_bytes, k_sig, i_bytes, i_sig, manifest)
         } else {
-            let base = resolve_vm_image_base_url(tag);
+            let base = match base_url_override {
+                Some(explicit) => resolve_vm_image_base_url_with(tag, Some(explicit))?,
+                None => resolve_vm_image_base_url(tag)?,
+            };
             let m_url = format!("{base}/aegis-vm-{arch}-manifest.json");
-            let m_bytes = download_bytes(&m_url, MAX_MANIFEST_BYTES, false)?
-                .ok_or_else(|| anyhow::anyhow!("missing VM manifest at {m_url}"))?;
+            let m_bytes = download_bytes(&m_url, MAX_MANIFEST_BYTES)?;
             let manifest: VmImageManifest = serde_json::from_slice(&m_bytes)
                 .with_context(|| format!("parsing manifest downloaded from {m_url}"))?;
             if manifest.arch != arch {
@@ -357,20 +437,28 @@ pub(crate) fn pull_vm_images(
             let k_name = ensure_safe_rel_name(&manifest.kernel_file)?;
             let i_name = ensure_safe_rel_name(&manifest.initramfs_file)?;
 
-            let m_sig = download_bytes(&format!("{m_url}.sig"), 64 * 1024, true)?;
+            let m_sig = download_bytes(&format!("{m_url}.sig"), 64 * 1024)?;
             let k_url = format!("{base}/aegis-vm-{arch}-{k_name}");
             let i_url = format!("{base}/aegis-vm-{arch}-{i_name}");
-            let k_bytes = download_bytes(&k_url, MAX_KERNEL_BYTES, false)?
-                .ok_or_else(|| anyhow::anyhow!("missing VM kernel at {k_url}"))?;
-            let i_bytes = download_bytes(&i_url, MAX_INITRAMFS_BYTES, false)?
-                .ok_or_else(|| anyhow::anyhow!("missing VM initramfs at {i_url}"))?;
-            let k_sig = download_bytes(&format!("{k_url}.sig"), 64 * 1024, true)?;
-            let i_sig = download_bytes(&format!("{i_url}.sig"), 64 * 1024, true)?;
-            (m_bytes, m_sig, k_bytes, k_sig, i_bytes, i_sig, manifest)
+            let k_bytes = download_bytes(&k_url, MAX_KERNEL_BYTES)?;
+            let i_bytes = download_bytes(&i_url, MAX_INITRAMFS_BYTES)?;
+            let k_sig = download_bytes(&format!("{k_url}.sig"), 64 * 1024)?;
+            let i_sig = download_bytes(&format!("{i_url}.sig"), 64 * 1024)?;
+            (
+                m_bytes,
+                Some(m_sig),
+                k_bytes,
+                Some(k_sig),
+                i_bytes,
+                Some(i_sig),
+                manifest,
+            )
         };
 
-    // If any signature is present (or strict env var is set), enforce signatures across all files.
-    let require_sigs = manifest_sig.is_some()
+    // Unconditionally require OpenSSH Ed25519 signatures for all remote pulls; for local
+    // `--from-dir` bundles, enforce across all files if any signature is present or required.
+    let require_sigs = from_dir.is_none()
+        || manifest_sig.is_some()
         || kernel_sig.is_some()
         || initrd_sig.is_some()
         || std::env::var("AEGIS_VM_REQUIRE_SIGNATURE")
@@ -405,7 +493,27 @@ pub(crate) fn pull_vm_images(
         &manifest.initramfs_sha256,
     )?;
 
-    // Write verified files into staging dir and run aos_sandbox::microvm verifier before touching cache.
+    let parent_dir = dest_dir.parent().unwrap_or(runtime_dir);
+    std::fs::create_dir_all(parent_dir)
+        .with_context(|| format!("creating VM image cache parent {}", parent_dir.display()))?;
+    ensure_not_symlink(parent_dir)?;
+    ensure_not_symlink(&dest_dir)?;
+    if dest_dir.exists() {
+        for name in [
+            "manifest.json",
+            manifest.kernel_file.as_str(),
+            manifest.initramfs_file.as_str(),
+        ] {
+            ensure_not_symlink(&dest_dir.join(name))?;
+        }
+    }
+
+    // Write verified files into a sibling staging dir, run aos_sandbox::microvm verifier,
+    // and atomically swap into `dest_dir` so partial state is never exposed.
+    let stage_dir = tempfile::Builder::new()
+        .prefix(".vm-stage-")
+        .tempdir_in(parent_dir)
+        .context("creating temporary VM image staging dir")?;
     write_regular_file_0644(&stage_dir.path().join("manifest.json"), &manifest_bytes)?;
     write_regular_file_0644(
         &stage_dir.path().join(&manifest.kernel_file),
@@ -417,13 +525,42 @@ pub(crate) fn pull_vm_images(
     )?;
     let _staged = verify_cached_vm_images(stage_dir.path())?;
 
-    std::fs::create_dir_all(&dest_dir)
-        .with_context(|| format!("creating VM image cache directory {}", dest_dir.display()))?;
-    ensure_not_symlink(&dest_dir)?;
-
-    write_regular_file_0644(&dest_dir.join(&manifest.kernel_file), &kernel_bytes)?;
-    write_regular_file_0644(&dest_dir.join(&manifest.initramfs_file), &initrd_bytes)?;
-    write_regular_file_0644(&dest_dir.join("manifest.json"), &manifest_bytes)?;
+    let staged_path = stage_dir.keep();
+    if dest_dir.exists() {
+        let backup_path = parent_dir.join(format!(
+            ".vm-backup-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        if let Err(err) = std::fs::rename(&dest_dir, &backup_path) {
+            let _ = std::fs::remove_dir_all(&staged_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "moving existing VM image cache {} aside",
+                    dest_dir.display()
+                )
+            });
+        }
+        if let Err(err) = std::fs::rename(&staged_path, &dest_dir) {
+            let _ = std::fs::rename(&backup_path, &dest_dir);
+            let _ = std::fs::remove_dir_all(&staged_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "atomically installing VM image cache at {}",
+                    dest_dir.display()
+                )
+            });
+        }
+        let _ = std::fs::remove_dir_all(&backup_path);
+    } else if let Err(err) = std::fs::rename(&staged_path, &dest_dir) {
+        let _ = std::fs::remove_dir_all(&staged_path);
+        return Err(err).with_context(|| {
+            format!(
+                "atomically installing VM image cache at {}",
+                dest_dir.display()
+            )
+        });
+    }
 
     verify_cached_vm_images(&dest_dir)
 }
@@ -511,5 +648,110 @@ mod tests {
                 .expect_err("symlinked destination file must be rejected");
             assert!(err.to_string().contains("symlink"));
         }
+    }
+
+    #[test]
+    fn normalize_tag_and_base_url_enforce_validation_and_https() {
+        assert_eq!(normalize_tag(None).unwrap(), format!("v{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(normalize_tag(Some("0.7.0")).unwrap(), "v0.7.0");
+        assert_eq!(normalize_tag(Some("v0.8.0-rc.1")).unwrap(), "v0.8.0-rc.1");
+
+        for bad in ["../evil", "v0.7.0/../../x", "v0.7.0;id", "v0.7.0?x=1"] {
+            assert!(
+                normalize_tag(Some(bad)).is_err(),
+                "must reject invalid tag {bad}"
+            );
+        }
+
+        assert!(resolve_vm_image_base_url_with(None, Some("https://cdn.example.com/vm/")).is_ok());
+        assert!(resolve_vm_image_base_url_with(None, Some("http://127.0.0.1:8080/vm")).is_ok());
+        assert!(resolve_vm_image_base_url_with(None, Some("http://localhost:8080/vm")).is_ok());
+        assert!(resolve_vm_image_base_url_with(None, Some("http://[::1]:8080/vm")).is_ok());
+
+        for bad_url in [
+            "http://cdn.example.com/vm",
+            "http://192.168.1.10/vm",
+            "ftp://cdn.example.com/vm",
+            "https://user@cdn.example.com/vm",
+            "http://user@127.0.0.1:8080/vm",
+        ] {
+            assert!(
+                resolve_vm_image_base_url_with(None, Some(bad_url)).is_err(),
+                "must reject insecure/invalid base URL {bad_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_pull_fails_closed_when_signature_is_missing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let arch = host_vm_arch().to_string();
+        let kernel = b"remote-kernel-bytes".to_vec();
+        let initrd = b"remote-initrd-bytes".to_vec();
+        let manifest = VmImageManifest {
+            version: "0.7.0-test".to_string(),
+            arch: arch.clone(),
+            kernel_file: "vmlinuz".to_string(),
+            initramfs_file: "initramfs.cpio.gz".to_string(),
+            kernel_sha256: hex::encode(Sha256::digest(&kernel)),
+            initramfs_sha256: hex::encode(Sha256::digest(&initrd)),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut req_buf = [0u8; 2048];
+                        let n = stream.read(&mut req_buf).unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                        let path = req_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let manifest_path = format!("/aegis-vm-{arch}-manifest.json");
+                        if path == manifest_path {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                manifest_bytes.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&manifest_bytes);
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let base = format!("http://{addr}");
+        let err = pull_vm_images_with_base(&rt_dir, Some("v0.7.0"), None, true, Some(&base))
+            .expect_err("remote pull without .sig must fail closed");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            err.to_string().contains("404") || err.to_string().contains("failed downloading"),
+            "unexpected error: {err}"
+        );
+        let _ = server.join();
     }
 }
