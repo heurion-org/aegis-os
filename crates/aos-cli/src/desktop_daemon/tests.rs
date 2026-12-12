@@ -177,6 +177,7 @@ async fn desktop_daemon_serves_three_layer_workspaces_repo_git_ops_approvals_and
         workspaces: Arc::new(RwLock::new(BTreeMap::new())),
         workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
         tasks: Arc::new(RwLock::new(HashMap::new())),
+        task_cancels: Arc::new(RwLock::new(HashMap::new())),
         task_notify: Arc::new(Notify::new()),
         task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
         kernel: Arc::clone(&kernel),
@@ -410,6 +411,7 @@ async fn desktop_daemon_serves_three_layer_workspaces_repo_git_ops_approvals_and
         workspaces: Arc::new(RwLock::new(BTreeMap::new())),
         workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
         tasks: Arc::new(RwLock::new(HashMap::new())),
+        task_cancels: Arc::new(RwLock::new(HashMap::new())),
         task_notify: Arc::new(Notify::new()),
         task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
         kernel,
@@ -575,6 +577,7 @@ echo "Second streamed chunk"
         workspaces: Arc::new(RwLock::new(BTreeMap::new())),
         workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
         tasks: Arc::new(RwLock::new(HashMap::new())),
+        task_cancels: Arc::new(RwLock::new(HashMap::new())),
         task_notify: Arc::new(Notify::new()),
         task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
         kernel,
@@ -775,6 +778,7 @@ async fn workspace_registry_prunes_home_and_root_entries() {
         workspaces: Arc::new(RwLock::new(BTreeMap::new())),
         workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
         tasks: Arc::new(RwLock::new(HashMap::new())),
+        task_cancels: Arc::new(RwLock::new(HashMap::new())),
         task_notify: Arc::new(Notify::new()),
         task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
         kernel,
@@ -932,6 +936,7 @@ async fn desktop_daemon_disk_endpoints_require_auth_and_enforce_safe_gc_defaults
         workspaces: Arc::new(RwLock::new(BTreeMap::new())),
         workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
         tasks: Arc::new(RwLock::new(HashMap::new())),
+        task_cancels: Arc::new(RwLock::new(HashMap::new())),
         task_notify: Arc::new(Notify::new()),
         task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
         kernel,
@@ -1115,6 +1120,7 @@ async fn phase3_desktop_daemon_blocks_nested_symlink_escape_dotenv_git_and_non_l
         workspaces: Arc::new(RwLock::new(BTreeMap::new())),
         workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
         tasks: Arc::new(RwLock::new(HashMap::new())),
+        task_cancels: Arc::new(RwLock::new(HashMap::new())),
         task_notify: Arc::new(Notify::new()),
         task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
         kernel,
@@ -1339,6 +1345,7 @@ async fn desktop_daemon_cloud_status_and_sync_respect_auth_binding_and_sync_poli
         workspaces: Arc::new(RwLock::new(BTreeMap::new())),
         workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
         tasks: Arc::new(RwLock::new(HashMap::new())),
+        task_cancels: Arc::new(RwLock::new(HashMap::new())),
         task_notify: Arc::new(Notify::new()),
         task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
         kernel,
@@ -1642,6 +1649,7 @@ async fn execute_desktop_task_cloud_preflight_respects_simulate_tasks_and_record
         workspaces: Arc::new(RwLock::new(BTreeMap::new())),
         workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
         tasks: Arc::new(RwLock::new(HashMap::new())),
+        task_cancels: Arc::new(RwLock::new(HashMap::new())),
         task_notify: Arc::new(Notify::new()),
         task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
         kernel,
@@ -1680,6 +1688,7 @@ async fn execute_desktop_task_cloud_preflight_respects_simulate_tasks_and_record
             prompt: "dry run".to_string(),
             doc_refs: Vec::new(),
         },
+        tokio::sync::watch::channel(false).1,
     )
     .await;
     assert!(
@@ -1720,6 +1729,7 @@ async fn execute_desktop_task_cloud_preflight_respects_simulate_tasks_and_record
             prompt: "sync first".to_string(),
             doc_refs: Vec::new(),
         },
+        tokio::sync::watch::channel(false).1,
     )
     .await;
 
@@ -1793,6 +1803,7 @@ async fn execute_desktop_task_cloud_preflight_respects_simulate_tasks_and_record
             prompt: "graceful degrade".to_string(),
             doc_refs: Vec::new(),
         },
+        tokio::sync::watch::channel(false).1,
     )
     .await;
     let warn_steps = state
@@ -1808,7 +1819,7 @@ async fn execute_desktop_task_cloud_preflight_respects_simulate_tasks_and_record
         .find(|s| s.kind == "cloud_sync")
         .expect("expected warning cloud_sync step on offline sync failure");
     assert!(
-        warn_sync_step.summary.contains("降级"),
+        warn_sync_step.summary.contains("degraded"),
         "unexpected warning step summary: {}",
         warn_sync_step.summary
     );
@@ -1857,4 +1868,249 @@ async fn resolve_repo_root_async_rejects_symlinked_repo_and_bounds_pipe_lines() 
     assert!(first.ends_with("...[truncated]"));
     assert!(first.len() <= 64 * 1024 + 32);
     assert_eq!(second, "second");
+}
+
+#[tokio::test]
+async fn desktop_daemon_supports_one_shot_ttl_zero_tasks_list_cancel_inventory_and_error_codes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = tmp.path().join("rt");
+    let home = tmp.path().join("home");
+    let ws_dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&rt).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let kernel = Arc::new(AegisRuntimeKernel::new(&rt).await.unwrap());
+    let eval = kernel
+        .policy
+        .evaluate(&PolicyContext {
+            principal: AgentIdentity::new("personal", "claude", "writer"),
+            action: "org_artifact_fetch".to_string(),
+            target_org_id: "partner-org".to_string(),
+            target_resource: "art-oneshot".to_string(),
+            metadata: json!({ "workstation_peer_verified": true }),
+        })
+        .await
+        .unwrap();
+    let esc_id = match eval {
+        PolicyDecision::Ask { escalation_id, .. } => escalation_id,
+        other => panic!("expected Ask escalation, got {other:?}"),
+    };
+
+    let state = DesktopDaemonState {
+        runtime_dir: rt.clone(),
+        home_dir: home.clone(),
+        human_token: "aht_batch5b3_token".to_string(),
+        simulate_tasks: true,
+        aegis_bin: None,
+        workspaces: Arc::new(RwLock::new(BTreeMap::new())),
+        workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
+        tasks: Arc::new(RwLock::new(HashMap::new())),
+        task_cancels: Arc::new(RwLock::new(HashMap::new())),
+        task_notify: Arc::new(Notify::new()),
+        task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
+        kernel: Arc::clone(&kernel),
+    };
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let running_task_id = "tsk_live_cancel".to_string();
+    let ws = state
+        .build_workspace_async(ws_dir.clone(), Some("proj".into()), None, "local".into(), None)
+        .await
+        .unwrap();
+    let ws_id = ws.id.clone();
+    state.workspaces.write().await.insert(ws_id.clone(), ws);
+    state.tasks.write().await.insert(
+        running_task_id.clone(),
+        DesktopTaskRecord {
+            task_id: running_task_id.clone(),
+            workspace_id: ws_id.clone(),
+            role: "writer".to_string(),
+            resolved_agent: "claude".to_string(),
+            prompt: "long running".to_string(),
+            status: "running".to_string(),
+            enforcement: "enforced".to_string(),
+            session_id: None,
+            steps: vec![DesktopTaskStep {
+                seq: 1,
+                kind: "started".to_string(),
+                summary: "Started".to_string(),
+                detail: None,
+                raw_log: None,
+                timestamp: Utc::now().to_rfc3339(),
+            }],
+            created_at: "2026-01-01T00:00:01Z".to_string(),
+        },
+    );
+    state
+        .task_cancels
+        .write()
+        .await
+        .insert(running_task_id.clone(), cancel_tx);
+
+    let state_for_check = state.clone();
+    let listener = bind_test_loopback_listener().await;
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_desktop_router(state)).await;
+    });
+
+    let ws_id_clone = ws_id.clone();
+    let esc_id_clone = esc_id.clone();
+    let running_id_clone = running_task_id.clone();
+    let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let base = format!("http://127.0.0.1:{port}");
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(5))
+            .build();
+        let auth_hdr = "Bearer aht_batch5b3_token";
+
+        // 1. Negative TTL -> 400 INVALID_TTL
+        let neg_err = agent
+            .post(&format!("{base}/v1/approvals/{esc_id_clone}/decide"))
+            .set("Authorization", auth_hdr)
+            .send_json(json!({ "decision": "approve", "ttl_secs": -1 }));
+        match neg_err {
+            Err(ureq::Error::Status(400, resp)) => {
+                let body: Value = resp.into_json()?;
+                assert_eq!(body["code"], "INVALID_TTL");
+            }
+            other => panic!("expected 400 INVALID_TTL, got {other:?}"),
+        }
+
+        // 2. ttl_secs: 0 -> one-shot lease approved cleanly
+        let ok_one_shot: Value = agent
+            .post(&format!("{base}/v1/approvals/{esc_id_clone}/decide"))
+            .set("Authorization", auth_hdr)
+            .send_json(json!({ "decision": "approve", "ttl_secs": 0 }))?
+            .into_json()?;
+        assert_eq!(ok_one_shot["ok"], true);
+        assert_eq!(ok_one_shot["decision"], "approved");
+        assert_eq!(ok_one_shot["ttl_secs"], 0);
+        assert_eq!(ok_one_shot["one_shot"], true);
+        assert_eq!(ok_one_shot["lease"]["kind"], "one_shot");
+
+        // 3. Missing approval -> 404 APPROVAL_NOT_FOUND
+        let miss_esc = agent
+            .post(&format!("{base}/v1/approvals/esc_does_not_exist/decide"))
+            .set("Authorization", auth_hdr)
+            .send_json(json!({ "decision": "deny" }));
+        match miss_esc {
+            Err(ureq::Error::Status(404, resp)) => {
+                let body: Value = resp.into_json()?;
+                assert_eq!(body["code"], "APPROVAL_NOT_FOUND");
+            }
+            other => panic!("expected 404 APPROVAL_NOT_FOUND, got {other:?}"),
+        }
+
+        // 4. Create a simulated task & list workspace tasks
+        let created_task: Value = agent
+            .post(&format!("{base}/v1/workspaces/{ws_id_clone}/tasks"))
+            .set("Authorization", auth_hdr)
+            .send_json(json!({ "prompt": "verify list", "role": "writer" }))?
+            .into_json()?;
+        let sim_task_id = created_task["task"]["task_id"].as_str().unwrap().to_string();
+
+        // Give dry-run task a moment to complete
+        std::thread::sleep(Duration::from_millis(120));
+
+        let listed: Value = agent
+            .get(&format!("{base}/v1/workspaces/{ws_id_clone}/tasks"))
+            .set("Authorization", auth_hdr)
+            .call()?
+            .into_json()?;
+        assert_eq!(listed["workspace_id"], ws_id_clone);
+        let listed_ids: Vec<&str> = listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["task_id"].as_str())
+            .collect();
+        assert!(listed_ids.contains(&sim_task_id.as_str()));
+        assert!(listed_ids.contains(&running_id_clone.as_str()));
+
+        // Missing workspace tasks -> 404 WORKSPACE_NOT_FOUND
+        let miss_ws = agent
+            .get(&format!("{base}/v1/workspaces/ws_missing/tasks"))
+            .set("Authorization", auth_hdr)
+            .call();
+        match miss_ws {
+            Err(ureq::Error::Status(404, resp)) => {
+                let body: Value = resp.into_json()?;
+                assert_eq!(body["code"], "WORKSPACE_NOT_FOUND");
+            }
+            other => panic!("expected 404 WORKSPACE_NOT_FOUND, got {other:?}"),
+        }
+
+        // 5. Cancel running task -> 200 cancelled + signals watch receiver
+        let cancelled: Value = agent
+            .post(&format!("{base}/v1/tasks/{running_id_clone}/cancel"))
+            .set("Authorization", auth_hdr)
+            .send_json(json!({}))?
+            .into_json()?;
+        assert_eq!(cancelled["ok"], true);
+        assert_eq!(cancelled["status"], "cancelled");
+
+        // Cancelling again -> 409 TASK_NOT_CANCELLABLE
+        let conflict = agent
+            .post(&format!("{base}/v1/tasks/{running_id_clone}/cancel"))
+            .set("Authorization", auth_hdr)
+            .send_json(json!({}));
+        match conflict {
+            Err(ureq::Error::Status(409, resp)) => {
+                let body: Value = resp.into_json()?;
+                assert_eq!(body["code"], "TASK_NOT_CANCELLABLE");
+            }
+            other => panic!("expected 409 TASK_NOT_CANCELLABLE, got {other:?}"),
+        }
+
+        // Cancelling missing task -> 404 TASK_NOT_FOUND
+        let miss_task = agent
+            .post(&format!("{base}/v1/tasks/tsk_missing/cancel"))
+            .set("Authorization", auth_hdr)
+            .send_json(json!({}));
+        match miss_task {
+            Err(ureq::Error::Status(404, resp)) => {
+                let body: Value = resp.into_json()?;
+                assert_eq!(body["code"], "TASK_NOT_FOUND");
+            }
+            other => panic!("expected 404 TASK_NOT_FOUND, got {other:?}"),
+        }
+
+        // 6. MCP Inventory aligned schema & INVALID_ORG_ID validation
+        let inv: Value = agent
+            .get(&format!("{base}/v1/mcp/inventory"))
+            .set("Authorization", auth_hdr)
+            .call()?
+            .into_json()?;
+        assert_eq!(inv["org_id"], DEFAULT_PERSONAL_ORG_ID);
+        assert!(inv["summary"].is_object());
+        assert!(inv["servers"].is_array());
+        assert!(inv["entries"].is_array());
+        assert!(inv["realms"].is_array());
+        assert!(inv["bundles"].is_array());
+        assert!(inv["hot_bridged_server_ids"].is_array());
+
+        let bad_org = agent
+            .get(&format!("{base}/v1/mcp/inventory?org_id=bad%20org"))
+            .set("Authorization", auth_hdr)
+            .call();
+        match bad_org {
+            Err(ureq::Error::Status(400, resp)) => {
+                let body: Value = resp.into_json()?;
+                assert_eq!(body["code"], "INVALID_ORG_ID");
+            }
+            other => panic!("expected 400 INVALID_ORG_ID, got {other:?}"),
+        }
+
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    srv.abort();
+    outcome.unwrap();
+    assert!(*cancel_rx.borrow(), "cancel_task_handler must trigger cancel_rx");
+    let guard = state_for_check.tasks.read().await;
+    assert_eq!(guard.get(&running_task_id).unwrap().status, "cancelled");
 }

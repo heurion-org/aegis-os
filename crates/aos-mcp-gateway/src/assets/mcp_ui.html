@@ -243,9 +243,13 @@
     .dl-meta dd { margin: 0; color: var(--ink); word-break: break-all; }
     .field-block { margin-bottom: 0.75rem; }
     .field-label { display: block; font-family: var(--mono); font-size: 0.72rem; color: var(--ink-muted); margin-bottom: 0.28rem; }
+    .field-hint { font-family: var(--mono); font-size: 0.72rem; color: var(--ink-muted); margin-top: 0.25rem; }
     .status-msg { font-family: var(--mono); font-size: 0.76rem; margin-top: 0.55rem; }
     .ok-text { color: var(--accent); }
     .err-text { color: var(--danger); }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--accent); outline-offset: 2px;
+    }
 
     @media (max-width: 980px) {
       .container, .nav-inner { padding-left: 1.15rem; padding-right: 1.15rem; }
@@ -287,7 +291,7 @@
       <div class="nav-right">
         <span id="conn-badge" class="badge"><span data-zh>未连接</span><span data-en>Disconnected</span></span>
         <span id="org-badge" class="badge">org: -</span>
-        <button type="button" class="btn btn-ghost btn-sm" id="lang-btn">EN</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="lang-btn" aria-label="Switch language">EN</button>
       </div>
     </div>
   </header>
@@ -334,15 +338,15 @@
         </div>
       </div>
 
-      <div class="tabs-bar" role="tablist">
-        <button type="button" class="tab-btn active" id="tab-btn-registry" data-tab="registry">
+      <div class="tabs-bar" role="tablist" aria-label="MCP Hub Sections">
+        <button type="button" class="tab-btn active" id="tab-btn-registry" data-tab="registry" role="tab" aria-selected="true" aria-controls="panel-registry" tabindex="0">
           <span data-zh>官方市场 · 搜索与安装</span><span data-en>Official Registry · Install</span>
         </button>
-        <button type="button" class="tab-btn" id="tab-btn-installed" data-tab="installed">
+        <button type="button" class="tab-btn" id="tab-btn-installed" data-tab="installed" role="tab" aria-selected="false" aria-controls="panel-installed" tabindex="-1">
           <span data-zh>已安装 MCP · 鉴权与卸载</span><span data-en>Installed MCPs · Auth &amp; Uninstall</span>
           <span class="badge" id="tab-badge-installed" style="margin-left:0.35rem;">0</span>
         </button>
-        <button type="button" class="tab-btn" id="tab-btn-outbox" data-tab="outbox">
+        <button type="button" class="tab-btn" id="tab-btn-outbox" data-tab="outbox" role="tab" aria-selected="false" aria-controls="panel-outbox" tabindex="-1">
           <span data-zh>待审批写操作 (Outbox)</span><span data-en>Pending Outbox Writes</span>
           <span class="badge" id="tab-badge-outbox" style="margin-left:0.35rem;">0</span>
         </button>
@@ -363,17 +367,17 @@
         <span data-en>Usually auto-injected by <code>aegis-os mcp ui</code>. Paste the <code>aop_...</code> operator token if opened manually.</span>
       </p>
       <div class="search-row">
-        <input type="password" id="auth-token-input" class="input input-mono" style="flex:1; min-width:220px;" placeholder="aop_..." />
-        <input type="text" id="auth-org-input" class="input input-mono" style="width:170px;" placeholder="org_id (optional)" />
+        <input type="password" id="auth-token-input" class="input input-mono" style="flex:1; min-width:220px;" placeholder="aop_..." aria-label="Operator approval token (aop_...)" />
+        <input type="text" id="auth-org-input" class="input input-mono" style="width:170px;" placeholder="org_id (optional)" aria-label="Organization ID (optional)" />
         <button type="button" class="btn btn-primary" id="auth-connect-btn">
           <span data-zh>连接</span><span data-en>Connect</span>
         </button>
       </div>
-      <p class="status-msg err-text" id="auth-err-msg"></p>
+      <p class="status-msg err-text" id="auth-err-msg" role="alert"></p>
     </div>
 
     <!-- Tab 1: Official Registry -->
-    <section id="panel-registry">
+    <section id="panel-registry" role="tabpanel" aria-labelledby="tab-btn-registry">
       <div id="adopt-banner" class="banner banner-warn" style="display:none;">
         <div>
           <strong id="adopt-banner-title"></strong>
@@ -395,6 +399,7 @@
       <div class="search-box">
         <div class="search-row">
           <input type="text" id="registry-search-input" class="input" style="flex:1; min-width:240px;"
+            aria-label="Search Official MCP Registry or enter target URL/package"
             placeholder="Search Official MCP Registry (e.g. github, linear, sentry) or paste https://..., npm:pkg, pypi:pkg, oci:img" />
           <button type="button" class="btn btn-primary" id="registry-search-btn">
             <span data-zh>搜索 Registry</span><span data-en>Search Registry</span>
@@ -437,30 +442,34 @@
     </section>
 
     <!-- Tab 2: Installed MCPs -->
-    <section id="panel-installed" style="display:none;">
-      <p id="installed-status-msg" class="status-msg"></p>
+    <section id="panel-installed" role="tabpanel" aria-labelledby="tab-btn-installed" style="display:none;">
+      <p id="installed-status-msg" class="status-msg" role="status" aria-live="polite"></p>
       <div id="installed-list"></div>
     </section>
 
     <!-- Tab 3: Pending Outbox -->
-    <section id="panel-outbox" style="display:none;">
-      <p id="outbox-status-msg" class="status-msg"></p>
+    <section id="panel-outbox" role="tabpanel" aria-labelledby="tab-btn-outbox" style="display:none;">
+      <p id="outbox-status-msg" class="status-msg" role="status" aria-live="polite"></p>
       <div id="outbox-list"></div>
     </section>
   </main>
 
   <!-- Install Modal -->
-  <div class="modal-backdrop" id="install-modal" role="dialog" aria-modal="true">
+  <div class="modal-backdrop" id="install-modal" role="dialog" aria-modal="true" aria-labelledby="install-modal-title">
     <div class="modal-box">
       <div class="modal-head">
         <h2 class="modal-title" id="install-modal-title">Install MCP Server</h2>
-        <button type="button" class="btn btn-ghost btn-sm" id="install-modal-close">✕</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="install-modal-close" aria-label="Close install dialog">✕</button>
       </div>
       <div id="install-preview-area"></div>
       <div id="install-form-area" style="display:none;">
         <div class="field-block">
           <label class="field-label" for="inst-alias"><span data-zh>服务别名 (Server ID)</span><span data-en>Server Alias (Server ID)</span></label>
-          <input type="text" id="inst-alias" class="input input-mono" style="width:100%;" />
+          <input type="text" id="inst-alias" class="input input-mono" style="width:100%;" aria-describedby="inst-alias-hint" />
+          <div id="inst-alias-hint" class="field-hint">
+            <span data-zh>允许小写字母、数字、<code>-</code> 与 <code>_</code>（留空将自动推导）。</span>
+            <span data-en>Use lowercase letters, digits, <code>-</code>, or <code>_</code> (leave blank to auto-derive).</span>
+          </div>
         </div>
         <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:0.65rem; margin-bottom:0.75rem;">
           <div>
@@ -502,8 +511,12 @@
           </label>
           <div id="inst-stdio-env-fields"></div>
           <div style="display:flex; gap:0.45rem; margin-top:0.35rem;">
-            <input type="text" id="inst-extra-env-k" class="input input-mono" style="flex:1;" placeholder="CUSTOM_ENV_KEY" />
-            <input type="password" id="inst-extra-env-v" class="input input-mono" style="flex:1;" placeholder="Secret value" />
+            <input type="text" id="inst-extra-env-k" class="input input-mono" style="flex:1;" placeholder="CUSTOM_ENV_KEY" aria-label="Custom environment variable name" />
+            <input type="password" id="inst-extra-env-v" class="input input-mono" style="flex:1;" placeholder="Secret value" aria-label="Custom environment variable secret value" />
+          </div>
+          <div id="inst-env-hint" class="field-hint">
+            <span data-zh>若填写自定义环境变量，请同时提供变量名与密钥值。</span>
+            <span data-en>If adding a custom env var, provide both the key name and secret value.</span>
           </div>
         </div>
 
@@ -525,11 +538,11 @@
   </div>
 
   <!-- Uninstall Modal -->
-  <div class="modal-backdrop" id="uninstall-modal" role="dialog" aria-modal="true">
+  <div class="modal-backdrop" id="uninstall-modal" role="dialog" aria-modal="true" aria-labelledby="uninstall-modal-title">
     <div class="modal-box" style="max-width:480px;">
       <div class="modal-head">
         <h2 class="modal-title" id="uninstall-modal-title">Uninstall MCP Server</h2>
-        <button type="button" class="btn btn-ghost btn-sm" id="uninstall-modal-close">✕</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="uninstall-modal-close" aria-label="Close uninstall dialog">✕</button>
       </div>
       <p id="uninstall-modal-desc" style="font-size:0.88rem; color:var(--ink-secondary); margin:0 0 0.85rem;"></p>
       <div style="display:flex; flex-direction:column; gap:0.45rem; margin-bottom:1rem; font-size:0.84rem;">
@@ -633,9 +646,27 @@
     function switchTab(tab) {
       activeTab = tab;
       for (const name of ['registry', 'installed', 'outbox']) {
-        document.getElementById('panel-' + name).style.display = name === tab ? 'block' : 'none';
-        document.getElementById('tab-btn-' + name).classList.toggle('active', name === tab);
+        const isAct = name === tab;
+        document.getElementById('panel-' + name).style.display = isAct ? 'block' : 'none';
+        const btn = document.getElementById('tab-btn-' + name);
+        btn.classList.toggle('active', isAct);
+        btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+        btn.setAttribute('tabindex', isAct ? '0' : '-1');
       }
+    }
+
+    let lastModalTrigger = null;
+    function closeModals() {
+      const instOpen = document.getElementById('install-modal').classList.contains('open');
+      const uninstOpen = document.getElementById('uninstall-modal').classList.contains('open');
+      if (!instOpen && !uninstOpen) return false;
+      document.getElementById('install-modal').classList.remove('open');
+      document.getElementById('uninstall-modal').classList.remove('open');
+      if (lastModalTrigger && typeof lastModalTrigger.focus === 'function') {
+        lastModalTrigger.focus();
+      }
+      lastModalTrigger = null;
+      return true;
     }
 
     async function apiJson(path, opts) {
@@ -1065,16 +1096,19 @@
         ctrl.className = 'ctrl-row';
 
         const trustSel = document.createElement('select');
+        trustSel.setAttribute('aria-label', 'Trust level for ' + s.server_id);
         trustSel.innerHTML = '<option value="untrusted_external">trust: untrusted</option><option value="trusted_internal">trust: trusted</option>';
         trustSel.value = s.trust_level === 'trusted_internal' ? 'trusted_internal' : 'untrusted_external';
         ctrl.appendChild(trustSel);
 
         const dlpSel = document.createElement('select');
+        dlpSel.setAttribute('aria-label', 'DLP mode for ' + s.server_id);
         dlpSel.innerHTML = '<option value="pseudonymize">dlp: pseudonymize</option><option value="block">dlp: block</option><option value="off">dlp: off</option>';
         dlpSel.value = ['pseudonymize', 'block', 'off'].includes(s.dlp_mode) ? s.dlp_mode : 'pseudonymize';
         ctrl.appendChild(dlpSel);
 
         const elicitSel = document.createElement('select');
+        elicitSel.setAttribute('aria-label', 'Elicitation setting for ' + s.server_id);
         elicitSel.innerHTML = '<option value="off">elicit: off</option><option value="on">elicit: on</option>';
         elicitSel.value = s.allow_elicitation ? 'on' : 'off';
         ctrl.appendChild(elicitSel);
@@ -1083,6 +1117,7 @@
         let hostsInp = null;
         if (s.transport === 'stdio') {
           netSel = document.createElement('select');
+          netSel.setAttribute('aria-label', 'Network isolation for ' + s.server_id);
           netSel.innerHTML = '<option value="isolated">net: isolated</option><option value="host">net: host</option>';
           netSel.value = s.isolate_upstream_network ? 'isolated' : 'host';
           ctrl.appendChild(netSel);
@@ -1092,6 +1127,7 @@
           hostsInp.className = 'input input-mono';
           hostsInp.style.width = '185px';
           hostsInp.placeholder = 'Allowed hosts (csv)';
+          hostsInp.setAttribute('aria-label', 'Allowed hosts CSV for ' + s.server_id);
           hostsInp.value = Array.isArray(s.allowed_hosts) ? s.allowed_hosts.join(', ') : '';
           ctrl.appendChild(hostsInp);
         }
@@ -1154,6 +1190,7 @@
           tokInp.className = 'input input-mono';
           tokInp.style.width = '200px';
           tokInp.placeholder = 'Bearer / API key';
+          tokInp.setAttribute('aria-label', 'Bearer or API key for ' + s.server_id);
           authRow.appendChild(tokInp);
 
           const setTokBtn = document.createElement('button');
@@ -1161,6 +1198,12 @@
           setTokBtn.className = 'btn btn-ghost btn-sm';
           setTokBtn.textContent = t('写入 Token', 'Set Token');
           setTokBtn.onclick = async () => {
+            if (!tokInp.value.trim()) {
+              msgEl.className = 'status-msg err-text';
+              msgEl.textContent = t('请先输入非空的 Bearer Token 或 API Key。', 'Enter a non-empty Bearer token or API key first.');
+              tokInp.focus();
+              return;
+            }
             try {
               await apiJson('/v1/mcp/login-token', {
                 method: 'POST',
@@ -1168,7 +1211,7 @@
                   org_id: orgId,
                   server_id: s.server_id,
                   realm_id: s.auth_realm || s.server_id,
-                  token: tokInp.value
+                  token: tokInp.value.trim()
                 })
               });
               tokInp.value = '';
@@ -1209,17 +1252,30 @@
           envK.className = 'input input-mono';
           envK.style.width = '160px';
           envK.placeholder = 'ENV_KEY (e.g. API_KEY)';
+          envK.setAttribute('aria-label', 'Environment variable name for ' + s.server_id);
           const envV = document.createElement('input');
           envV.type = 'password';
           envV.className = 'input input-mono';
           envV.style.width = '200px';
           envV.placeholder = 'Secret value';
+          envV.setAttribute('aria-label', 'Environment variable secret value for ' + s.server_id);
           const envBtn = document.createElement('button');
           envBtn.type = 'button';
           envBtn.className = 'btn btn-ghost btn-sm';
           envBtn.textContent = t('密封环境变量', 'Seal Env Secret');
           envBtn.onclick = async () => {
-            if (!envK.value.trim()) return;
+            if (!envK.value.trim()) {
+              msgEl.className = 'status-msg err-text';
+              msgEl.textContent = t('请输入环境变量名（例如 API_KEY）。', 'Enter an environment variable name (e.g. API_KEY).');
+              envK.focus();
+              return;
+            }
+            if (!envV.value) {
+              msgEl.className = 'status-msg err-text';
+              msgEl.textContent = t('请输入环境变量密钥值。', 'Enter a secret value for ' + envK.value.trim() + '.');
+              envV.focus();
+              return;
+            }
             try {
               const payload = { org_id: orgId, server_id: s.server_id, env_vars: {} };
               payload.env_vars[envK.value.trim()] = envV.value;
@@ -1326,6 +1382,7 @@
     async function openInstallModal(target) {
       modalTarget = String(target || '').trim();
       if (!modalTarget) return;
+      lastModalTrigger = document.activeElement;
       modalPreview = null;
       document.getElementById('install-modal-title').textContent = t('预览并安装：', 'Preview & Install: ') + modalTarget;
       const prevEl = document.getElementById('install-preview-area');
@@ -1343,6 +1400,7 @@
       loadingP.textContent = t('正在生成安装安全预检卡 (Dry-Run)…', 'Running pre-install risk preview (Dry-Run)…');
       prevEl.appendChild(loadingP);
       document.getElementById('install-modal').classList.add('open');
+      document.getElementById('install-modal-close').focus();
 
       try {
         const allowLocal = document.getElementById('registry-allow-local-cb').checked;
@@ -1427,6 +1485,29 @@
     async function submitInstall() {
       const btn = document.getElementById('inst-confirm-btn');
       const resEl = document.getElementById('install-result-area');
+      const aliasVal = document.getElementById('inst-alias').value.trim();
+      const extraK = document.getElementById('inst-extra-env-k').value.trim();
+      const extraV = document.getElementById('inst-extra-env-v').value;
+
+      if (aliasVal && !/^[a-z0-9][a-z0-9_-]*$/.test(aliasVal)) {
+        resEl.innerHTML = '';
+        const errP = document.createElement('p');
+        errP.className = 'status-msg err-text';
+        errP.textContent = t('服务别名格式无效：仅允许小写字母、数字、- 与 _，且须以字母或数字开头。', 'Invalid Server ID: must start with lowercase letter/digit and contain only a-z, 0-9, -, _.');
+        resEl.appendChild(errP);
+        document.getElementById('inst-alias').focus();
+        return;
+      }
+      if ((extraK && !extraV) || (!extraK && extraV)) {
+        resEl.innerHTML = '';
+        const errP = document.createElement('p');
+        errP.className = 'status-msg err-text';
+        errP.textContent = t('自定义环境变量必须同时填写变量名和密钥值。', 'Provide both key name and secret value for custom environment variable.');
+        resEl.appendChild(errP);
+        document.getElementById(extraK ? 'inst-extra-env-v' : 'inst-extra-env-k').focus();
+        return;
+      }
+
       btn.disabled = true;
       resEl.innerHTML = '';
       const p = document.createElement('p');
@@ -1440,14 +1521,12 @@
           const k = inp.getAttribute('data-req-env-key');
           if (k && inp.value.trim()) envVars[k] = inp.value.trim();
         });
-        const extraK = document.getElementById('inst-extra-env-k').value.trim();
-        const extraV = document.getElementById('inst-extra-env-v').value;
         if (extraK && extraV) envVars[extraK] = extraV;
 
         const payload = {
           org_id: currentOrg || undefined,
           target: modalTarget,
-          server_id: document.getElementById('inst-alias').value.trim() || undefined,
+          server_id: aliasVal || undefined,
           scope: document.getElementById('inst-scope').value,
           trust_level: document.getElementById('inst-trust').value,
           dlp_mode: document.getElementById('inst-dlp').value,
@@ -1506,6 +1585,7 @@
     }
 
     function openUninstallModal(serverId) {
+      lastModalTrigger = document.activeElement;
       uninstallServerId = serverId;
       document.getElementById('uninstall-modal-title').textContent = t('卸载 MCP：', 'Uninstall MCP: ') + serverId;
       document.getElementById('uninstall-modal-desc').textContent = t(
@@ -1516,6 +1596,7 @@
       document.getElementById('uninst-keep-clients').checked = false;
       document.getElementById('uninstall-status-msg').textContent = '';
       document.getElementById('uninstall-modal').classList.add('open');
+      document.getElementById('uninstall-modal-close').focus();
     }
 
     async function submitUninstall() {
@@ -1535,6 +1616,7 @@
           })
         });
         document.getElementById('uninstall-modal').classList.remove('open');
+        closeModals();
         await refreshAll();
       } catch (e) {
         msg.className = 'status-msg err-text';
@@ -1563,12 +1645,18 @@
     document.getElementById('tab-btn-outbox').onclick = () => switchTab('outbox');
 
     document.getElementById('auth-connect-btn').onclick = () => {
-      const tok = document.getElementById('auth-token-input').value.trim();
+      const tokEl = document.getElementById('auth-token-input');
+      const errEl = document.getElementById('auth-err-msg');
+      const tok = tokEl.value.trim();
       const org = document.getElementById('auth-org-input').value.trim();
-      if (tok) {
-        authKey = tok;
-        sessionStorage.setItem('aegis_approve_key', authKey);
+      if (!tok) {
+        errEl.textContent = t('请输入有效的 aop_ 审批令牌。', 'Please enter a valid aop_ operator token.');
+        tokEl.focus();
+        return;
       }
+      errEl.textContent = '';
+      authKey = tok;
+      sessionStorage.setItem('aegis_approve_key', authKey);
       if (org) {
         currentOrg = org;
         sessionStorage.setItem('aegis_org_id', currentOrg);
@@ -1576,6 +1664,11 @@
       updateNavLinks();
       refreshAll();
     };
+    ['auth-token-input', 'auth-org-input'].forEach(id => {
+      document.getElementById(id).addEventListener('keydown', e => {
+        if (e.key === 'Enter') document.getElementById('auth-connect-btn').click();
+      });
+    });
 
     document.getElementById('registry-search-btn').onclick = () => {
       loadRegistry(document.getElementById('registry-search-input').value.trim(), null);
@@ -1586,8 +1679,20 @@
       }
     });
     document.getElementById('direct-install-btn').onclick = () => {
-      const val = document.getElementById('registry-search-input').value.trim();
-      if (val) openInstallModal(val);
+      const inp = document.getElementById('registry-search-input');
+      const msg = document.getElementById('registry-status-msg');
+      const val = inp.value.trim();
+      if (!val) {
+        msg.className = 'status-msg err-text';
+        msg.textContent = t(
+          '请先在搜索框输入安装目标（例如 https://...、npm:pkg、pypi:pkg 或 oci:img）。',
+          'Enter a target URL or package first (e.g. https://..., npm:pkg, pypi:pkg, or oci:img).'
+        );
+        inp.focus();
+        return;
+      }
+      msg.textContent = '';
+      openInstallModal(val);
     };
     document.getElementById('registry-load-more-btn').onclick = () => {
       if (nextCursor) loadRegistry(currentQuery, nextCursor);
@@ -1625,13 +1730,40 @@
       }
     };
 
-    document.getElementById('install-modal-close').onclick = () => document.getElementById('install-modal').classList.remove('open');
-    document.getElementById('inst-cancel-btn').onclick = () => document.getElementById('install-modal').classList.remove('open');
+    document.getElementById('install-modal-close').onclick = () => closeModals();
+    document.getElementById('inst-cancel-btn').onclick = () => closeModals();
     document.getElementById('inst-confirm-btn').onclick = () => submitInstall();
 
-    document.getElementById('uninstall-modal-close').onclick = () => document.getElementById('uninstall-modal').classList.remove('open');
-    document.getElementById('uninst-cancel-btn').onclick = () => document.getElementById('uninstall-modal').classList.remove('open');
+    document.getElementById('uninstall-modal-close').onclick = () => closeModals();
+    document.getElementById('uninst-cancel-btn').onclick = () => closeModals();
     document.getElementById('uninst-confirm-btn').onclick = () => submitUninstall();
+
+    ['install-modal', 'uninstall-modal'].forEach(id => {
+      document.getElementById(id).addEventListener('click', e => {
+        if (e.target.id === id) closeModals();
+      });
+    });
+
+    const tabOrder = ['registry', 'installed', 'outbox'];
+    tabOrder.forEach((name, idx) => {
+      document.getElementById('tab-btn-' + name).addEventListener('keydown', e => {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          const nextIdx = e.key === 'ArrowRight'
+            ? (idx + 1) % tabOrder.length
+            : (idx - 1 + tabOrder.length) % tabOrder.length;
+          const nextTab = tabOrder[nextIdx];
+          switchTab(nextTab);
+          document.getElementById('tab-btn-' + nextTab).focus();
+        }
+      });
+    });
+
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        closeModals();
+      }
+    });
 
     if (['1', 'true', 'yes'].includes((qs.get('allow_local_http') || '').toLowerCase())) {
       document.getElementById('registry-allow-local-cb').checked = true;

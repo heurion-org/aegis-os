@@ -546,9 +546,6 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 <meta name="theme-color" content="#233E33">
 <link rel="manifest" href="app/manifest.json">
 <title>Aegis OS — Remote Console · Heurion Research</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,300;0,6..72,400;1,6..72,300;1,6..72,400&family=Noto+Serif+SC:wght@300;400;500&display=swap" rel="stylesheet">
 <style>
   /* Heurion Research — Nordic / Scandinavian Editorial Design System (v6) */
   :root {
@@ -566,9 +563,9 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     --danger: #9E332E;
     --danger-soft: #F8E9E8;
     --hairline: #DFDAD0;
-    --font-serif: 'Newsreader', 'Noto Serif SC', Georgia, serif;
-    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', sans-serif;
-    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --font-serif: Georgia, 'Times New Roman', serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
     --max-w: 1120px;
   }
   *, *::before, *::after { box-sizing: border-box; }
@@ -732,6 +729,25 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   .foot-right { display: flex; flex-wrap: wrap; align-items: center; gap: 1.2rem; font-size: 0.78rem; color: var(--ink-muted); }
   .foot-link { font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.06em; color: var(--ink-secondary); }
   .hidden { display: none !important; }
+  .toast-wrap {
+    position: fixed; top: 72px; right: 18px; z-index: 90;
+    display: flex; flex-direction: column; gap: 8px; max-width: min(420px, calc(100vw - 36px));
+  }
+  .toast {
+    padding: 0.7rem 0.95rem; border: 1px solid var(--hairline);
+    background: var(--bg-elevated); color: var(--ink);
+    font-family: var(--font-mono); font-size: 0.76rem; line-height: 1.45;
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem;
+    box-shadow: 0 4px 16px rgba(21, 28, 25, 0.12);
+  }
+  .toast-err { border-left: 3px solid var(--danger); background: var(--danger-soft); color: var(--danger); }
+  .toast-warn { border-left: 3px solid var(--warn); background: var(--warn-soft); color: var(--warn); }
+  .toast-ok { border-left: 3px solid var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .approval-card {
+    padding: 0.85rem 0.95rem; border: 1px solid var(--hairline); background: var(--bg-paper); margin-top: 0.6rem;
+  }
+  .approval-meta { font-family: var(--font-mono); font-size: 0.74rem; color: var(--ink-secondary); margin: 0.35rem 0 0.6rem; word-break: break-word; }
+  .approval-diff { margin-top: 0.6rem; min-height: 80px; max-height: 260px; }
 
   @media (max-width: 900px) {
     .container, .nav-inner, main { padding-left: 1.15rem; padding-right: 1.15rem; }
@@ -776,6 +792,8 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   </div>
 </header>
 
+<div id="toast-wrap" class="toast-wrap" aria-live="polite"></div>
+
 <section class="console-header">
   <div class="container">
     <p class="label-caps">AEGIS OS · ZERO-KNOWLEDGE E2EE RELAY</p>
@@ -816,6 +834,9 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       <button id="btn-reset-key" class="danger"><span data-zh>重置密钥</span><span data-en>Reset Key</span></button>
     </div>
     <div id="setup-msg" class="muted" style="margin-top:0.65rem; font-family:var(--font-mono); font-size:0.76rem;"></div>
+    <div id="pair-retry-row" class="row hidden" style="margin-top:0.55rem;">
+      <button id="btn-retry-pair-poll" type="button" class="secondary"><span data-zh>重新检查配对状态</span><span data-en>Retry Approval Check</span></button>
+    </div>
   </section>
 
   <section id="sessions-card" class="card">
@@ -958,6 +979,29 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   let activeWs = null;
   let activeCipher = null;
   let activeSession = null;
+  let activeTab = "timeline";
+  let pairingPollSeq = 0;
+
+  function showToast(message, kind = "err", durationMs = 5500) {
+    const wrap = document.getElementById("toast-wrap");
+    if (!wrap) return;
+    const node = document.createElement("div");
+    node.className = "toast " + (kind === "ok" ? "toast-ok" : kind === "warn" ? "toast-warn" : "toast-err");
+    const span = document.createElement("span");
+    span.textContent = String(message || "");
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "secondary";
+    closeBtn.style.cssText = "padding:0.12rem 0.45rem; font-size:0.72rem;";
+    closeBtn.textContent = "✕";
+    closeBtn.onclick = () => node.remove();
+    node.appendChild(span);
+    node.appendChild(closeBtn);
+    wrap.appendChild(node);
+    if (durationMs > 0) {
+      setTimeout(() => { if (node.parentNode) node.remove(); }, durationMs);
+    }
+  }
 
   function openDb() {
     return new Promise((resolve, reject) => {
@@ -1195,23 +1239,63 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         localState.handoffSyncKeyB64 = payload.handoff_sync_key_b64;
       }
       await persistProfile();
-      msg.textContent = "Claimed pairing! Waiting for trust_cert approval if API key is set...";
+      const retryRow = document.getElementById("pair-retry-row");
+      if (retryRow) retryRow.classList.add("hidden");
       if (localState.apiKey) {
-        for (let i = 0; i < 15; i++) {
-          const devs = await apiJson("GET", "/v1/devices");
-          const me = (devs.devices || []).find((d) => d.device_id === localState.deviceId);
-          if (me && me.trust_cert) {
-            localState.trustCert = me.trust_cert;
-            await persistProfile();
-            msg.textContent = "Paired & DeviceTrustCert cached!";
-            updatePairedChrome();
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 1000));
-        }
+        await pollPairingApproval(msg);
+      } else {
+        msg.textContent = "Claimed pairing! Paste your Aegis Cloud API key above, then click Retry Approval Check.";
+        if (retryRow) retryRow.classList.remove("hidden");
       }
     } catch (err) {
       msg.textContent = "Pairing error: " + err.message;
+      showToast("Pairing error: " + err.message, "err");
+      const retryRow = document.getElementById("pair-retry-row");
+      if (retryRow) retryRow.classList.remove("hidden");
+    }
+  }
+
+  async function pollPairingApproval(msgEl) {
+    const msg = msgEl || document.getElementById("setup-msg");
+    const retryRow = document.getElementById("pair-retry-row");
+    if (retryRow) retryRow.classList.add("hidden");
+    if (!localState.apiKey) {
+      msg.textContent = "Enter your Aegis Cloud API key first to check pairing approval.";
+      if (retryRow) retryRow.classList.remove("hidden");
+      return;
+    }
+    const mySeq = ++pairingPollSeq;
+    const deadlineMs = Date.now() + 300000;
+    while (Date.now() < deadlineMs && mySeq === pairingPollSeq) {
+      const remSec = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
+      msg.textContent = `Claimed pairing! Waiting for workstation approval... (${remSec}s left)`;
+      try {
+        const devs = await apiJson("GET", "/v1/devices");
+        const me = (devs.devices || []).find((d) => d.device_id === localState.deviceId);
+        if (me && me.trust_cert) {
+          localState.trustCert = me.trust_cert;
+          await persistProfile();
+          msg.textContent = "Paired & DeviceTrustCert cached!";
+          showToast("Device paired successfully.", "ok");
+          updatePairedChrome();
+          if (retryRow) retryRow.classList.add("hidden");
+          return;
+        }
+      } catch (pollErr) {
+        const errText = pollErr && pollErr.message ? pollErr.message : String(pollErr);
+        if (errText.includes("401") || errText.includes("403")) {
+          msg.textContent = "Pairing approval check failed (" + errText + "). Verify your API key and retry.";
+          showToast("Pairing check unauthorized: " + errText, "err");
+          if (retryRow) retryRow.classList.remove("hidden");
+          return;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    if (mySeq === pairingPollSeq && !localState.trustCert) {
+      msg.textContent = "Pairing approval window expired (300s). Re-run `aegis-os devices pair` on your workstation or retry.";
+      showToast("Pairing timed out after 300s. Click Retry or re-pair.", "warn");
+      if (retryRow) retryRow.classList.remove("hidden");
     }
   }
 
@@ -1227,116 +1311,143 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
     const hostPubB64 = localState.trustedPeers[sess.host_device_id];
     if (!hostPubB64 || !localState.trustCert) {
-      appendLog("timeline-log", "Pair this browser with the workstation first.\n");
+      const m = "Pair this browser with the workstation first.";
+      appendLog("timeline-log", m + "\n");
+      showToast(m, "warn");
       return;
     }
-    const orgId = localState.orgId || sess.org_id;
-    const tk = await apiJson("POST", "/v1/relay/tickets", {
-      org_id: orgId,
-      session_id: sess.session_id,
-      device_id: localState.deviceId,
-      role: "client",
-      mode,
-    });
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}${API_BASE}${tk.ws_path}`);
-    activeWs = ws;
-    setConnBadge("Handshaking...", "warn");
+    try {
+      const orgId = localState.orgId || sess.org_id;
+      const tk = await apiJson("POST", "/v1/relay/tickets", {
+        org_id: orgId,
+        session_id: sess.session_id,
+        device_id: localState.deviceId,
+        role: "client",
+        mode,
+      });
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}${API_BASE}${tk.ws_path}`);
+      activeWs = ws;
+      setConnBadge("Handshaking...", "warn");
 
-    let hs = await AegisE2ee.initiateHandshake({
-      clientKeyPair: localState.keyPair,
-      trustCert: localState.trustCert,
-      orgId,
-      sessionId: sess.session_id,
-      hostDeviceId: sess.host_device_id,
-      requestedMode: mode,
-    });
-    let handshakeInFlight = false;
-    const sendClientHello = () => {
-      if (ws.readyState === WebSocket.OPEN && hs && hs.init && !activeCipher) {
-        ws.send(JSON.stringify({
-          envelope: "handshake",
-          handshake: "client_hello",
-          ...hs.init,
-        }));
-      }
-    };
-
-    ws.onopen = sendClientHello;
-
-    let rxQueue = Promise.resolve();
-    ws.onmessage = (ev) => {
-      let env;
-      try {
-        env = JSON.parse(ev.data);
-      } catch (_err) {
-        return;
-      }
-      if (env.envelope === "handshake" && env.handshake === "server_hello") {
-        rxQueue = rxQueue.then(async () => {
-          if (activeCipher || handshakeInFlight || !hs || !hs.state) {
-            return;
-          }
-          handshakeInFlight = true;
-          try {
-            const cipher = await AegisE2ee.completeHandshake({
-              state: hs.state,
-              accept: env,
-              hostRawPub: AegisE2ee.b64Decode(hostPubB64),
-              orgId,
-            });
-            hs.state = null;
-            hs = null;
-            activeCipher = cipher;
-            setConnBadge("E2EE Active", "ok");
-            document.getElementById("prompt-bar").style.display =
-              activeCipher.grantedMode === "interact" ? "flex" : "none";
-          } catch (err) {
-            appendLog("timeline-log", `[e2ee:handshake_error] ${err && err.message ? err.message : err}\n`);
-          } finally {
-            handshakeInFlight = false;
-          }
-        });
-      } else if (env.envelope === "encrypted") {
-        rxQueue = rxQueue.then(async () => {
-          if (!activeCipher) return;
-          try {
-            const pt = await activeCipher.decryptFrame(env);
-            const payload = JSON.parse(AegisE2ee.decoder.decode(pt));
-            if (payload.type === "pty_replay" || payload.type === "pty_out") {
-              const text = stripAnsi(AegisE2ee.decoder.decode(AegisE2ee.b64Decode(payload.data_b64)));
-              appendLog("terminal-log", text);
-              appendLog("timeline-log", text);
-            } else if (payload.type === "sideband_diff") {
-              document.getElementById("diff-log").textContent = payload.unified_diff || "(no diff)";
-            } else if (payload.type === "sideband_event") {
-              appendLog("timeline-log", `[${payload.kind}] ${payload.summary}\n`);
-            }
-          } catch (err) {
-            appendLog("timeline-log", `[e2ee:rx_error] ${err && err.message ? err.message : err}\n`);
-          }
-        });
-      } else if (env.envelope === "control") {
-        appendLog("timeline-log", `[relay:${env.control}]\n`);
-        if (env.control === "peer_joined" && env.role === "host" && !activeCipher) {
-          sendClientHello();
+      let hs = await AegisE2ee.initiateHandshake({
+        clientKeyPair: localState.keyPair,
+        trustCert: localState.trustCert,
+        orgId,
+        sessionId: sess.session_id,
+        hostDeviceId: sess.host_device_id,
+        requestedMode: mode,
+      });
+      let handshakeInFlight = false;
+      const sendClientHello = () => {
+        if (ws.readyState === WebSocket.OPEN && hs && hs.init && !activeCipher) {
+          ws.send(JSON.stringify({
+            envelope: "handshake",
+            handshake: "client_hello",
+            ...hs.init,
+          }));
         }
+      };
+
+      ws.onopen = sendClientHello;
+      ws.onerror = () => {
+        setConnBadge("Error", "err");
+        showToast("Relay WebSocket connection error.", "err");
+      };
+
+      let rxQueue = Promise.resolve();
+      ws.onmessage = (ev) => {
+        let env;
+        try {
+          env = JSON.parse(ev.data);
+        } catch (_err) {
+          return;
+        }
+        if (env.envelope === "handshake" && env.handshake === "server_hello") {
+          rxQueue = rxQueue.then(async () => {
+            if (activeCipher || handshakeInFlight || !hs || !hs.state) {
+              return;
+            }
+            handshakeInFlight = true;
+            try {
+              const cipher = await AegisE2ee.completeHandshake({
+                state: hs.state,
+                accept: env,
+                hostRawPub: AegisE2ee.b64Decode(hostPubB64),
+                orgId,
+              });
+              hs.state = null;
+              hs = null;
+              activeCipher = cipher;
+              setConnBadge("E2EE Active", "ok");
+              document.getElementById("prompt-bar").style.display =
+                activeCipher.grantedMode === "interact" ? "flex" : "none";
+            } catch (err) {
+              const msgText = err && err.message ? err.message : String(err);
+              appendLog("timeline-log", `[e2ee:handshake_error] ${msgText}\n`);
+              showToast("Handshake failed: " + msgText, "err");
+            } finally {
+              handshakeInFlight = false;
+            }
+          });
+        } else if (env.envelope === "encrypted") {
+          rxQueue = rxQueue.then(async () => {
+            if (!activeCipher) return;
+            try {
+              const pt = await activeCipher.decryptFrame(env);
+              const payload = JSON.parse(AegisE2ee.decoder.decode(pt));
+              if (payload.type === "pty_replay" || payload.type === "pty_out") {
+                const text = stripAnsi(AegisE2ee.decoder.decode(AegisE2ee.b64Decode(payload.data_b64)));
+                appendLog("terminal-log", text);
+                appendLog("timeline-log", text);
+              } else if (payload.type === "sideband_diff") {
+                document.getElementById("diff-log").textContent = payload.unified_diff || "(no diff)";
+              } else if (payload.type === "sideband_event") {
+                appendLog("timeline-log", `[${payload.kind}] ${payload.summary}\n`);
+              }
+            } catch (err) {
+              appendLog("timeline-log", `[e2ee:rx_error] ${err && err.message ? err.message : err}\n`);
+            }
+          });
+        } else if (env.envelope === "control") {
+          appendLog("timeline-log", `[relay:${env.control}]\n`);
+          if (env.control === "peer_joined" && env.role === "host" && !activeCipher) {
+            sendClientHello();
+          }
+        }
+      };
+      ws.onclose = () => {
+        setConnBadge("Disconnected", "err");
+        document.getElementById("prompt-bar").style.display = "none";
+      };
+      if (activeTab === "approve") {
+        await loadApprovals();
+      } else if (activeTab === "diff" && localState.handoffSyncKeyB64) {
+        await fetchLatestHandoff();
       }
-    };
-    ws.onclose = () => {
-      setConnBadge("Disconnected", "err");
-      document.getElementById("prompt-bar").style.display = "none";
-    };
+    } catch (err) {
+      setConnBadge("Error", "err");
+      const msgText = err && err.message ? err.message : String(err);
+      appendLog("timeline-log", `[connect_error] ${msgText}\n`);
+      showToast("Session connect failed: " + msgText, "err");
+    }
   }
 
   async function sendEncryptedInput(text) {
-    if (!activeWs || !activeCipher) return;
-    const payload = AegisE2ee.utf8(JSON.stringify({
-      type: "pty_in",
-      data_b64: AegisE2ee.b64Encode(AegisE2ee.utf8(text)),
-    }));
-    const frame = await activeCipher.encryptFrame("pty_in", payload);
-    activeWs.send(JSON.stringify({ envelope: "encrypted", ...frame }));
+    if (!activeWs || !activeCipher) {
+      showToast("Session is not connected yet.", "warn");
+      return;
+    }
+    try {
+      const payload = AegisE2ee.utf8(JSON.stringify({
+        type: "pty_in",
+        data_b64: AegisE2ee.b64Encode(AegisE2ee.utf8(text)),
+      }));
+      const frame = await activeCipher.encryptFrame("pty_in", payload);
+      activeWs.send(JSON.stringify({ envelope: "encrypted", ...frame }));
+    } catch (err) {
+      showToast("Send failed: " + (err && err.message ? err.message : err), "err");
+    }
   }
 
   const toggleBtn = document.getElementById("btn-toggle-setup");
@@ -1346,39 +1457,71 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     };
   }
   document.getElementById("btn-save-key").onclick = async () => {
-    localState.apiKey = document.getElementById("api-key").value.trim();
-    updateDashboardNavLinks(localState.apiKey);
-    await persistProfile();
-    updatePairedChrome();
-    await refreshSessions();
+    try {
+      localState.apiKey = document.getElementById("api-key").value.trim();
+      updateDashboardNavLinks(localState.apiKey);
+      await persistProfile();
+      updatePairedChrome();
+      await refreshSessions();
+    } catch (err) {
+      showToast("Failed to save key: " + (err && err.message ? err.message : err), "err");
+    }
   };
   document.getElementById("btn-pair").onclick = async () => {
-    await claimPairing();
-    if (localState.apiKey) await refreshSessions();
-  };
-  document.getElementById("btn-reset-key").onclick = async () => {
-    if (activeWs) {
-      activeWs.close();
-      activeWs = null;
+    try {
+      await claimPairing();
+      if (localState.apiKey) await refreshSessions();
+    } catch (err) {
+      showToast("Pairing failed: " + (err && err.message ? err.message : err), "err");
     }
-    activeCipher = null;
-    activeSession = null;
-    localState.apiKey = "";
-    localState.orgId = "";
-    localState.trustCert = null;
-    localState.trustedPeers = {};
-    localState.handoffSyncKeyB64 = "";
-    await persistProfile();
-    document.getElementById("api-key").value = "";
-    document.getElementById("pair-code").value = "";
-    document.getElementById("detail-card").classList.add("hidden");
-    document.getElementById("sessions-list").textContent = "Enter your Aegis Cloud API key above.";
-    document.getElementById("setup-msg").textContent = "Cleared saved key and pairing state.";
-    setConnBadge("Offline", "");
-    updateDashboardNavLinks("");
-    updatePairedChrome();
   };
-  document.getElementById("btn-refresh").onclick = refreshSessions;
+  const retryPairBtn = document.getElementById("btn-retry-pair-poll");
+  if (retryPairBtn) {
+    retryPairBtn.onclick = async () => {
+      try {
+        await pollPairingApproval();
+        if (localState.apiKey) await refreshSessions();
+      } catch (err) {
+        showToast("Retry failed: " + (err && err.message ? err.message : err), "err");
+      }
+    };
+  }
+  document.getElementById("btn-reset-key").onclick = async () => {
+    try {
+      pairingPollSeq += 1;
+      if (activeWs) {
+        activeWs.close();
+        activeWs = null;
+      }
+      activeCipher = null;
+      activeSession = null;
+      localState.apiKey = "";
+      localState.orgId = "";
+      localState.trustCert = null;
+      localState.trustedPeers = {};
+      localState.handoffSyncKeyB64 = "";
+      await persistProfile();
+      document.getElementById("api-key").value = "";
+      document.getElementById("pair-code").value = "";
+      document.getElementById("detail-card").classList.add("hidden");
+      document.getElementById("sessions-list").textContent = "Enter your Aegis Cloud API key above.";
+      document.getElementById("setup-msg").textContent = "Cleared saved key and pairing state.";
+      const retryRow = document.getElementById("pair-retry-row");
+      if (retryRow) retryRow.classList.add("hidden");
+      setConnBadge("Offline", "");
+      updateDashboardNavLinks("");
+      updatePairedChrome();
+    } catch (err) {
+      showToast("Reset failed: " + (err && err.message ? err.message : err), "err");
+    }
+  };
+  document.getElementById("btn-refresh").onclick = async () => {
+    try {
+      await refreshSessions();
+    } catch (err) {
+      showToast("Refresh failed: " + (err && err.message ? err.message : err), "err");
+    }
+  };
   document.getElementById("btn-disconnect").onclick = () => {
     if (activeWs) activeWs.close();
     document.getElementById("detail-card").classList.add("hidden");
@@ -1386,8 +1529,9 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   document.getElementById("btn-send").onclick = async () => {
     const inp = document.getElementById("prompt-input");
     if (!inp.value) return;
-    await sendEncryptedInput(inp.value + "\n");
+    const text = inp.value + "\n";
     inp.value = "";
+    await sendEncryptedInput(text);
   };
   document.getElementById("prompt-input").onkeydown = async (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey) {
@@ -1397,9 +1541,13 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   };
   document.getElementById("btn-sigint").onclick = async () => {
     if (!activeWs || !activeCipher) return;
-    const payload = AegisE2ee.utf8(JSON.stringify({ type: "pty_signal", signal: "SIGINT" }));
-    const frame = await activeCipher.encryptFrame("pty_signal", payload);
-    activeWs.send(JSON.stringify({ envelope: "encrypted", ...frame }));
+    try {
+      const payload = AegisE2ee.utf8(JSON.stringify({ type: "pty_signal", signal: "SIGINT" }));
+      const frame = await activeCipher.encryptFrame("pty_signal", payload);
+      activeWs.send(JSON.stringify({ envelope: "encrypted", ...frame }));
+    } catch (err) {
+      showToast("Failed to send SIGINT: " + (err && err.message ? err.message : err), "err");
+    }
   };
   for (const b of document.querySelectorAll(".qkey")) {
     b.onclick = () => {
@@ -1407,22 +1555,12 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       if (seq) sendEncryptedInput(seq);
     };
   }
-  for (const t of document.querySelectorAll(".tab")) {
-    t.onclick = () => {
-      for (const x of document.querySelectorAll(".tab")) {
-        x.classList.remove("active");
-        x.classList.add("secondary");
-      }
-      t.classList.add("active");
-      t.classList.remove("secondary");
-      for (const p of ["timeline", "terminal", "diff", "approve"]) {
-        document.getElementById("panel-" + p).classList.toggle("hidden", p !== t.getAttribute("data-tab"));
-      }
-    };
-  }
-  document.getElementById("btn-fetch-handoff").onclick = async () => {
-    if (!activeSession || !localState.handoffSyncKeyB64) return;
+  async function fetchLatestHandoff() {
     const el = document.getElementById("diff-log");
+    if (!activeSession || !localState.handoffSyncKeyB64) {
+      showToast("No active session or handoff sync key available.", "warn");
+      return;
+    }
     try {
       const resp = await apiJson("GET", `/v1/sessions/${activeSession.session_id}/handoff`);
       const h = resp.handoff;
@@ -1437,12 +1575,35 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       const ds = new DecompressionStream("gzip");
       const rawBuf = await new Response(new Blob([gz]).stream().pipeThrough(ds)).arrayBuffer();
       const core = JSON.parse(AegisE2ee.decoder.decode(new Uint8Array(rawBuf)));
-      el.textContent = core.context_md || "";
+      el.textContent = core.context_md || "(empty handoff context)";
     } catch (err) {
-      el.textContent = "Handoff decrypt error: " + err.message;
+      const msgText = "Handoff decrypt error: " + (err && err.message ? err.message : err);
+      el.textContent = msgText;
+      showToast(msgText, "err");
     }
-  };
-  document.getElementById("btn-load-approvals").onclick = async () => {
+  }
+  function formatApprovalPreview(esc) {
+    const ev = esc.evidence || esc.metadata || {};
+    const parts = [];
+    if (esc.target_resource) parts.push("resource=" + esc.target_resource);
+    if (ev.program) {
+      const args = Array.isArray(ev.args) && ev.args.length ? " " + ev.args.join(" ") : "";
+      parts.push("cmd=" + ev.program + args);
+    } else if (ev.script) {
+      parts.push("script=" + ev.script);
+    }
+    if (Array.isArray(ev.paths) && ev.paths.length) parts.push("paths=" + ev.paths.join(", "));
+    if (Array.isArray(ev.shadow_paths) && ev.shadow_paths.length) parts.push("shadow=" + ev.shadow_paths.join(", "));
+    if (Array.isArray(ev.packages) && ev.packages.length) parts.push("pkgs=" + ev.packages.join(", "));
+    if (ev.src_host_path) parts.push("src=" + ev.src_host_path);
+    if (ev.dst_path) parts.push("dst=" + ev.dst_path);
+    if (ev.repo) parts.push("repo=" + ev.repo);
+    if (esc.rationale) parts.push("rationale=" + esc.rationale);
+    if (esc.reason) parts.push("reason=" + esc.reason);
+    if (esc.evidence_hash) parts.push("sha256=" + String(esc.evidence_hash).slice(0, 16));
+    return parts.join(" · ");
+  }
+  async function loadApprovals() {
     const box = document.getElementById("approvals-list");
     try {
       const orgId = localState.orgId || (activeSession && activeSession.org_id) || "";
@@ -1454,33 +1615,130 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         return;
       }
       for (const esc of pending) {
-        const row = document.createElement("div");
-        row.className = "session-item";
-        const txt = document.createElement("div");
-        txt.textContent = `${esc.escalation_id} · ${esc.action || esc.reason || "boundary escalation"}`;
+        const card = document.createElement("div");
+        card.className = "approval-card";
+        const hdr = document.createElement("div");
+        hdr.className = "session-title";
+        hdr.textContent = `${esc.escalation_id} · ${esc.action || "boundary escalation"}`;
+        card.appendChild(hdr);
+
+        const meta = document.createElement("div");
+        meta.className = "approval-meta";
+        meta.textContent = formatApprovalPreview(esc) || esc.reason || "Human approval required";
+        card.appendChild(meta);
+
+        const diffBox = document.createElement("pre");
+        diffBox.className = "log approval-diff hidden";
+        card.appendChild(diffBox);
+
+        const btns = document.createElement("div");
+        btns.className = "row";
+
         const bOk = document.createElement("button");
         bOk.textContent = "Approve";
         bOk.onclick = async () => {
-          const code = document.getElementById("totp-code").value.trim();
-          await apiJson("POST", "/v1/approvals/decide", {
-            org_id: orgId,
-            escalation_id: esc.escalation_id,
-            decision: "approve",
-            totp: code,
-          });
-          document.getElementById("btn-load-approvals").click();
+          bOk.disabled = true;
+          bDeny.disabled = true;
+          try {
+            const code = document.getElementById("totp-code").value.trim();
+            await apiJson("POST", "/v1/approvals/decide", {
+              org_id: orgId,
+              escalation_id: esc.escalation_id,
+              decision: "approve",
+              totp: code,
+            });
+            showToast("Approved " + esc.escalation_id, "ok");
+            await loadApprovals();
+          } catch (err) {
+            showToast("Approve failed: " + (err && err.message ? err.message : err), "err");
+            bOk.disabled = false;
+            bDeny.disabled = false;
+          }
         };
-        row.appendChild(txt);
-        row.appendChild(bOk);
-        box.appendChild(row);
+
+        const bDeny = document.createElement("button");
+        bDeny.className = "danger";
+        bDeny.textContent = "Deny";
+        bDeny.onclick = async () => {
+          bOk.disabled = true;
+          bDeny.disabled = true;
+          try {
+            const code = document.getElementById("totp-code").value.trim();
+            await apiJson("POST", "/v1/approvals/decide", {
+              org_id: orgId,
+              escalation_id: esc.escalation_id,
+              decision: "deny",
+              totp: code || undefined,
+            });
+            showToast("Denied " + esc.escalation_id, "warn");
+            await loadApprovals();
+          } catch (err) {
+            showToast("Deny failed: " + (err && err.message ? err.message : err), "err");
+            bOk.disabled = false;
+            bDeny.disabled = false;
+          }
+        };
+
+        const bDiff = document.createElement("button");
+        bDiff.className = "secondary";
+        bDiff.textContent = "Inspect Diff";
+        bDiff.onclick = async () => {
+          if (!diffBox.classList.contains("hidden")) {
+            diffBox.classList.add("hidden");
+            return;
+          }
+          diffBox.classList.remove("hidden");
+          diffBox.textContent = "Loading diff / evidence...";
+          try {
+            const d = await apiJson("GET", "/v1/approvals/diff?escalation_id=" + encodeURIComponent(esc.escalation_id));
+            const udiff = (d.diff && d.diff.unified_diff) || d.unified_diff || "";
+            diffBox.textContent = udiff || JSON.stringify(d.diff || d.evidence || d, null, 2);
+          } catch (err) {
+            diffBox.textContent = "Failed to load diff: " + (err && err.message ? err.message : err);
+            showToast("Diff load failed: " + (err && err.message ? err.message : err), "err");
+          }
+        };
+
+        btns.appendChild(bOk);
+        btns.appendChild(bDeny);
+        btns.appendChild(bDiff);
+        card.appendChild(btns);
+        box.appendChild(card);
       }
     } catch (err) {
       box.textContent = "Error: " + err.message;
+      showToast("Failed to load approvals: " + err.message, "err");
     }
-  };
+  }
+  for (const t of document.querySelectorAll(".tab")) {
+    t.onclick = () => {
+      const targetTab = t.getAttribute("data-tab");
+      activeTab = targetTab || "timeline";
+      for (const x of document.querySelectorAll(".tab")) {
+        x.classList.remove("active");
+        x.classList.add("secondary");
+      }
+      t.classList.add("active");
+      t.classList.remove("secondary");
+      for (const p of ["timeline", "terminal", "diff", "approve"]) {
+        document.getElementById("panel-" + p).classList.toggle("hidden", p !== activeTab);
+      }
+      if (activeTab === "approve") {
+        loadApprovals();
+      } else if (activeTab === "diff") {
+        const dl = document.getElementById("diff-log");
+        if (dl && !dl.textContent.trim() && activeSession && localState.handoffSyncKeyB64) {
+          fetchLatestHandoff();
+        }
+      }
+    };
+  }
+  document.getElementById("btn-fetch-handoff").onclick = fetchLatestHandoff;
+  document.getElementById("btn-load-approvals").onclick = loadApprovals;
 
   initIdentity().catch((e) => {
     document.getElementById("dev-meta").textContent = "WebCrypto error: " + e.message;
+    showToast("WebCrypto error: " + e.message, "err");
   });
 })();
 </script>

@@ -86,7 +86,7 @@ pub(super) async fn mcp_ui_session_bootstrap(
     }
     let redirect_target = format!("/mcp-ui?{}", query_parts.join("&"));
     let cookie_val =
-        format!("aegis_mcp_ui={sid}; HttpOnly; SameSite=Strict; Path=/v1/mcp; Max-Age=43200");
+        format!("aegis_mcp_ui={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200");
 
     (
         StatusCode::SEE_OTHER,

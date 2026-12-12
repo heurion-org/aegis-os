@@ -267,6 +267,23 @@ pub fn upsert_trusted_peer(store: &mut LocalDeviceStore, peer: TrustedPeerRecord
     store.trusted_peers.push(peer);
 }
 
+pub fn validate_device_name(name_override: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = name_override else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("INVALID_DEVICE_NAME: --name cannot be empty");
+    }
+    if trimmed.len() > 128 {
+        bail!("INVALID_DEVICE_NAME: device name exceeds 128-byte limit");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        bail!("INVALID_DEVICE_NAME: device name cannot contain control characters");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 pub fn encode_pair_code(payload: &PairingQrPayload) -> Result<String> {
     let bytes = serde_json::to_vec(payload)?;
     Ok(format!("aegis-pair:{}", URL_SAFE_NO_PAD.encode(bytes)))
@@ -274,13 +291,57 @@ pub fn encode_pair_code(payload: &PairingQrPayload) -> Result<String> {
 
 pub fn decode_pair_code(raw: &str) -> Result<PairingQrPayload> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("INVALID_PAIR_CODE: pairing code cannot be empty (expected `aegis-pair:...`)");
+    }
     let b64 = trimmed
         .strip_prefix("aegis-pair:")
-        .ok_or_else(|| anyhow::anyhow!("Invalid pairing code (expected `aegis-pair:...`)"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "INVALID_PAIR_CODE: invalid pairing code prefix (expected `aegis-pair:...`)"
+            )
+        })?;
+    if b64.is_empty() {
+        bail!("INVALID_PAIR_CODE: empty payload after `aegis-pair:` prefix");
+    }
     let bytes = URL_SAFE_NO_PAD
         .decode(b64)
-        .context("Invalid base64url encoding in pairing code")?;
-    serde_json::from_slice(&bytes).context("Malformed pairing payload JSON")
+        .context("INVALID_PAIR_CODE: invalid base64url encoding in pairing code")?;
+    let payload: PairingQrPayload =
+        serde_json::from_slice(&bytes).context("INVALID_PAIR_CODE: malformed pairing payload JSON")?;
+    validate_pairing_endpoint(&payload.endpoint)?;
+    validate_path_id("org_id", &payload.org_id)?;
+    validate_path_id("pair_id", &payload.pair_id)?;
+    validate_path_id("host_device_id", &payload.host_device_id)?;
+    if payload.host_fp.trim().is_empty() {
+        bail!("INVALID_PAIR_CODE: missing host_fp in pairing payload");
+    }
+    if payload.pair_nonce.trim().is_empty() {
+        bail!("INVALID_PAIR_CODE: missing pair_nonce in pairing payload");
+    }
+    if let Some(ref sync_b64) = payload.handoff_sync_key_b64 {
+        decode_sync_key_b64(sync_b64)
+            .context("INVALID_PAIR_CODE: malformed handoff_sync_key_b64 in pairing payload")?;
+    }
+    Ok(payload)
+}
+
+/// Renders a compact terminal QR code using half-block UTF-8 glyphs (`▀`, `▄`, `█`, ` `)
+/// and low EC overhead so pairing URLs fit cleanly in standard 80-column terminals.
+pub fn render_compact_terminal_qr(data: &str) -> Option<String> {
+    let code = QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::L).ok()?;
+    let raw = code
+        .render::<unicode::Dense1x2>()
+        .dark_color(unicode::Dense1x2::Light)
+        .light_color(unicode::Dense1x2::Dark)
+        .quiet_zone(false)
+        .build();
+    let padded = raw
+        .lines()
+        .map(|line| format!(" {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(padded)
 }
 
 pub async fn pair_start_with_auth(
@@ -334,10 +395,9 @@ pub async fn pair_claim_code(
     pair_code: &str,
     device_name: Option<&str>,
 ) -> Result<(PairingQrPayload, LocalDeviceStore)> {
+    let clean_name = validate_device_name(device_name)?;
     let payload = decode_pair_code(pair_code)?;
-    validate_pairing_endpoint(&payload.endpoint)?;
-    validate_path_id("pair_id", &payload.pair_id)?;
-    let (client_key, mut store) = ensure_local_device(runtime_dir, device_name)?;
+    let (client_key, mut store) = ensure_local_device(runtime_dir, clean_name.as_deref())?;
     let claim_transcript =
         pair_claim_transcript(&payload.pair_id, &payload.pair_nonce, &payload.host_device_id);
     let claim_sig = client_key.sign(&claim_transcript)?;
@@ -359,6 +419,13 @@ pub async fn pair_claim_code(
     .await?;
 
     let pairing = &resp["pairing"];
+    if pairing["org_id"].as_str() != Some(payload.org_id.as_str()) {
+        bail!(
+            "PAIR_ORG_MISMATCH: server returned org_id '{}' which mismatches pairing code '{}'",
+            pairing["org_id"].as_str().unwrap_or(""),
+            payload.org_id
+        );
+    }
     let host_pub_b64 = pairing["host_pubkey_sec1_b64"]
         .as_str()
         .context("Missing host_pubkey_sec1_b64 in claim response")?;
@@ -503,13 +570,7 @@ pub async fn cmd_devices_pair(
         auth.org_id, payload.host_device_id
     );
     eprintln!("  Host fingerprint: {}", payload.host_fp);
-    if let Ok(code) = QrCode::new(pair_url.as_bytes()) {
-        let rendered = code
-            .render::<unicode::Dense1x2>()
-            .dark_color(unicode::Dense1x2::Light)
-            .light_color(unicode::Dense1x2::Dark)
-            .quiet_zone(true)
-            .build();
+    if let Some(rendered) = render_compact_terminal_qr(&pair_url) {
         eprintln!("\n{}", rendered);
     }
     eprintln!("Scan QR or open in phone/browser (auto-pairs with zero manual input):\n  {}\n", pair_url);
@@ -552,44 +613,58 @@ pub async fn cmd_devices_join(
     pair_code: &str,
     name_override: Option<&str>,
 ) -> Result<()> {
-    let (payload, mut store) = pair_claim_code(runtime_dir, pair_code, name_override).await?;
+    let clean_name = validate_device_name(name_override)?;
+    let _ = decode_pair_code(pair_code)?;
+    let auth = load_cloud_auth(runtime_dir).ok_or_else(|| {
+        anyhow::anyhow!(
+            "PAIR_AUTH_REQUIRED: not logged into Aegis Cloud; run `aegis-os cloud login` before `aegis-os devices join`"
+        )
+    })?;
+
+    let (payload, mut store) = pair_claim_code(runtime_dir, pair_code, clean_name.as_deref()).await?;
     eprintln!(
         "Claimed pairing '{}' for host '{}' (fp={}). Waiting for approval...",
         payload.pair_id, payload.host_device_id, payload.host_fp
     );
 
-    if let Some(auth) = load_cloud_auth(runtime_dir) {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(resp) = cloud_http_json_checked(
-                "GET",
-                &auth.endpoint,
-                "/v1/devices",
-                Some(&auth.api_key),
-                &[],
-                None,
-            )
-            .await
-            {
-                if let Some(arr) = resp.get("devices").and_then(|v| v.as_array()) {
-                    if let Some(me) = arr
-                        .iter()
-                        .find(|d| d.get("device_id").and_then(|s| s.as_str()) == Some(&store.device_id))
-                    {
-                        if let Some(cert_val) = me.get("trust_cert") {
-                            if let Ok(cert) =
-                                serde_json::from_value::<DeviceTrustCert>(cert_val.clone())
-                            {
-                                store.trust_cert = Some(cert);
-                                save_local_device_store(runtime_dir, &store)?;
-                                break;
-                            }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(resp) = cloud_http_json_checked(
+            "GET",
+            &auth.endpoint,
+            "/v1/devices",
+            Some(&auth.api_key),
+            &[],
+            None,
+        )
+        .await
+        {
+            if let Some(arr) = resp.get("devices").and_then(|v| v.as_array()) {
+                if let Some(me) = arr
+                    .iter()
+                    .find(|d| d.get("device_id").and_then(|s| s.as_str()) == Some(&store.device_id))
+                {
+                    if let Some(cert_val) = me.get("trust_cert") {
+                        if let Ok(cert) =
+                            serde_json::from_value::<DeviceTrustCert>(cert_val.clone())
+                        {
+                            store.trust_cert = Some(cert);
+                            save_local_device_store(runtime_dir, &store)?;
+                            break;
                         }
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
         }
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+    }
+
+    if store.trust_cert.is_none() {
+        bail!(
+            "PAIR_APPROVAL_TIMEOUT: claimed pairing '{}' for org '{}', but workstation did not approve within 30s; ensure `aegis-os devices pair --wait` is running on the host and try again",
+            payload.pair_id,
+            payload.org_id
+        );
     }
 
     println!(
@@ -599,7 +674,7 @@ pub async fn cmd_devices_join(
             "org_id": payload.org_id,
             "device_id": store.device_id,
             "fingerprint": store.fingerprint,
-            "has_trust_cert": store.trust_cert.is_some(),
+            "has_trust_cert": true,
         }))?
     );
     Ok(())
@@ -695,4 +770,70 @@ pub async fn cmd_devices_revoke(runtime_dir: &Path, device_id: &str) -> Result<(
 
     println!("{}", serde_json::to_string_pretty(&resp)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_terminal_qr_uses_half_blocks_and_fits_standard_width() {
+        let payload = PairingQrPayload {
+            endpoint: "https://cloud.heurion.org".to_string(),
+            org_id: "org-demo".to_string(),
+            pair_id: "pair_12345678".to_string(),
+            host_device_id: "dev_abcdef0123456789".to_string(),
+            host_fp: "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF".to_string(),
+            pair_nonce: "0123456789abcdef0123456789abcdef".to_string(),
+            handoff_sync_key_b64: Some(generate_sync_key_b64().unwrap()),
+        };
+        let code = encode_pair_code(&payload).unwrap();
+        let pair_url = format!("https://cloud.heurion.org/app#pair={code}&key=ak_live_demo123456");
+        let rendered = render_compact_terminal_qr(&pair_url).expect("qr should render");
+        assert!(
+            rendered.chars().any(|c| matches!(c, '▀' | '▄' | '█')),
+            "expected half-block UTF-8 glyphs"
+        );
+        let max_cols = rendered
+            .lines()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_cols <= 80,
+            "compact QR should fit in 80 columns, got {max_cols}"
+        );
+    }
+
+    #[test]
+    fn devices_join_validation_rejects_malformed_codes_and_names() {
+        assert!(decode_pair_code("")
+            .unwrap_err()
+            .to_string()
+            .contains("INVALID_PAIR_CODE"));
+        assert!(decode_pair_code("not-a-pair-code")
+            .unwrap_err()
+            .to_string()
+            .contains("INVALID_PAIR_CODE"));
+        assert!(validate_device_name(Some("   "))
+            .unwrap_err()
+            .to_string()
+            .contains("INVALID_DEVICE_NAME"));
+        assert!(validate_device_name(Some("bad\nname"))
+            .unwrap_err()
+            .to_string()
+            .contains("INVALID_DEVICE_NAME"));
+
+        let bad_org = PairingQrPayload {
+            endpoint: "https://cloud.example".to_string(),
+            org_id: "../evil".to_string(),
+            pair_id: "pair_1".to_string(),
+            host_device_id: "dev_1".to_string(),
+            host_fp: "AAAA".to_string(),
+            pair_nonce: "nonce".to_string(),
+            handoff_sync_key_b64: None,
+        };
+        let bad_code = encode_pair_code(&bad_org).unwrap();
+        assert!(decode_pair_code(&bad_code).is_err());
+    }
 }

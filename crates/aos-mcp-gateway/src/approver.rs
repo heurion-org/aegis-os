@@ -313,17 +313,14 @@ pub const ENROLL_PAGE_HTML: &str = r##"<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Aegis Cloud — Approver Enrollment · Heurion Research</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,300;0,6..72,400;1,6..72,300;1,6..72,400&display=swap" rel="stylesheet">
 <style>
   /* Heurion Research — Nordic / Scandinavian Editorial Design System (v6) */
   :root {
     --bg: #FAF8F4; --bg-elevated: #FDFCF9; --fg: #151C19; --muted: #4A534E; --line: #DFDAD0;
     --accent: #233E33; --accent-soft: #E3ECE7; --mint: #00C472; --danger: #9E332E;
-    --serif: 'Newsreader', Georgia, serif;
-    --sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-    --mono: 'JetBrains Mono', ui-monospace, monospace;
+    --serif: Georgia, 'Times New Roman', serif;
+    --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.65 var(--sans); -webkit-font-smoothing: antialiased; }
@@ -355,7 +352,7 @@ pub const ENROLL_PAGE_HTML: &str = r##"<!doctype html>
     </svg>
     <span>HEURION</span>
   </a>
-  <a href="/aegis-cloud/dashboard" style="font:0.82rem var(--mono);text-decoration:none;color:var(--accent);">Aegis Cloud Console →</a>
+  <a id="enroll-dash-link" href="dashboard" style="font:0.82rem var(--mono);text-decoration:none;color:var(--accent);">Aegis Cloud Console →</a>
 </header>
 <main><div class="card" id="card">
   <p class="label-caps">AEGIS CLOUD · TOTP APPROVER ENROLLMENT</p>
@@ -369,6 +366,9 @@ pub const ENROLL_PAGE_HTML: &str = r##"<!doctype html>
   const qs = new URLSearchParams(location.search);
   const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
   const enrollToken = hashParams.get('token') || qs.get('token') || '';
+  const apiBase = location.pathname.replace(/\/approver\/enroll\/?$/, '');
+  const dashLink = document.getElementById('enroll-dash-link');
+  if (dashLink) dashLink.href = (apiBase || '') + '/dashboard';
   if (hashParams.get('token') || qs.get('token')) {
     history.replaceState(null, '', location.pathname);
   }
@@ -378,7 +378,7 @@ pub const ENROLL_PAGE_HTML: &str = r##"<!doctype html>
     btn.disabled = true;
     const token = enrollToken;
     try {
-      const res = await fetch(location.pathname, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
+      const res = await fetch((apiBase || '') + '/approver/enroll', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || res.statusText);
       const card = document.getElementById('card');
@@ -395,7 +395,7 @@ pub const ENROLL_PAGE_HTML: &str = r##"<!doctype html>
       card.appendChild(qr);
       const p2 = document.createElement('p'); p2.append('Or enter this key manually: '); const c = document.createElement('code'); c.textContent = data.secret; p2.appendChild(c); card.appendChild(p2);
       const p3 = document.createElement('p'); const a = document.createElement('a'); a.href = data.otpauth_uri; a.textContent = 'Open in authenticator app (on this phone)'; p3.appendChild(a); card.appendChild(p3);
-      const p4 = document.createElement('p'); p4.textContent = 'This key is shown once. Approve escalations in your browser (/approve or /dashboard) or enter the 6-digit code in chat.'; card.appendChild(p4);
+      const p4 = document.createElement('p'); p4.textContent = 'This key is shown once. Approve escalations in your browser (' + (apiBase || '') + '/approve or ' + (apiBase || '') + '/dashboard) or enter the 6-digit code in chat.'; card.appendChild(p4);
     } catch (e) {
       msg.className = 'err'; msg.textContent = 'Enrollment failed: ' + e.message; btn.disabled = false;
     }
@@ -414,9 +414,6 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Aegis OS — Boundary Approval · Heurion Research</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,300;0,6..72,400;1,6..72,300;1,6..72,400&family=Noto+Serif+SC:wght@300;400;500&display=swap" rel="stylesheet">
 <style>
   /* Heurion Research — Nordic / Scandinavian Editorial Design System (v6) */
   :root {
@@ -430,14 +427,19 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
     --accent: #233E33;
     --accent-soft: #E3ECE7;
     --mint: #00C472;
+    --warn: #8B5E1B;
+    --warn-soft: #F7EFE0;
     --danger: #9E332E;
+    --danger-soft: #F8E9E8;
     --code-bg: #EFECE4;
-    --serif: 'Newsreader', 'Noto Serif SC', Georgia, serif;
-    --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif;
-    --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --serif: Georgia, 'Times New Roman', serif;
+    --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
   *, *::before, *::after { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.68 var(--sans); -webkit-font-smoothing: antialiased; }
+  body[data-lang="zh"] [data-en] { display: none !important; }
+  body[data-lang="en"] [data-zh] { display: none !important; }
   a { color: inherit; text-decoration: none; transition: color 0.18s ease, border-color 0.18s ease, background 0.18s ease; }
   a:hover { color: var(--accent); }
   .container { max-width: 1220px; margin: 0 auto; padding: 0 3.5rem; }
@@ -457,27 +459,30 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   .brand-word { font: 700 0.92rem var(--sans); letter-spacing: 0.22em; text-transform: uppercase; color: var(--fg); }
   .brand-sep { color: var(--line); font-weight: 300; flex-shrink: 0; }
   .brand-sub { font: 0.68rem var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); padding: 0.18rem 0.52rem; background: var(--accent-soft); border: 1px solid rgba(35, 62, 51, 0.2); white-space: nowrap; flex-shrink: 0; }
-  .nav-links { display: flex; align-items: center; gap: 1.65rem; flex-wrap: nowrap; }
+  .nav-links { display: flex; align-items: center; gap: 1.45rem; flex-wrap: nowrap; }
   .nav-link { font-size: 0.875rem; letter-spacing: 0.02em; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
   .nav-link:hover, .nav-link-active { color: var(--fg); font-weight: 500; }
-  .nav-right { display: flex; align-items: center; gap: 0.85rem; white-space: nowrap; flex-shrink: 0; }
+  .nav-right { display: flex; align-items: center; gap: 0.65rem; white-space: nowrap; flex-shrink: 0; }
   .badge { font: 0.68rem var(--mono); letter-spacing: 0.06em; padding: 0.24rem 0.65rem; border: 1px solid var(--line); color: var(--muted); background: var(--bg); white-space: nowrap; flex-shrink: 0; }
+  .badge-ok { color: var(--accent); border-color: rgba(35, 62, 51, 0.32); background: var(--accent-soft); }
+  .badge-warn { color: var(--warn); border-color: rgba(139, 94, 27, 0.35); background: var(--warn-soft); }
+  .badge-err { color: var(--danger); border-color: rgba(158, 51, 46, 0.35); background: var(--danger-soft); }
+  .lang-switch { font: 0.72rem var(--mono); letter-spacing: 0.08em; padding: 0.28rem 0.6rem; border: 1px solid var(--line); color: var(--muted); background: transparent; cursor: pointer; white-space: nowrap; flex-shrink: 0; }
+  .lang-switch:hover { border-color: var(--fg); color: var(--fg); background: transparent; }
   .nav-cta { font-size: 0.8125rem; font-weight: 500; letter-spacing: 0.03em; padding: 0.52rem 1.15rem; border: 1px solid var(--fg); color: var(--fg); white-space: nowrap; flex-shrink: 0; }
   .nav-cta:hover { background: var(--accent); border-color: var(--accent); color: #F4F1EA; }
   .sec-hero {
     padding: 3.25rem 0 2.75rem;
-    background-color: var(--bg);
-    background-image:
-      linear-gradient(102deg, rgba(250, 248, 244, 0.95) 0%, rgba(250, 248, 244, 0.88) 55%, rgba(239, 236, 228, 0.76) 100%),
-      url('https://images.unsplash.com/photo-1542273917363-3b1817f69a2d?auto=format&fit=crop&w=2000&q=80');
-    background-size: cover; background-position: center 62%;
+    background: linear-gradient(102deg, rgba(250, 248, 244, 0.98) 0%, rgba(239, 236, 228, 0.85) 100%);
     border-bottom: 1px solid var(--line);
   }
   .label-caps { font: 0.75rem var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-muted); margin: 0 0 0.65rem; }
   .heading-1 { font: 300 clamp(1.85rem, 2.6vw, 2.45rem)/1.2 var(--serif); letter-spacing: -0.02em; color: var(--fg); margin: 0 0 0.6rem; }
   .heading-1 em { font-style: italic; font-weight: 400; color: var(--accent); }
   main.approve-main { max-width: 860px; margin: 2.75rem auto 4.5rem; padding: 0 2rem; }
+  .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 1rem; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 0; padding: 1.75rem 2rem; margin-bottom: 1.25rem; }
+  .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 6px; }
   h1 { font: 400 1.38rem/1.3 var(--serif); margin: 0 0 8px; color: var(--fg); }
   h2 { font: 400 1.2rem/1.3 var(--serif); margin: 0 0 8px; color: var(--fg); }
   p { color: var(--muted); margin: 6px 0; font-size: 0.9375rem; }
@@ -489,11 +494,11 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   .meta dd { margin: 0; font-family: var(--mono); font-size: 0.8rem; color: var(--fg); word-break: break-all; }
   .risk-banner { margin: 12px 0; padding: 10px 14px; background: rgba(161, 44, 44, 0.06); border: 1px solid rgba(161, 44, 44, 0.35); border-left: 3px solid #A12C2C; color: #7F1D1D; font: 500 0.84rem/1.45 var(--sans); }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 16px; }
-  input[type="text"], input[type="password"], input[type="email"] {
+  input[type="text"], input[type="password"], input[type="email"], select {
     background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 0;
     padding: 0.52rem 0.85rem; font: 0.85rem var(--sans); outline: none;
   }
-  input:focus { border-color: var(--accent); background: #fff; }
+  input:focus, select:focus { border-color: var(--accent); background: #fff; }
   input.totp { width: 168px; font: 500 1rem var(--mono); letter-spacing: 0.18em; text-align: center; }
   button { background: var(--accent); color: #F4F1EA; border: 1px solid var(--accent); border-radius: 0; padding: 0.52rem 1.15rem; font: 500 0.82rem/1.3 var(--sans); letter-spacing: 0.02em; cursor: pointer; transition: all 0.18s ease; }
   button:hover { background: var(--fg); border-color: var(--fg); }
@@ -504,6 +509,7 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   button:disabled { opacity: .55; cursor: default; }
   .ok { color: var(--accent); font-weight: 500; }
   .err { color: var(--danger); }
+  .divider { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
   .diff-drawer { margin-top: 14px; border: 1px solid var(--line); background: #151C19; color: #F4F1EA; padding: 12px 14px; font: 0.76rem/1.5 var(--mono); overflow-x: auto; max-height: 360px; overflow-y: auto; display: none; }
   .diff-line-add { color: #5CE6A0; }
   .diff-line-del { color: #FF8B85; }
@@ -519,7 +525,7 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   }
 </style>
 </head>
-<body>
+<body data-lang="en">
   <header class="nav" role="banner">
     <div class="nav-inner">
       <div class="brand-group">
@@ -537,16 +543,17 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
       </div>
       <nav class="nav-links" aria-label="Console Navigation">
         <a href="https://heurion.org/" class="nav-link">Heurion.org</a>
-        <a href="https://heurion.org/aegis-os/" class="nav-link">Overview</a>
-        <a href="https://heurion.org/aegis-os/tutorial/" class="nav-link">Tutorial</a>
-        <a id="dash-link" href="dashboard" class="nav-link">Console &amp; Pricing</a>
-        <a id="mcp-ui-link" href="mcp-ui" class="nav-link">MCP Registry</a>
-        <a id="app-link" href="app" class="nav-link">Remote (/app)</a>
+        <a href="https://heurion.org/aegis-os/" class="nav-link"><span data-zh>概览</span><span data-en>Overview</span></a>
+        <a id="dash-link" href="dashboard" class="nav-link"><span data-zh>控制台与配额</span><span data-en>Console &amp; Pricing</span></a>
+        <a id="mcp-ui-link" href="mcp-ui" class="nav-link"><span data-zh>MCP 市场</span><span data-en>MCP Registry</span></a>
+        <a id="app-link" href="app" class="nav-link"><span data-zh>远程终端 (/app)</span><span data-en>Remote (/app)</span></a>
         <a href="https://github.com/heurion-org/aegis-os" target="_blank" rel="noopener" class="nav-link">GitHub ↗</a>
       </nav>
       <div class="nav-right">
         <span class="badge" id="mode-badge">Connecting…</span>
-        <a id="dash-cta" class="nav-cta" href="dashboard">Console / Pro →</a>
+        <span class="badge badge-warn" id="pin-badge" style="display:none"><span data-zh>需 6 位 PIN / TOTP</span><span data-en>PIN / TOTP Required</span></span>
+        <button type="button" class="lang-switch" id="lang-toggle" onclick="toggleLang()">中文</button>
+        <a id="dash-cta" class="nav-cta" href="dashboard"><span data-zh>控制台 →</span><span data-en>Console / Pro →</span></a>
       </div>
     </div>
   </header>
@@ -554,50 +561,83 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   <section class="sec-hero">
     <div class="container">
       <p class="label-caps">AEGIS OS · POLICY KERNEL · HUMAN-IN-THE-LOOP</p>
-      <h1 class="heading-1">Aegis OS — <em>Boundary Approval</em></h1>
-      <p style="max-width:46rem;">Review unified diffs, SHA-256 evidence hashes, and approve host boundary crossings (<code>workspace_commit</code>, sensitive files, or domain egress leases). Once approved, your coding agent automatically resumes and completes the operation without needing any CLI commands.</p>
+      <h1 class="heading-1"><span data-zh>Aegis OS — <em>边界审批控制台</em></span><span data-en>Aegis OS — <em>Boundary Approval</em></span></h1>
+      <p style="max-width:46rem;">
+        <span data-zh>审阅 Unified Diff 与 SHA-256 不可篡改证据，批准或拒绝越界操作（<code>workspace_commit</code>、敏感文件或外部域名租约）。批准后 Agent 将自动恢复执行，无需额外命令行操作。</span>
+        <span data-en>Review unified diffs, SHA-256 evidence hashes, and approve host boundary crossings (<code>workspace_commit</code>, sensitive files, or domain egress leases). Once approved, your coding agent automatically resumes and completes the operation without needing any CLI commands.</span>
+      </p>
     </div>
   </section>
 
   <main class="approve-main">
+    <div class="toolbar">
+      <span class="badge" id="auto-refresh-badge"><span data-zh>每 5 秒自动刷新</span><span data-en>Auto-refresh: 5s</span></span>
+      <button type="button" class="secondary" id="refresh-btn" onclick="loadState()"><span data-zh>↻ 立即刷新</span><span data-en>↻ Refresh</span></button>
+    </div>
+
     <div class="card" id="auth-box" style="display:none">
-      <p class="label-caps">ACCOUNT SYNC</p>
-      <h2>Load Your Account by Email or Org ID</h2>
-      <p>Enter your work/billing email or organization ID (e.g. <code>dev-test</code>) to load pending boundary escalations:</p>
+      <p class="label-caps">SESSION UNLOCK · AUTHENTICATION REQUIRED</p>
+      <h2><span data-zh>使用本地审批令牌解锁会话</span><span data-en>Unlock Session with Local Approval Token</span></h2>
+      <p>
+        <span data-zh>粘贴本地控制面或命令行输出的 <code>aop_...</code> 审批令牌（或 Cloud API Key <code>ak_live_...</code>）以加载待审批请求：</span>
+        <span data-en>Paste your local <code>aop_...</code> operator approval token (or Cloud key <code>ak_live_...</code>) to unlock pending approvals:</span>
+      </p>
+      <div class="row">
+        <input type="password" id="operator-token-input" placeholder="aop_... or ak_live_..." style="flex:2; min-width:220px" onkeydown="if(event.key==='Enter')unlockWithToken()">
+        <input type="text" id="operator-org-input" placeholder="org_id (optional)" style="flex:1; min-width:140px" onkeydown="if(event.key==='Enter')unlockWithToken()">
+        <button type="button" onclick="unlockWithToken()"><span data-zh>解锁会话</span><span data-en>Unlock</span></button>
+      </div>
+      <p id="unlock-msg"></p>
+      <hr class="divider">
+      <p class="label-caps">CLOUD ACCOUNT SYNC</p>
+      <h2><span data-zh>或通过邮箱 / Org ID 加载 Cloud 账户</span><span data-en>Or Load Your Cloud Account by Email or Org ID</span></h2>
+      <p>
+        <span data-zh>输入工作邮箱或组织 ID（例如 <code>dev-test</code>）：</span>
+        <span data-en>Enter your work/billing email or organization ID (e.g. <code>dev-test</code>) to load pending boundary escalations:</span>
+      </p>
       <div class="row">
         <input type="text" id="lookup-email-input" placeholder="you@company.com or org_id" style="flex:1" onkeydown="if(event.key==='Enter')lookupByEmail()">
-        <button onclick="lookupByEmail()">Load Account</button>
+        <button type="button" class="secondary" onclick="lookupByEmail()"><span data-zh>加载账户</span><span data-en>Load Account</span></button>
       </div>
       <p id="lookup-msg"></p>
     </div>
 
     <div class="card" id="enroll-box" style="display:none">
       <p class="label-caps">RFC 6238 TOTP · 1-TIME SETUP</p>
-      <h2>1-Time Approver Setup</h2>
-      <p>This Cloud org does not have a TOTP authenticator enrolled yet. Enter your email to receive a 1-click QR enrollment link:</p>
+      <h2><span data-zh>一次性审批验证器设置</span><span data-en>1-Time Approver Setup</span></h2>
+      <p>
+        <span data-zh>当前 Cloud 组织尚未绑定 TOTP 验证器，输入邮箱接收一次性扫码绑定链接：</span>
+        <span data-en>This Cloud org does not have a TOTP authenticator enrolled yet. Enter your email to receive a 1-click QR enrollment link:</span>
+      </p>
       <div class="row">
         <input type="email" id="enroll-email" placeholder="you@company.com" style="flex:1">
-        <button onclick="requestEmailEnroll()">Send Enrollment Link</button>
+        <button type="button" onclick="requestEmailEnroll()"><span data-zh>发送绑定邮件</span><span data-en>Send Enrollment Link</span></button>
       </div>
       <p id="enroll-msg"></p>
     </div>
 
     <div id="escalations-root">
-      <div class="card"><p>Loading pending escalations…</p></div>
+      <div class="card"><p><span data-zh>正在加载待审批请求…</span><span data-en>Loading pending escalations…</span></p></div>
     </div>
 
     <div class="card" id="mcp-inventory-card" style="display:none">
       <p class="label-caps">ZERO-TRUST MCP FIREWALL · ORG INVENTORY</p>
-      <h2>Installed External MCP Servers</h2>
-      <p style="font-size:13px;">Active servers staged into confined sessions, authentication posture, trust/DLP policy, and inline credential controls.</p>
+      <h2><span data-zh>已安装的外部 MCP 服务</span><span data-en>Installed External MCP Servers</span></h2>
+      <p style="font-size:13px;">
+        <span data-zh>管理受限会话中的外部 MCP 服务、鉴权状态、信任/DLP 策略与 Vault 密钥。</span>
+        <span data-en>Active servers staged into confined sessions, authentication posture, trust/DLP policy, and inline credential controls.</span>
+      </p>
       <div id="mcp-inventory-body"></div>
       <p id="mcp-inventory-msg"></p>
     </div>
 
     <div class="card" id="mcp-outbox-card" style="display:none">
       <p class="label-caps">ACTION OUTBOX · SHA-256 STAGED WRITES</p>
-      <h2>Pending External MCP Writes</h2>
-      <p style="font-size:13px;">Write/mutating calls intercepted from untrusted MCP servers. Review exact arguments before host dispatch.</p>
+      <h2><span data-zh>待审批外部 MCP 写操作</span><span data-en>Pending External MCP Writes</span></h2>
+      <p style="font-size:13px;">
+        <span data-zh>来自非信任外部 MCP 服务的写操作调用，请审阅完整参数后再放行执行。</span>
+        <span data-en>Write/mutating calls intercepted from untrusted MCP servers. Review exact arguments before host dispatch.</span>
+      </p>
       <div id="mcp-outbox-body"></div>
       <p id="mcp-outbox-msg"></p>
     </div>
@@ -652,6 +692,29 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   }
 
   let requireTotp = false;
+  let currentLang = localStorage.getItem('aegis_lang') || 'en';
+  let lastEscalations = [];
+  const openDiffDrawers = {};
+
+  function t(enText, zhText) {
+    return currentLang === 'zh' ? zhText : enText;
+  }
+
+  function applyLang(lang) {
+    currentLang = lang === 'zh' ? 'zh' : 'en';
+    document.body.setAttribute('data-lang', currentLang);
+    document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en';
+    const btn = document.getElementById('lang-toggle');
+    if (btn) btn.textContent = currentLang === 'zh' ? 'EN' : '中文';
+    localStorage.setItem('aegis_lang', currentLang);
+  }
+
+  function toggleLang() {
+    applyLang(currentLang === 'en' ? 'zh' : 'en');
+    renderEscalationsList(lastEscalations);
+  }
+
+  applyLang(currentLang);
 
   function headers() {
     const h = { 'Content-Type': 'application/json' };
@@ -659,15 +722,53 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
     return h;
   }
 
+  function apiFetch(url, opts) {
+    return fetch(url, Object.assign({ credentials: 'same-origin', headers: headers() }, opts || {}));
+  }
+
+  function updateNavLinks() {
+    if (appLinkEl) {
+      appLinkEl.href = apiBase + '/app' + (authKey ? '#key=' + encodeURIComponent(authKey) : '');
+    }
+    if (mcpUiLinkEl) {
+      const orgQuery = targetOrg ? '?org=' + encodeURIComponent(targetOrg) + '&mode=' + encodeURIComponent(mode) : '?mode=' + encodeURIComponent(mode);
+      mcpUiLinkEl.href = apiBase + '/mcp-ui' + orgQuery + (authKey ? '#key=' + encodeURIComponent(authKey) : '');
+    }
+  }
+
+  function unlockWithToken() {
+    const tokInp = document.getElementById('operator-token-input');
+    const orgInp = document.getElementById('operator-org-input');
+    const msg = document.getElementById('unlock-msg');
+    const tok = (tokInp && tokInp.value ? tokInp.value : '').trim();
+    const org = (orgInp && orgInp.value ? orgInp.value : '').trim();
+    if (!tok) {
+      msg.className = 'err';
+      msg.textContent = t('Enter a valid aop_ or ak_live_ token.', '请输入有效的 aop_ 或 ak_live_ 令牌。');
+      if (tokInp) tokInp.focus();
+      return;
+    }
+    authKey = tok;
+    sessionStorage.setItem('aegis_approve_key', authKey);
+    if (org) {
+      targetOrg = org;
+      sessionStorage.setItem('aegis_org_id', targetOrg);
+    }
+    updateNavLinks();
+    msg.className = 'ok';
+    msg.textContent = t('Token saved; verifying session…', '已保存令牌，正在验证会话…');
+    loadState();
+  }
+
   async function lookupByEmail() {
     const email = (document.getElementById('lookup-email-input').value || '').trim();
     const msg = document.getElementById('lookup-msg');
     if (!email) return;
     msg.className = '';
-    msg.textContent = 'Looking up organization…';
+    msg.textContent = t('Looking up organization…', '正在查询组织…');
     try {
       const param = email.includes('@') ? 'email=' + encodeURIComponent(email) : 'org_id=' + encodeURIComponent(email);
-      const res = await fetch(apiBase + '/v1/billing/status?' + param, { headers: headers() });
+      const res = await apiFetch(apiBase + '/v1/billing/status?' + param);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || res.statusText);
       if (data.org_id) {
@@ -676,7 +777,7 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
       }
       localStorage.setItem('aegis_user_email', email);
       msg.className = 'ok';
-      msg.textContent = 'Loaded organization: ' + (targetOrg || email);
+      msg.textContent = t('Loaded organization: ', '已加载组织：') + (targetOrg || email);
       loadState();
     } catch (e) {
       msg.className = 'err';
@@ -689,54 +790,68 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
     const msg = document.getElementById('enroll-msg');
     if (!email) return;
     try {
-      const res = await fetch(apiBase + '/v1/approver/email', {
+      const res = await apiFetch(apiBase + '/v1/approver/email', {
         method: 'POST',
-        headers: headers(),
         body: JSON.stringify({ org_id: targetOrg || undefined, email })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || res.statusText);
       msg.className = 'ok';
-      msg.textContent = 'Enrollment link sent to ' + email + '. Open it to scan your QR code, then return here.';
+      msg.textContent = t(
+        'Enrollment link sent to ' + email + '. Open it to scan your QR code, then return here.',
+        '绑定链接已发送至 ' + email + '，打开链接扫码绑定后再返回本页。'
+      );
     } catch (e) {
       msg.className = 'err';
       msg.textContent = e.message;
     }
   }
 
+  function populateDiffDrawer(drawer, data) {
+    drawer.innerHTML = '';
+    const diffObj = data.diff || {};
+    const udiff = diffObj.unified_diff || '';
+    if (udiff) {
+      const lines = String(udiff).split('\n');
+      for (const line of lines) {
+        const div = document.createElement('div');
+        if (line.startsWith('+') && !line.startsWith('+++')) div.className = 'diff-line-add';
+        else if (line.startsWith('-') && !line.startsWith('---')) div.className = 'diff-line-del';
+        else if (line.startsWith('@@')) div.className = 'diff-line-hunk';
+        div.textContent = line;
+        drawer.appendChild(div);
+      }
+    } else {
+      const pre = document.createElement('div');
+      pre.textContent = JSON.stringify(data.diff || data.evidence || data, null, 2);
+      drawer.appendChild(pre);
+    }
+  }
+
   async function toggleDiff(escId) {
     const drawer = document.getElementById('diff-' + escId);
     if (!drawer) return;
-    if (drawer.style.display === 'block') {
+    if (openDiffDrawers[escId] && openDiffDrawers[escId].open) {
+      openDiffDrawers[escId].open = false;
       drawer.style.display = 'none';
       return;
     }
     drawer.style.display = 'block';
-    drawer.textContent = 'Loading immutable evidence & unified diff…';
+    if (openDiffDrawers[escId] && openDiffDrawers[escId].payload) {
+      openDiffDrawers[escId].open = true;
+      populateDiffDrawer(drawer, openDiffDrawers[escId].payload);
+      return;
+    }
+    openDiffDrawers[escId] = { open: true, payload: null };
+    drawer.textContent = t('Loading immutable evidence & unified diff…', '正在加载不可篡改证据与 Unified Diff…');
     try {
-      const res = await fetch(apiBase + '/v1/approvals/diff?escalation_id=' + encodeURIComponent(escId), { headers: headers() });
+      const res = await apiFetch(apiBase + '/v1/approvals/diff?escalation_id=' + encodeURIComponent(escId));
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || res.statusText);
-      drawer.innerHTML = '';
-      const diffObj = data.diff || {};
-      const udiff = diffObj.unified_diff || '';
-      if (udiff) {
-        const lines = String(udiff).split('\n');
-        for (const line of lines) {
-          const div = document.createElement('div');
-          if (line.startsWith('+') && !line.startsWith('+++')) div.className = 'diff-line-add';
-          else if (line.startsWith('-') && !line.startsWith('---')) div.className = 'diff-line-del';
-          else if (line.startsWith('@@')) div.className = 'diff-line-hunk';
-          div.textContent = line;
-          drawer.appendChild(div);
-        }
-      } else {
-        const pre = document.createElement('div');
-        pre.textContent = JSON.stringify(data.diff || data.evidence || data, null, 2);
-        drawer.appendChild(pre);
-      }
+      openDiffDrawers[escId].payload = data;
+      populateDiffDrawer(drawer, data);
     } catch (e) {
-      drawer.textContent = 'Failed to load diff: ' + e.message;
+      drawer.textContent = t('Failed to load diff: ', '加载 Diff 失败：') + e.message;
     }
   }
 
@@ -759,9 +874,8 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
       msgEl.textContent = 'Starting OAuth 2.1 flow…';
     }
     try {
-      const res = await fetch(apiBase + '/v1/mcp/oauth/start', {
+      const res = await apiFetch(apiBase + '/v1/mcp/oauth/start', {
         method: 'POST',
-        headers: headers(),
         body: JSON.stringify(opts || {})
       });
       const sess = await res.json();
@@ -845,9 +959,8 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
           return;
         }
         try {
-          const sres = await fetch(
-            apiBase + '/v1/mcp/oauth/status?session_id=' + encodeURIComponent(sess.session_id),
-            { headers: headers() }
+          const sres = await apiFetch(
+            apiBase + '/v1/mcp/oauth/status?session_id=' + encodeURIComponent(sess.session_id)
           );
           const sdata = await sres.json();
           if (!sres.ok) throw new Error(sdata.error || sres.statusText);
@@ -917,9 +1030,8 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
         });
         if (Object.keys(envMap).length > 0) payload.inline_env_secrets = envMap;
       }
-      const res = await fetch(apiBase + '/v1/approvals/decide', {
+      const res = await apiFetch(apiBase + '/v1/approvals/decide', {
         method: 'POST',
-        headers: headers(),
         body: JSON.stringify(payload)
       });
       const data = await res.json();
@@ -974,7 +1086,28 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
     return titles[action] || ('Approve Boundary Action: ' + (action || 'syscall'));
   }
 
-  function renderEscalation(esc) {
+  function formatExpiryRemaining(expiresAtMs) {
+    if (!expiresAtMs || Number(expiresAtMs) <= 0) return '';
+    const remSec = Math.floor((Number(expiresAtMs) - Date.now()) / 1000);
+    if (remSec <= 0) return t('Expired', '已过期');
+    const mins = Math.floor(remSec / 60);
+    const secs = remSec % 60;
+    const label = mins > 0 ? (mins + 'm ' + String(secs).padStart(2, '0') + 's') : (secs + 's');
+    return t('Expires in ' + label, '剩余 ' + label);
+  }
+
+  function updateCountdowns() {
+    document.querySelectorAll('[data-expires-ms]').forEach(el => {
+      const exp = Number(el.getAttribute('data-expires-ms') || '0');
+      const txt = formatExpiryRemaining(exp);
+      if (!txt) return;
+      el.textContent = txt;
+      const rem = exp - Date.now();
+      el.className = rem <= 0 ? 'badge badge-err' : (rem <= 60000 ? 'badge badge-warn' : 'badge');
+    });
+  }
+
+  function renderEscalation(esc, savedValues) {
     const card = document.createElement('div');
     card.className = 'card';
     card.id = 'card-' + esc.escalation_id;
@@ -988,10 +1121,21 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
       'github_pr_merge'
     ].includes(esc.action) || !!ev.allow_scripts || !!ev.force_push || !!ev.force_tag || !!ev.bootstrap_repo;
 
+    const cardHead = document.createElement('div');
+    cardHead.className = 'card-head';
     const h = document.createElement('h1');
     if (isHighRisk) h.className = 'err';
     h.textContent = formatApprovalTitle(esc.action);
-    card.appendChild(h);
+    cardHead.appendChild(h);
+    if (esc.expires_at_ms && Number(esc.expires_at_ms) > 0) {
+      const expBadge = document.createElement('span');
+      expBadge.setAttribute('data-expires-ms', String(esc.expires_at_ms));
+      const rem = Number(esc.expires_at_ms) - Date.now();
+      expBadge.className = rem <= 0 ? 'badge badge-err' : (rem <= 60000 ? 'badge badge-warn' : 'badge');
+      expBadge.textContent = formatExpiryRemaining(esc.expires_at_ms);
+      cardHead.appendChild(expBadge);
+    }
+    card.appendChild(cardHead);
 
     if (isHighRisk) {
       const warn = document.createElement('div');
@@ -1220,32 +1364,93 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
     const diffDrawer = document.createElement('pre');
     diffDrawer.className = 'diff-drawer';
     diffDrawer.id = 'diff-' + esc.escalation_id;
+    if (openDiffDrawers[esc.escalation_id] && openDiffDrawers[esc.escalation_id].open) {
+      diffDrawer.style.display = 'block';
+      if (openDiffDrawers[esc.escalation_id].payload) {
+        populateDiffDrawer(diffDrawer, openDiffDrawers[esc.escalation_id].payload);
+      }
+    }
     card.appendChild(diffDrawer);
 
     const msg = document.createElement('p');
     msg.id = 'msg-' + esc.escalation_id;
     card.appendChild(msg);
+
+    if (savedValues) {
+      card.querySelectorAll('input, select').forEach(el => {
+        if (el.id && Object.prototype.hasOwnProperty.call(savedValues, el.id)) {
+          el.value = savedValues[el.id];
+        }
+      });
+    }
     return card;
+  }
+
+  function renderEscalationsList(list) {
+    const root = document.getElementById('escalations-root');
+    if (!root) return;
+    const savedValues = {};
+    const focusedId = document.activeElement && document.activeElement.id ? document.activeElement.id : null;
+    root.querySelectorAll('input, select').forEach(inp => {
+      if (inp.id && inp.value) savedValues[inp.id] = inp.value;
+    });
+    root.innerHTML = '';
+    if (!Array.isArray(list) || list.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'card';
+      const h = document.createElement('h1');
+      h.className = 'ok';
+      h.textContent = t('All clear', '全部已处理');
+      const p = document.createElement('p');
+      p.textContent = t('No pending boundary escalations require approval right now.', '当前没有待审批的越界操作。');
+      empty.appendChild(h);
+      empty.appendChild(p);
+      root.appendChild(empty);
+    } else {
+      for (const esc of list) {
+        root.appendChild(renderEscalation(esc, savedValues));
+      }
+    }
+    if (focusedId) {
+      const el = document.getElementById(focusedId);
+      if (el) el.focus();
+    }
   }
 
   async function loadState() {
     const badge = document.getElementById('mode-badge');
-    badge.textContent = mode === 'local' ? 'Local Workstation' : (targetOrg ? 'Cloud · ' + targetOrg : 'Cloud');
+    const pinBadge = document.getElementById('pin-badge');
+    badge.textContent = mode === 'local' ? t('Local Workstation', '本地工作站') : (targetOrg ? 'Cloud · ' + targetOrg : 'Cloud');
     const root = document.getElementById('escalations-root');
     try {
       const statusUrl = apiBase + '/v1/status' + (targetOrg ? '?org_id=' + encodeURIComponent(targetOrg) : '');
-      const res = await fetch(statusUrl, { headers: headers() });
+      const res = await apiFetch(statusUrl);
       if (res.status === 401 || res.status === 403) {
+        requireTotp = false;
+        if (pinBadge) pinBadge.style.display = 'none';
         document.getElementById('auth-box').style.display = 'block';
-        root.innerHTML = '<div class="card"><p class="err">Enter your account email above to view and approve escalations.</p></div>';
+        root.innerHTML = '';
+        const authCard = document.createElement('div');
+        authCard.className = 'card';
+        const authP = document.createElement('p');
+        authP.className = 'err';
+        authP.textContent = t(
+          'Authentication required (HTTP ' + res.status + '). Enter your local aop_ approval token or Cloud account above to unlock.',
+          '需要认证（HTTP ' + res.status + '）。请在上方输入本地 aop_ 审批令牌或 Cloud 账户以解锁。'
+        );
+        authCard.appendChild(authP);
+        root.appendChild(authCard);
         return;
+      }
+      if (!res.ok) {
+        throw new Error('HTTP ' + res.status + ' ' + res.statusText);
       }
       document.getElementById('auth-box').style.display = 'none';
       const data = await res.json();
 
       const isOperatorKey = authKey.startsWith('aop_');
       if (mode !== 'local' && !isOperatorKey) {
-        const appRes = await fetch(apiBase + '/v1/approver' + (targetOrg ? '?org_id=' + encodeURIComponent(targetOrg) : ''), { headers: headers() });
+        const appRes = await apiFetch(apiBase + '/v1/approver' + (targetOrg ? '?org_id=' + encodeURIComponent(targetOrg) : ''));
         if (appRes.ok) {
           const appData = await appRes.json();
           requireTotp = !!appData.enrolled;
@@ -1254,6 +1459,9 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
       } else {
         requireTotp = false;
       }
+      if (pinBadge) {
+        pinBadge.style.display = requireTotp ? '' : 'none';
+      }
 
       let list = (Array.isArray(data.pending_escalations) ? data.pending_escalations : [])
         .filter(e => !e.status || e.status === 'pending');
@@ -1261,18 +1469,9 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
         const matching = list.filter(e => e.escalation_id === targetId);
         if (matching.length > 0) list = matching;
       }
-      root.innerHTML = '';
-      if (list.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'card';
-        empty.innerHTML = '<h1 class="ok">All clear</h1><p>No pending boundary escalations require approval right now.</p>';
-        root.appendChild(empty);
-      } else {
-        for (const esc of list) {
-          root.appendChild(renderEscalation(esc));
-        }
-      }
-      const canManageMcp = isOperatorKey || mode === 'local';
+      lastEscalations = list;
+      renderEscalationsList(list);
+      const canManageMcp = isOperatorKey || mode === 'local' || !authKey;
       await loadMcpInventory(canManageMcp);
       await loadMcpOutbox(canManageMcp);
     } catch (e) {
@@ -1281,7 +1480,7 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
       errCard.className = 'card';
       const errP = document.createElement('p');
       errP.className = 'err';
-      errP.textContent = 'Failed to load escalations: ' + (e && e.message ? e.message : String(e));
+      errP.textContent = t('Failed to load escalations: ', '加载待审批请求失败：') + (e && e.message ? e.message : String(e));
       errCard.appendChild(errP);
       root.appendChild(errCard);
     }
@@ -1290,9 +1489,8 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   async function mcpLogoutRealm(orgId, realmId) {
     const msg = document.getElementById('mcp-inventory-msg');
     try {
-      const res = await fetch(apiBase + '/v1/mcp/logout', {
+      const res = await apiFetch(apiBase + '/v1/mcp/logout', {
         method: 'POST',
-        headers: headers(),
         body: JSON.stringify({ org_id: orgId, realm_id: realmId })
       });
       const data = await res.json();
@@ -1327,9 +1525,8 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
       if (typeof allowElicitation === 'boolean') {
         payload.allow_elicitation = allowElicitation;
       }
-      const res = await fetch(apiBase + '/v1/mcp/policy', {
+      const res = await apiFetch(apiBase + '/v1/mcp/policy', {
         method: 'POST',
-        headers: headers(),
         body: JSON.stringify(payload)
       });
       const data = await res.json();
@@ -1352,9 +1549,8 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
       return;
     }
     try {
-      const res = await fetch(apiBase + '/v1/mcp/login-token', {
+      const res = await apiFetch(apiBase + '/v1/mcp/login-token', {
         method: 'POST',
-        headers: headers(),
         body: JSON.stringify({
           org_id: orgId,
           server_id: serverId,
@@ -1376,9 +1572,8 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   async function decideMcpOutbox(orgId, ticketId, approve) {
     const msg = document.getElementById('mcp-outbox-msg');
     try {
-      const res = await fetch(apiBase + '/v1/mcp/outbox/decide', {
+      const res = await apiFetch(apiBase + '/v1/mcp/outbox/decide', {
         method: 'POST',
-        headers: headers(),
         body: JSON.stringify({
           org_id: orgId,
           ticket_id: ticketId,
@@ -1404,7 +1599,7 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
     if (!card || !body || !canManage) return;
     try {
       const url = apiBase + '/v1/mcp/outbox?status=pending' + (targetOrg ? '&org_id=' + encodeURIComponent(targetOrg) : '');
-      const res = await fetch(url, { headers: headers() });
+      const res = await apiFetch(url);
       if (!res.ok) return;
       const data = await res.json();
       const tickets = Array.isArray(data.tickets) ? data.tickets : [];
@@ -1413,44 +1608,45 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
       if (tickets.length === 0) {
         const p = document.createElement('p');
         p.style.fontSize = '13px';
-        p.style.color = '#6b7280';
-        p.textContent = 'No pending staged MCP writes.';
+        p.style.color = 'var(--ink-muted)';
+        p.textContent = t('No pending staged MCP writes.', '当前没有待审批的外部 MCP 写操作。');
         body.appendChild(p);
         return;
       }
       const orgId = data.org_id || targetOrg || 'default-org';
-      for (const t of tickets) {
+      for (const tkt of tickets) {
         const item = document.createElement('div');
         item.style.padding = '10px 0';
-        item.style.borderTop = '1px solid #e5e7eb';
+        item.style.borderTop = '1px solid var(--line)';
 
         const hdr = document.createElement('div');
         hdr.style.fontWeight = '600';
-        const shaShort = String(t.payload_sha256 || '').slice(0, 12);
-        hdr.textContent = t.server_id + ' · ' + t.tool_name + ' [' + t.risk_class + '] · sha256:' + shaShort + (t.tainted ? ' · tainted' : '');
+        const shaShort = String(tkt.payload_sha256 || '').slice(0, 12);
+        hdr.textContent = tkt.server_id + ' · ' + tkt.tool_name + ' [' + tkt.risk_class + '] · sha256:' + shaShort + (tkt.tainted ? ' · tainted' : '');
         item.appendChild(hdr);
 
         const pre = document.createElement('pre');
         pre.style.fontSize = '12px';
         pre.style.margin = '6px 0';
-        pre.style.padding = '8px';
-        pre.style.background = '#f9fafb';
-        pre.style.borderRadius = '6px';
+        pre.style.padding = '10px 12px';
+        pre.style.background = '#151C19';
+        pre.style.color = '#F4F1EA';
+        pre.style.border = '1px solid #151C19';
         pre.style.overflowX = 'auto';
-        pre.textContent = JSON.stringify(t.preview_arguments || {}, null, 2);
+        pre.textContent = JSON.stringify(tkt.preview_arguments || {}, null, 2);
         item.appendChild(pre);
 
         const btnRow = document.createElement('div');
         btnRow.className = 'row';
         const btnApp = document.createElement('button');
-        btnApp.textContent = 'Approve & Dispatch';
-        btnApp.onclick = () => decideMcpOutbox(t.org_id || orgId, t.ticket_id, true);
+        btnApp.textContent = t('Approve & Dispatch', '批准并执行');
+        btnApp.onclick = () => decideMcpOutbox(tkt.org_id || orgId, tkt.ticket_id, true);
         btnRow.appendChild(btnApp);
 
         const btnDen = document.createElement('button');
         btnDen.className = 'danger';
-        btnDen.textContent = 'Deny';
-        btnDen.onclick = () => decideMcpOutbox(t.org_id || orgId, t.ticket_id, false);
+        btnDen.textContent = t('Deny', '拒绝');
+        btnDen.onclick = () => decideMcpOutbox(tkt.org_id || orgId, tkt.ticket_id, false);
         btnRow.appendChild(btnDen);
 
         item.appendChild(btnRow);
@@ -1464,9 +1660,10 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
     const body = document.getElementById('mcp-inventory-body');
     const msg = document.getElementById('mcp-inventory-msg');
     if (!card || !body || !canManage) return;
+    if (document.activeElement && body.contains(document.activeElement)) return;
     try {
       const url = apiBase + '/v1/mcp/inventory' + (targetOrg ? '?org_id=' + encodeURIComponent(targetOrg) : '');
-      const res = await fetch(url, { headers: headers() });
+      const res = await apiFetch(url);
       if (!res.ok) return;
       const inv = await res.json();
       const orgId = inv.org_id || targetOrg || 'default-org';
@@ -1476,8 +1673,8 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
       if (servers.length === 0) {
         const p = document.createElement('p');
         p.style.fontSize = '13px';
-        p.style.color = '#6b7280';
-        p.textContent = 'No external MCP servers registered for this organization yet.';
+        p.style.color = 'var(--ink-muted)';
+        p.textContent = t('No external MCP servers registered for this organization yet.', '当前组织尚未注册外部 MCP 服务。');
         body.appendChild(p);
         return;
       }
@@ -1608,6 +1805,8 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   }
 
   loadState();
+  setInterval(loadState, 5000);
+  setInterval(updateCountdowns, 1000);
 </script>
 </body>
 </html>

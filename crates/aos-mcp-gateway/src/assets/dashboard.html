@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Aegis Cloud — Developer Console · Heurion Research</title>
   <meta name="description" content="Aegis Cloud User Console — Manage your boundary approvals, TOTP authenticator, subscription status, and live quota usage." />
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,300;0,6..72,400;1,6..72,300;1,6..72,400&family=Noto+Serif+SC:wght@300;400;500&display=swap" rel="stylesheet">
   <style>
     /* Heurion Research — Nordic / Scandinavian Editorial Design System (v6) */
     :root {
@@ -25,9 +22,9 @@
       --danger: #9E332E;
       --danger-soft: #F8E9E8;
       --hairline: #DFDAD0;
-      --font-serif: 'Newsreader', 'Noto Serif SC', Georgia, serif;
-      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', sans-serif;
-      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      --font-serif: Georgia, 'Times New Roman', serif;
+      --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
       --max-w: 1220px;
     }
 
@@ -484,20 +481,20 @@
       </div>
 
       <nav class="nav-links" aria-label="Primary Navigation">
-        <a href="/" class="nav-link"><span data-zh>主站</span><span data-en>Heurion.org</span></a>
-        <a href="/aegis-os/" class="nav-link"><span data-zh>概览</span><span data-en>Overview</span></a>
-        <a href="/aegis-os/#pricing" class="nav-link"><span data-zh>方案与购买</span><span data-en>Plans &amp; Buy</span></a>
-        <a href="/aegis-os/tutorial/" class="nav-link"><span data-zh>使用教程</span><span data-en>Tutorial</span></a>
-        <a href="/aegis-cloud/dashboard" class="nav-link nav-link-active"><span data-zh>我的控制台</span><span data-en>My Console</span></a>
-        <a id="nav-app-link" href="/aegis-cloud/app" class="nav-link"><span data-zh>远程终端 (/app)</span><span data-en>Remote (/app)</span></a>
+        <a href="https://heurion.org/" class="nav-link"><span data-zh>主站</span><span data-en>Heurion.org</span></a>
+        <a href="https://heurion.org/aegis-os/" class="nav-link"><span data-zh>概览</span><span data-en>Overview</span></a>
+        <a id="nav-approve-link" href="approve" class="nav-link"><span data-zh>边界审批 (/approve)</span><span data-en>Approvals (/approve)</span></a>
+        <a id="nav-mcp-link" href="mcp-ui" class="nav-link"><span data-zh>MCP 市场</span><span data-en>MCP Registry</span></a>
+        <a id="nav-dash-link" href="dashboard" class="nav-link nav-link-active"><span data-zh>我的控制台</span><span data-en>My Console</span></a>
+        <a id="nav-app-link" href="app" class="nav-link"><span data-zh>远程终端 (/app)</span><span data-en>Remote (/app)</span></a>
         <a href="https://github.com/heurion-org/aegis-os" target="_blank" rel="noopener" class="nav-link">GitHub ↗</a>
       </nav>
 
       <div class="nav-right">
-        <a id="nav-app-mobile" href="/aegis-cloud/app" class="nav-mobile-link"><span data-zh>远程终端</span><span data-en>/app</span></a>
+        <a id="nav-app-mobile" href="app" class="nav-mobile-link"><span data-zh>远程终端</span><span data-en>/app</span></a>
         <span id="conn-badge" class="badge"><span data-zh>未连接账户</span><span data-en>Not Connected</span></span>
         <button type="button" class="lang-switch" id="lang-toggle" onclick="toggleLang()">EN</button>
-        <a id="nav-cta-link" class="nav-cta" href="/aegis-os/#pricing"><span data-zh>购买 Pro ($29/月) →</span><span data-en>Buy Pro ($29/mo) →</span></a>
+        <a id="nav-cta-link" class="nav-cta" href="https://heurion.org/aegis-os/#pricing"><span data-zh>购买 Pro ($29/月) →</span><span data-en>Buy Pro ($29/mo) →</span></a>
       </div>
     </div>
   </header>
@@ -839,9 +836,9 @@
         </a>
         <div class="foot-right">
           <span>© 2026 Heurion Research · Aegis OS</span>
-          <a href="/aegis-os/" class="foot-link"><span data-zh>产品概览与购买</span><span data-en>Overview &amp; Pricing</span></a>
-          <a href="/aegis-os/tutorial/" class="foot-link"><span data-zh>使用教程</span><span data-en>Tutorial</span></a>
-          <a href="/aegis-cloud/dashboard" class="foot-link"><span data-zh>我的控制台</span><span data-en>My Console</span></a>
+          <a href="https://heurion.org/aegis-os/" class="foot-link"><span data-zh>产品概览与购买</span><span data-en>Overview &amp; Pricing</span></a>
+          <a id="foot-approve-link" href="approve" class="foot-link"><span data-zh>边界审批</span><span data-en>Approvals</span></a>
+          <a id="foot-dash-link" href="dashboard" class="foot-link"><span data-zh>我的控制台</span><span data-en>My Console</span></a>
           <a href="https://github.com/heurion-org/aegis-os" target="_blank" rel="noopener" class="foot-link">GitHub</a>
         </div>
       </div>
@@ -856,6 +853,10 @@
     for (const id of ['nav-app-link', 'nav-app-mobile']) {
       const el = document.getElementById(id);
       if (el) el.href = apiBase + '/app' + (k ? '#key=' + encodeURIComponent(k) : '');
+    }
+    for (const [id, path] of [['nav-approve-link', '/approve'], ['foot-approve-link', '/approve'], ['nav-mcp-link', '/mcp-ui'], ['nav-dash-link', '/dashboard'], ['foot-dash-link', '/dashboard']]) {
+      const el = document.getElementById(id);
+      if (el) el.href = apiBase + path;
     }
 
     const ESC_PAGE_SIZE = 3;
@@ -906,7 +907,7 @@
         ? '正在加载不可篡改证据与 Unified Diff…'
         : 'Loading immutable evidence & unified diff…';
       try {
-        const res = await fetch(apiBase + '/v1/approvals/diff?escalation_id=' + encodeURIComponent(escId), { headers: authHeaders() });
+        const res = await apiFetch(apiBase + '/v1/approvals/diff?escalation_id=' + encodeURIComponent(escId));
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || res.statusText);
         openDiffDrawers[escId].payload = data;
@@ -918,16 +919,22 @@
 
     async function revokeLease(leaseId) {
       if (!leaseId) return;
+      const msgEl = document.getElementById('lookup-status-msg');
       try {
-        const res = await fetch(apiBase + '/v1/leases/revoke', {
+        const res = await apiFetch(apiBase + '/v1/leases/revoke', {
           method: 'POST',
-          headers: authHeaders(),
           body: JSON.stringify({ lease_id: leaseId })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || res.statusText);
         await refreshAll();
-      } catch (_) {}
+      } catch (e) {
+        if (msgEl) {
+          msgEl.style.display = 'block';
+          msgEl.style.color = 'var(--danger)';
+          msgEl.textContent = (currentLang === 'zh' ? '撤销租约失败：' : 'Revoke lease failed: ') + e.message;
+        }
+      }
     }
 
     let currentLang = localStorage.getItem('aegis_lang') || 'zh';
@@ -943,6 +950,7 @@
       applyLang(currentLang === 'zh' ? 'en' : 'zh');
       renderEscalations(lastEscalations);
       renderLeasesAndWorkspaces(lastLeasesData);
+      refreshAll();
     }
     applyLang(currentLang);
 
@@ -963,6 +971,10 @@
       const h = { 'Content-Type': 'application/json' };
       if (authKey) h['Authorization'] = 'Bearer ' + authKey;
       return h;
+    }
+
+    function apiFetch(url, opts) {
+      return fetch(url, Object.assign({ credentials: 'same-origin', headers: authHeaders() }, opts || {}));
     }
 
     function disconnectKey() {
@@ -1118,6 +1130,20 @@
 
       msgEl.style.display = 'block';
       msgEl.style.color = 'var(--ink-secondary)';
+
+      if (ident && (ident.startsWith('aop_') || ident.startsWith('ak_live_') || ident.startsWith('ast_'))) {
+        authKey = ident;
+        sessionStorage.setItem('aegis_approve_key', authKey);
+        for (const id of ['nav-app-link', 'nav-app-mobile']) {
+          const el = document.getElementById(id);
+          if (el) el.href = apiBase + '/app#key=' + encodeURIComponent(authKey);
+        }
+        msgEl.style.color = 'var(--accent)';
+        msgEl.textContent = currentLang === 'zh' ? '已保存会话令牌，正在加载状态…' : 'Session token saved; loading status…';
+        refreshAll();
+        return;
+      }
+
       msgEl.textContent = currentLang === 'zh' ? '正在查询您的订阅与配额信息…' : 'Looking up your subscription & quotas…';
 
       try {
@@ -1128,7 +1154,7 @@
         } else if (currentOrgId) {
           params.set('org_id', currentOrgId);
         }
-        const res = await fetch(apiBase + '/v1/billing/status?' + params.toString(), { headers: authHeaders() });
+        const res = await apiFetch(apiBase + '/v1/billing/status?' + params.toString());
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || res.statusText);
 
@@ -1175,9 +1201,8 @@
       statusEl.textContent = currentLang === 'zh' ? '正在创建 Pro ($29/月) 支付会话…' : 'Creating Pro ($29/mo) checkout session…';
 
       try {
-        const res = await fetch(apiBase + '/v1/billing/checkout', {
+        const res = await apiFetch(apiBase + '/v1/billing/checkout', {
           method: 'POST',
-          headers: authHeaders(),
           body: JSON.stringify({ plan_tier: 'pro', email, org_id: currentOrgId || undefined })
         });
         const data = await res.json();
@@ -1208,9 +1233,8 @@
       msgEl.style.color = 'var(--ink-secondary)';
       msgEl.textContent = currentLang === 'zh' ? '正在发送绑定邮件…' : 'Sending QR setup email…';
       try {
-        const res = await fetch(apiBase + '/v1/approver/email', {
+        const res = await apiFetch(apiBase + '/v1/approver/email', {
           method: 'POST',
-          headers: authHeaders(),
           body: JSON.stringify({ org_id: currentOrgId || undefined, email })
         });
         const data = await res.json();
@@ -1249,22 +1273,21 @@
           totp: totp || undefined,
           approved_by: 'web-developer-console'
         });
-        let res = await fetch(apiBase + '/v1/approvals/decide', {
+        const res = await apiFetch(apiBase + '/v1/approvals/decide', {
           method: 'POST',
-          headers: authHeaders(),
           body: reqBody
         });
+        let finalRes = res;
         if (res.status === 401 && authKey) {
           authKey = '';
           sessionStorage.removeItem('aegis_approve_key');
-          res = await fetch(apiBase + '/v1/approvals/decide', {
+          finalRes = await apiFetch(apiBase + '/v1/approvals/decide', {
             method: 'POST',
-            headers: authHeaders(),
             body: reqBody
           });
         }
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || res.statusText);
+        const data = await finalRes.json();
+        if (!finalRes.ok) throw new Error(data.error || finalRes.statusText);
         await refreshAll();
       } catch (e) {
         if (msgEl) {
@@ -1435,7 +1458,7 @@
         title.appendChild(headingStrong);
 
         const escBadge = document.createElement('span');
-        escBadge.className = 'badge badge-warn';
+        escBadge.className = isHighRisk ? 'badge badge-err' : 'badge badge-warn';
         escBadge.textContent = esc.escalation_id || '';
         title.appendChild(escBadge);
         box.appendChild(title);
@@ -1821,7 +1844,7 @@
       const panel = document.getElementById('friction-panel');
       if (!panel) return;
       try {
-        const res = await fetch(apiBase + '/v1/telemetry/friction/stats', { headers: authHeaders() });
+        const res = await apiFetch(apiBase + '/v1/telemetry/friction/stats');
         if (!res.ok) {
           panel.style.display = 'none';
           return;
@@ -1844,20 +1867,27 @@
           sessionStorage.removeItem('aegis_org_id');
         }
         const statusUrl = apiBase + '/v1/status' + (currentOrgId ? '?org_id=' + encodeURIComponent(currentOrgId) : '');
-        let res = await fetch(statusUrl, { headers: authHeaders() });
+        let res = await apiFetch(statusUrl);
         if (res.status === 401 && authKey) {
           authKey = '';
           sessionStorage.removeItem('aegis_approve_key');
-          res = await fetch(statusUrl, { headers: authHeaders() });
+          res = await apiFetch(statusUrl);
         }
         if (res.status === 401 || res.status === 403) {
-          if (connBadge && !currentOrgId) {
-            connBadge.className = 'badge';
-            connBadge.textContent = currentLang === 'zh' ? '未连接账户' : 'Not Connected';
+          if (connBadge) {
+            connBadge.className = 'badge badge-err';
+            connBadge.textContent = currentLang === 'zh' ? '需要认证 (401)' : 'Auth Required (401)';
+          }
+          if (totpBadge) {
+            totpBadge.className = 'badge badge-err';
+            totpBadge.textContent = currentLang === 'zh' ? '未认证' : 'Unauthenticated';
           }
           const fp = document.getElementById('friction-panel');
           if (fp) fp.style.display = 'none';
           return;
+        }
+        if (!res.ok) {
+          throw new Error('HTTP ' + res.status);
         }
         const data = await res.json();
         if (data.org_id && data.org_id !== '*') {
@@ -1877,7 +1907,7 @@
         if (hintEl && activeOrg) hintEl.textContent = 'Org: ' + activeOrg;
 
         if (activeOrg) {
-          const bRes = await fetch(apiBase + '/v1/billing/status?org_id=' + encodeURIComponent(activeOrg), { headers: authHeaders() });
+          const bRes = await apiFetch(apiBase + '/v1/billing/status?org_id=' + encodeURIComponent(activeOrg));
           if (bRes.ok) {
             const bData = await bRes.json();
             updateSubscriptionAndQuotaUi(bData.plan_tier, bData.org_id || activeOrg, bData.subscription_active, bData.quotas);
@@ -1885,7 +1915,7 @@
         }
 
         const isOperator = authKey.startsWith('aop_');
-        const appRes = await fetch(apiBase + '/v1/approver' + (activeOrg ? '?org_id=' + encodeURIComponent(activeOrg) : ''), { headers: authHeaders() });
+        const appRes = await apiFetch(apiBase + '/v1/approver' + (activeOrg ? '?org_id=' + encodeURIComponent(activeOrg) : ''));
         if (appRes.ok) {
           const appData = await appRes.json();
           const enrolled = !!appData.enrolled;
@@ -1897,16 +1927,21 @@
               ? (currentLang === 'zh' ? '已绑定 (' + masked + ')' : 'Enrolled (' + masked + ')')
               : (currentLang === 'zh' ? '未绑定 TOTP (本地直连可审批)' : 'Not Enrolled (Local Ready)');
           }
-        } else if (isOperator && totpBadge) {
+        } else if ((isOperator || !authKey) && totpBadge) {
           requireTotp = false;
           totpBadge.className = 'badge badge-ok';
-          totpBadge.textContent = currentLang === 'zh' ? '本地直连已就绪' : 'Operator Ready';
+          totpBadge.textContent = currentLang === 'zh' ? '本地会话已就绪' : 'Session Ready';
         }
 
         renderEscalations(Array.isArray(data.pending_escalations) ? data.pending_escalations : []);
         renderLeasesAndWorkspaces(data);
         await refreshFrictionPanel();
-      } catch (_) {}
+      } catch (e) {
+        if (connBadge) {
+          connBadge.className = 'badge badge-err';
+          connBadge.textContent = currentLang === 'zh' ? '连接异常' : 'Connection Error';
+        }
+      }
     }
 
     refreshAll();

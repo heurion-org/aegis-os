@@ -37,6 +37,7 @@
   .notice { min-height:22px; margin:0 0 10px; font-size:13px; color:var(--muted); }
   .notice.ok { color:var(--accent); }
   .notice.bad { color:var(--warn); }
+  .lifetime-pill { display:inline-block; margin-top:8px; padding:4px 10px; border:1px solid var(--line); background:var(--soft); color:var(--accent); font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace; }
   @media (max-width:640px) { .wrap { padding-top:30px; } .row { flex-direction:column; gap:4px; } h1 { font-size:28px; } }
 </style>
 </head>
@@ -47,10 +48,11 @@
       <div class="kicker" id="kicker">Aegis OS · UOMP consent</div>
       <h1 id="title">Approve memory access</h1>
       <p class="sub" id="sub">Only the scope you select below is granted. The agent cannot approve its own request.</p>
+      <div class="lifetime-pill" id="lifetime-note">Approved consent grants a scoped 30-minute session token.</div>
     </div>
     <button class="lang" id="lang" type="button">中文</button>
   </div>
-  <div class="notice" id="notice"></div>
+  <div class="notice" id="notice" role="status" aria-live="polite"></div>
   <div id="list" class="empty">Loading pending requests…</div>
 </div>
 <script>
@@ -59,6 +61,8 @@ const I18N = {
     kicker: 'Aegis OS · UOMP consent',
     title: 'Approve memory access',
     sub: 'Only the scope you select below is granted. The agent cannot approve its own request.',
+    lifetimeNote: 'Consent lifetime: 30 minutes (approved scope grants a 30-minute session token).',
+    lifetimeBadge: '30m token',
     loading: 'Loading pending requests…',
     noPending: 'No pending requests.',
     read: 'Read',
@@ -78,7 +82,7 @@ const I18N = {
     deny: 'Deny',
     highKeyHint: 'Specific keys are required for high-sensitivity items and must be approved one by one.',
     selectOne: 'Select at least one tag or key.',
-    approved: 'Approved. The agent can continue.',
+    approved: 'Approved (30-minute consent token issued). The agent can continue.',
     denied: 'Denied.',
     memoryDown: 'Cannot reach the memory server',
     requestFailed: 'Request failed',
@@ -88,6 +92,8 @@ const I18N = {
     kicker: 'Aegis OS · UOMP 同意',
     title: '批准记忆访问',
     sub: '只授予下方勾选的范围。Agent 无法批准自己的请求。',
+    lifetimeNote: '授权有效期：30 分钟（批准后将授予 30 分钟受限会话令牌）。',
+    lifetimeBadge: '30 分钟令牌',
     loading: '正在加载待审批请求…',
     noPending: '当前没有待审批请求。',
     read: '读取',
@@ -107,7 +113,7 @@ const I18N = {
     deny: '拒绝',
     highKeyHint: '高敏数据必须使用具体 Key，并逐 key 批准。',
     selectOne: '至少选择一个标签或 Key。',
-    approved: '已批准，Agent 可以继续。',
+    approved: '已批准（已签发 30 分钟授权令牌），Agent 可以继续。',
     denied: '已拒绝。',
     memoryDown: '无法连接 memory server',
     requestFailed: '操作失败',
@@ -119,8 +125,10 @@ const token = new URLSearchParams(location.search).get('token') || '';
 const listEl = document.getElementById('list');
 const noticeEl = document.getElementById('notice');
 let requests = [];
+let lastSignature = '';
 let selection = new Map();
 let loading = false;
+let noticeTimer = null;
 
 function t() { return I18N[lang]; }
 
@@ -129,6 +137,7 @@ function applyStatic() {
   document.getElementById('kicker').textContent = t().kicker;
   document.getElementById('title').textContent = t().title;
   document.getElementById('sub').textContent = t().sub;
+  document.getElementById('lifetime-note').textContent = t().lifetimeNote;
   document.getElementById('lang').textContent = t().lang;
 }
 
@@ -232,13 +241,19 @@ function card(request) {
   const left = el('div');
   left.appendChild(el('div', 'agent', request.agent_name || request.agent_id || 'agent'));
   left.appendChild(el('div', 'meta', t().task + ' ' + (request.task_id || '-') + ' · ' + t().session + ' ' + (request.session_id || '-')));
-  left.appendChild(el('div', 'meta', t().profile + ' ' + (request.profile || 'local') + (request.audience ? ' · ' + t().audience + ' ' + request.audience : '')));
+  left.appendChild(el('div', 'meta', t().profile + ' ' + (request.profile || 'local') + (request.audience ? ' · ' + t().audience + ' ' + request.audience : '') + ' · ' + t().lifetimeBadge));
   const right = el('div', 'meta', t().expires + ' ' + formatExpiry(request.expires_at));
+  right.dataset.expiresAt = request.expires_at || '';
   row.appendChild(left);
   row.appendChild(right);
   node.appendChild(row);
   node.appendChild(scopeBlock(request, 'read'));
   node.appendChild(scopeBlock(request, 'write'));
+
+  const selectHint = el('div', 'warn', t().selectOne);
+  selectHint.dataset.selectHint = request.request_id;
+  selectHint.style.display = hasSelection(request) ? 'none' : 'block';
+  node.appendChild(selectHint);
 
   const actions = el('div', 'actions');
   const allow = el('button', 'action allow', t().allow);
@@ -255,7 +270,32 @@ function card(request) {
   return node;
 }
 
-function render() {
+function updateExpiries() {
+  document.querySelectorAll('[data-expires-at]').forEach(node => {
+    const val = node.dataset.expiresAt;
+    if (val) {
+      node.textContent = t().expires + ' ' + formatExpiry(val);
+    }
+  });
+}
+
+function requestsSignature(list) {
+  return JSON.stringify((list || []).map(r => ({
+    id: r.request_id,
+    exp: r.expires_at,
+    scopes: r.requested_scopes,
+    prof: r.profile,
+    aud: r.audience
+  })));
+}
+
+function render(force = false) {
+  const sig = requestsSignature(requests);
+  if (!force && sig === lastSignature) {
+    updateExpiries();
+    return;
+  }
+  lastSignature = sig;
   listEl.innerHTML = '';
   if (!requests.length) {
     listEl.className = 'empty';
@@ -269,19 +309,30 @@ function render() {
 function updateAllowButtons() {
   document.querySelectorAll('button.allow').forEach(button => {
     const request = requests.find(item => item.request_id === button.dataset.requestId);
-    button.disabled = !request || !hasSelection(request);
+    const valid = !!request && hasSelection(request);
+    button.disabled = !valid;
+    const hint = document.querySelector('[data-select-hint="' + button.dataset.requestId + '"]');
+    if (hint) {
+      hint.textContent = t().selectOne;
+      hint.style.display = valid ? 'none' : 'block';
+    }
   });
 }
 
 function showNotice(message, kind) {
+  if (noticeTimer) {
+    window.clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
   noticeEl.textContent = message;
   noticeEl.className = 'notice ' + kind;
-  window.setTimeout(() => {
+  const duration = kind === 'bad' ? 8000 : 5500;
+  noticeTimer = window.setTimeout(() => {
     if (noticeEl.textContent === message) {
       noticeEl.textContent = '';
       noticeEl.className = 'notice';
     }
-  }, 4500);
+  }, duration);
 }
 
 function api(path, options = {}) {
@@ -311,23 +362,27 @@ async function decide(request, action, button) {
       body: JSON.stringify(body)
     });
     showNotice(action === 'approve' ? t().approved : t().denied, 'ok');
-    await load();
+    await load(true);
   } catch (error) {
     showNotice(t().requestFailed + ': ' + error.message, 'bad');
     button.disabled = false;
   }
 }
 
-async function load() {
+async function load(forceRender = false) {
   if (loading) return;
   loading = true;
   try {
     const data = await api('/api/pending');
     requests = data.requests || [];
-    render();
+    render(forceRender);
   } catch (error) {
-    listEl.className = 'empty error';
-    listEl.textContent = t().memoryDown + ': ' + error.message;
+    if (!requests.length) {
+      listEl.className = 'empty error';
+      listEl.textContent = t().memoryDown + ': ' + error.message;
+    } else {
+      showNotice(t().memoryDown + ': ' + error.message, 'bad');
+    }
   } finally {
     loading = false;
   }
@@ -336,7 +391,7 @@ async function load() {
 document.getElementById('lang').onclick = () => {
   lang = lang === 'zh' ? 'en' : 'zh';
   applyStatic();
-  render();
+  render(true);
   updateAllowButtons();
 };
 document.addEventListener('visibilitychange', () => {
@@ -345,6 +400,7 @@ document.addEventListener('visibilitychange', () => {
 applyStatic();
 load();
 window.setInterval(load, 2000);
+window.setInterval(updateExpiries, 1000);
 </script>
 </body>
 </html>

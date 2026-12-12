@@ -183,6 +183,17 @@ fn origin_matches_host(origin: &str, expected_host: &str) -> bool {
     orig_auth == expected_host.trim().to_ascii_lowercase()
 }
 
+fn is_mcp_ui_cookie_route(method: &str, req_path: &str) -> bool {
+    req_path.starts_with("/v1/mcp/")
+        || (method == "GET"
+            && (req_path == "/v1/status"
+                || req_path == "/api/status"
+                || req_path == "/approve"
+                || req_path == "/dashboard"
+                || req_path == "/mcp-ui"))
+        || (matches!(method, "GET" | "POST") && req_path.starts_with("/v1/approvals/"))
+}
+
 fn extract_cookie_value<'a>(cookie_hdr: &'a str, name: &str) -> Option<&'a str> {
     for part in cookie_hdr.split(';') {
         let trimmed = part.trim();
@@ -220,7 +231,7 @@ fn attach_security_headers(mut resp: Response) -> Response {
         hdrs.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
-                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' wss: ws:; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
             ),
         );
     }
@@ -470,7 +481,7 @@ pub(super) async fn guard_and_auth_middleware(
             auth_failed = true;
         }
     } else if auth_mode == DaemonAuth::Required {
-        if req_path.starts_with("/v1/mcp/") {
+        if is_mcp_ui_cookie_route(&method, &req_path) {
             if let Some(sid) = headers
                 .get("cookie")
                 .and_then(|c| extract_cookie_value(c, "aegis_mcp_ui"))
@@ -492,6 +503,58 @@ pub(super) async fn guard_and_auth_middleware(
             }
         }
     }
+
+    let is_mcp_ui_api_route = req_path == "/v1/status"
+        || req_path == "/api/status"
+        || req_path.starts_with("/v1/approvals/")
+        || req_path.starts_with("/v1/mcp/");
+    if is_mcp_ui_session && is_mcp_ui_api_route {
+        if state.local_addr.ip().is_loopback() && !has_trusted_proxy {
+            if let Some(host_hdr) = headers.get("host") {
+                if !is_loopback_host_header(host_hdr) {
+                    return attach_security_headers(json_response(
+                        StatusCode::FORBIDDEN,
+                        json!({
+                            "error": "Rejected non-loopback Host header on UI session (DNS rebinding protection)"
+                        }),
+                    ));
+                }
+            }
+        }
+        if headers
+            .get("sec-fetch-site")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+        {
+            return attach_security_headers(json_response(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "Cross-site requests using UI session cookie are forbidden" }),
+            ));
+        }
+        if let Some(origin) = headers.get("origin") {
+            let expected_host = if state.trust_proxy_headers {
+                headers
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.split(',').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| headers.get("host").map(String::as_str))
+            } else {
+                headers.get("host").map(String::as_str)
+            };
+            if !expected_host.is_some_and(|h| origin_matches_host(origin, h)) {
+                return attach_security_headers(json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "Cross-origin request rejected (Origin does not match Host)" }),
+                ));
+            }
+        }
+    }
+
+    let effective_is_operator = is_operator
+        || (is_mcp_ui_session
+            && (req_path == "/v1/status"
+                || req_path == "/api/status"
+                || req_path.starts_with("/v1/approvals/")));
 
     // Enforce 2 MiB limit before authentication / on non-handoff routes; only authenticated
     // handoff routes may stream up to MAX_HTTP_BODY_BYTES (64 MiB).
@@ -580,7 +643,7 @@ pub(super) async fn guard_and_auth_middleware(
             ));
         }
         if is_operator_only_route(&method, &full_target)
-            && !is_operator
+            && !effective_is_operator
             && !(is_mcp_ui_session && req_path.starts_with("/v1/mcp/"))
         {
             return attach_security_headers(json_response(
@@ -759,7 +822,7 @@ pub(super) async fn guard_and_auth_middleware(
         role,
         bound_ws_id,
         bound_ws_path,
-        is_operator,
+        is_operator: effective_is_operator,
         key_org,
         key_scope,
         key_workspace_id,

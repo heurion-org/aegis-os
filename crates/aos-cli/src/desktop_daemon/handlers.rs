@@ -15,11 +15,12 @@ pub(super) async fn require_human_token(
     };
     if !host_ok {
         drain_tiny_rejected_body(req).await;
-        return (
+        return error_response(
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "forbidden: loopback Host header required" })),
+            "FORBIDDEN_HOST",
+            "forbidden: loopback Host header required",
         )
-            .into_response();
+        .into_response();
     }
     let auth = req
         .headers()
@@ -30,11 +31,12 @@ pub(super) async fn require_human_token(
     let expected = format!("Bearer {}", state.human_token);
     if !aos_core::security::ct_eq_str(&auth, &expected) {
         drain_tiny_rejected_body(req).await;
-        return (
+        return error_response(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized: valid human_token Bearer header required" })),
+            "UNAUTHORIZED",
+            "unauthorized: valid human_token Bearer header required",
         )
-            .into_response();
+        .into_response();
     }
     next.run(req).await
 }
@@ -57,12 +59,12 @@ pub(super) async fn sandbox_health_handler() -> Json<Value> {
             .await
             .is_ok_and(|o| o.status.success());
         if has_bwrap {
-            (true, "linux-bwrap", "Linux bwrap 内核沙盒已就绪")
+            (true, "linux-bwrap", "Linux bwrap kernel sandbox is ready")
         } else {
             (
                 false,
                 "linux-bwrap",
-                "未检测到 bubblewrap (bwrap >= 0.10)，请运行 `sudo apt install bubblewrap`",
+                "bubblewrap (bwrap >= 0.10) not found; install with `sudo apt install bubblewrap`",
             )
         }
     };
@@ -73,14 +75,14 @@ pub(super) async fn sandbox_health_handler() -> Json<Value> {
             exists,
             "macos-seatbelt",
             if exists {
-                "macOS Seatbelt 内核沙盒已就绪"
+                "macOS Seatbelt kernel sandbox is ready"
             } else {
-                "/usr/bin/sandbox-exec 缺失"
+                "/usr/bin/sandbox-exec is missing"
             },
         )
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let (ready, driver, hint) = (false, "unsupported", "仅支持 macOS 与 Linux");
+    let (ready, driver, hint) = (false, "unsupported", "Only macOS and Linux are supported");
 
     Json(json!({
         "ready": ready,
@@ -109,9 +111,10 @@ pub(super) async fn install_agent_handler(
     Json(body): Json<InstallAgentRequest>,
 ) -> impl IntoResponse {
     let Some(spec) = builtin_desktop_agents().into_iter().find(|s| s.id == id) else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("unknown agent '{id}'") })),
+            "UNKNOWN_AGENT",
+            format!("unknown agent '{id}'"),
         );
     };
     let cmd_vec = if cfg!(target_os = "macos") {
@@ -146,6 +149,8 @@ pub(super) async fn install_agent_handler(
             Json(json!({
                 "agent": spec.id,
                 "status": "failed",
+                "code": "AGENT_INSTALL_FAILED",
+                "error": format!("agent install failed with status {}", out.status),
                 "stderr": String::from_utf8_lossy(&out.stderr).to_string(),
                 "command": cmd_vec,
             })),
@@ -155,6 +160,7 @@ pub(super) async fn install_agent_handler(
             Json(json!({
                 "agent": spec.id,
                 "status": "failed",
+                "code": "AGENT_INSTALL_FAILED",
                 "error": err.to_string(),
                 "command": cmd_vec,
             })),
@@ -193,17 +199,17 @@ pub(super) async fn create_workspace_handler(
     .await
     .unwrap_or((false, true));
     if !is_dir {
-        return (
+        return error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("workspace path does not exist: {}", req.path.display()) })),
+            "WORKSPACE_PATH_INVALID",
+            format!("workspace path does not exist: {}", req.path.display()),
         );
     }
     if is_unsafe {
-        return (
+        return error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "please select a specific project folder rather than your home directory or filesystem root"
-            })),
+            "WORKSPACE_UNSAFE_ROOT",
+            "please select a specific project folder rather than your home directory or filesystem root",
         );
     }
     let ws = match state
@@ -212,9 +218,10 @@ pub(super) async fn create_workspace_handler(
     {
         Ok(ws) => ws,
         Err(err) => {
-            return (
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": err.to_string() })),
+                "WORKSPACE_CREATE_FAILED",
+                err.to_string(),
             );
         }
     };
@@ -229,9 +236,10 @@ pub(super) async fn delete_workspace_handler(
 ) -> impl IntoResponse {
     let removed = state.workspaces.write().await.remove(&id);
     if removed.is_none() {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
         );
     }
     let _ = state.save_workspace_registry().await;
@@ -319,36 +327,41 @@ pub(super) fn resolve_repo_root(
     let trimmed = repo.map(str::trim).filter(|s| !s.is_empty());
     let Some(repo_rel) = trimmed else {
         let meta = std::fs::symlink_metadata(&ws.path).map_err(|e| {
-            (
+            error_response(
                 StatusCode::NOT_FOUND,
-                Json(json!({ "error": format!("workspace root unavailable: {e}") })),
+                "WORKSPACE_UNAVAILABLE",
+                format!("workspace root unavailable: {e}"),
             )
         })?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err((
+            return Err(error_response(
                 StatusCode::FORBIDDEN,
-                Json(json!({ "error": "workspace root must be a real directory (not a symlink)" })),
+                "FORBIDDEN_SYMLINK",
+                "workspace root must be a real directory (not a symlink)",
             ));
         }
         let canon = ws.path.canonicalize().map_err(|e| {
-            (
+            error_response(
                 StatusCode::NOT_FOUND,
-                Json(json!({ "error": format!("workspace root unavailable: {e}") })),
+                "WORKSPACE_UNAVAILABLE",
+                format!("workspace root unavailable: {e}"),
             )
         })?;
         return Ok((canon, None));
     };
     let candidate = resolve_workspace_file_path(&ws.path, repo_rel)?;
     let meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
-        (
+        error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("repo directory not found: {repo_rel}") })),
+            "REPO_NOT_FOUND",
+            format!("repo directory not found: {repo_rel}"),
         )
     })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err((
+        return Err(error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("repo directory not found or is a symlink: {repo_rel}") })),
+            "REPO_NOT_FOUND",
+            format!("repo directory not found or is a symlink: {repo_rel}"),
         ));
     }
     let norm = repo_rel.trim_start_matches("./").trim_end_matches('/').to_string();
@@ -364,9 +377,10 @@ pub(super) async fn resolve_repo_root_async(
     tokio::task::spawn_blocking(move || resolve_repo_root(&ws_owned, repo_owned.as_deref()))
         .await
         .map_err(|e| {
-            (
+            error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("resolve_repo_root task failed: {e}") })),
+                "INTERNAL_ERROR",
+                format!("resolve_repo_root task failed: {e}"),
             )
         })?
 }
@@ -381,9 +395,10 @@ pub(super) async fn workspace_tree_handler(
         guard.get(&ws_id).cloned()
     };
     let Some(ws) = ws else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
         );
     };
     let (scan_root, active_repo) = match resolve_repo_root_async(&ws, q.repo.as_deref()).await {
@@ -402,9 +417,10 @@ pub(super) async fn workspace_tree_handler(
     {
         Ok(entries) => entries,
         Err(err) => {
-            return (
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("workspace tree scan failed: {err}") })),
+                "TREE_SCAN_FAILED",
+                format!("workspace tree scan failed: {err}"),
             );
         }
     };
@@ -425,9 +441,10 @@ pub(super) async fn get_sync_policy_handler(
 ) -> impl IntoResponse {
     let guard = state.workspaces.read().await;
     let Some(ws) = guard.get(&ws_id) else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
         );
     };
     (
@@ -444,9 +461,10 @@ pub(super) async fn patch_sync_policy_handler(
     let previous_policy = {
         let mut guard = state.workspaces.write().await;
         let Some(ws) = guard.get_mut(&ws_id) else {
-            return (
+            return error_response(
                 StatusCode::NOT_FOUND,
-                Json(json!({ "error": "workspace not found" })),
+                "WORKSPACE_NOT_FOUND",
+                "workspace not found",
             );
         };
         let prev = ws.sync_policy.clone();
@@ -467,9 +485,10 @@ pub(super) async fn patch_sync_policy_handler(
             if let Some(ws) = guard.get_mut(&ws_id) {
                 ws.sync_policy = previous_policy;
             }
-            return (
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": err.to_string() })),
+                "SYNC_POLICY_SAVE_FAILED",
+                err.to_string(),
             );
         }
         Err(err) => {
@@ -477,9 +496,10 @@ pub(super) async fn patch_sync_policy_handler(
             if let Some(ws) = guard.get_mut(&ws_id) {
                 ws.sync_policy = previous_policy;
             }
-            return (
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": err.to_string() })),
+                "SYNC_POLICY_SAVE_FAILED",
+                err.to_string(),
             );
         }
     }
@@ -498,9 +518,10 @@ pub(super) async fn workspace_cloud_status_handler(
         guard.get(&ws_id).cloned()
     };
     let Some(ws) = ws else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
         );
     };
 
@@ -558,9 +579,10 @@ pub(super) async fn workspace_cloud_sync_handler(
         guard.get(&ws_id).cloned()
     };
     let Some(ws) = ws else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
         );
     };
     let rt_dir = state.runtime_dir.clone();
@@ -572,9 +594,10 @@ pub(super) async fn workspace_cloud_sync_handler(
     .ok()
     .flatten();
     let Some(binding) = binding else {
-        return (
+        return error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "workspace is not bound to Aegis Cloud" })),
+            "WORKSPACE_NOT_CLOUD_BOUND",
+            "workspace is not bound to Aegis Cloud",
         );
     };
 
@@ -592,9 +615,10 @@ pub(super) async fn workspace_cloud_sync_handler(
                 "remote": outcome.remote,
             })),
         ),
-        Err(err) => (
+        Err(err) => error_response(
             StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": err.to_string() })),
+            "CLOUD_SYNC_FAILED",
+            err.to_string(),
         ),
     }
 }
@@ -613,28 +637,32 @@ pub(super) struct WriteFileRequest {
 fn validate_workspace_rel_path(rel: &str) -> Result<PathBuf, (StatusCode, Json<Value>)> {
     let trimmed = rel.trim();
     if trimmed.is_empty() || Path::new(trimmed).is_absolute() {
-        return Err((
+        return Err(error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "relative workspace path required" })),
+            "INVALID_PATH",
+            "relative workspace path required",
         ));
     }
     if trimmed.contains('\\') || trimmed.starts_with('/') {
-        return Err((
+        return Err(error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "relative workspace path required" })),
+            "INVALID_PATH",
+            "relative workspace path required",
         ));
     }
     for seg in trimmed.split('/') {
         if seg.is_empty() {
-            return Err((
+            return Err(error_response(
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "empty path component is forbidden" })),
+                "INVALID_PATH",
+                "empty path component is forbidden",
             ));
         }
         if seg == "." || seg == ".." {
-            return Err((
+            return Err(error_response(
                 StatusCode::FORBIDDEN,
-                Json(json!({ "error": "path traversal is forbidden" })),
+                "FORBIDDEN_PATH",
+                "path traversal is forbidden",
             ));
         }
     }
@@ -643,9 +671,10 @@ fn validate_workspace_rel_path(rel: &str) -> Result<PathBuf, (StatusCode, Json<V
         match comp {
             std::path::Component::Normal(seg) => {
                 if seg.is_empty() {
-                    return Err((
+                    return Err(error_response(
                         StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": "empty path component is forbidden" })),
+                        "INVALID_PATH",
+                        "empty path component is forbidden",
                     ));
                 }
                 clean.push(seg);
@@ -654,25 +683,28 @@ fn validate_workspace_rel_path(rel: &str) -> Result<PathBuf, (StatusCode, Json<V
             | std::path::Component::RootDir
             | std::path::Component::Prefix(_)
             | std::path::Component::CurDir => {
-                return Err((
+                return Err(error_response(
                     StatusCode::FORBIDDEN,
-                    Json(json!({ "error": "path traversal is forbidden" })),
+                    "FORBIDDEN_PATH",
+                    "path traversal is forbidden",
                 ));
             }
         }
     }
     if clean.as_os_str().is_empty() {
-        return Err((
+        return Err(error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "relative workspace path required" })),
+            "INVALID_PATH",
+            "relative workspace path required",
         ));
     }
     if aos_core::security::is_dotenv_secret_path(trimmed)
         || aos_core::security::is_git_internal_path(trimmed)
     {
-        return Err((
+        return Err(error_response(
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "access to .env secrets or .git internals is forbidden" })),
+            "FORBIDDEN_PATH",
+            "access to .env secrets or .git internals is forbidden",
         ));
     }
     Ok(clean)
@@ -684,21 +716,24 @@ fn resolve_workspace_file_path(
 ) -> Result<PathBuf, (StatusCode, Json<Value>)> {
     let clean_rel = validate_workspace_rel_path(rel)?;
     let root_meta = std::fs::symlink_metadata(ws_root).map_err(|e| {
-        (
+        error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("workspace root unavailable: {e}") })),
+            "WORKSPACE_UNAVAILABLE",
+            format!("workspace root unavailable: {e}"),
         )
     })?;
     if root_meta.file_type().is_symlink() {
-        return Err((
+        return Err(error_response(
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "workspace root must not be a symlink" })),
+            "FORBIDDEN_SYMLINK",
+            "workspace root must not be a symlink",
         ));
     }
     let root_canon = ws_root.canonicalize().map_err(|e| {
-        (
+        error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("workspace root unavailable: {e}") })),
+            "WORKSPACE_UNAVAILABLE",
+            format!("workspace root unavailable: {e}"),
         )
     })?;
     let mut cur = root_canon.clone();
@@ -713,9 +748,10 @@ fn resolve_workspace_file_path(
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err((
+                    return Err(error_response(
                         StatusCode::FORBIDDEN,
-                        Json(json!({ "error": "symlinked path component forbidden" })),
+                        "FORBIDDEN_SYMLINK",
+                        "symlinked path component forbidden",
                     ));
                 }
             }
@@ -725,23 +761,26 @@ fn resolve_workspace_file_path(
                 hit_missing = true;
             }
             Err(e) => {
-                return Err((
+                return Err(error_response(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid target path: {e}") })),
+                    "INVALID_PATH",
+                    format!("invalid target path: {e}"),
                 ));
             }
         }
     }
     let resolved_base = cur.canonicalize().map_err(|e| {
-        (
+        error_response(
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": format!("failed canonicalizing path: {e}") })),
+            "FORBIDDEN_PATH",
+            format!("failed canonicalizing path: {e}"),
         )
     })?;
     if !resolved_base.starts_with(&root_canon) {
-        return Err((
+        return Err(error_response(
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "resolved path escapes workspace root" })),
+            "FORBIDDEN_PATH",
+            "resolved path escapes workspace root",
         ));
     }
     let mut out = resolved_base;
@@ -761,11 +800,12 @@ pub(super) async fn read_workspace_file_handler(
         guard.get(&id).cloned()
     };
     let Some(ws) = ws else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
         )
-            .into_response();
+        .into_response();
     };
     let rel_path = match validate_workspace_rel_path(&q.path) {
         Ok(p) => p,
@@ -779,41 +819,46 @@ pub(super) async fn read_workspace_file_handler(
     let bytes = match read_res {
         Ok(Ok(b)) => b,
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            return (
+            return error_response(
                 StatusCode::FORBIDDEN,
-                Json(json!({ "error": format!("forbidden reading file: {e}") })),
+                "FILE_FORBIDDEN",
+                format!("forbidden reading file: {e}"),
             )
-                .into_response();
+            .into_response();
         }
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return (
+            return error_response(
                 StatusCode::NOT_FOUND,
-                Json(json!({ "error": format!("failed reading file: {e}") })),
+                "FILE_NOT_FOUND",
+                format!("failed reading file: {e}"),
             )
-                .into_response();
+            .into_response();
         }
         Ok(Err(e)) => {
-            return (
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("failed reading file: {e}") })),
+                "FILE_READ_FAILED",
+                format!("failed reading file: {e}"),
             )
-                .into_response();
+            .into_response();
         }
         Err(e) => {
-            return (
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("failed reading file: {e}") })),
+                "FILE_READ_FAILED",
+                format!("failed reading file: {e}"),
             )
-                .into_response();
+            .into_response();
         }
     };
     match String::from_utf8(bytes) {
         Ok(content) => Json(json!({ "path": q.path, "content": content })).into_response(),
-        Err(e) => (
+        Err(e) => error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("file is not valid UTF-8: {e}") })),
+            "FILE_NOT_UTF8",
+            format!("file is not valid UTF-8: {e}"),
         )
-            .into_response(),
+        .into_response(),
     }
 }
 
@@ -827,11 +872,12 @@ pub(super) async fn write_workspace_file_handler(
         guard.get(&id).cloned()
     };
     let Some(ws) = ws else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
         )
-            .into_response();
+        .into_response();
     };
     let rel_path = match validate_workspace_rel_path(&req.path) {
         Ok(p) => p,
@@ -845,21 +891,24 @@ pub(super) async fn write_workspace_file_handler(
     .await;
     match write_res {
         Ok(Ok(())) => Json(json!({ "ok": true, "path": req.path })).into_response(),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => (
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => error_response(
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": format!("forbidden writing file: {e}") })),
+            "FILE_FORBIDDEN",
+            format!("forbidden writing file: {e}"),
         )
-            .into_response(),
-        Ok(Err(e)) => (
+        .into_response(),
+        Ok(Err(e)) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("failed writing file: {e}") })),
+            "FILE_WRITE_FAILED",
+            format!("failed writing file: {e}"),
         )
-            .into_response(),
-        Err(e) => (
+        .into_response(),
+        Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("failed writing file: {e}") })),
+            "FILE_WRITE_FAILED",
+            format!("failed writing file: {e}"),
         )
-            .into_response(),
+        .into_response(),
     }
 }
 
@@ -962,11 +1011,12 @@ pub(super) async fn workspace_sessions_handler(
         guard.get(&id).cloned()
     };
     let Some(ws) = ws else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
         )
-            .into_response();
+        .into_response();
     };
     let (target_dir, active_repo) = match resolve_repo_root_async(&ws, q.repo.as_deref()).await {
         Ok(res) => res,
@@ -1010,11 +1060,12 @@ pub(super) async fn workspace_diff_handler(
         guard.get(&id).cloned()
     };
     let Some(ws) = ws else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
         )
-            .into_response();
+        .into_response();
     };
     let (target_dir, active_repo) = match resolve_repo_root_async(&ws, q.repo.as_deref()).await {
         Ok(res) => res,
@@ -1150,11 +1201,12 @@ pub(super) async fn workspace_commit_handler(
         guard.get(&id).cloned()
     };
     let Some(ws) = ws else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
         )
-            .into_response();
+        .into_response();
     };
     let (target_dir, active_repo) = match resolve_repo_root_async(&ws, req.repo.as_deref()).await {
         Ok(res) => res,
@@ -1171,11 +1223,12 @@ pub(super) async fn workspace_commit_handler(
         Ok(Ok(p)) => p,
         Ok(Err(resp)) => return resp.into_response(),
         Err(e) => {
-            return (
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("path validation failed: {e}") })),
+                "PATH_VALIDATION_FAILED",
+                format!("path validation failed: {e}"),
             )
-                .into_response();
+            .into_response();
         }
     };
 
@@ -1226,21 +1279,23 @@ pub(super) async fn workspace_commit_handler(
                 .into_response();
             }
             Err(e) => {
-                return (
+                return error_response(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": e.to_string() })),
+                    "COW_COMMIT_FAILED",
+                    e.to_string(),
                 )
-                    .into_response();
+                .into_response();
             }
         }
     }
 
     if !target_dir.join(".git").exists() {
-        return (
+        return error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "no pending CoW shadow session and target directory is not a git repository" })),
+            "NOT_A_GIT_REPO",
+            "no pending CoW shadow session and target directory is not a git repository",
         )
-            .into_response();
+        .into_response();
     }
 
     let mut add_cmd = tokio::process::Command::new("git");
@@ -1253,18 +1308,20 @@ pub(super) async fn workspace_commit_handler(
     match add_out {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
-            return (
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("git add failed: {}", String::from_utf8_lossy(&out.stderr)) })),
+                "GIT_ADD_FAILED",
+                format!("git add failed: {}", String::from_utf8_lossy(&out.stderr)),
             )
-                .into_response();
+            .into_response();
         }
         Err(e) => {
-            return (
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("git add failed: {e}") })),
+                "GIT_ADD_FAILED",
+                format!("git add failed: {e}"),
             )
-                .into_response();
+            .into_response();
         }
     }
 
@@ -1319,21 +1376,21 @@ pub(super) async fn workspace_commit_handler(
             }))
             .into_response()
         }
-        Ok(out) => (
+        Ok(out) => error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!(
-                    "git commit failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )
-            })),
+            "GIT_COMMIT_FAILED",
+            format!(
+                "git commit failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
         )
-            .into_response(),
-        Err(e) => (
+        .into_response(),
+        Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("git commit failed: {e}") })),
+            "GIT_COMMIT_FAILED",
+            format!("git commit failed: {e}"),
         )
-            .into_response(),
+        .into_response(),
     }
 }
 
@@ -1347,11 +1404,12 @@ pub(super) async fn workspace_rollback_handler(
         guard.get(&id).cloned()
     };
     let Some(ws) = ws else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
         )
-            .into_response();
+        .into_response();
     };
     let (target_dir, active_repo) = match resolve_repo_root_async(&ws, req.repo.as_deref()).await {
         Ok(res) => res,
@@ -1388,18 +1446,20 @@ pub(super) async fn workspace_rollback_handler(
                 .into_response();
             }
             Ok(Err(e)) => {
-                return (
+                return error_response(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("discard CoW shadow failed: {e}") })),
+                    "COW_DISCARD_FAILED",
+                    format!("discard CoW shadow failed: {e}"),
                 )
-                    .into_response();
+                .into_response();
             }
             Err(e) => {
-                return (
+                return error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("discard CoW shadow task failed: {e}") })),
+                    "COW_DISCARD_FAILED",
+                    format!("discard CoW shadow task failed: {e}"),
                 )
-                    .into_response();
+                .into_response();
             }
         }
     }
@@ -1409,11 +1469,12 @@ pub(super) async fn workspace_rollback_handler(
         .await
         .unwrap_or(false);
     if !is_git_repo {
-        return (
+        return error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "no pending CoW shadow session and target directory is not a git repository" })),
+            "NOT_A_GIT_REPO",
+            "no pending CoW shadow session and target directory is not a git repository",
         )
-            .into_response();
+        .into_response();
     }
     let tdir_san = target_dir.clone();
     let repo_san = active_repo.clone();
@@ -1426,11 +1487,12 @@ pub(super) async fn workspace_rollback_handler(
         Ok(Ok(p)) => p,
         Ok(Err(resp)) => return resp.into_response(),
         Err(e) => {
-            return (
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("path validation failed: {e}") })),
+                "PATH_VALIDATION_FAILED",
+                format!("path validation failed: {e}"),
             )
-                .into_response();
+            .into_response();
         }
     };
 
@@ -1449,21 +1511,21 @@ pub(super) async fn workspace_rollback_handler(
             "restored_paths": if clean_paths.is_empty() { vec![".".to_string()] } else { clean_paths },
         }))
         .into_response(),
-        Ok(out) => (
+        Ok(out) => error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!(
-                    "git rollback failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )
-            })),
+            "GIT_ROLLBACK_FAILED",
+            format!(
+                "git rollback failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
         )
-            .into_response(),
-        Err(e) => (
+        .into_response(),
+        Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("git rollback failed: {e}") })),
+            "GIT_ROLLBACK_FAILED",
+            format!("git rollback failed: {e}"),
         )
-            .into_response(),
+        .into_response(),
     }
 }
 
@@ -1529,7 +1591,19 @@ pub(super) async fn decide_approval_handler(
         .unwrap_or("desktop-user");
     match req.decision.trim().to_ascii_lowercase().as_str() {
         "approve" | "approved" => {
-            let ttl_secs = req.ttl_secs.unwrap_or(900).clamp(60, 86_400);
+            let ttl_secs = match req.ttl_secs {
+                Some(v) if v < 0 => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "INVALID_TTL",
+                        "ttl_secs must be >= 0 (use 0 for a one-shot lease)",
+                    )
+                    .into_response();
+                }
+                Some(0) => 0,
+                Some(v) => v.clamp(60, 86_400),
+                None => 900,
+            };
             match state
                 .kernel
                 .policy
@@ -1539,17 +1613,19 @@ pub(super) async fn decide_approval_handler(
                 Ok(lease) => Json(json!({
                     "ok": true,
                     "decision": "approved",
+                    "ttl_secs": ttl_secs,
+                    "one_shot": ttl_secs == 0,
                     "lease": lease,
                 }))
                 .into_response(),
                 Err(e) => {
                     let msg = e.to_string();
-                    let status = if msg.to_ascii_lowercase().contains("not found") {
-                        StatusCode::NOT_FOUND
+                    let (status, code) = if msg.to_ascii_lowercase().contains("not found") {
+                        (StatusCode::NOT_FOUND, "APPROVAL_NOT_FOUND")
                     } else {
-                        StatusCode::BAD_REQUEST
+                        (StatusCode::BAD_REQUEST, "APPROVAL_DECIDE_FAILED")
                     };
-                    (status, Json(json!({ "error": msg }))).into_response()
+                    error_response(status, code, msg).into_response()
                 }
             }
         }
@@ -1563,26 +1639,79 @@ pub(super) async fn decide_approval_handler(
                 .into_response(),
                 Err(e) => {
                     let msg = e.to_string();
-                    let status = if msg.to_ascii_lowercase().contains("not found") {
-                        StatusCode::NOT_FOUND
+                    let (status, code) = if msg.to_ascii_lowercase().contains("not found") {
+                        (StatusCode::NOT_FOUND, "APPROVAL_NOT_FOUND")
                     } else {
-                        StatusCode::BAD_REQUEST
+                        (StatusCode::BAD_REQUEST, "APPROVAL_DECIDE_FAILED")
                     };
-                    (status, Json(json!({ "error": msg }))).into_response()
+                    error_response(status, code, msg).into_response()
                 }
             }
         }
-        other => (
+        other => error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("invalid decision '{other}': expected 'approve' or 'deny'") })),
+            "INVALID_DECISION",
+            format!("invalid decision '{other}': expected 'approve' or 'deny'"),
         )
-            .into_response(),
+        .into_response(),
     }
 }
 
-pub(super) async fn mcp_inventory_handler(State(state): State<DesktopDaemonState>) -> Json<Value> {
-    let entries = state.kernel.mcp_firewall.list_servers(None).await;
-    Json(json!({ "entries": entries }))
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct McpInventoryQuery {
+    org_id: Option<String>,
+    agent_id: Option<String>,
+}
+
+fn is_valid_org_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(super) async fn mcp_inventory_handler(
+    State(state): State<DesktopDaemonState>,
+    Query(q): Query<McpInventoryQuery>,
+) -> Response {
+    let org_id = match q.org_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !is_valid_org_id(trimmed) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_ORG_ID",
+                    "org_id must be a non-empty identifier (ASCII alphanumeric, '-', '_', '.', max 128 chars)",
+                )
+                .into_response();
+            }
+            trimmed.to_string()
+        }
+        None => {
+            let guard = state.workspaces.read().await;
+            guard
+                .values()
+                .map(|ws| ws.org_id.trim())
+                .find(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| DEFAULT_PERSONAL_ORG_ID.to_string())
+        }
+    };
+    let agent_id = q
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut inventory = state
+        .kernel
+        .build_installed_mcp_inventory(&org_id, agent_id)
+        .await;
+    if let Some(obj) = inventory.as_object_mut() {
+        let servers = obj.get("servers").cloned().unwrap_or_else(|| json!([]));
+        obj.insert("entries".to_string(), servers);
+    }
+    (StatusCode::OK, Json(inventory)).into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1603,11 +1732,12 @@ struct DiskGcRequest {
 pub(super) async fn disk_report_handler(State(state): State<DesktopDaemonState>) -> Response {
     match crate::disk::analyze_runtime_disk(&state.runtime_dir).await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
-        Err(err) => (
+        Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
+            "DISK_REPORT_FAILED",
+            err.to_string(),
         )
-            .into_response(),
+        .into_response(),
     }
 }
 
@@ -1621,11 +1751,12 @@ pub(super) async fn disk_gc_handler(State(state): State<DesktopDaemonState>, bod
             Ok(Some(req)) => req,
             Ok(None) => DiskGcRequest::default(),
             Err(err) => {
-                return (
+                return error_response(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid request body: {err}") })),
+                    "INVALID_REQUEST_BODY",
+                    format!("invalid request body: {err}"),
                 )
-                    .into_response();
+                .into_response();
             }
         }
     };
@@ -1647,11 +1778,12 @@ pub(super) async fn disk_gc_handler(State(state): State<DesktopDaemonState>, bod
 
     match crate::disk::run_gc_plan(&opts).await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
-        Err(err) => (
+        Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
+            "DISK_GC_FAILED",
+            err.to_string(),
         )
-            .into_response(),
+        .into_response(),
     }
 }
 

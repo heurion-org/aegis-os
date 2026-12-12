@@ -84,12 +84,23 @@ function brokerRequest(method, path, payload, timeoutMs = 5000) {
   });
 }
 
+function formatEscalationSuffix(decision) {
+  const escId = decision?.escalation_id;
+  if (!escId) return "";
+  return ` (escalation_id: ${escId}; approve with \`aegis-os approve ${escId}\`)`;
+}
+
 function decisionError(decision) {
+  const effect = decision?.effect || "deny";
   const reason =
     decision?.reason ||
     decision?.suggested_lease_scope ||
     "Aegis policy requires human approval";
-  return new Error(`[Aegis ${decision?.effect || "deny"}] ${reason}`);
+  const err = new Error(`[Aegis ${effect}] ${reason}${formatEscalationSuffix(decision)}`);
+  if (decision?.escalation_id) {
+    err.escalation_id = decision.escalation_id;
+  }
+  return err;
 }
 
 export default {
@@ -97,15 +108,33 @@ export default {
 
   // OpenCode V1 loader.
   async server() {
-    if (!process.env.AOS_CONTROL_SOCKET) return {};
+    if (!isAegisSessionActive()) return {};
+    if (!process.env.AOS_CONTROL_SOCKET || !process.env.AOS_SESSION_TOKEN) {
+      console.warn(
+        "[Aegis fail-closed] Active Aegis session detected without AOS_CONTROL_SOCKET or AOS_SESSION_TOKEN; tool execution and permission hooks will fail closed."
+      );
+    }
     return {
       "tool.execute.before": async (event, output) => {
-        const decision = await brokerRequest("POST", "/v1/adapter/evaluate", {
-          tool: event.tool,
-          input: output.args ?? {},
-        });
+        let decision;
+        try {
+          decision = await brokerRequest("POST", "/v1/adapter/evaluate", {
+            tool: event.tool,
+            input: output.args ?? {},
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[Aegis fail-closed] tool.execute.before broker evaluation failed for '${event?.tool ?? "unknown"}': ${msg}`
+          );
+          throw err;
+        }
         if (!decision || decision.effect !== "allow") {
-          throw decisionError(decision);
+          const err = decisionError(decision);
+          if (decision?.effect === "ask") {
+            console.warn(err.message);
+          }
+          throw err;
         }
       },
 
@@ -117,8 +146,13 @@ export default {
             effect: "observed",
             output: { title: output?.title ?? "" },
           });
-        } catch {
-          // Effect telemetry must never break a tool that already completed.
+        } catch (err) {
+          // Effect telemetry must never break a tool that already completed,
+          // but log diagnostics so broker disconnects remain observable.
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[Aegis telemetry] tool.execute.after effect report failed for '${event?.tool ?? "unknown"}': ${msg}`
+          );
         }
       },
 
@@ -129,20 +163,39 @@ export default {
             input,
           });
           if (!decision || decision.effect !== "allow") {
-            output.status = decision?.effect === "ask" ? "ask" : "deny";
+            const status = decision?.effect === "ask" ? "ask" : "deny";
+            output.status = status;
+            if (decision?.escalation_id) {
+              output.escalation_id = decision.escalation_id;
+            }
+            const reason =
+              decision?.reason ||
+              decision?.suggested_lease_scope ||
+              "Aegis policy requires human approval";
+            output.reason = `[Aegis ${status}] ${reason}${formatEscalationSuffix(decision)}`;
+            console.warn(output.reason);
           }
-        } catch {
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[Aegis fail-closed] permission.ask broker evaluation failed for '${input?.type ?? "permission"}': ${msg}`
+          );
           if (isAegisSessionActive()) {
             output.status = "deny";
+            output.reason = `[Aegis fail-closed] Broker evaluation failed: ${msg}`;
           }
           // Outside an active Aegis session, fall back to OpenCode's native permission decision.
         }
       },
 
       "shell.env": async (_input, output) => {
-        if (process.env.AOS_CONTROL_SOCKET) {
-          output.env.AOS_CONTROL_SOCKET = process.env.AOS_CONTROL_SOCKET;
-          output.env.AOS_SESSION_TOKEN = process.env.AOS_SESSION_TOKEN ?? "";
+        if (isAegisSessionActive()) {
+          if (process.env.AOS_CONTROL_SOCKET) {
+            output.env.AOS_CONTROL_SOCKET = process.env.AOS_CONTROL_SOCKET;
+          }
+          if (process.env.AOS_SESSION_TOKEN) {
+            output.env.AOS_SESSION_TOKEN = process.env.AOS_SESSION_TOKEN;
+          }
           output.env.AOS_ENFORCEMENT = process.env.AOS_ENFORCEMENT ?? "";
         }
       },

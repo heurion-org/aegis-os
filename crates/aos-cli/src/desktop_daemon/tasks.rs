@@ -181,7 +181,8 @@ pub(super) fn build_desktop_task_command(
     }
     let Some(aegis_exe) = resolve_aegis_binary(aegis_bin) else {
         return Err(
-            "未能定位 `aegis-os` 可执行文件，无法以 CoW + OS 沙盒启动任务".to_string(),
+            "unable to locate `aegis-os` executable to launch task in CoW + OS sandbox"
+                .to_string(),
         );
     };
     let mut args = vec![
@@ -300,7 +301,39 @@ fn first_line_preview(raw: &str, max_bytes: usize) -> String {
     raw.lines()
         .find(|l| !l.trim().is_empty())
         .map(|l| truncate_log(l.trim(), max_bytes))
-        .unwrap_or_else(|| "收到流式输出".to_string())
+        .unwrap_or_else(|| "Received streamed output".to_string())
+}
+
+async fn terminate_task_child(child: &mut tokio::process::Child, child_pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = child_pid {
+        if pid > 1 {
+            // SAFETY: `child` was spawned with `.process_group(0)` and `pid > 1`, so
+            // negating `pid` targets only the child's dedicated process group for SIGKILL.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+struct TaskCancelGuard {
+    state: DesktopDaemonState,
+    task_id: String,
+}
+
+impl Drop for TaskCancelGuard {
+    fn drop(&mut self) {
+        let state = self.state.clone();
+        let task_id = self.task_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                state.task_cancels.write().await.remove(&task_id);
+            });
+        }
+    }
 }
 
 fn append_capped(buf: &mut String, line: &str, cap_bytes: usize) {
@@ -323,13 +356,22 @@ pub(super) async fn execute_desktop_task(
     state: DesktopDaemonState,
     _task_permit: OwnedSemaphorePermit,
     params: DesktopTaskParams,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    let _cancel_guard = TaskCancelGuard {
+        state: state.clone(),
+        task_id: params.task_id.clone(),
+    };
+    if *cancel_rx.borrow() {
+        return;
+    }
+
     let task_started_ms = Utc::now().timestamp_millis();
     let scope_desc = params
         .repo_label
         .as_deref()
-        .map(|r| format!("子仓库 `{r}`"))
-        .unwrap_or_else(|| "工作区根目录".to_string());
+        .map(|r| format!("child repo `{r}`"))
+        .unwrap_or_else(|| "workspace root".to_string());
     let refs_desc = if params.doc_refs.is_empty() {
         scope_desc.clone()
     } else {
@@ -341,7 +383,7 @@ pub(super) async fn execute_desktop_task(
         Some("running"),
         "file_read",
         format!(
-            "正在 {refs_desc} 中准备 {} CoW 沙盒上下文",
+            "Preparing {} CoW sandbox context in {refs_desc}",
             params.enforcement
         ),
         Some(params.target_dir.display().to_string()),
@@ -349,13 +391,17 @@ pub(super) async fn execute_desktop_task(
     )
     .await;
 
+    if *cancel_rx.borrow() {
+        return;
+    }
+
     if state.simulate_tasks {
         append_task_step(
             &state,
             &params.task_id,
             Some("completed"),
             "completed",
-            format!("`{}` 已完成任务（dry-run 模式）", params.resolved_agent),
+            format!("`{}` completed task (dry-run mode)", params.resolved_agent),
             Some(params.prompt),
             None,
         )
@@ -377,7 +423,7 @@ pub(super) async fn execute_desktop_task(
                         None,
                         "cloud_sync",
                         format!(
-                            "已按同步策略预同步 {} 个文件至云端工作区 `{}`（CRDT: {}，Blob: {}，跳过 LocalOnly: {}）",
+                            "Pre-synced {} file(s) to cloud workspace `{}` per sync policy (CRDT: {}, Blob: {}, skipped LocalOnly: {})",
                             outcome.uploaded_files_count,
                             binding.workspace_id,
                             outcome.stats.cloud_crdt,
@@ -398,7 +444,7 @@ pub(super) async fn execute_desktop_task(
                         &params.task_id,
                         None,
                         "cloud_sync",
-                        format!("云端预同步失败（已降级继续本地执行）：{err}"),
+                        format!("Cloud pre-sync failed (degraded to local execution): {err}"),
                         Some(format!(
                             "endpoint={} org_id={} workspace_id={}",
                             binding.endpoint, binding.org_id, binding.workspace_id
@@ -409,6 +455,10 @@ pub(super) async fn execute_desktop_task(
                 }
             }
         }
+    }
+
+    if *cancel_rx.borrow() {
+        return;
     }
 
     let home_dir = state.home_dir.clone();
@@ -435,15 +485,15 @@ pub(super) async fn execute_desktop_task(
                     } else {
                         s.install_recipe.linux.join(" ")
                     };
-                    format!("请先安装 `{}`：`{cmd}`", params.resolved_agent)
+                    format!("Install `{}` first: `{cmd}`", params.resolved_agent)
                 })
-                .unwrap_or_else(|| format!("未检测到本地 `{}` 可执行文件", params.resolved_agent));
+                .unwrap_or_else(|| format!("Local `{}` executable not found", params.resolved_agent));
             append_task_step(
                 &state,
                 &params.task_id,
                 Some("failed"),
                 "failed",
-                format!("无法启动 `{}`：Agent 未安装", params.resolved_agent),
+                format!("Unable to start `{}`: agent not installed", params.resolved_agent),
                 Some(install_hint),
                 None,
             )
@@ -467,7 +517,7 @@ pub(super) async fn execute_desktop_task(
                 &params.task_id,
                 Some("failed"),
                 "failed",
-                format!("无法构造 `{}` 启动命令", params.resolved_agent),
+                format!("Unable to build launch command for `{}`", params.resolved_agent),
                 Some(msg),
                 None,
             )
@@ -514,7 +564,7 @@ pub(super) async fn execute_desktop_task(
                 &task_id,
                 Some("failed"),
                 "failed",
-                format!("启动 `{resolved_agent}` 失败"),
+                format!("Failed to start `{resolved_agent}`"),
                 Some(err.to_string()),
                 None,
             )
@@ -568,11 +618,26 @@ pub(super) async fn execute_desktop_task(
         Some(std::mem::take(pending))
     };
 
+    enum StreamWaitOutcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Cancelled,
+    }
+
     let stream_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         let mut tick = tokio::time::interval(Duration::from_millis(350));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cancelled = *cancel_rx.borrow();
         loop {
+            if cancelled {
+                break;
+            }
             tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        cancelled = true;
+                        break;
+                    }
+                }
                 msg = rx.recv() => {
                     match msg {
                         Some((is_stderr, line)) => {
@@ -586,7 +651,7 @@ pub(super) async fn execute_desktop_task(
                                             &task_id,
                                             None,
                                             "session_started",
-                                            format!("CoW 沙盒会话已启动 ({sid})"),
+                                            format!("CoW sandbox session started ({sid})"),
                                             Some(format!("enforcement={enforcement}")),
                                             None,
                                         )
@@ -649,6 +714,10 @@ pub(super) async fn execute_desktop_task(
             }
         }
 
+        if cancelled {
+            return StreamWaitOutcome::Cancelled;
+        }
+
         if let Some(chunk) = flush_stdout(&mut pending_stdout, &mut streamed_chunks) {
             append_task_step(
                 &state,
@@ -674,7 +743,16 @@ pub(super) async fn execute_desktop_task(
             .await;
         }
 
-        child.wait().await
+        tokio::select! {
+            _ = cancel_rx.changed(), if !*cancel_rx.borrow() => StreamWaitOutcome::Cancelled,
+            res = child.wait() => {
+                if *cancel_rx.borrow() {
+                    StreamWaitOutcome::Cancelled
+                } else {
+                    StreamWaitOutcome::Exited(res)
+                }
+            }
+        }
     })
     .await;
 
@@ -702,7 +780,13 @@ pub(super) async fn execute_desktop_task(
     }
 
     match stream_res {
-        Ok(Ok(exit_status)) => {
+        Ok(StreamWaitOutcome::Cancelled) => {
+            terminate_task_child(&mut child, child_pid).await;
+        }
+        Ok(StreamWaitOutcome::Exited(Ok(exit_status))) => {
+            if *cancel_rx.borrow() {
+                return;
+            }
             let combined = if full_stderr.trim().is_empty() {
                 full_stdout.clone()
             } else if full_stdout.trim().is_empty() {
@@ -724,10 +808,10 @@ pub(super) async fn execute_desktop_task(
                 }
                 let summary = match (captured_session_id.as_deref(), shadow_count) {
                     (Some(sid), n) if n > 0 => {
-                        format!("`{resolved_agent}` 任务完成 · CoW 沙盒产生 {n} 个待审查变更 ({sid})")
+                        format!("`{resolved_agent}` finished · CoW sandbox produced {n} pending change(s) ({sid})")
                     }
-                    (Some(sid), _) => format!("`{resolved_agent}` 任务完成 ({sid})"),
-                    _ => format!("`{resolved_agent}` 任务执行完成"),
+                    (Some(sid), _) => format!("`{resolved_agent}` finished ({sid})"),
+                    _ => format!("`{resolved_agent}` task finished"),
                 };
                 let preview = full_stdout
                     .lines()
@@ -749,7 +833,7 @@ pub(super) async fn execute_desktop_task(
                     &task_id,
                     Some("failed"),
                     "failed",
-                    format!("`{resolved_agent}` 返回非零状态（{:?}）", exit_status.code()),
+                    format!("`{resolved_agent}` exited with non-zero status ({:?})", exit_status.code()),
                     full_stderr
                         .lines()
                         .find(|l| !l.trim().is_empty())
@@ -759,38 +843,33 @@ pub(super) async fn execute_desktop_task(
                 .await;
             }
         }
-        Ok(Err(err)) => {
+        Ok(StreamWaitOutcome::Exited(Err(err))) => {
+            if *cancel_rx.borrow() {
+                return;
+            }
             append_task_step(
                 &state,
                 &task_id,
                 Some("failed"),
                 "failed",
-                format!("等待 `{resolved_agent}` 退出失败"),
+                format!("Failed waiting for `{resolved_agent}` to exit"),
                 Some(err.to_string()),
                 None,
             )
             .await;
         }
         Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = child_pid {
-                if pid > 1 {
-                    // SAFETY: `child` was spawned with `.process_group(0)` and `pid > 1`, so
-                    // negating `pid` targets only the child's dedicated process group for SIGKILL.
-                    unsafe {
-                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                    }
-                }
+            terminate_task_child(&mut child, child_pid).await;
+            if *cancel_rx.borrow() {
+                return;
             }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
             append_task_step(
                 &state,
                 &task_id,
                 Some("failed"),
                 "failed",
-                format!("`{resolved_agent}` 执行超时（{timeout_secs}s）"),
-                Some(format!("任务已在 {timeout_secs} 秒超时阈值中止")),
+                format!("`{resolved_agent}` timed out after {timeout_secs}s"),
+                Some(format!("Task terminated after exceeding {timeout_secs}s timeout")),
                 (!full_stdout.trim().is_empty()).then(|| truncate_log(&full_stdout, 16 * 1024)),
             )
             .await;
@@ -867,7 +946,12 @@ pub(super) fn evict_oldest_completed_tasks(tasks: &mut HashMap<String, DesktopTa
     while tasks.len() >= cap {
         let oldest_completed_id = tasks
             .iter()
-            .filter(|(_, record)| record.status == "completed" || record.status == "failed")
+            .filter(|(_, record)| {
+                matches!(
+                    record.status.as_str(),
+                    "completed" | "failed" | "cancelled"
+                )
+            })
             .min_by(|(id_a, a), (id_b, b)| {
                 a.created_at
                     .cmp(&b.created_at)
@@ -881,26 +965,105 @@ pub(super) fn evict_oldest_completed_tasks(tasks: &mut HashMap<String, DesktopTa
     }
 }
 
+pub(super) async fn list_workspace_tasks_handler(
+    State(state): State<DesktopDaemonState>,
+    AxumPath(ws_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let exists = state.workspaces.read().await.contains_key(&ws_id);
+    if !exists {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
+        )
+        .into_response();
+    }
+    let guard = state.tasks.read().await;
+    let mut tasks: Vec<DesktopTaskRecord> = guard
+        .values()
+        .filter(|t| t.workspace_id == ws_id)
+        .cloned()
+        .collect();
+    tasks.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    Json(json!({
+        "workspace_id": ws_id,
+        "tasks": tasks,
+    }))
+    .into_response()
+}
+
+pub(super) async fn cancel_task_handler(
+    State(state): State<DesktopDaemonState>,
+    AxumPath(task_id): AxumPath<String>,
+) -> impl IntoResponse {
+    {
+        let mut guard = state.tasks.write().await;
+        let Some(task) = guard.get_mut(&task_id) else {
+            return error_response(StatusCode::NOT_FOUND, "TASK_NOT_FOUND", "task not found")
+                .into_response();
+        };
+        if matches!(
+            task.status.as_str(),
+            "completed" | "failed" | "cancelled"
+        ) {
+            return error_response(
+                StatusCode::CONFLICT,
+                "TASK_NOT_CANCELLABLE",
+                format!("task '{}' is already {}", task.task_id, task.status),
+            )
+            .into_response();
+        }
+        task.status = "cancelled".to_string();
+        let seq = task.steps.last().map(|s| s.seq + 1).unwrap_or(1);
+        task.steps.push(DesktopTaskStep {
+            seq,
+            kind: "cancelled".to_string(),
+            summary: "Task cancelled by user".to_string(),
+            detail: None,
+            raw_log: None,
+            timestamp: Utc::now().to_rfc3339(),
+        });
+    }
+    state.task_notify.notify_waiters();
+    if let Some(tx) = state.task_cancels.write().await.remove(&task_id) {
+        let _ = tx.send(true);
+    }
+    Json(json!({
+        "ok": true,
+        "task_id": task_id,
+        "status": "cancelled",
+    }))
+    .into_response()
+}
+
 pub(super) async fn create_task_handler(
     State(state): State<DesktopDaemonState>,
     AxumPath(ws_id): AxumPath<String>,
     Json(req): Json<CreateTaskRequest>,
 ) -> impl IntoResponse {
     let Ok(task_permit) = state.task_semaphore.clone().try_acquire_owned() else {
-        return (
+        return error_response(
             StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({ "error": "too many concurrent desktop tasks" })),
-        );
+            "TOO_MANY_TASKS",
+            "too many concurrent desktop tasks",
+        )
+        .into_response();
     };
     let ws = {
         let guard = state.workspaces.read().await;
         guard.get(&ws_id).cloned()
     };
     let Some(ws) = ws else {
-        return (
+        return error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workspace not found" })),
-        );
+            "WORKSPACE_NOT_FOUND",
+            "workspace not found",
+        )
+        .into_response();
     };
     let explicit_repo = req.repo.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let (resolved_req_repo, effective_doc_refs) = if let Some(explicit) = explicit_repo {
@@ -914,7 +1077,7 @@ pub(super) async fn create_task_handler(
     let (target_dir, repo_label) =
         match resolve_repo_root_async(&ws, resolved_req_repo.as_deref()).await {
             Ok(res) => res,
-            Err(resp) => return resp,
+            Err(resp) => return resp.into_response(),
         };
 
     let enforcement = if state.simulate_tasks {
@@ -934,20 +1097,20 @@ pub(super) async fn create_task_handler(
     let now = Utc::now().to_rfc3339();
     let scope_desc = if !effective_doc_refs.is_empty() {
         if let Some(ref repo) = repo_label {
-            format!("子仓库 {repo} · {}", effective_doc_refs.join(", "))
+            format!("child repo {repo} · {}", effective_doc_refs.join(", "))
         } else {
             effective_doc_refs.join(", ")
         }
     } else if let Some(ref repo) = repo_label {
-        format!("子仓库 {repo}")
+        format!("child repo {repo}")
     } else {
-        "当前工作区".to_string()
+        "workspace root".to_string()
     };
     let step = DesktopTaskStep {
         seq: 1,
         kind: "started".to_string(),
         summary: format!(
-            "已指派给 `{}` 执行（角色：{}，模式：{}，关联：{}）",
+            "Assigned to `{}` (role: {}, mode: {}, scope: {})",
             resolved_agent, req.role, enforcement, scope_desc
         ),
         detail: Some(req.prompt.clone()),
@@ -966,11 +1129,17 @@ pub(super) async fn create_task_handler(
         steps: vec![step],
         created_at: now,
     };
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     {
         let mut guard = state.tasks.write().await;
         evict_oldest_completed_tasks(&mut guard, MAX_TRACKED_DESKTOP_TASKS);
         guard.insert(task_id.clone(), task.clone());
     }
+    state
+        .task_cancels
+        .write()
+        .await
+        .insert(task_id.clone(), cancel_tx);
     state.task_notify.notify_waiters();
 
     tokio::spawn(execute_desktop_task(
@@ -988,9 +1157,10 @@ pub(super) async fn create_task_handler(
             prompt: req.prompt,
             doc_refs: effective_doc_refs,
         },
+        cancel_rx,
     ));
 
-    (StatusCode::CREATED, Json(json!({ "task": task })))
+    (StatusCode::CREATED, Json(json!({ "task": task }))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1015,8 +1185,7 @@ pub(super) async fn task_events_handler(
             let guard = state.tasks.read().await;
             guard.get(&task_id).is_some_and(|t| {
                 t.steps.last().map(|s| s.seq).unwrap_or(0) <= q.after
-                    && t.status != "completed"
-                    && t.status != "failed"
+                    && !matches!(t.status.as_str(), "completed" | "failed" | "cancelled")
             })
         };
         if should_wait {
@@ -1025,10 +1194,8 @@ pub(super) async fn task_events_handler(
     }
     let guard = state.tasks.read().await;
     let Some(task) = guard.get(&task_id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "task not found" })),
-        );
+        return error_response(StatusCode::NOT_FOUND, "TASK_NOT_FOUND", "task not found")
+            .into_response();
     };
     let sliced: Vec<&DesktopTaskStep> = task.steps.iter().filter(|s| s.seq > q.after).collect();
     (
@@ -1040,4 +1207,5 @@ pub(super) async fn task_events_handler(
             "next_after": task.steps.last().map(|s| s.seq).unwrap_or(q.after),
         })),
     )
+        .into_response()
 }

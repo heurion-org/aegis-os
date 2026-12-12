@@ -233,6 +233,20 @@ pub struct DesktopTaskRecord {
     pub created_at: String,
 }
 
+pub(super) fn error_response(
+    status: StatusCode,
+    code: &str,
+    message: impl Into<String>,
+) -> (StatusCode, Json<Value>) {
+    (
+        status,
+        Json(json!({
+            "error": message.into(),
+            "code": code,
+        })),
+    )
+}
+
 #[derive(Clone)]
 pub struct DesktopDaemonState {
     pub runtime_dir: PathBuf,
@@ -243,6 +257,7 @@ pub struct DesktopDaemonState {
     pub workspaces: Arc<RwLock<BTreeMap<String, DesktopWorkspace>>>,
     pub workspace_sessions: Arc<RwLock<HashMap<PathBuf, String>>>,
     pub tasks: Arc<RwLock<HashMap<String, DesktopTaskRecord>>>,
+    pub task_cancels: Arc<RwLock<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     pub task_notify: Arc<Notify>,
     pub task_semaphore: Arc<Semaphore>,
     pub kernel: Arc<AegisRuntimeKernel>,
@@ -512,8 +527,12 @@ pub fn build_desktop_router(state: DesktopDaemonState) -> Router {
             post(workspace_cloud_sync_handler),
         )
         .route("/v1/workspaces/:id/sessions", get(workspace_sessions_handler))
-        .route("/v1/workspaces/:id/tasks", post(create_task_handler))
+        .route(
+            "/v1/workspaces/:id/tasks",
+            get(list_workspace_tasks_handler).post(create_task_handler),
+        )
         .route("/v1/tasks/:task_id/events", get(task_events_handler))
+        .route("/v1/tasks/:task_id/cancel", post(cancel_task_handler))
         .route("/v1/approvals", get(approvals_handler))
         .route("/v1/approvals/:id/decide", post(decide_approval_handler))
         .route("/v1/mcp/inventory", get(mcp_inventory_handler))
@@ -564,6 +583,7 @@ pub async fn run_desktop_daemon(
         workspaces: Arc::new(RwLock::new(BTreeMap::new())),
         workspace_sessions: Arc::new(RwLock::new(HashMap::new())),
         tasks: Arc::new(RwLock::new(HashMap::new())),
+        task_cancels: Arc::new(RwLock::new(HashMap::new())),
         task_notify: Arc::new(Notify::new()),
         task_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DESKTOP_TASKS)),
         kernel,
