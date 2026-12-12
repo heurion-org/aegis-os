@@ -149,13 +149,14 @@ pub(crate) fn resolve_system_git_binary() -> anyhow::Result<PathBuf> {
         .context("System `git` binary not found in /usr/bin, /opt/homebrew/bin, /usr/local/bin, or /bin")
 }
 
-pub(crate) fn run_sanitized_host_git(
-    git_bin: &Path,
-    repo_root: &Path,
-    extra_cfg: &[(&str, &str)],
-    git_args: &[String],
-) -> anyhow::Result<std::process::Output> {
-    let mut cmd = std::process::Command::new(git_bin);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GitExecMode {
+    LocalReadOnly,
+    LocalCommit,
+    ApprovedNetwork,
+}
+
+fn sanitize_host_git_cmd_env(cmd: &mut std::process::Command) {
     for (k, _) in std::env::vars_os() {
         let key = k.to_string_lossy();
         if key.starts_with("GIT_")
@@ -170,18 +171,248 @@ pub(crate) fn run_sanitized_host_git(
         }
     }
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GCM_INTERACTIVE", "never");
-    cmd.arg("-C").arg(repo_root).arg("--literal-pathspecs");
+}
+
+pub(crate) fn is_vetted_credential_helper(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ';' | '|'
+                    | '&'
+                    | '$'
+                    | '`'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '~'
+                    | '\''
+                    | '"'
+                    | '\\'
+            )
+    }) {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let Some(first) = parts.first().copied() else {
+        return true;
+    };
+    if let Some(cmd_part) = first.strip_prefix('!') {
+        if cmd_part.is_empty() || cmd_part.contains("..") {
+            return false;
+        }
+        let bin_name = Path::new(cmd_part)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if bin_name == "gh" {
+            return parts.len() == 3 && parts[1] == "auth" && parts[2] == "git-credential";
+        }
+        if bin_name.starts_with("git-credential-") {
+            return parts[1..].iter().all(|arg| arg.starts_with('-'));
+        }
+        return false;
+    }
+    let bin_name = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let is_safe_builtin = matches!(
+        first,
+        "osxkeychain"
+            | "cache"
+            | "store"
+            | "libsecret"
+            | "gnome-keyring"
+            | "manager"
+            | "manager-core"
+            | "wincred"
+            | "netrc"
+            | "oauth"
+    ) || (!first.contains("..") && bin_name.starts_with("git-credential-"));
+    if !is_safe_builtin {
+        return false;
+    }
+    parts[1..]
+        .iter()
+        .all(|arg| !arg.contains("..") && arg.starts_with('-'))
+}
+
+fn is_safe_credential_config_key(key: &str) -> bool {
+    if key == "credential.helper" {
+        return true;
+    }
+    let Some(rest) = key.strip_prefix("credential.") else {
+        return false;
+    };
+    let Some(url_part) = rest.strip_suffix(".helper") else {
+        return false;
+    };
+    (url_part.starts_with("https://") || url_part.starts_with("http://"))
+        && !url_part.is_empty()
+        && !url_part
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '=')
+}
+
+pub(crate) fn read_host_global_git_config_key(git_bin: &Path, key: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new(git_bin);
+    sanitize_host_git_cmd_env(&mut cmd);
     cmd.args([
+        "--literal-pathspecs",
         "-c",
         "core.hooksPath=/dev/null",
         "-c",
         "core.fsmonitor=false",
         "-c",
         "core.sshCommand=false",
+        "config",
+        "--global",
+        "--get",
+        key,
     ]);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if val.is_empty() || val.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    Some(val)
+}
+
+pub(crate) fn read_vetted_host_credential_helpers(git_bin: &Path) -> Vec<(String, String)> {
+    let mut cmd = std::process::Command::new(git_bin);
+    sanitize_host_git_cmd_env(&mut cmd);
+    cmd.args([
+        "--literal-pathspecs",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+        "config",
+        "--global",
+        "--get-regexp",
+        r"^credential\.(.+\.)?helper$",
+    ]);
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut helpers = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (k, v) = match trimmed.split_once(' ') {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => (trimmed.trim(), ""),
+        };
+        if is_safe_credential_config_key(k) && is_vetted_credential_helper(v) {
+            helpers.push((k.to_string(), v.to_string()));
+        }
+    }
+    helpers
+}
+
+pub(crate) fn run_sanitized_host_git(
+    git_bin: &Path,
+    repo_root: &Path,
+    extra_cfg: &[(&str, &str)],
+    git_args: &[String],
+) -> anyhow::Result<std::process::Output> {
+    run_sanitized_host_git_with_mode(
+        git_bin,
+        repo_root,
+        GitExecMode::LocalReadOnly,
+        extra_cfg,
+        git_args,
+    )
+}
+
+pub(crate) fn run_sanitized_host_git_with_mode(
+    git_bin: &Path,
+    repo_root: &Path,
+    mode: GitExecMode,
+    extra_cfg: &[(&str, &str)],
+    git_args: &[String],
+) -> anyhow::Result<std::process::Output> {
+    let mut owned_mode_cfg: Vec<(String, String)> = Vec::new();
+    match mode {
+        GitExecMode::LocalReadOnly => {
+            owned_mode_cfg.push(("core.sshCommand".to_string(), "false".to_string()));
+        }
+        GitExecMode::LocalCommit => {
+            owned_mode_cfg.push(("core.sshCommand".to_string(), "false".to_string()));
+            let has_extra_name = extra_cfg.iter().any(|(k, _)| *k == "user.name");
+            let has_extra_email = extra_cfg.iter().any(|(k, _)| *k == "user.email");
+            if !has_extra_name {
+                let has_local_name = run_sanitized_host_git(
+                    git_bin,
+                    repo_root,
+                    &[],
+                    &["config".to_string(), "user.name".to_string()],
+                )
+                .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                .unwrap_or(false);
+                if !has_local_name {
+                    if let Some(name) = read_host_global_git_config_key(git_bin, "user.name") {
+                        owned_mode_cfg.push(("user.name".to_string(), name));
+                    }
+                }
+            }
+            if !has_extra_email {
+                let has_local_email = run_sanitized_host_git(
+                    git_bin,
+                    repo_root,
+                    &[],
+                    &["config".to_string(), "user.email".to_string()],
+                )
+                .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                .unwrap_or(false);
+                if !has_local_email {
+                    if let Some(email) = read_host_global_git_config_key(git_bin, "user.email") {
+                        owned_mode_cfg.push(("user.email".to_string(), email));
+                    }
+                }
+            }
+        }
+        GitExecMode::ApprovedNetwork => {
+            // Allow host SSH (`SSH_AUTH_SOCK` + default ssh command) and vetted `credential.helper`
+            // entries from host config so `git@github.com:...` and private HTTPS repos work.
+            for (k, v) in read_vetted_host_credential_helpers(git_bin) {
+                owned_mode_cfg.push((k, v));
+            }
+        }
+    }
+
+    let mut cmd = std::process::Command::new(git_bin);
+    sanitize_host_git_cmd_env(&mut cmd);
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.arg("-C").arg(repo_root).arg("--literal-pathspecs");
+    cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]);
+    for (k, v) in &owned_mode_cfg {
+        cmd.arg("-c").arg(format!("{k}={v}"));
+    }
     for (k, v) in extra_cfg {
         cmd.arg("-c").arg(format!("{k}={v}"));
     }
@@ -705,7 +936,13 @@ pub(crate) async fn execute_workspace_git_plan(
                     sync_args.push(b.clone());
                 }
             }
-            let sync_out = run_sanitized_host_git(&plan.git_bin, &plan.host_root, &[], &sync_args)?;
+            let sync_out = run_sanitized_host_git_with_mode(
+                &plan.git_bin,
+                &plan.host_root,
+                GitExecMode::ApprovedNetwork,
+                &[],
+                &sync_args,
+            )?;
             if !sync_out.status.success() {
                 bail!(
                     "git {} failed: {}",
@@ -735,13 +972,14 @@ pub(crate) async fn execute_workspace_git_plan(
             .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
             .unwrap_or(false);
             if !has_name {
-                author_cfg.push((
-                    "user.name".to_string(),
-                    format!("Aegis OS ({identity_org}/{identity_agent})"),
-                ));
+                let name = read_host_global_git_config_key(&plan.git_bin, "user.name")
+                    .unwrap_or_else(|| format!("Aegis OS ({identity_org}/{identity_agent})"));
+                author_cfg.push(("user.name".to_string(), name));
             }
             if !has_email {
-                author_cfg.push(("user.email".to_string(), "noreply@aegis-os.local".to_string()));
+                let email = read_host_global_git_config_key(&plan.git_bin, "user.email")
+                    .unwrap_or_else(|| "noreply@aegis-os.local".to_string());
+                author_cfg.push(("user.email".to_string(), email));
             }
         }
         let author_cfg_refs: Vec<(&str, &str)> = author_cfg
@@ -774,9 +1012,10 @@ pub(crate) async fn execute_workspace_git_plan(
                     commit_args.push("-m".to_string());
                     commit_args.push(trailer.clone());
                 }
-                let commit_out = run_sanitized_host_git(
+                let commit_out = run_sanitized_host_git_with_mode(
                     &plan.git_bin,
                     &plan.host_root,
+                    GitExecMode::LocalCommit,
                     &author_cfg_refs,
                     &commit_args,
                 )?;
@@ -803,9 +1042,10 @@ pub(crate) async fn execute_workspace_git_plan(
                 }
                 commit_args.push("--".to_string());
                 commit_args.extend(plan.paths.iter().cloned());
-                let commit_out = run_sanitized_host_git(
+                let commit_out = run_sanitized_host_git_with_mode(
                     &plan.git_bin,
                     &plan.host_root,
+                    GitExecMode::LocalCommit,
                     &author_cfg_refs,
                     &commit_args,
                 )?;
@@ -859,8 +1099,13 @@ pub(crate) async fn execute_workspace_git_plan(
                     push_args.push("--force-with-lease".to_string());
                 }
                 push_args.extend(["--".to_string(), plan.remote.clone(), refspec]);
-                let push_out =
-                    run_sanitized_host_git(&plan.git_bin, &plan.host_root, &[], &push_args)?;
+                let push_out = run_sanitized_host_git_with_mode(
+                    &plan.git_bin,
+                    &plan.host_root,
+                    GitExecMode::ApprovedNetwork,
+                    &[],
+                    &push_args,
+                )?;
                 if !push_out.status.success() {
                     bail!(
                         "git push branch '{}' failed: {}",
@@ -878,8 +1123,13 @@ pub(crate) async fn execute_workspace_git_plan(
                 push_tag_args.push("--".to_string());
                 push_tag_args.push(plan.remote.clone());
                 push_tag_args.push(format!("refs/tags/{tag}:refs/tags/{tag}"));
-                let push_tag_out =
-                    run_sanitized_host_git(&plan.git_bin, &plan.host_root, &[], &push_tag_args)?;
+                let push_tag_out = run_sanitized_host_git_with_mode(
+                    &plan.git_bin,
+                    &plan.host_root,
+                    GitExecMode::ApprovedNetwork,
+                    &[],
+                    &push_tag_args,
+                )?;
                 if !push_tag_out.status.success() {
                     bail!(
                         "git push tag '{}' failed: {}",

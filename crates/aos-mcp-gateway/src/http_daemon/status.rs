@@ -228,7 +228,7 @@ pub(super) async fn api_status(
     };
 
     if let Some(ref ticket) = ctx.scoped_ticket {
-        let matched_esc: Vec<_> = k
+        let all_matched: Vec<_> = k
             .policy
             .list_escalations(&ticket.org_id)
             .await
@@ -236,6 +236,15 @@ pub(super) async fn api_status(
             .into_iter()
             .filter(|e| e.escalation_id == ticket.escalation_id)
             .collect();
+        let mut matched_pending = Vec::new();
+        let mut matched_recent = Vec::new();
+        for esc in all_matched {
+            if esc.status == aos_core::EscalationStatus::Pending {
+                matched_pending.push(esc);
+            } else {
+                matched_recent.push(esc);
+            }
+        }
         return json_response(
             StatusCode::OK,
             json!({
@@ -243,7 +252,8 @@ pub(super) async fn api_status(
                 "peers": [],
                 "global_peers": [],
                 "a2a_tasks": [],
-                "pending_escalations": matched_esc,
+                "pending_escalations": matched_pending,
+                "recent_escalations": matched_recent,
                 "active_leases": [],
                 "workspaces": [],
                 "api_keys": [],
@@ -277,11 +287,24 @@ pub(super) async fn api_status(
             .await
             .unwrap_or_default()
     };
-    let escalations = k
+    let all_escalations = k
         .policy
         .list_escalations(&effective_org)
         .await
         .unwrap_or_default();
+    let mut escalations = Vec::new();
+    let mut recent_escalations = Vec::new();
+    for esc in all_escalations {
+        if esc.status == aos_core::EscalationStatus::Pending {
+            escalations.push(esc);
+        } else {
+            recent_escalations.push(esc);
+        }
+    }
+    if recent_escalations.len() > 50 {
+        let start = recent_escalations.len() - 50;
+        recent_escalations = recent_escalations.split_off(start);
+    }
     let leases = k
         .policy
         .list_leases(&effective_org, None)
@@ -316,6 +339,7 @@ pub(super) async fn api_status(
             "global_peers": global_peers,
             "a2a_tasks": tasks,
             "pending_escalations": escalations,
+            "recent_escalations": recent_escalations,
             "active_leases": leases,
             "workspaces": workspaces,
             "api_keys": api_keys,

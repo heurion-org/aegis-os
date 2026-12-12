@@ -884,7 +884,7 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
     const totpInput = document.getElementById('totp-' + escId);
     const msgEl = document.getElementById('msg-' + escId);
     const totp = totpInput ? totpInput.value.trim() : '';
-    if (requireTotp && !totp) {
+    if (requireTotp && decision !== 'deny' && !totp) {
       msgEl.className = 'err';
       msgEl.textContent = 'Enter the 6-digit code from your authenticator app.';
       if (totpInput) totpInput.focus();

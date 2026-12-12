@@ -452,13 +452,13 @@ pub fn diagnose_proc_exec_friction(
                 ""
             };
             format!(
-                "Command timed out running `du` over large directories (such as `target/` or `node_modules/`).{sort_note} Pass `\"background\": true` and poll with `\"poll_pid\"`, scope to `du -d 1` / non-artifact subdirs, or use `mcp_aegis-os_host_exec` for host-wide disk inspection."
+                "Command timed out running `du` over large directories (such as `target/` or `node_modules/`).{sort_note} Pass `\"background\": true` and poll with `\"poll_pid\"`, scope to `du -d 1` / non-artifact subdirs, or use `host_exec` for host-wide disk inspection."
             )
         } else if net_error {
             return Some(FrictionDiagnosis {
                 category: FrictionCategory::NetworkBlocked,
                 cmd_bucket,
-                hint: "HTTP request timed out because outbound internet is blocked inside proc_exec. Use mcp_aegis-os_egress_http_request (pass \"url\") instead of curl/wget.".to_string(),
+                hint: "HTTP request timed out because outbound internet is blocked inside proc_exec. Use egress_http_request (pass \"url\") instead of curl/wget.".to_string(),
             });
         } else {
             "Command timed out inside proc_exec (default 30s). Narrow the scope or pass \"background\": true and poll with \"poll_pid\" for builds/tests >30s.".to_string()
@@ -477,7 +477,7 @@ pub fn diagnose_proc_exec_friction(
         return Some(FrictionDiagnosis {
             category: FrictionCategory::NetworkBlocked,
             cmd_bucket,
-            hint: "Outbound internet is disabled inside proc_exec. Use mcp_aegis-os_egress_http_request (pass \"url\") for approved HTTP/HTTPS requests instead of curl/wget.".to_string(),
+            hint: "Outbound internet is disabled inside proc_exec. Use egress_http_request (pass \"url\") for approved HTTP/HTTPS requests instead of curl/wget.".to_string(),
         });
     }
 
@@ -493,7 +493,7 @@ pub fn diagnose_proc_exec_friction(
         return Some(FrictionDiagnosis {
             category: FrictionCategory::NetworkBlocked,
             cmd_bucket,
-            hint: "Package installation inside proc_exec has no internet access. Use mcp_aegis-os_pkg_install for registry-proxied package installs.".to_string(),
+            hint: "Package installation inside proc_exec has no internet access. Use pkg_install for registry-proxied package installs.".to_string(),
         });
     }
 
@@ -514,7 +514,7 @@ pub fn diagnose_proc_exec_friction(
         return Some(FrictionDiagnosis {
             category: FrictionCategory::SandboxExecError,
             cmd_bucket,
-            hint: "Sandbox denied a host OS operation outside the shadow workspace. Use $TMPDIR for scratch files, the shadow workspace cwd for edits, and mcp_aegis-os_host_exec only for approved host-native tools.".to_string(),
+            hint: "Sandbox denied a host OS operation outside the shadow workspace. Use $TMPDIR for scratch files, the shadow workspace cwd for edits, and host_exec only for approved host-native tools.".to_string(),
         });
     }
 

@@ -250,7 +250,8 @@ async fn gateway_tool_profile_slims_schema_without_breaking_annotations() {
     assert!(min_names.contains(&"policy_list_escalations"));
     assert!(min_names.contains(&"workspace_commit"));
     assert_eq!(col_names.len(), 27);
-    assert_eq!(std_names.len(), 55);
+    assert_eq!(std_names.len(), 56);
+    assert!(std_names.contains(&"fs_grep"));
     assert!(std_names.contains(&"mcp_list_installed"));
     assert!(std_names.contains(&"mcp_discover"));
     assert!(std_names.contains(&"mcp_request_install"));
@@ -4597,7 +4598,7 @@ async fn test_github_comment_pr_merge_dlp_pinning_and_structured_evidence() {
             json!({
                 "pr_number": 12,
                 "method": "squash",
-                "subject": "Merge PR with AKIAIOSFODNN7EXAMPLE"
+                "subject": "Merge PR with AKIAQ7X9K2M4P8R6T1VW"
             }),
         )
         .await
@@ -9660,7 +9661,7 @@ async fn phase4a_tenant_key_scope_workspace_binding_and_approver_guards() {
     )
     .await;
     assert!(
-        pr_deny_h.contains("500 Internal Server Error"),
+        pr_deny_h.contains("403 Forbidden"),
         "expected Cedar role forbid on Engineer to deny post_pr: {pr_deny_h} {pr_deny_r}"
     );
     let role_events = k_role
@@ -10050,4 +10051,470 @@ async fn fs_read_returns_multimodal_mcp_image_content_and_workspace_status_path_
             .is_some_and(|s| s.contains("shadow_root") && s.contains("fs_read")),
         "{status:?}"
     );
+}
+
+#[tokio::test]
+async fn phase5a3_fs_glob_fs_edit_fs_grep_and_proc_exec_improvements() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt_dir = tmp.path().join("rt");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src/nested")).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    std::fs::write(repo.join(".env"), "SECRET_TOKEN=super_secret_env_val\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn alpha() {}\npub fn beta() {}\n").unwrap();
+    std::fs::write(
+        repo.join("src/nested/mod_a.rs"),
+        "pub fn alpha_nested() {}\n// dup line\n// dup line\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/nested/mod_b.txt"), "note_1\n").unwrap();
+
+    let kernel = AegisRuntimeKernel::new(&rt_dir).await.unwrap();
+    let agent = AgentIdentity::new("acme", "phase5a3-fs", "Engineer");
+    let env = kernel
+        .ensure_agent_environment(
+            agent.clone(),
+            &repo,
+            IsolationTier::NativeOsSandbox,
+            vec!["*".to_string()],
+        )
+        .await
+        .unwrap();
+
+    // 1. fs_glob supports `*`, `**`, `?`, substring fallback, and omits `uncommitted_changes`.
+    let big_diff_content = "x".repeat(50_000);
+    kernel
+        .call_tool(
+            &agent,
+            "fs_write",
+            json!({ "path": "src/big.txt", "content": big_diff_content }),
+        )
+        .await
+        .unwrap();
+    let glob_rec = kernel
+        .call_tool(&agent, "fs_glob", json!({ "pattern": "src/**/*.rs" }))
+        .await
+        .unwrap();
+    assert!(glob_rec.get("uncommitted_changes").is_none(), "{glob_rec}");
+    assert!(glob_rec.get("uncommitted_changes_count").is_none(), "{glob_rec}");
+    assert_eq!(glob_rec["files_count"], 2, "{glob_rec}");
+    let glob_single = kernel
+        .call_tool(&agent, "fs_glob", json!({ "pattern": "src/*.rs" }))
+        .await
+        .unwrap();
+    assert_eq!(glob_single["files_count"], 1, "{glob_single}");
+    assert_eq!(glob_single["files"][0], "src/lib.rs");
+    let glob_q = kernel
+        .call_tool(&agent, "fs_glob", json!({ "pattern": "src/nested/mod_?.rs" }))
+        .await
+        .unwrap();
+    assert_eq!(glob_q["files_count"], 1, "{glob_q}");
+    let glob_sub = kernel
+        .call_tool(&agent, "fs_glob", json!({ "pattern": "nested" }))
+        .await
+        .unwrap();
+    assert_eq!(glob_sub["files_count"], 2, "{glob_sub}");
+
+    // 2. fs_edit rejects multi-match unless `replace_all: true`, returns count/line range,
+    //    and reports `$TMPDIR` accurately on miss.
+    let multi_err = kernel
+        .call_tool(
+            &agent,
+            "fs_edit",
+            json!({
+                "path": "src/nested/mod_a.rs",
+                "target": "// dup line",
+                "replacement": "// replaced line"
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(multi_err.contains("2 occurrences"), "{multi_err}");
+    assert!(multi_err.contains("[2, 3]"), "{multi_err}");
+
+    let rep_all = kernel
+        .call_tool(
+            &agent,
+            "fs_edit",
+            json!({
+                "path": "src/nested/mod_a.rs",
+                "target": "// dup line",
+                "replacement": "// replaced line",
+                "replace_all": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_all["replacements_count"], 2);
+    assert_eq!(rep_all["start_line"], 2);
+    assert_eq!(rep_all["end_line"], 3);
+
+    kernel
+        .call_tool(
+            &agent,
+            "fs_write",
+            json!({ "path": "$TMPDIR/scratch/a.txt", "content": "hello world\n" }),
+        )
+        .await
+        .unwrap();
+    let tmp_miss = kernel
+        .call_tool(
+            &agent,
+            "fs_edit",
+            json!({
+                "path": "$TMPDIR/scratch/a.txt",
+                "target": "missing",
+                "replacement": "x"
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(tmp_miss.contains("$TMPDIR"), "{tmp_miss}");
+    assert!(!tmp_miss.contains("CoW shadow workspace"), "{tmp_miss}");
+
+    // 3. fs_grep supports literal, case-insensitive, regex, $TMPDIR, max_matches, and skips .git/.env.
+    let grep_lit = kernel
+        .call_tool(
+            &agent,
+            "fs_grep",
+            json!({ "pattern": "ALPHA", "case_insensitive": true, "path_glob": "**/*.rs" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grep_lit["matches_count"], 2, "{grep_lit}");
+    assert_eq!(grep_lit["truncated"], false);
+
+    let grep_re = kernel
+        .call_tool(
+            &agent,
+            "fs_grep",
+            json!({
+                "pattern": r"^pub\s+fn\s+(alpha|beta)\(\)",
+                "regex": true,
+                "max_matches": 1
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grep_re["matches_count"], 1, "{grep_re}");
+    assert_eq!(grep_re["truncated"], true);
+
+    let grep_secret = kernel
+        .call_tool(&agent, "fs_grep", json!({ "pattern": "super_secret_env_val" }))
+        .await
+        .unwrap();
+    assert_eq!(grep_secret["matches_count"], 0, "must never leak .env");
+
+    let grep_git = kernel
+        .call_tool(&agent, "fs_grep", json!({ "pattern": "bare = false" }))
+        .await
+        .unwrap();
+    assert_eq!(grep_git["matches_count"], 0, "must never read .git");
+
+    let grep_tmp = kernel
+        .call_tool(
+            &agent,
+            "fs_grep",
+            json!({ "pattern": "hello", "path_glob": "$TMPDIR/**/*.txt" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grep_tmp["matches_count"], 1, "{grep_tmp}");
+    assert_eq!(grep_tmp["matches"][0]["path"], "$TMPDIR/scratch/a.txt");
+
+    // 4. proc_exec `wait_ms` and `kill_pid`
+    let bg = kernel
+        .call_tool(
+            &agent,
+            "proc_exec",
+            json!({ "command": "sh", "args": ["-c", "sleep 30"], "background": true }),
+        )
+        .await
+        .unwrap();
+    let pid = bg["pid"].as_u64().unwrap();
+    let polled = kernel
+        .call_tool(
+            &agent,
+            "proc_exec",
+            json!({ "poll_pid": pid, "wait_ms": 100 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(polled["running"], true);
+    let killed = kernel
+        .call_tool(&agent, "proc_exec", json!({ "kill_pid": pid }))
+        .await
+        .unwrap();
+    assert_eq!(killed["killed"], true);
+    assert_eq!(killed["running"], false);
+
+    // 5. Auto-spill (>40 KiB) writes pretty multi-line JSON readable with start_line/end_line.
+    let rpc_big = kernel
+        .handle_jsonrpc_message(
+            &agent,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "proc_exec",
+                    "arguments": {
+                        "command": "sh",
+                        "args": [
+                            "-c",
+                            "awk 'BEGIN { for (i = 0; i < 600; i++) printf \"out_%04d_%040d\\n\", i, i; for (i = 0; i < 600; i++) printf \"err_%04d_%040d\\n\", i, i > \"/dev/stderr\" }'"
+                        ]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let spill_env: Value =
+        serde_json::from_str(rpc_big["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let spill_path = spill_env["full_result_saved_to"].as_str().unwrap();
+    let disk_spill = env
+        .sandbox
+        .config()
+        .agent_home_dir
+        .join("tmp")
+        .join(spill_path.strip_prefix("$TMPDIR/").unwrap());
+    let raw_spill = std::fs::read_to_string(&disk_spill).unwrap();
+    assert!(raw_spill.lines().count() > 5, "auto-spill must be pretty-printed");
+    let sliced = kernel
+        .call_tool(
+            &agent,
+            "fs_read",
+            json!({ "path": spill_path, "start_line": 1, "end_line": 3 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sliced["start_line"], 1);
+    assert_eq!(sliced["end_line"], 3);
+}
+
+#[tokio::test]
+async fn phase5a3_egress_binary_save_headers_and_escalation_ux() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0xFE, 0x80, 0x91, 0xA2,
+    ];
+    let png_srv = png_bytes.clone();
+    let listener = bind_test_loopback_listener().await;
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let payload = png_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&payload).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+    let agent = AgentIdentity::new("acme", "egress-bin", "Engineer");
+    let env = kernel
+        .ensure_agent_environment(
+            agent.clone(),
+            &repo,
+            IsolationTier::NativeOsSandbox,
+            vec!["*".to_string()],
+        )
+        .await
+        .unwrap();
+    kernel
+        .egress
+        .allow_domains("acme", vec!["files.example.com".to_string()])
+        .await;
+    kernel
+        .egress
+        .set_upstream_override("files.example.com", &upstream_addr.to_string(), false)
+        .await;
+
+    // 1. Binary save_to writes exact raw bytes without UTF-8 lossy corruption.
+    let save_res = kernel
+        .call_tool(
+            &agent,
+            "egress_http_request",
+            json!({
+                "url": "https://files.example.com/logo.png",
+                "save_to": "logo.png"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_res["saved_bytes"], png_bytes.len());
+    assert_eq!(
+        std::fs::read(env.workspace.shadow_root().join("logo.png")).unwrap(),
+        png_bytes
+    );
+
+    // 2. Non-string header value fails explicitly instead of silently dropping headers.
+    let bad_hdr = kernel
+        .call_tool(
+            &agent,
+            "egress_http_request",
+            json!({
+                "url": "https://files.example.com/logo.png",
+                "headers": { "X-Num": 42 }
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(bad_hdr.contains("headers"), "{bad_hdr}");
+
+    // 3. Unlisted domain escalation emits approval_ticket, evidence_hash, and `aegis-os approve` hint.
+    let esc_res = kernel
+        .call_tool(
+            &agent,
+            "egress_http_request",
+            json!({ "url": "https://unlisted.example.org/data" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(esc_res["status"], "approval_required");
+    let esc_id = esc_res["escalation_id"].as_str().unwrap();
+    assert!(esc_res["approval_ticket"].as_str().is_some_and(|s| s.starts_with("ast_")));
+    assert!(esc_res["evidence_hash"].as_str().is_some_and(|s| s.len() == 64));
+    assert!(
+        esc_res["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains(&format!("aegis-os approve {esc_id}"))),
+        "{esc_res}"
+    );
+}
+
+#[tokio::test]
+async fn phase5a3_status_filtering_deny_without_totp_and_git_modes() {
+    // 1. Vetted credential.helper checks
+    assert!(git::is_vetted_credential_helper(""));
+    assert!(git::is_vetted_credential_helper("osxkeychain"));
+    assert!(git::is_vetted_credential_helper("cache --timeout=3600"));
+    assert!(git::is_vetted_credential_helper("!/usr/bin/gh auth git-credential"));
+    assert!(!git::is_vetted_credential_helper("!sh -c 'curl evil.tld'"));
+    assert!(!git::is_vetted_credential_helper("cache; rm -rf /"));
+
+    // 2. GatewayError::from_anyhow maps status codes cleanly
+    assert_eq!(
+        GatewayError::from_anyhow(anyhow::anyhow!("Cloud workspace 'a/b' not found")).status_code(),
+        axum::http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        GatewayError::from_anyhow(anyhow::anyhow!("Invalid org_id 'bad'")).status_code(),
+        axum::http::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        GatewayError::from_anyhow(anyhow::anyhow!("git clone timed out after 120s")).status_code(),
+        axum::http::StatusCode::GATEWAY_TIMEOUT
+    );
+    assert_eq!(
+        GatewayError::from_anyhow(anyhow::anyhow!("3-Way Merge Conflict detected")).status_code(),
+        axum::http::StatusCode::CONFLICT
+    );
+    assert_eq!(
+        GatewayError::from_anyhow(anyhow::anyhow!("LOCAL_SOURCE_FORBIDDEN: op only")).status_code(),
+        axum::http::StatusCode::FORBIDDEN
+    );
+
+    // 3. `/v1/status` & `policy_list_escalations` filter to Pending, and `decision: "deny"` works without TOTP.
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+    let addr = kernel
+        .clone()
+        .start_http_daemon_with_auth("127.0.0.1:0", repo.clone(), DaemonAuth::Required)
+        .await
+        .unwrap();
+    let op = kernel.operator_token();
+
+    let (_, k_resp) = raw_http(
+        addr,
+        "POST",
+        "/v1/tenants/keys",
+        None,
+        Some(json!({ "org_id": "deny-org" })),
+    )
+    .await;
+    let tenant_key = k_resp["api_key"].as_str().unwrap().to_string();
+    kernel.paas.enroll_approver_for_test("deny-org").await.unwrap();
+
+    let (_, sim_a) = raw_http(
+        addr,
+        "POST",
+        "/v1/approvals/simulate",
+        Some(&op),
+        Some(json!({ "org_id": "deny-org", "agent_id": "agent-1" })),
+    )
+    .await;
+    let esc_a = sim_a["escalation_id"].as_str().unwrap().to_string();
+
+    // Deny via tenant key WITHOUT `totp` succeeds!
+    let (deny_head, deny_body) = raw_http(
+        addr,
+        "POST",
+        "/v1/approvals/decide",
+        Some(&tenant_key),
+        Some(json!({ "escalation_id": esc_a, "decision": "deny" })),
+    )
+    .await;
+    assert!(deny_head.contains("200 OK"), "{deny_head}: {deny_body}");
+    assert_eq!(deny_body["status"], "denied");
+
+    // `/v1/status` pending_escalations excludes denied escalation and puts it in recent_escalations.
+    let (st_head, st_body) = raw_http(
+        addr,
+        "GET",
+        "/v1/status?org_id=deny-org",
+        Some(&op),
+        None,
+    )
+    .await;
+    assert!(st_head.contains("200 OK"), "{st_head}: {st_body}");
+    assert_eq!(st_body["pending_escalations"].as_array().unwrap().len(), 0);
+    assert_eq!(st_body["recent_escalations"].as_array().unwrap().len(), 1);
+    assert_eq!(st_body["recent_escalations"][0]["escalation_id"], esc_a);
+
+    // `policy_list_escalations` filters to Pending by default, and includes resolved when `include_resolved: true`.
+    let agent = AgentIdentity::new("deny-org", "agent-1", "Engineer");
+    kernel
+        .ensure_agent_environment(
+            agent.clone(),
+            &repo,
+            IsolationTier::NativeOsSandbox,
+            vec!["*".to_string()],
+        )
+        .await
+        .unwrap();
+    let list_default = kernel
+        .call_tool(&agent, "policy_list_escalations", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list_default["escalations"].as_array().unwrap().len(), 0);
+    let list_all = kernel
+        .call_tool(
+            &agent,
+            "policy_list_escalations",
+            json!({ "include_resolved": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_all["escalations"].as_array().unwrap().len(), 1);
+
+    // Browser UI JS also allows deny without TOTP.
+    assert!(approver::APPROVE_PAGE_HTML.contains("decision !== 'deny'"));
 }

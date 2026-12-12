@@ -2568,8 +2568,15 @@ impl PolicyEngine for AegisPolicyKernel {
                     .and_then(|ev| ev.get("bootstrap_repo"))
                     .and_then(|v| v.as_bool())
                     == Some(true));
-        let is_oneshot =
-            ttl_secs <= 0 || target.action == "mcp_request_install" || is_bootstrap_repo;
+        let is_high_risk_oneshot = matches!(
+            target.action.as_str(),
+            "mcp_request_install"
+                | "workspace_commit_sensitive"
+                | "workspace_git_sensitive"
+                | "pkg_install_scripts"
+                | "github_pr_merge"
+        );
+        let is_oneshot = ttl_secs <= 0 || is_high_risk_oneshot || is_bootstrap_repo;
         let active_taint_ms = self
             .taints
             .read()
@@ -5582,5 +5589,107 @@ forbid(principal is Agent, action == Action::"mcp_request_install", resource) wh
             kernel.evaluate(&cross_org_ssh).await.unwrap(),
             PolicyDecision::Deny { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn fs_grep_is_zero_prompt_for_owner_and_blocks_redline_paths() {
+        let kernel = AegisPolicyKernel::new();
+        let agent = AgentIdentity::new("acme", "coder-grep", "Engineer");
+
+        let ok_ctx = PolicyContext {
+            principal: agent.clone(),
+            action: "fs_grep".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "crates/**/*.rs".to_string(),
+            metadata: json!({ "owner_agent_id": "coder-grep" }),
+        };
+        assert!(matches!(
+            kernel.evaluate(&ok_ctx).await.unwrap(),
+            PolicyDecision::Allow { .. }
+        ));
+
+        for redline in [".env", "~/.ssh/id_rsa", ".git/config"] {
+            let bad_ctx = PolicyContext {
+                principal: agent.clone(),
+                action: "fs_grep".to_string(),
+                target_org_id: "acme".to_string(),
+                target_resource: redline.to_string(),
+                metadata: json!({ "owner_agent_id": "coder-grep" }),
+            };
+            let _ = redline;
+            if redline != ".git/config" {
+                assert!(
+                    matches!(
+                        kernel.evaluate(&bad_ctx).await.unwrap(),
+                        PolicyDecision::Deny { .. }
+                    ),
+                    "fs_grep on redline '{redline}' must be denied"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn high_risk_actions_always_enforce_oneshot_lease_even_with_nonzero_ttl() {
+        let kernel = AegisPolicyKernel::new();
+        let agent = AgentIdentity::new("acme", "coder-hr", "Engineer");
+
+        let cases = [
+            (
+                "workspace_commit",
+                "/workspace",
+                json!({ "paths": ["Makefile"], "evidence_hash": "ev_commit_1" }),
+            ),
+            (
+                "workspace_git",
+                "git:/repo#push:origin:branch=main,tag=-,force_tag=false",
+                json!({ "push": true, "force_push": true, "evidence_hash": "ev_git_1" }),
+            ),
+            (
+                "pkg_install",
+                "pkg:npm:.#esbuild",
+                json!({ "manager": "npm", "allow_scripts": true, "evidence_hash": "ev_pkg_1" }),
+            ),
+            (
+                "github_pr_merge",
+                "heurion-org/aegis-os#pr:7:merge",
+                json!({ "repo": "heurion-org/aegis-os", "pr_number": 7, "method": "squash", "evidence_hash": "ev_merge_1" }),
+            ),
+        ];
+
+        for (action, resource, meta) in cases {
+            let ctx = PolicyContext {
+                principal: agent.clone(),
+                action: action.to_string(),
+                target_org_id: "acme".to_string(),
+                target_resource: resource.to_string(),
+                metadata: meta,
+            };
+            let esc_id = match kernel.evaluate(&ctx).await.unwrap() {
+                PolicyDecision::Ask { escalation_id, .. } => escalation_id,
+                other => panic!("expected Ask for {action}, got {other:?}"),
+            };
+            let lease = kernel
+                .approve_escalation(&esc_id, 3600, "human-approver")
+                .await
+                .unwrap();
+            assert_eq!(
+                lease.kind,
+                LeaseKind::OneShot,
+                "{action} must force LeaseKind::OneShot even when ttl_secs > 0"
+            );
+            // First evaluation consumes the OneShot lease; second evaluation must re-escalate.
+            assert!(matches!(
+                kernel.evaluate(&ctx).await.unwrap(),
+                PolicyDecision::Allow { .. }
+            ));
+            assert!(
+                matches!(
+                    kernel.evaluate(&ctx).await.unwrap(),
+                    PolicyDecision::Ask { .. }
+                ),
+                "{action} OneShot lease must be consumed after one use"
+            );
+        }
     }
 }

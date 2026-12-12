@@ -944,13 +944,14 @@ pub async fn serve_unified_stdio(
                     // (b) Auto-opened Web Approval Console (`/approve?id=...&org=...#key=...`) when a local GUI browser is available.
                     if let Some(esc_id) = extract_escalation_id_from_rpc(&rpc_resp) {
                         let mut approved = false;
+                        let mut totp_error: Option<String> = None;
                         if let Some(inline_totp) = tool_args
                             .get("totp")
                             .and_then(|v| v.as_str())
                             .map(|s| s.trim())
                             .filter(|s| !s.is_empty())
                         {
-                            if let Ok(dec) = cloud_http_json(
+                            match cloud_http_json(
                                 "POST",
                                 &binding.endpoint,
                                 "/v1/approvals/decide",
@@ -965,7 +966,25 @@ pub async fn serve_unified_stdio(
                             )
                             .await
                             {
-                                approved = dec.get("status").and_then(|v| v.as_str()) == Some("approved");
+                                Ok(dec)
+                                    if dec.get("status").and_then(|v| v.as_str())
+                                        == Some("approved") =>
+                                {
+                                    approved = true;
+                                }
+                                Ok(dec) => {
+                                    let msg = dec
+                                        .get("error")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| {
+                                            format!("unexpected approval response: {dec}")
+                                        });
+                                    totp_error = Some(msg);
+                                }
+                                Err(err) => {
+                                    totp_error = Some(err.to_string());
+                                }
                             }
                         } else {
                             let approve_url = format!(
@@ -1032,6 +1051,27 @@ pub async fn serve_unified_stdio(
                             {
                                 rpc_resp = retry_resp;
                             }
+                        } else if let Some(err_msg) = totp_error {
+                            let err_payload = json!({
+                                "status": "totp_approval_failed",
+                                "escalation_id": esc_id,
+                                "error": err_msg,
+                                "hint": format!(
+                                    "TOTP approval failed for escalation {}: {}. Ask the human user for a fresh 6-digit authenticator code and retry, approve in the Web Approval Console (/approve?id={}&org={}), or run `aegis-os approve {}`.",
+                                    esc_id, err_msg, esc_id, binding.org_id, esc_id
+                                )
+                            });
+                            rpc_resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "isError": true,
+                                    "content": [{
+                                        "type": "text",
+                                        "text": serde_json::to_string_pretty(&err_payload).unwrap_or_default()
+                                    }]
+                                }
+                            });
                         }
                     }
 

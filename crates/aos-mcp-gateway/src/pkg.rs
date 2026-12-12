@@ -605,8 +605,19 @@ pub(crate) async fn execute_pkg_install(
     let (stdout_redacted, _) = redact_dlp_secrets(&out.stdout);
     let (stderr_redacted, _) = redact_dlp_secrets(&out.stderr);
     let succeeded = out.exit_code == Some(0);
+    let pip_binary_hint = pip_only_binary_failure_hint(&plan.manager, plan.allow_scripts, succeeded);
+    let final_stderr = match pip_binary_hint {
+        Some(hint) => {
+            if stderr_redacted.trim().is_empty() {
+                format!("[aegis_hint]: {hint}")
+            } else {
+                format!("{}\n[aegis_hint]: {hint}", stderr_redacted.trim_end())
+            }
+        }
+        None => stderr_redacted,
+    };
 
-    Ok(json!({
+    let mut resp = json!({
         "status": if succeeded { "pkg_installed" } else { "pkg_install_failed" },
         "manager": plan.manager,
         "cwd": plan.cwd_rel,
@@ -620,7 +631,37 @@ pub(crate) async fn execute_pkg_install(
         "changed_manifests": changed_manifests,
         "host_modified": false,
         "stdout": stdout_redacted,
-        "stderr": stderr_redacted,
+        "stderr": final_stderr,
         "evidence_hash": plan.evidence_hash,
-    }))
+    });
+    if let (Some(hint), Some(obj)) = (pip_binary_hint, resp.as_object_mut()) {
+        obj.insert("hint".to_string(), json!(hint));
+    }
+    Ok(resp)
+}
+
+pub(crate) fn pip_only_binary_failure_hint(
+    manager: &str,
+    allow_scripts: bool,
+    succeeded: bool,
+) -> Option<&'static str> {
+    (!succeeded && manager == "pip" && !allow_scripts).then_some(
+        "pip ran with `--only-binary=:all:` because `allow_scripts` is false. If the package is source-only (no prebuilt wheel), retry with `allow_scripts: true` after human approval.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pip_only_binary_failure_hint;
+
+    #[test]
+    fn pip_only_binary_hint_triggers_only_for_failed_no_scripts_pip() {
+        let hint = pip_only_binary_failure_hint("pip", false, false)
+            .expect("expected hint for failed pip without allow_scripts");
+        assert!(hint.contains("--only-binary=:all:"));
+        assert!(hint.contains("allow_scripts: true"));
+        assert!(pip_only_binary_failure_hint("pip", true, false).is_none());
+        assert!(pip_only_binary_failure_hint("pip", false, true).is_none());
+        assert!(pip_only_binary_failure_hint("npm", false, false).is_none());
+    }
 }

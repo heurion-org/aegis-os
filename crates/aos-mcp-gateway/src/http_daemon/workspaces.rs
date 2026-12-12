@@ -134,7 +134,7 @@ pub(super) async fn post_workspaces(
         {
             GatewayError::Forbidden(e.to_string()).into_response()
         }
-        Err(e) => GatewayError::Internal(e).into_response(),
+        Err(e) => GatewayError::from_anyhow(e).into_response(),
     }
 }
 
@@ -168,7 +168,7 @@ pub(super) async fn post_gc_idle(
                 "hibernated_workspaces": hibernated
             }),
         ),
-        Err(e) => GatewayError::Internal(e).into_response(),
+        Err(e) => GatewayError::from_anyhow(e).into_response(),
     }
 }
 
@@ -204,7 +204,7 @@ pub(super) async fn post_hibernate(
                 "workspace": rec
             }),
         ),
-        Err(e) => GatewayError::NotFound(e.to_string()).into_response(),
+        Err(e) => GatewayError::from_anyhow(e).into_response(),
     }
 }
 
@@ -233,7 +233,7 @@ pub(super) async fn post_delete(
         .await
     {
         Ok(val) => json_response(StatusCode::OK, val),
-        Err(e) => GatewayError::NotFound(e.to_string()).into_response(),
+        Err(e) => GatewayError::from_anyhow(e).into_response(),
     }
 }
 
@@ -269,7 +269,7 @@ pub(super) async fn post_wake(
                 "workspace": rec
             }),
         ),
-        Err(e) => GatewayError::NotFound(e.to_string()).into_response(),
+        Err(e) => GatewayError::from_anyhow(e).into_response(),
     }
 }
 
@@ -309,7 +309,7 @@ pub(super) async fn post_sync_up(
                 "code": "QUOTA_EXCEEDED"
             }),
         ),
-        Err(e) => GatewayError::Internal(e).into_response(),
+        Err(e) => GatewayError::from_anyhow(e).into_response(),
     }
 }
 
@@ -355,7 +355,7 @@ pub(super) async fn workspaces_diff(
         .await
     {
         Ok(val) => json_response(StatusCode::OK, val),
-        Err(e) => GatewayError::Internal(e).into_response(),
+        Err(e) => GatewayError::from_anyhow(e).into_response(),
     }
 }
 
@@ -430,6 +430,6 @@ pub(super) async fn post_pr(
                 };
             json_response(status, val)
         }
-        Err(e) => GatewayError::Internal(e).into_response(),
+        Err(e) => GatewayError::from_anyhow(e).into_response(),
     }
 }

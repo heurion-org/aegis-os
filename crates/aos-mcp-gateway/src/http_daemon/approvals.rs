@@ -275,6 +275,8 @@ pub(super) async fn post_approvals_decide(
         .get("decision")
         .and_then(|v| v.as_str())
         .unwrap_or("approve");
+    let is_deny =
+        decision.eq_ignore_ascii_case("deny") || decision.eq_ignore_ascii_case("reject");
     let mut ttl_secs = payload.get("ttl_secs").and_then(|v| v.as_i64()).unwrap_or(0);
     let mut actor = payload
         .get("approved_by")
@@ -283,7 +285,7 @@ pub(super) async fn post_approvals_decide(
         .to_string();
 
     let mut host_exec_totp_verified_org: Option<String> = None;
-    let lock_err: Option<&'static str> = if k.active_host_exec_runs() > 0 {
+    let lock_err: Option<&'static str> = if !is_deny && k.active_host_exec_runs() > 0 {
         let found_esc_lock = k
             .policy
             .list_escalations("*")
@@ -344,6 +346,9 @@ pub(super) async fn post_approvals_decide(
         let code = payload.get("totp").and_then(|v| v.as_str()).unwrap_or("");
         if !in_org {
             Err(format!("Escalation '{}' not found in org '{}'", esc_id, own))
+        } else if is_deny {
+            actor = format!("tenant-approver:{}", own);
+            Ok(())
         } else if host_exec_totp_verified_org.as_deref() == Some(own.as_str()) {
             ttl_secs = if ttl_secs > 0 {
                 ttl_secs.clamp(60, MAX_TOOL_LEASE_TTL_SECS)
@@ -384,6 +389,9 @@ pub(super) async fn post_approvals_decide(
                     "Escalation '{}' not found in org '{}'",
                     esc_id, ticket.org_id
                 ))
+            } else if is_deny {
+                actor = format!("ticket-approver:{}", ticket.org_id);
+                Ok(())
             } else if host_exec_totp_verified_org.as_deref() == Some(ticket.org_id.as_str()) {
                 ttl_secs = if ttl_secs > 0 {
                     ttl_secs.clamp(60, MAX_TOOL_LEASE_TTL_SECS)
@@ -418,7 +426,7 @@ pub(super) async fn post_approvals_decide(
         json_response(StatusCode::LOCKED, json!({ "error": msg }))
     } else if let Err(reason) = tenant_check {
         json_response(StatusCode::FORBIDDEN, json!({ "error": reason }))
-    } else if decision.eq_ignore_ascii_case("deny") || decision.eq_ignore_ascii_case("reject") {
+    } else if is_deny {
         match k.policy.deny_escalation(esc_id, actor).await {
             Ok(esc) => {
                 let _ = k

@@ -14,6 +14,7 @@ pub const TOOL_ANNOTATIONS: &[(&str, bool, bool, bool, bool)] = &[
     ("fs_edit", false, true, false, false),
     ("fs_delete", false, true, true, false),
     ("fs_glob", true, false, true, false),
+    ("fs_grep", true, false, true, false),
     ("fs_export_file", false, true, true, false),
     ("fs_import_file", false, false, true, false),
     // Auto-rebases the shadow onto the host before reporting.
@@ -222,13 +223,17 @@ impl AegisRuntimeKernel {
                 },
                 {
                     "name": "fs_edit",
-                    "description": "[Zero-Prompt] Surgically replace `target` with `replacement` in a file inside the CoW shadow workspace or `$TMPDIR/...` scratch dir.",
+                    "description": "[Zero-Prompt] Surgically replace `target` with `replacement` in a file inside the CoW shadow workspace or `$TMPDIR/...` scratch dir. Requires a unique match unless `replace_all: true` is set.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
                             "target": { "type": "string" },
-                            "replacement": { "type": "string" }
+                            "replacement": { "type": "string" },
+                            "replace_all": {
+                                "type": "boolean",
+                                "description": "If true, replace all occurrences of `target` in the file (default: false, which rejects ambiguous multi-match edits)."
+                            }
                         },
                         "required": ["path", "target", "replacement"]
                     }
@@ -244,10 +249,42 @@ impl AegisRuntimeKernel {
                 },
                 {
                     "name": "fs_glob",
-                    "description": "[Zero-Prompt] List files and uncommitted change summary inside the Agent's CoW shadow workspace (or pass `pattern: \"$TMPDIR/...\"` to list agent scratch files).",
+                    "description": "[Zero-Prompt] List files matching a glob (`*`, `**`, `?`) or substring filter inside the Agent's CoW shadow workspace (or pass `pattern: \"$TMPDIR/...\"` to list agent scratch files).",
                     "inputSchema": {
                         "type": "object",
                         "properties": { "pattern": { "type": "string" } }
+                    }
+                },
+                {
+                    "name": "fs_grep",
+                    "description": "[Zero-Prompt] Search file contents inside the Agent's CoW shadow workspace (or `$TMPDIR/...` when `path_glob` starts with `$TMPDIR`) using bounded text or regex matching, skipping `.git` and `.env*` secrets.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": {
+                                "type": "string",
+                                "description": "Text or regular expression pattern to search for."
+                            },
+                            "path_glob": {
+                                "type": "string",
+                                "description": "Optional glob (`*`, `**`, `?`) or substring path filter (or `$TMPDIR/...` to search agent scratch files)."
+                            },
+                            "case_insensitive": {
+                                "type": "boolean",
+                                "description": "Perform case-insensitive matching (default: false)."
+                            },
+                            "regex": {
+                                "type": "boolean",
+                                "description": "Treat `pattern` as a regular expression (default: false)."
+                            },
+                            "max_matches": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 500,
+                                "description": "Maximum number of line matches to return (default: 100, max: 500)."
+                            }
+                        },
+                        "required": ["pattern"]
                     }
                 },
                 {
@@ -396,6 +433,10 @@ impl AegisRuntimeKernel {
                                 "type": "boolean",
                                 "description": "If true (default), automatically release this Agent's file claims matching the committed paths and notify waiting peers."
                             },
+                            "skip_verify": {
+                                "type": "boolean",
+                                "description": "Skip configured repository pre-commit verification gate (escalates as sensitive if configured)."
+                            },
                             "totp": {
                                 "type": "string",
                                 "description": "Optional 6-digit TOTP authenticator code provided by the human user in chat to approve a Cloud boundary escalation inline (for pure CLI / SSH sessions)."
@@ -412,7 +453,11 @@ impl AegisRuntimeKernel {
                             "workspace_id": { "type": "string" },
                             "branch_name": { "type": "string" },
                             "commit_title": { "type": "string" },
-                            "overwrite_binaries": { "type": "boolean" }
+                            "overwrite_binaries": { "type": "boolean" },
+                            "totp": {
+                                "type": "string",
+                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
+                            }
                         }
                     }
                 },
@@ -429,6 +474,10 @@ impl AegisRuntimeKernel {
                             "org_id": {
                                 "type": "string",
                                 "description": "Optional organization ID override (defaults to preserving the current org ID, e.g. 'personal')."
+                            },
+                            "totp": {
+                                "type": "string",
+                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
                             }
                         },
                         "required": ["path"]
@@ -557,6 +606,10 @@ impl AegisRuntimeKernel {
                             "branch": {
                                 "type": "string",
                                 "description": "Optional branch name to push (defaults to `checkout_branch` or current HEAD branch)."
+                            },
+                            "totp": {
+                                "type": "string",
+                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
                             }
                         }
                     }
@@ -627,6 +680,10 @@ impl AegisRuntimeKernel {
                             "job_id": {
                                 "type": "integer",
                                 "description": "Optional specific job ID to rerun."
+                            },
+                            "totp": {
+                                "type": "string",
+                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
                             }
                         },
                         "required": ["run_id"]
@@ -714,6 +771,10 @@ impl AegisRuntimeKernel {
                             "workspace_repo": {
                                 "type": "string",
                                 "description": "Optional child repository subpath relative to workspace root used to auto-detect origin owner/name in multi-repo workspaces."
+                            },
+                            "totp": {
+                                "type": "string",
+                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
                             }
                         },
                         "required": ["title"]
@@ -740,6 +801,10 @@ impl AegisRuntimeKernel {
                             "workspace_repo": {
                                 "type": "string",
                                 "description": "Optional child repository subpath relative to workspace root used to auto-detect origin owner/name in multi-repo workspaces."
+                            },
+                            "totp": {
+                                "type": "string",
+                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
                             }
                         },
                         "required": ["number", "body"]
@@ -779,6 +844,10 @@ impl AegisRuntimeKernel {
                             "workspace_repo": {
                                 "type": "string",
                                 "description": "Optional child repository subpath relative to workspace root used to auto-detect origin owner/name in multi-repo workspaces."
+                            },
+                            "totp": {
+                                "type": "string",
+                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
                             }
                         },
                         "required": ["pr_number"]
@@ -796,6 +865,17 @@ impl AegisRuntimeKernel {
                             "timeout_ms": { "type": "integer" },
                             "background": { "type": "boolean" },
                             "poll_pid": { "type": "integer" },
+                            "wait_ms": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 15000,
+                                "description": "Optional milliseconds (0..=15000) to wait while polling `poll_pid` before returning if the job is still running."
+                            },
+                            "kill_pid": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Stop a running background job started by this agent cleanly (SIGTERM then SIGKILL)."
+                            },
                             "stdout_offset": {
                                 "type": "integer",
                                 "minimum": 0,
@@ -854,6 +934,10 @@ impl AegisRuntimeKernel {
                             "timeout_ms": {
                                 "type": "integer",
                                 "description": "Optional execution timeout in milliseconds (default 180000)."
+                            },
+                            "totp": {
+                                "type": "string",
+                                "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval."
                             }
                         },
                         "required": ["manager"]
@@ -1192,7 +1276,8 @@ impl AegisRuntimeKernel {
                             "body": { "type": "string", "description": "Optional request body string (e.g., JSON-RPC payload)." },
                             "execute": { "type": "boolean", "description": "Forward upstream over HTTP/HTTPS (default true when `url` is passed, false for legacy `target_domain`-only checks)." },
                             "timeout_ms": { "type": "integer", "description": "Request timeout in ms (1000..=60000, default 15000)." },
-                            "save_to": { "type": "string", "description": "Optional sandbox path (`$TMPDIR/...` or shadow-relative path) to save the full DLP-redacted response body (up to 4 MiB) directly so `proc_exec`/`fs_read` can process it without `fs_import_file`. Responses >32 KiB automatically spill to `$TMPDIR/egress-*.txt`." }
+                            "save_to": { "type": "string", "description": "Optional sandbox path (`$TMPDIR/...` or shadow-relative path) to save the full response body (up to 4 MiB; UTF-8 text is DLP-redacted, binary files are written raw) so `proc_exec`/`fs_read` can process it without `fs_import_file`. Responses >32 KiB automatically spill to `$TMPDIR/egress-*.txt`." },
+                            "totp": { "type": "string", "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval." }
                         }
                     }
                 },
@@ -1225,7 +1310,15 @@ impl AegisRuntimeKernel {
                 {
                     "name": "policy_list_escalations",
                     "description": "List pending boundary authorization escalations for the Organization.",
-                    "inputSchema": { "type": "object", "properties": {} }
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "include_resolved": {
+                                "type": "boolean",
+                                "description": "If true, include historical approved/denied/expired escalations (default: false, returns pending only)."
+                            }
+                        }
+                    }
                 },
                 {
                     "name": "memory_policy_evaluate",
@@ -1294,7 +1387,8 @@ impl AegisRuntimeKernel {
                             "scope": { "type": "string", "enum": ["org", "workspace"], "description": "`org` (global across repos, default) or `workspace` (also records zero-secret declaration in `.aegis/mcp.json`)." },
                             "reason": { "type": "string", "description": "Why the agent needs this external MCP." },
                             "trust": { "type": "string", "enum": ["untrusted", "trusted"], "description": "Requested initial trust posture (defaults to `untrusted`)." },
-                            "allow_local_http": { "type": "boolean", "description": "Allow plaintext http:// loopback endpoints (local dev/testing only)." }
+                            "allow_local_http": { "type": "boolean", "description": "Allow plaintext http:// loopback endpoints (local dev/testing only)." },
+                            "totp": { "type": "string", "description": "Optional 6-digit TOTP authenticator code for Cloud mode approval." }
                         },
                         "required": ["target"]
                     }

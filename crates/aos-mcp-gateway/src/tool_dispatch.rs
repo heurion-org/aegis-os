@@ -45,17 +45,37 @@ impl AegisRuntimeKernel {
             }
             _ => identity.org_id.clone(),
         };
-        let mut target_resource = args
-            .get("path")
-            .or_else(|| args.get("dst_host_path"))
-            .or_else(|| args.get("target_domain"))
-            .or_else(|| args.get("to_agent"))
-            .or_else(|| args.get("topic"))
-            .or_else(|| args.get("uri"))
-            .or_else(|| args.get("name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("/workspace")
-            .to_string();
+        let mut target_resource = if tool_name == "egress_http_request" {
+            args.get("target_domain")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    args.get("url")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|u| {
+                            crate::mcp_http::parse_validated_url_parts(u, true)
+                                .map(|(_, host, _, _)| host)
+                                .unwrap_or_else(|_| u.to_string())
+                        })
+                })
+                .unwrap_or_else(|| "/workspace".to_string())
+        } else {
+            args.get("path")
+                .or_else(|| args.get("dst_host_path"))
+                .or_else(|| args.get("target_domain"))
+                .or_else(|| args.get("url"))
+                .or_else(|| args.get("to_agent"))
+                .or_else(|| args.get("topic"))
+                .or_else(|| args.get("uri"))
+                .or_else(|| args.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("/workspace")
+                .to_string()
+        };
 
         type PreExportPlan = (
             PathBuf,
@@ -686,11 +706,7 @@ impl AegisRuntimeKernel {
                         "reason": reason,
                         "suggested_lease_scope": suggested_lease_scope,
                         "evidence_hash": pre_commit_evidence_hash,
-                        "hint": format!(
-                            "Approve in the auto-opened Web Approval Console (/approve?id={0}&org={1} or /dashboard) where you can inspect the Unified Diff and click Approve Once (SHA-256 pinned) or Approve 1h, or in Cloud Mode provide your 6-digit Authenticator TOTP code in chat and pass `totp` on retry (escalation: {0}). Agents cannot self-approve without human action.",
-                            escalation_id,
-                            identity.org_id
-                        )
+                        "hint": Self::format_escalation_hint(&escalation_id, &identity.org_id)
                     });
                     return Ok(ask_payload);
                 }
@@ -1344,7 +1360,7 @@ impl AegisRuntimeKernel {
                     let matched: Vec<String> = files
                         .into_iter()
                         .map(|(rel, _)| rel)
-                        .filter(|rel| sub_filter.is_empty() || rel.contains(sub_filter))
+                        .filter(|rel| fs_search::glob_or_substring_match(rel, sub_filter))
                         .map(|rel| format!("$TMPDIR/{rel}"))
                         .collect();
                     return Ok(json!({
@@ -1357,16 +1373,90 @@ impl AegisRuntimeKernel {
                 let matched: Vec<String> = files
                     .into_iter()
                     .map(|(rel, _)| rel)
-                    .filter(|rel| filter.is_empty() || rel.contains(filter))
+                    .filter(|rel| fs_search::glob_or_substring_match(rel, trimmed_filter))
                     .collect();
-                let diffs = env.workspace.diff(None).await?;
                 Ok(json!({
                     "workspace_path": env.workspace.host_source_root(),
                     "shadow_root": env.workspace.shadow_root(),
                     "files_count": matched.len(),
-                    "files": matched,
-                    "uncommitted_changes_count": diffs.len(),
-                    "uncommitted_changes": diffs
+                    "files": matched
+                }))
+            }
+
+            "fs_grep" => {
+                let pattern = args
+                    .get("pattern")
+                    .and_then(|v| v.as_str())
+                    .context("Missing 'pattern'")?;
+                if pattern.is_empty() {
+                    bail!("'pattern' must not be empty in fs_grep");
+                }
+                let path_glob = args
+                    .get("path_glob")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let case_insensitive = args
+                    .get("case_insensitive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let use_regex = args
+                    .get("regex")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let max_matches = match args.get("max_matches").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let n = v
+                            .as_u64()
+                            .filter(|&n| n >= 1)
+                            .context("Invalid 'max_matches': must be an integer >= 1")?;
+                        usize::try_from(n).unwrap_or(500).clamp(1, 500)
+                    }
+                    None => 100,
+                };
+                let matcher = fs_search::GrepMatcher::compile(pattern, use_regex, case_insensitive)?;
+
+                let tmp_sub_filter = if path_glob == "$TMPDIR" || path_glob == "${TMPDIR}" {
+                    Some("")
+                } else {
+                    strip_tmpdir_prefix(path_glob)
+                };
+                let (search_root, active_glob, path_prefix) = if let Some(sub) = tmp_sub_filter {
+                    let tmp_root =
+                        ensure_agent_tmp_dir_no_symlink(&env.sandbox.config().agent_home_dir)?;
+                    (tmp_root, sub.to_string(), Some("$TMPDIR/".to_string()))
+                } else {
+                    (
+                        env.workspace.shadow_root().to_path_buf(),
+                        path_glob.to_string(),
+                        None,
+                    )
+                };
+
+                let files = CoWWorkspace::collect_files(&search_root).await?;
+                let candidate_rels: Vec<String> = files
+                    .into_iter()
+                    .map(|(rel, _)| rel)
+                    .filter(|rel| fs_search::glob_or_substring_match(rel, &active_glob))
+                    .filter(|rel| fs_transfer::reject_secret_or_git_workspace_path(rel).is_ok())
+                    .collect();
+
+                let (matches, truncated) = tokio::task::spawn_blocking(move || {
+                    fs_search::grep_files_blocking(
+                        &search_root,
+                        &candidate_rels,
+                        path_prefix.as_deref(),
+                        &matcher,
+                        max_matches,
+                    )
+                })
+                .await
+                .context("fs_grep search task failed")?;
+
+                Ok(json!({
+                    "matches": matches,
+                    "matches_count": matches.len(),
+                    "truncated": truncated
                 }))
             }
 
@@ -1949,6 +2039,114 @@ impl AegisRuntimeKernel {
             // 2. Sandboxed Command Execution Tools (Zero-Prompt in Sandbox)
             // ----------------------------------------------------------------
             "proc_exec" => {
+                if let Some(raw_kill_pid) = args.get("kill_pid").filter(|v| !v.is_null()) {
+                    let Some(kill_pid) = raw_kill_pid
+                        .as_u64()
+                        .filter(|&p| p > 0 && p <= i32::MAX as u64)
+                    else {
+                        bail!(
+                            "Invalid 'kill_pid': must be a positive integer <= {}",
+                            i32::MAX
+                        );
+                    };
+                    let pid = kill_pid as u32;
+                    let bg_dir = env.sandbox.config().agent_home_dir.join("bg_jobs");
+                    let out_path = bg_dir.join(format!("{}.stdout.log", pid));
+                    let err_path = bg_dir.join(format!("{}.stderr.log", pid));
+                    let exit_path = bg_dir.join(format!("{}.exit", pid));
+                    let has_bg_marker = tokio::fs::try_exists(&out_path).await.unwrap_or(false)
+                        || tokio::fs::try_exists(&err_path).await.unwrap_or(false)
+                        || tokio::fs::try_exists(&exit_path).await.unwrap_or(false);
+                    if !has_bg_marker {
+                        bail!("Background job pid {} not found for this agent", pid);
+                    }
+                    let mut recorded_exit = tokio::fs::read_to_string(&exit_path)
+                        .await
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok());
+                    let mut killed = false;
+                    #[cfg(unix)]
+                    if recorded_exit.is_none() {
+                        // SAFETY: `pid` is validated in `1..=i32::MAX` and verified to belong to this agent's `bg_jobs`.
+                        let alive = unsafe { libc::kill(pid as i32, 0) == 0 };
+                        if alive {
+                            // SAFETY: `pid` is a process-group leader (`process_group(0)` in `aos-sandbox`); send SIGTERM to its process group and pid.
+                            unsafe {
+                                let _ = libc::killpg(pid as i32, libc::SIGTERM);
+                                let _ = libc::kill(pid as i32, libc::SIGTERM);
+                            }
+                            for _ in 0..8 {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                recorded_exit = tokio::fs::read_to_string(&exit_path)
+                                    .await
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<i32>().ok());
+                                // SAFETY: `pid` is validated in `1..=i32::MAX`; `kill(pid, 0)` probes liveness.
+                                if recorded_exit.is_some() || unsafe { libc::kill(pid as i32, 0) != 0 } {
+                                    break;
+                                }
+                            }
+                            // SAFETY: `pid` is validated in `1..=i32::MAX`; `kill(pid, 0)` probes liveness.
+                            let still_alive = unsafe { libc::kill(pid as i32, 0) == 0 };
+                            if recorded_exit.is_none() && still_alive {
+                                // SAFETY: `pid` is validated in `1..=i32::MAX` and belongs to this agent's `bg_jobs`; escalate to SIGKILL after SIGTERM grace wait.
+                                unsafe {
+                                    let _ = libc::killpg(pid as i32, libc::SIGKILL);
+                                    let _ = libc::kill(pid as i32, libc::SIGKILL);
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                recorded_exit = tokio::fs::read_to_string(&exit_path)
+                                    .await
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<i32>().ok());
+                            }
+                            killed = true;
+                        }
+                    }
+                    let out_bytes = tokio::fs::read(&out_path).await.unwrap_or_default();
+                    let err_bytes = tokio::fs::read(&err_path).await.unwrap_or_default();
+                    let tail_bytes = args
+                        .get("tail_bytes")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| usize::try_from(n).unwrap_or(usize::MAX).min(262_144))
+                        .unwrap_or(32_768);
+                    let (stdout, stdout_total_bytes, stdout_truncated, stdout_offset_returned) =
+                        Self::slice_poll_log_bytes(&out_bytes, None, tail_bytes);
+                    let (stderr, stderr_total_bytes, stderr_truncated, stderr_offset_returned) =
+                        Self::slice_poll_log_bytes(&err_bytes, None, tail_bytes);
+                    #[cfg(unix)]
+                    let still_running = recorded_exit.is_none()
+                        // SAFETY: `pid` is validated in `1..=i32::MAX`; `kill(pid, 0)` probes liveness.
+                        && unsafe { libc::kill(pid as i32, 0) == 0 };
+                    #[cfg(not(unix))]
+                    let still_running = false;
+                    let exit_status = if still_running {
+                        "running"
+                    } else if killed {
+                        "killed"
+                    } else if recorded_exit.is_some() {
+                        "exited"
+                    } else {
+                        "unknown"
+                    };
+                    return Ok(json!({
+                        "pid": pid,
+                        "killed": killed,
+                        "running": still_running,
+                        "exit_code": recorded_exit,
+                        "exit_status": exit_status,
+                        "stdout": stdout,
+                        "stderr": stderr,
+                        "stdout_total_bytes": stdout_total_bytes,
+                        "stderr_total_bytes": stderr_total_bytes,
+                        "stdout_truncated": stdout_truncated,
+                        "stderr_truncated": stderr_truncated,
+                        "stdout_offset_returned": stdout_offset_returned,
+                        "stderr_offset_returned": stderr_offset_returned,
+                        "sandbox_profile_used": "background-job-kill"
+                    }));
+                }
+
                 if let Some(raw_pid) = args.get("poll_pid").filter(|v| !v.is_null()) {
                     let Some(poll_pid) = raw_pid
                         .as_u64()
@@ -1960,10 +2158,52 @@ impl AegisRuntimeKernel {
                         );
                     };
                     let pid = poll_pid as u32;
+                    let wait_ms = args
+                        .get("wait_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        .min(15_000);
                     let bg_dir = env.sandbox.config().agent_home_dir.join("bg_jobs");
                     let out_path = bg_dir.join(format!("{}.stdout.log", pid));
                     let err_path = bg_dir.join(format!("{}.stderr.log", pid));
                     let exit_path = bg_dir.join(format!("{}.exit", pid));
+                    let has_bg_marker = tokio::fs::try_exists(&out_path).await.unwrap_or(false)
+                        || tokio::fs::try_exists(&err_path).await.unwrap_or(false)
+                        || tokio::fs::try_exists(&exit_path).await.unwrap_or(false);
+
+                    let wait_deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(wait_ms);
+                    let mut recorded_exit = tokio::fs::read_to_string(&exit_path)
+                        .await
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok());
+                    #[cfg(unix)]
+                    let mut running = recorded_exit.is_none()
+                        && has_bg_marker
+                        // SAFETY: `pid` is validated in `1..=i32::MAX`; `kill(pid, 0)` probes liveness without sending a signal.
+                        && unsafe { libc::kill(pid as i32, 0) == 0 };
+                    #[cfg(not(unix))]
+                    let mut running = recorded_exit.is_none() && has_bg_marker;
+
+                    while running && std::time::Instant::now() < wait_deadline {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        recorded_exit = tokio::fs::read_to_string(&exit_path)
+                            .await
+                            .ok()
+                            .and_then(|s| s.trim().parse::<i32>().ok());
+                        #[cfg(unix)]
+                        {
+                            running = recorded_exit.is_none()
+                                && has_bg_marker
+                                // SAFETY: `pid` is validated in `1..=i32::MAX`; `kill(pid, 0)` probes liveness without sending a signal.
+                                && unsafe { libc::kill(pid as i32, 0) == 0 };
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            running = recorded_exit.is_none() && has_bg_marker;
+                        }
+                    }
+
                     let out_bytes = tokio::fs::read(&out_path).await.unwrap_or_default();
                     let err_bytes = tokio::fs::read(&err_path).await.unwrap_or_default();
                     let tail_bytes = args
@@ -1983,20 +2223,6 @@ impl AegisRuntimeKernel {
                         Self::slice_poll_log_bytes(&out_bytes, stdout_offset, tail_bytes);
                     let (stderr, stderr_total_bytes, stderr_truncated, stderr_offset_returned) =
                         Self::slice_poll_log_bytes(&err_bytes, stderr_offset, tail_bytes);
-                    let recorded_exit = tokio::fs::read_to_string(&exit_path)
-                        .await
-                        .ok()
-                        .and_then(|s| s.trim().parse::<i32>().ok());
-                    let has_bg_marker = tokio::fs::try_exists(&out_path).await.unwrap_or(false)
-                        || tokio::fs::try_exists(&err_path).await.unwrap_or(false)
-                        || tokio::fs::try_exists(&exit_path).await.unwrap_or(false);
-                    #[cfg(unix)]
-                    let running = recorded_exit.is_none()
-                        && has_bg_marker
-                        // SAFETY: `pid` is validated in `1..=i32::MAX`; `kill(pid, 0)` probes liveness without sending a signal.
-                        && unsafe { libc::kill(pid as i32, 0) == 0 };
-                    #[cfg(not(unix))]
-                    let running = recorded_exit.is_none() && has_bg_marker;
                     // No `.exit` record while the pid is gone means the job outlived the gateway that
                     // started it (or is being reaped right now): its status is unknown, not success.
                     let exit_status = match (recorded_exit, running) {
@@ -3030,7 +3256,14 @@ impl AegisRuntimeKernel {
             }
 
             "policy_list_escalations" => {
-                let list = self.policy.list_escalations(&identity.org_id).await?;
+                let include_resolved = args
+                    .get("include_resolved")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mut list = self.policy.list_escalations(&identity.org_id).await?;
+                if !include_resolved {
+                    list.retain(|e| e.status == aos_core::EscalationStatus::Pending);
+                }
                 Ok(json!({ "escalations": list }))
             }
 
@@ -3060,5 +3293,849 @@ impl AegisRuntimeKernel {
 
             other => bail!("Unknown Aegis OS MCP tool '{}'", other),
         }
+    }
+}
+
+mod fs_search {
+    use super::*;
+
+    pub(super) fn glob_or_substring_match(rel_path: &str, raw_pattern: &str) -> bool {
+        let pat = raw_pattern.trim();
+        if pat.is_empty() {
+            return true;
+        }
+        if !pat.contains('*') && !pat.contains('?') {
+            return rel_path.contains(pat);
+        }
+        let clean_pat = pat.trim_start_matches("./").trim_start_matches('/');
+        if clean_pat.is_empty() {
+            return true;
+        }
+        let mut pat_segs: Vec<&str> = Vec::new();
+        for seg in clean_pat.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == "**" && pat_segs.last().copied() == Some("**") {
+                continue;
+            }
+            pat_segs.push(seg);
+        }
+        if clean_pat.ends_with('/') && pat_segs.last().copied() != Some("**") {
+            pat_segs.push("**");
+        }
+        let path_segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        match_segments(&pat_segs, &path_segs)
+    }
+
+    fn match_segments(pat_segs: &[&str], path_segs: &[&str]) -> bool {
+        if pat_segs.is_empty() {
+            return path_segs.is_empty();
+        }
+        if pat_segs[0] == "**" {
+            for k in 0..=path_segs.len() {
+                if match_segments(&pat_segs[1..], &path_segs[k..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if path_segs.is_empty() {
+            return false;
+        }
+        match_single_segment(pat_segs[0], path_segs[0])
+            && match_segments(&pat_segs[1..], &path_segs[1..])
+    }
+
+    fn match_single_segment(pat: &str, text: &str) -> bool {
+        let p: Vec<char> = pat.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star_pi: Option<usize> = None;
+        let mut match_ti = 0usize;
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star_pi = Some(pi);
+                match_ti = ti;
+                pi += 1;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                match_ti += 1;
+                ti = match_ti;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum CharClassKind {
+        Digit,
+        NonDigit,
+        Word,
+        NonWord,
+        Space,
+        NonSpace,
+    }
+
+    impl CharClassKind {
+        fn matches(self, c: char) -> bool {
+            match self {
+                Self::Digit => c.is_ascii_digit(),
+                Self::NonDigit => !c.is_ascii_digit(),
+                Self::Word => c.is_ascii_alphanumeric() || c == '_',
+                Self::NonWord => !(c.is_ascii_alphanumeric() || c == '_'),
+                Self::Space => c.is_whitespace(),
+                Self::NonSpace => !c.is_whitespace(),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum Inst {
+        Char(char),
+        Any,
+        Class {
+            negated: bool,
+            singles: Vec<char>,
+            ranges: Vec<(char, char)>,
+            kinds: Vec<CharClassKind>,
+        },
+        AnchorStart,
+        AnchorEnd,
+        WordBoundary(bool),
+        Split(usize, usize),
+        Jump(usize),
+        Match,
+    }
+
+    struct Frag {
+        start: usize,
+        out: Vec<usize>,
+    }
+
+    struct NfaBuilder {
+        insts: Vec<Inst>,
+        case_insensitive: bool,
+    }
+
+    impl NfaBuilder {
+        const MAX_INSTS: usize = 2048;
+
+        fn push(&mut self, inst: Inst) -> anyhow::Result<usize> {
+            if self.insts.len() >= Self::MAX_INSTS {
+                bail!("Regex pattern in fs_grep exceeds complexity limit");
+            }
+            let idx = self.insts.len();
+            self.insts.push(inst);
+            Ok(idx)
+        }
+
+        fn patch(&mut self, outs: &[usize], target: usize) {
+            for &idx in outs {
+                match self.insts[idx] {
+                    Inst::Jump(ref mut t) => *t = target,
+                    Inst::Split(_, ref mut t2) => *t2 = target,
+                    _ => {}
+                }
+            }
+        }
+
+        fn concat(&mut self, a: Frag, b: Frag) -> Frag {
+            self.patch(&a.out, b.start);
+            Frag {
+                start: a.start,
+                out: b.out,
+            }
+        }
+
+        fn alternate(&mut self, a: Frag, b: Frag) -> anyhow::Result<Frag> {
+            let split = self.push(Inst::Split(a.start, b.start))?;
+            let mut out = a.out;
+            out.extend(b.out);
+            Ok(Frag { start: split, out })
+        }
+
+        fn clone_frag(&mut self, chars: &[char], lo: usize, hi: usize) -> anyhow::Result<Frag> {
+            let mut sub = RegexParser::new(&chars[lo..hi], self.case_insensitive);
+            let frag = sub.parse_alt_with_builder(self)?;
+            Ok(frag)
+        }
+    }
+
+    struct RegexParser<'a> {
+        chars: &'a [char],
+        pos: usize,
+        case_insensitive: bool,
+    }
+
+    impl<'a> RegexParser<'a> {
+        fn new(chars: &'a [char], case_insensitive: bool) -> Self {
+            Self {
+                chars,
+                pos: 0,
+                case_insensitive,
+            }
+        }
+
+        fn peek(&self) -> Option<char> {
+            self.chars.get(self.pos).copied()
+        }
+
+        fn next(&mut self) -> Option<char> {
+            let ch = self.chars.get(self.pos).copied()?;
+            self.pos += 1;
+            Some(ch)
+        }
+
+        fn parse_alt_with_builder(&mut self, b: &mut NfaBuilder) -> anyhow::Result<Frag> {
+            let mut lhs = self.parse_seq(b)?;
+            while self.peek() == Some('|') {
+                self.next();
+                let rhs = self.parse_seq(b)?;
+                lhs = b.alternate(lhs, rhs)?;
+            }
+            Ok(lhs)
+        }
+
+        fn parse_seq(&mut self, b: &mut NfaBuilder) -> anyhow::Result<Frag> {
+            let mut cur: Option<Frag> = None;
+            while let Some(c) = self.peek() {
+                if c == '|' || c == ')' {
+                    break;
+                }
+                let frag = self.parse_rep(b)?;
+                cur = Some(match cur {
+                    Some(prev) => b.concat(prev, frag),
+                    None => frag,
+                });
+            }
+            Ok(match cur {
+                Some(f) => f,
+                None => {
+                    let j = b.push(Inst::Jump(usize::MAX))?;
+                    Frag {
+                        start: j,
+                        out: vec![j],
+                    }
+                }
+            })
+        }
+
+        fn parse_rep(&mut self, b: &mut NfaBuilder) -> anyhow::Result<Frag> {
+            let atom_start = self.pos;
+            let mut frag = self.parse_atom(b)?;
+            let atom_end = self.pos;
+            loop {
+                match self.peek() {
+                    Some('*') => {
+                        self.next();
+                        if self.peek() == Some('?') {
+                            self.next();
+                        }
+                        let split = b.push(Inst::Split(frag.start, usize::MAX))?;
+                        b.patch(&frag.out, split);
+                        frag = Frag {
+                            start: split,
+                            out: vec![split],
+                        };
+                    }
+                    Some('+') => {
+                        self.next();
+                        if self.peek() == Some('?') {
+                            self.next();
+                        }
+                        let split = b.push(Inst::Split(frag.start, usize::MAX))?;
+                        b.patch(&frag.out, split);
+                        frag = Frag {
+                            start: frag.start,
+                            out: vec![split],
+                        };
+                    }
+                    Some('?') => {
+                        self.next();
+                        if self.peek() == Some('?') {
+                            self.next();
+                        }
+                        let split = b.push(Inst::Split(frag.start, usize::MAX))?;
+                        let mut out = frag.out;
+                        out.push(split);
+                        frag = Frag { start: split, out };
+                    }
+                    Some('{') => {
+                        let save = self.pos;
+                        if let Some((min_rep, max_rep)) = self.try_parse_brace_quantifier()? {
+                            if min_rep > 64 || max_rep.is_some_and(|m| m > 64) {
+                                bail!("Regex quantifier repetition in fs_grep exceeds max 64");
+                            }
+                            if self.peek() == Some('?') {
+                                self.next();
+                            }
+                            let mut combined: Option<Frag> = None;
+                            let mut initial_frag = Some(frag);
+                            for _ in 0..min_rep {
+                                let part = match initial_frag.take() {
+                                    Some(f) => f,
+                                    None => b.clone_frag(self.chars, atom_start, atom_end)?,
+                                };
+                                combined = Some(match combined {
+                                    Some(prev) => b.concat(prev, part),
+                                    None => part,
+                                });
+                            }
+                            match max_rep {
+                                None => {
+                                    // {m,}
+                                    let tail = match initial_frag.take() {
+                                        Some(f) => f,
+                                        None => b.clone_frag(self.chars, atom_start, atom_end)?,
+                                    };
+                                    let split = b.push(Inst::Split(tail.start, usize::MAX))?;
+                                    b.patch(&tail.out, split);
+                                    let star = Frag {
+                                        start: split,
+                                        out: vec![split],
+                                    };
+                                    frag = match combined {
+                                        Some(prev) => b.concat(prev, star),
+                                        None => star,
+                                    };
+                                }
+                                Some(max_r) => {
+                                    for _ in min_rep..max_r {
+                                        let opt = match initial_frag.take() {
+                                            Some(f) => f,
+                                            None => {
+                                                b.clone_frag(self.chars, atom_start, atom_end)?
+                                            }
+                                        };
+                                        let split = b.push(Inst::Split(opt.start, usize::MAX))?;
+                                        let mut out = opt.out;
+                                        out.push(split);
+                                        let opt_frag = Frag { start: split, out };
+                                        combined = Some(match combined {
+                                            Some(prev) => b.concat(prev, opt_frag),
+                                            None => opt_frag,
+                                        });
+                                    }
+                                    frag = match combined {
+                                        Some(f) => f,
+                                        None => {
+                                            let j = b.push(Inst::Jump(usize::MAX))?;
+                                            Frag {
+                                                start: j,
+                                                out: vec![j],
+                                            }
+                                        }
+                                    };
+                                }
+                            }
+                        } else {
+                            self.pos = save;
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            Ok(frag)
+        }
+
+        fn try_parse_brace_quantifier(&mut self) -> anyhow::Result<Option<(usize, Option<usize>)>> {
+            if self.next() != Some('{') {
+                return Ok(None);
+            }
+            let mut min_s = String::new();
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    min_s.push(c);
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+            if min_s.is_empty() {
+                return Ok(None);
+            }
+            let min_val: usize = min_s
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid regex quantifier in fs_grep"))?;
+            match self.peek() {
+                Some('}') => {
+                    self.next();
+                    Ok(Some((min_val, Some(min_val))))
+                }
+                Some(',') => {
+                    self.next();
+                    if self.peek() == Some('}') {
+                        self.next();
+                        return Ok(Some((min_val, None)));
+                    }
+                    let mut max_s = String::new();
+                    while let Some(c) = self.peek() {
+                        if c.is_ascii_digit() {
+                            max_s.push(c);
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if max_s.is_empty() || self.next() != Some('}') {
+                        return Ok(None);
+                    }
+                    let max_val: usize = max_s
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("Invalid regex quantifier in fs_grep"))?;
+                    if max_val < min_val {
+                        bail!("Invalid regex quantifier {{{min_val},{max_val}}} in fs_grep");
+                    }
+                    Ok(Some((min_val, Some(max_val))))
+                }
+                _ => Ok(None),
+            }
+        }
+
+        fn parse_atom(&mut self, b: &mut NfaBuilder) -> anyhow::Result<Frag> {
+            let Some(ch) = self.next() else {
+                bail!("Unexpected end of regex pattern in fs_grep");
+            };
+            match ch {
+                '*' | '+' | '?' => {
+                    bail!("Regex quantifier '{ch}' has nothing to repeat in fs_grep");
+                }
+                ')' => bail!("Unmatched ')' in regex pattern in fs_grep"),
+                '(' => {
+                    if self.peek() == Some('?') && self.chars.get(self.pos + 1) == Some(&':') {
+                        self.pos += 2;
+                    }
+                    let inner = self.parse_alt_with_builder(b)?;
+                    if self.next() != Some(')') {
+                        bail!("Unclosed '(' in regex pattern in fs_grep");
+                    }
+                    Ok(inner)
+                }
+                '[' => self.parse_char_class(b),
+                '^' => self.emit_single(b, Inst::AnchorStart),
+                '$' => self.emit_single(b, Inst::AnchorEnd),
+                '.' => self.emit_single(b, Inst::Any),
+                '\\' => {
+                    let Some(esc) = self.next() else {
+                        bail!("Trailing backslash in regex pattern in fs_grep");
+                    };
+                    let inst = match esc {
+                        'd' => Inst::Class {
+                            negated: false,
+                            singles: Vec::new(),
+                            ranges: Vec::new(),
+                            kinds: vec![CharClassKind::Digit],
+                        },
+                        'D' => Inst::Class {
+                            negated: false,
+                            singles: Vec::new(),
+                            ranges: Vec::new(),
+                            kinds: vec![CharClassKind::NonDigit],
+                        },
+                        'w' => Inst::Class {
+                            negated: false,
+                            singles: Vec::new(),
+                            ranges: Vec::new(),
+                            kinds: vec![CharClassKind::Word],
+                        },
+                        'W' => Inst::Class {
+                            negated: false,
+                            singles: Vec::new(),
+                            ranges: Vec::new(),
+                            kinds: vec![CharClassKind::NonWord],
+                        },
+                        's' => Inst::Class {
+                            negated: false,
+                            singles: Vec::new(),
+                            ranges: Vec::new(),
+                            kinds: vec![CharClassKind::Space],
+                        },
+                        'S' => Inst::Class {
+                            negated: false,
+                            singles: Vec::new(),
+                            ranges: Vec::new(),
+                            kinds: vec![CharClassKind::NonSpace],
+                        },
+                        'b' => Inst::WordBoundary(true),
+                        'B' => Inst::WordBoundary(false),
+                        'n' => Inst::Char('\n'),
+                        'r' => Inst::Char('\r'),
+                        't' => Inst::Char('\t'),
+                        other => Inst::Char(if self.case_insensitive {
+                            other.to_ascii_lowercase()
+                        } else {
+                            other
+                        }),
+                    };
+                    self.emit_single(b, inst)
+                }
+                other => {
+                    let c = if self.case_insensitive {
+                        other.to_ascii_lowercase()
+                    } else {
+                        other
+                    };
+                    self.emit_single(b, Inst::Char(c))
+                }
+            }
+        }
+
+        fn emit_single(&self, b: &mut NfaBuilder, inst: Inst) -> anyhow::Result<Frag> {
+            let idx = b.push(inst)?;
+            let jmp = b.push(Inst::Jump(usize::MAX))?;
+            Ok(Frag {
+                start: idx,
+                out: vec![jmp],
+            })
+        }
+
+        fn parse_char_class(&mut self, b: &mut NfaBuilder) -> anyhow::Result<Frag> {
+            let negated = if self.peek() == Some('^') {
+                self.next();
+                true
+            } else {
+                false
+            };
+            let mut singles = Vec::new();
+            let mut ranges = Vec::new();
+            let mut kinds = Vec::new();
+            let mut first = true;
+            loop {
+                let Some(c) = self.next() else {
+                    bail!("Unclosed '[' character class in regex pattern in fs_grep");
+                };
+                if c == ']' && !first {
+                    break;
+                }
+                first = false;
+                if c == '\\' {
+                    let Some(esc) = self.next() else {
+                        bail!("Trailing backslash in character class in fs_grep");
+                    };
+                    match esc {
+                        'd' => kinds.push(CharClassKind::Digit),
+                        'D' => kinds.push(CharClassKind::NonDigit),
+                        'w' => kinds.push(CharClassKind::Word),
+                        'W' => kinds.push(CharClassKind::NonWord),
+                        's' => kinds.push(CharClassKind::Space),
+                        'S' => kinds.push(CharClassKind::NonSpace),
+                        'n' => singles.push('\n'),
+                        'r' => singles.push('\r'),
+                        't' => singles.push('\t'),
+                        other => singles.push(other),
+                    }
+                    continue;
+                }
+                if self.peek() == Some('-') && self.chars.get(self.pos + 1).is_some_and(|&n| n != ']')
+                {
+                    self.next(); // consume '-'
+                    let Some(end_c) = self.next() else {
+                        bail!("Unclosed '[' character range in fs_grep");
+                    };
+                    let end_resolved = if end_c == '\\' {
+                        self.next().context("Trailing backslash in character range")?
+                    } else {
+                        end_c
+                    };
+                    if c > end_resolved {
+                        bail!("Invalid character range '{c}-{end_resolved}' in fs_grep");
+                    }
+                    ranges.push((c, end_resolved));
+                } else {
+                    singles.push(c);
+                }
+            }
+            if self.case_insensitive {
+                let mut ci_singles = Vec::with_capacity(singles.len() * 2);
+                for ch in singles {
+                    ci_singles.push(ch.to_ascii_lowercase());
+                    ci_singles.push(ch.to_ascii_uppercase());
+                }
+                singles = ci_singles;
+                let mut ci_ranges = Vec::with_capacity(ranges.len() * 2);
+                for (lo, hi) in ranges {
+                    ci_ranges.push((lo.to_ascii_lowercase(), hi.to_ascii_lowercase()));
+                    ci_ranges.push((lo.to_ascii_uppercase(), hi.to_ascii_uppercase()));
+                }
+                ranges = ci_ranges;
+            }
+            self.emit_single(
+                b,
+                Inst::Class {
+                    negated,
+                    singles,
+                    ranges,
+                    kinds,
+                },
+            )
+        }
+    }
+
+    fn compile_regex(pattern: &str, case_insensitive: bool) -> anyhow::Result<Vec<Inst>> {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut builder = NfaBuilder {
+            insts: Vec::new(),
+            case_insensitive,
+        };
+        let mut parser = RegexParser::new(&chars, case_insensitive);
+        let frag = parser.parse_alt_with_builder(&mut builder)?;
+        if parser.pos != chars.len() {
+            bail!("Unexpected trailing syntax in regex pattern in fs_grep");
+        }
+        let match_idx = builder.push(Inst::Match)?;
+        builder.patch(&frag.out, match_idx);
+        Ok(builder.insts)
+    }
+
+    fn is_word_char(c: Option<char>) -> bool {
+        c.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    }
+
+    struct NfaStepCtx<'a> {
+        insts: &'a [Inst],
+        pos: usize,
+        line_len: usize,
+        prev_ch: Option<char>,
+        cur_ch: Option<char>,
+        visited: &'a mut [usize],
+        gen_id: usize,
+    }
+
+    fn add_state(ctx: &mut NfaStepCtx<'_>, idx: usize, out_states: &mut Vec<usize>) {
+        let mut stack = vec![idx];
+        while let Some(pc) = stack.pop() {
+            if pc >= ctx.insts.len() || ctx.visited[pc] == ctx.gen_id {
+                continue;
+            }
+            ctx.visited[pc] = ctx.gen_id;
+            match ctx.insts[pc] {
+                Inst::Jump(next) => stack.push(next),
+                Inst::Split(a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                Inst::AnchorStart => {
+                    if ctx.pos == 0 {
+                        stack.push(pc + 1);
+                    }
+                }
+                Inst::AnchorEnd => {
+                    if ctx.pos == ctx.line_len {
+                        stack.push(pc + 1);
+                    }
+                }
+                Inst::WordBoundary(want_boundary) => {
+                    let is_b = is_word_char(ctx.prev_ch) != is_word_char(ctx.cur_ch);
+                    if is_b == want_boundary {
+                        stack.push(pc + 1);
+                    }
+                }
+                _ => out_states.push(pc),
+            }
+        }
+    }
+
+    fn nfa_is_match(insts: &[Inst], line: &str, case_insensitive: bool) -> bool {
+        if insts.is_empty() {
+            return false;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut visited = vec![0usize; insts.len()];
+        let mut gen_id = 1usize;
+        let mut current = Vec::new();
+        let mut next = Vec::new();
+
+        for pos in 0..=chars.len() {
+            let prev_ch = pos.checked_sub(1).and_then(|i| chars.get(i).copied());
+            let cur_ch = chars.get(pos).copied();
+            gen_id += 1;
+            let mut merged = Vec::new();
+            {
+                let mut ctx = NfaStepCtx {
+                    insts,
+                    pos,
+                    line_len: chars.len(),
+                    prev_ch,
+                    cur_ch,
+                    visited: &mut visited,
+                    gen_id,
+                };
+                for &s in &current {
+                    add_state(&mut ctx, s, &mut merged);
+                }
+                add_state(&mut ctx, 0, &mut merged);
+            }
+            if merged.iter().any(|&pc| matches!(insts[pc], Inst::Match)) {
+                return true;
+            }
+            let Some(ch) = cur_ch else {
+                break;
+            };
+            let cmp_ch = if case_insensitive {
+                ch.to_ascii_lowercase()
+            } else {
+                ch
+            };
+            next.clear();
+            for &pc in &merged {
+                let matched = match &insts[pc] {
+                    Inst::Char(expected) => cmp_ch == *expected,
+                    Inst::Any => ch != '\n',
+                    Inst::Class {
+                        negated,
+                        singles,
+                        ranges,
+                        kinds,
+                    } => {
+                        let hit = singles.contains(&ch)
+                            || ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi)
+                            || kinds.iter().any(|k| k.matches(ch));
+                        if *negated { !hit } else { hit }
+                    }
+                    _ => false,
+                };
+                if matched {
+                    next.push(pc + 1);
+                }
+            }
+            std::mem::swap(&mut current, &mut next);
+        }
+        false
+    }
+
+    pub(super) struct NfaRegex {
+        insts: Vec<Inst>,
+        case_insensitive: bool,
+    }
+
+    pub(super) enum GrepMatcher {
+        Literal {
+            pattern: String,
+            pattern_lower: String,
+            case_insensitive: bool,
+        },
+        Regex(NfaRegex),
+    }
+
+    impl GrepMatcher {
+        pub(super) fn compile(
+            pattern: &str,
+            use_regex: bool,
+            case_insensitive: bool,
+        ) -> anyhow::Result<Self> {
+            if use_regex {
+                let insts = compile_regex(pattern, case_insensitive)?;
+                Ok(Self::Regex(NfaRegex {
+                    insts,
+                    case_insensitive,
+                }))
+            } else {
+                Ok(Self::Literal {
+                    pattern: pattern.to_string(),
+                    pattern_lower: if case_insensitive {
+                        pattern.to_lowercase()
+                    } else {
+                        String::new()
+                    },
+                    case_insensitive,
+                })
+            }
+        }
+
+        fn is_match(&self, line: &str) -> bool {
+            match self {
+                Self::Literal {
+                    pattern,
+                    pattern_lower,
+                    case_insensitive,
+                } => {
+                    if *case_insensitive {
+                        line.to_lowercase().contains(pattern_lower)
+                    } else {
+                        line.contains(pattern)
+                    }
+                }
+                Self::Regex(re) => nfa_is_match(&re.insts, line, re.case_insensitive),
+            }
+        }
+    }
+
+    pub(super) fn grep_files_blocking(
+        root: &Path,
+        rels: &[String],
+        path_prefix: Option<&str>,
+        matcher: &GrepMatcher,
+        max_matches: usize,
+    ) -> (Vec<Value>, bool) {
+        const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+        const MAX_GREP_FILES: usize = 20_000;
+        const MAX_LINE_CHARS: usize = 500;
+
+        let mut matches = Vec::new();
+        let mut truncated = false;
+
+        for (scanned, rel) in rels.iter().enumerate() {
+            if scanned >= MAX_GREP_FILES {
+                truncated = true;
+                break;
+            }
+
+            let full = root.join(rel);
+            let Ok(meta) = std::fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES
+            {
+                continue;
+            }
+            let Ok(bytes) =
+                aos_core::security::read_file_no_symlink_under_root(root, Path::new(rel))
+            else {
+                continue;
+            };
+            if bytes.iter().take(8000).any(|&b| b == 0) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+
+            let display_path = match path_prefix {
+                Some(prefix) => format!("{prefix}{rel}"),
+                None => rel.clone(),
+            };
+
+            for (idx, raw_line) in text.lines().enumerate() {
+                let clean_line = raw_line.trim_end_matches('\r');
+                if matcher.is_match(clean_line) {
+                    if matches.len() >= max_matches {
+                        truncated = true;
+                        return (matches, truncated);
+                    }
+                    let line_text = if clean_line.chars().count() > MAX_LINE_CHARS {
+                        let clipped: String = clean_line.chars().take(MAX_LINE_CHARS).collect();
+                        format!("{clipped}...")
+                    } else {
+                        clean_line.to_string()
+                    };
+                    matches.push(json!({
+                        "path": display_path,
+                        "line": idx + 1,
+                        "text": line_text,
+                    }));
+                }
+            }
+        }
+        (matches, truncated)
     }
 }

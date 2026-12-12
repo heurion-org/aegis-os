@@ -532,6 +532,14 @@ impl AegisRuntimeKernel {
         (text, total, truncated, start)
     }
 
+    pub(crate) fn format_escalation_hint(escalation_id: &str, org_id: &str) -> String {
+        format!(
+            "Approve in the auto-opened Web Approval Console (/approve?id={0}&org={1} or /dashboard) where you can inspect the Unified Diff and click Approve Once (SHA-256 pinned) or Approve 1h, run `aegis-os approve {0}` in a headless/SSH terminal, or in Cloud Mode provide your 6-digit Authenticator TOTP code in chat and pass `totp` on retry (escalation: {0}). Agents cannot self-approve without human action.",
+            escalation_id,
+            org_id
+        )
+    }
+
     async fn execute_fs_edit(env: &AgentEnvironment, args: &Value) -> anyhow::Result<Value> {
         let rel_path = args
             .get("path")
@@ -541,10 +549,17 @@ impl AegisRuntimeKernel {
             .get("target")
             .and_then(|v| v.as_str())
             .context("Missing 'target'")?;
+        if target.is_empty() {
+            bail!("Target snippet in fs_edit must not be empty");
+        }
         let replacement = args
             .get("replacement")
             .and_then(|v| v.as_str())
             .context("Missing 'replacement'")?;
+        let replace_all = args
+            .get("replace_all")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let (scope, clean, _full_path) = resolve_fs_path_for_write(
             env.workspace.shadow_root(),
             &env.sandbox.config().agent_home_dir,
@@ -572,12 +587,46 @@ impl AegisRuntimeKernel {
         })?;
         let original = String::from_utf8(raw_bytes)
             .with_context(|| format!("File '{}' is not valid UTF-8", clean))?;
-        if !original.contains(target) {
+        let match_offsets: Vec<usize> = original.match_indices(target).map(|(idx, _)| idx).collect();
+        if match_offsets.is_empty() {
+            let scope_label = match scope {
+                FsScope::Shadow => "CoW shadow workspace",
+                FsScope::TmpDir => "$TMPDIR",
+            };
             bail!(
-                "Target snippet not found in '{}' inside CoW shadow workspace",
-                clean
+                "Target snippet not found in '{}' inside {}",
+                clean,
+                scope_label
             );
         }
+        let line_of = |byte_idx: usize| -> usize {
+            original[..byte_idx].bytes().filter(|&b| b == b'\n').count() + 1
+        };
+        if match_offsets.len() > 1 && !replace_all {
+            let line_nums: Vec<usize> = match_offsets.iter().map(|&idx| line_of(idx)).collect();
+            bail!(
+                "Target snippet matched {} occurrences in '{}' (at lines {:?}); pass more surrounding context to uniquely identify one match, or set `replace_all: true` to replace all occurrences",
+                match_offsets.len(),
+                clean,
+                line_nums
+            );
+        }
+
+        let orig_newlines = target.bytes().filter(|&b| b == b'\n').count() as isize;
+        let repl_newlines = replacement.bytes().filter(|&b| b == b'\n').count() as isize;
+        let mut delta_lines: isize = 0;
+        let mut affected_start_line = 0usize;
+        let mut affected_end_line = 0usize;
+        for (i, &idx) in match_offsets.iter().enumerate() {
+            let new_start = (line_of(idx) as isize + delta_lines).max(1) as usize;
+            let new_end = new_start + repl_newlines as usize;
+            if i == 0 {
+                affected_start_line = new_start;
+            }
+            affected_end_line = new_end;
+            delta_lines += repl_newlines - orig_newlines;
+        }
+        let replacements_count = match_offsets.len();
         let updated = original.replace(target, replacement).into_bytes();
         tokio::task::spawn_blocking(move || {
             aos_core::security::write_file_no_symlink_under_root(
@@ -595,6 +644,13 @@ impl AegisRuntimeKernel {
         Ok(json!({
             "status": status,
             "path": clean,
+            "replacements_count": replacements_count,
+            "start_line": affected_start_line,
+            "end_line": affected_end_line,
+            "affected_line_range": {
+                "start_line": affected_start_line,
+                "end_line": affected_end_line
+            },
             "host_modified": false
         }))
     }
@@ -691,10 +747,12 @@ impl AegisRuntimeKernel {
             .and_then(|v| v.as_u64())
             .unwrap_or(15_000)
             .clamp(1_000, 60_000);
-        let headers: HashMap<String, String> = args
-            .get("headers")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+        let headers: HashMap<String, String> = match args.get("headers") {
+            Some(v) if !v.is_null() => serde_json::from_value(v.clone()).context(
+                "Invalid 'headers' in egress_http_request: expected an object mapping header names to string values",
+            )?,
+            _ => HashMap::new(),
+        };
         let body = args.get("body").and_then(|v| v.as_str());
 
         let spec = aos_egress::OutboundRequestSpec {
@@ -709,6 +767,12 @@ impl AegisRuntimeKernel {
             .await?;
         let (injected_headers, injected_path, secrets_injected) = match &verdict {
             aos_egress::EgressVerdict::RequiresEscalation { domain, reason } => {
+                let canonical_egress = serde_json::to_vec(&json!({
+                    "domain": domain,
+                    "method": method,
+                    "path": path,
+                }))?;
+                let evidence_hash = hex::encode(Sha256::digest(&canonical_egress));
                 let esc_decision = self
                     .authorize_and_audit(
                         identity,
@@ -720,10 +784,12 @@ impl AegisRuntimeKernel {
                             "method": method,
                             "path": path,
                             "reason": reason,
+                            "evidence_hash": evidence_hash,
                             "evidence": {
                                 "domain": domain,
                                 "method": method,
                                 "path": path,
+                                "evidence_hash": evidence_hash,
                             }
                         }),
                     )
@@ -735,14 +801,27 @@ impl AegisRuntimeKernel {
                         reason: esc_reason,
                         suggested_lease_scope,
                     } => {
+                        let approval_ticket = self
+                            .paas
+                            .issue_escalation_ticket(&identity.org_id, &escalation_id, 1_800_000)
+                            .await;
                         let mut out = serde_json::to_value(&verdict)?;
                         if let Some(obj) = out.as_object_mut() {
                             obj.insert("status".to_string(), json!("approval_required"));
                             obj.insert("escalation_id".to_string(), json!(escalation_id));
+                            obj.insert("approval_ticket".to_string(), json!(approval_ticket));
                             obj.insert("reason".to_string(), json!(esc_reason));
                             obj.insert(
                                 "suggested_lease_scope".to_string(),
                                 json!(suggested_lease_scope),
+                            );
+                            obj.insert("evidence_hash".to_string(), json!(evidence_hash));
+                            obj.insert(
+                                "hint".to_string(),
+                                json!(Self::format_escalation_hint(
+                                    &escalation_id,
+                                    &identity.org_id
+                                )),
                             );
                         }
                         return Ok(out);
@@ -878,8 +957,16 @@ impl AegisRuntimeKernel {
 
         let truncated = resp_bytes.len() > MAX_EGRESS_SAVED_RESPONSE_BYTES;
         let capped = &resp_bytes[..resp_bytes.len().min(MAX_EGRESS_SAVED_RESPONSE_BYTES)];
-        let raw_body = String::from_utf8_lossy(capped);
-        let (redacted_body, body_dlp) = aos_egress::redact_dlp_secrets(&raw_body);
+        let utf8_text_opt = std::str::from_utf8(capped).ok();
+        let is_binary_payload = utf8_text_opt.is_none();
+        let (redacted_body, body_dlp) = if let Some(utf8_text) = utf8_text_opt {
+            aos_egress::redact_dlp_secrets(utf8_text)
+        } else if pre_resolved_save.is_some() {
+            (String::new(), Vec::new())
+        } else {
+            let raw_body = String::from_utf8_lossy(capped);
+            aos_egress::redact_dlp_secrets(&raw_body)
+        };
 
         let mut sanitized_headers = serde_json::Map::new();
         for (hk, hv) in resp_headers {
@@ -915,7 +1002,12 @@ impl AegisRuntimeKernel {
 
         let saved_meta = if let Some((clean, base_root, rel_in_base, spilled_to_file)) = spill_target
         {
-            let body_bytes = redacted_body.as_bytes().to_vec();
+            let write_raw_binary = !spilled_to_file && is_binary_payload;
+            let body_bytes = if write_raw_binary {
+                capped.to_vec()
+            } else {
+                redacted_body.as_bytes().to_vec()
+            };
             let saved_bytes = body_bytes.len();
             let saved_sha256 = hex::encode(Sha256::digest(&body_bytes));
             tokio::task::spawn_blocking(move || {
@@ -928,7 +1020,12 @@ impl AegisRuntimeKernel {
             .await
             .context("egress_http_request save_to write task failed")??;
 
-            let inline_body = if redacted_body.len() > EGRESS_PREVIEW_BYTES {
+            let inline_body = if write_raw_binary {
+                format!(
+                    "[saved raw binary response ({} bytes) to {}; inspect with proc_exec or fs_read]",
+                    saved_bytes, clean
+                )
+            } else if redacted_body.len() > EGRESS_PREVIEW_BYTES {
                 let mut end = EGRESS_PREVIEW_BYTES;
                 while end > 0 && !redacted_body.is_char_boundary(end) {
                     end -= 1;
@@ -2943,6 +3040,7 @@ impl AegisRuntimeKernel {
                         if !skip_cap && name != "fs_read" {
                             let compact = serde_json::to_string(&val)?;
                             if compact.len() > MCP_AUTO_SPILL_BYTES {
+                                let pretty = serde_json::to_string_pretty(&val)?;
                                 let key = Self::agent_key(&identity.org_id, &identity.agent_id);
                                 let agent_home_opt = self
                                     .agents
@@ -2969,7 +3067,7 @@ impl AegisRuntimeKernel {
                                         &Uuid::new_v4().to_string()[..8]
                                     );
                                     let rel_path = PathBuf::from(&rel_name);
-                                    let full_bytes = compact.as_bytes().to_vec();
+                                    let full_bytes = pretty.as_bytes().to_vec();
                                     let original_bytes = full_bytes.len();
                                     tokio::task::spawn_blocking(move || {
                                         aos_core::security::write_file_no_symlink_under_root(
@@ -2981,7 +3079,7 @@ impl AegisRuntimeKernel {
                                     .await
                                     .context("mcp_jsonrpc auto-spill write task failed")??;
                                     let mut end = MCP_AUTO_SPILL_PREVIEW_BYTES.min(original_bytes);
-                                    while end > 0 && !compact.is_char_boundary(end) {
+                                    while end > 0 && !pretty.is_char_boundary(end) {
                                         end -= 1;
                                     }
                                     let saved_to_label = format!("$TMPDIR/{rel_name}");
@@ -2990,7 +3088,7 @@ impl AegisRuntimeKernel {
                                         "tool": name,
                                         "full_result_saved_to": saved_to_label,
                                         "original_bytes": original_bytes,
-                                        "preview": &compact[..end],
+                                        "preview": &pretty[..end],
                                         "hint": format!(
                                             "Full MCP '{}' result ({} bytes) saved to '{}'. Inspect with fs_read (supports start_line/end_line) or proc_exec — do NOT use fs_import_file.",
                                             name, original_bytes, saved_to_label

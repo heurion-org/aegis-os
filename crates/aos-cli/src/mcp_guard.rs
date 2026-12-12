@@ -2091,7 +2091,7 @@ for line in sys.stdin:
         let kernel_body: Value =
             serde_json::from_str(kernel_raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let tools = kernel_body["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 55);
+        assert_eq!(tools.len(), 56);
         assert!(
             !tools.iter().any(|t| t["name"] == "app_catalog_search"),
             "Standard profile must not expose removed app_catalog_search"
