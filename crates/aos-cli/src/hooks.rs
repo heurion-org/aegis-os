@@ -683,6 +683,13 @@ fn is_native_read_tool(tool_l: &str) -> bool {
     matches!(tool_l, "read_file" | "view_file" | "read" | "view")
 }
 
+fn is_native_search_or_list_tool(tool_l: &str) -> bool {
+    matches!(
+        tool_l,
+        "glob" | "grep" | "ls" | "list" | "find_by_name" | "grep_search" | "list_dir"
+    )
+}
+
 fn is_native_write_tool(tool_l: &str) -> bool {
     matches!(
         tool_l,
@@ -704,33 +711,36 @@ fn is_native_write_tool(tool_l: &str) -> bool {
 }
 
 fn is_native_net_tool(tool_l: &str) -> bool {
-    matches!(
-        tool_l,
-        "webfetch" | "web_fetch" | "websearch" | "web_search" | "fetch" | "http"
-    )
+    matches!(tool_l, "webfetch" | "web_fetch" | "fetch" | "http")
+}
+
+fn is_native_web_search_tool(tool_l: &str) -> bool {
+    matches!(tool_l, "websearch" | "web_search" | "search_web")
 }
 
 fn is_broker_covered_tool(tool_l: &str) -> bool {
     is_native_read_tool(tool_l)
         || is_native_write_tool(tool_l)
         || is_native_net_tool(tool_l)
-        || matches!(
-            tool_l,
-            "glob" | "grep" | "ls" | "list" | "bash" | "shell" | "run_command" | "run_workflow"
-        )
+        || is_native_search_or_list_tool(tool_l)
+        || matches!(tool_l, "bash" | "shell" | "run_command" | "run_workflow")
 }
 
 fn extract_target_path(args: &Value) -> &str {
-    args.get("Path")
-        .or_else(|| args.get("path"))
-        .or_else(|| args.get("file_path"))
-        .or_else(|| args.get("filePath"))
-        .or_else(|| args.get("AbsolutePath"))
-        .or_else(|| args.get("TargetFile"))
-        .or_else(|| args.get("FilePath"))
-        .or_else(|| args.get("notebook_path"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
+    routing::extract_target_path(args)
+}
+
+fn resolve_against_workspace(target_path: &str, workspace: &Path) -> PathBuf {
+    let p = Path::new(target_path);
+    if target_path.is_empty()
+        || p.is_absolute()
+        || target_path.starts_with("~/")
+        || target_path == "~"
+    {
+        p.to_path_buf()
+    } else {
+        workspace.join(target_path.trim_start_matches("./"))
+    }
 }
 
 fn extract_target_url(args: &Value) -> &str {
@@ -805,7 +815,7 @@ fn build_fail_safe_hook_response(
                 );
             }
             if let routing::Route::Deny { reason } =
-                routing::classify_run_command(cmd, workspace, workspace)
+                routing::classify_run_command_for_client(cmd, workspace, workspace, is_claude_payload)
             {
                 return format_hook_output_json(
                     hook_decision("deny", &reason),
@@ -813,7 +823,7 @@ fn build_fail_safe_hook_response(
                 );
             }
         }
-        t if is_native_read_tool(t) => {
+        t if is_native_read_tool(t) || is_native_search_or_list_tool(t) => {
             let target_path = extract_target_path(&pending_args);
             if let routing::Route::Deny { reason } =
                 routing::classify_native_read(Path::new(target_path), org_id)
@@ -826,9 +836,12 @@ fn build_fail_safe_hook_response(
         }
         t if is_native_write_tool(t) => {
             let target_path = extract_target_path(&pending_args);
-            if let routing::Route::Deny { reason } =
-                routing::classify_native_write(Path::new(target_path), workspace)
-            {
+            let resolved_target = resolve_against_workspace(target_path, workspace);
+            if let routing::Route::Deny { reason } = routing::classify_native_write_for_client(
+                &resolved_target,
+                workspace,
+                is_claude_payload,
+            ) {
                 return format_hook_output_json(
                     hook_decision("deny", &reason),
                     is_claude_payload,
@@ -846,22 +859,30 @@ fn build_fail_safe_hook_response(
                 .or_else(|| pending_args.get("script_path"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if let routing::Route::Deny { reason } =
-                routing::classify_workflow_script(script, script_path, workspace, workspace)
-            {
+            if let routing::Route::Deny { reason } = routing::classify_workflow_script_for_client(
+                script,
+                script_path,
+                workspace,
+                workspace,
+                is_claude_payload,
+            ) {
                 return format_hook_output_json(
                     hook_decision("deny", &reason),
                     is_claude_payload,
                 );
             }
         }
-        t if is_native_net_tool(t) => {
+        t if is_native_net_tool(t) || is_native_web_search_tool(t) => {
             let url = extract_target_url(&pending_args);
-            if let routing::Route::Deny { reason } = routing::classify_native_web_fetch(url) {
-                return format_hook_output_json(
-                    hook_decision("deny", &reason),
-                    is_claude_payload,
-                );
+            if !is_native_web_search_tool(t) || !url.trim().is_empty() {
+                if let routing::Route::Deny { reason } =
+                    routing::classify_native_web_fetch_for_client(url, is_claude_payload)
+                {
+                    return format_hook_output_json(
+                        hook_decision("deny", &reason),
+                        is_claude_payload,
+                    );
+                }
             }
         }
         _ => {}
@@ -1036,6 +1057,143 @@ fn low_disk_warning_for_runtime(runtime_dir: &Path) -> Option<String> {
     format_low_disk_warning(avail, total)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn format_session_start_message(
+    org_id: &str,
+    agent_id: &str,
+    shadow_root: &Path,
+    online_peers: &[String],
+    global_peers: &[String],
+    unread_count: usize,
+    rebase_updates: usize,
+    rebase_conflicts: usize,
+    is_claude: bool,
+    is_macos: bool,
+) -> String {
+    let egress_tool = routing::format_mcp_tool_name("egress_http_request", is_claude);
+    let tmp_guidance = if is_macos {
+        "use $TMPDIR (host /tmp is read-only)"
+    } else {
+        "use $TMPDIR for scratch files (sandboxed /tmp is isolated from host /tmp)"
+    };
+    format!(
+        "[Aegis OS Runtime Active] Principal: `{}/{}` | CoW Shadow: `{}` | Same-Org Peers: {:?} | Global Peers: {:?} | Unread IPC: {} | Shadow Rebase Updates: {} (Conflicts: {}). Runtime guardrails: {}, use `{}` for HTTP/HTTPS (proc_exec has no internet), and avoid broad scans like `find /`.",
+        org_id,
+        agent_id,
+        shadow_root.display(),
+        online_peers,
+        global_peers,
+        unread_count,
+        rebase_updates,
+        rebase_conflicts,
+        tmp_guidance,
+        egress_tool
+    )
+}
+
+fn format_session_start_response(msg: String, is_claude: bool) -> Value {
+    if is_claude {
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": msg
+            }
+        })
+    } else {
+        json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": msg
+                    }
+                }
+            ]
+        })
+    }
+}
+
+fn file_bytes_differ(a: &Path, b: &Path) -> bool {
+    let Ok(meta_a) = std::fs::symlink_metadata(a) else {
+        return false;
+    };
+    let Ok(meta_b) = std::fs::symlink_metadata(b) else {
+        return false;
+    };
+    if meta_a.file_type().is_symlink()
+        || meta_b.file_type().is_symlink()
+        || !meta_a.file_type().is_file()
+        || !meta_b.file_type().is_file()
+    {
+        return false;
+    }
+    if meta_a.len() != meta_b.len() {
+        return true;
+    }
+    const MAX_CMP_BYTES: u64 = 4 * 1024 * 1024;
+    if meta_a.len() > MAX_CMP_BYTES {
+        return false;
+    }
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(ba), Ok(bb)) => ba != bb,
+        _ => false,
+    }
+}
+
+async fn detect_stale_host_read_redirect(
+    non_linux: bool,
+    target_path: &str,
+    effective_workspace: &Path,
+    shadow_root: &Path,
+    workspace_tx: &dyn aos_core::TransactionalWorkspace,
+    is_claude: bool,
+) -> Option<routing::Route> {
+    if !non_linux || target_path.trim().is_empty() {
+        return None;
+    }
+    let raw_path = Path::new(target_path);
+    if !raw_path.is_absolute() {
+        return None;
+    }
+    let canon_target = routing::canonicalize_lossy(raw_path);
+    let canon_ws = routing::canonicalize_lossy(effective_workspace);
+    let canon_shadow = routing::canonicalize_lossy(shadow_root);
+    if canon_shadow == canon_ws || canon_target.starts_with(&canon_shadow) {
+        return None;
+    }
+    let Ok(rel) = canon_target.strip_prefix(&canon_ws) else {
+        return None;
+    };
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    let rel_norm = rel.to_string_lossy().replace('\\', "/");
+    let shadow_file = shadow_root.join(rel);
+    let modified_on_disk = (shadow_file.is_file() && !canon_target.exists())
+        || file_bytes_differ(&shadow_file, &canon_target);
+    let modified_in_tx = if modified_on_disk {
+        true
+    } else {
+        workspace_tx
+            .changed_since_baseline()
+            .await
+            .map(|changed| changed.iter().any(|p| p.replace('\\', "/") == rel_norm))
+            .unwrap_or(false)
+    };
+    if !modified_in_tx {
+        return None;
+    }
+    let fs_read_tool = routing::format_mcp_tool_name("fs_read", is_claude);
+    let rel_json = serde_json::to_string(&rel_norm).unwrap_or_else(|_| format!("\"{rel_norm}\""));
+    Some(routing::Route::RedirectToMcpFs {
+        reason: format!(
+            "[Aegis OS routing] `{}` is the read-only host file, which is STALE because `{}` has uncommitted modifications in your CoW shadow workspace (`{}`). Read the current shadow version via MCP instead:\n  {fs_read_tool} {{\"path\":{rel_json}}}",
+            canon_target.display(),
+            rel_norm,
+            shadow_file.display()
+        ),
+    })
+}
+
 async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
     let conversation_id = ctx
         .payload
@@ -1088,16 +1246,17 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                 })
                 .map(|p| p.address())
                 .collect();
-            let mut msg = format!(
-                "[Aegis OS Runtime Active] Principal: `{}/{}` | CoW Shadow: `{}` | Same-Org Peers: {:?} | Global Peers: {:?} | Unread IPC: {} | Shadow Rebase Updates: {} (Conflicts: {}). Runtime guardrails: use $TMPDIR (host /tmp is read-only), use `mcp_aegis-os_egress_http_request` for HTTP/HTTPS (proc_exec has no internet), and avoid broad scans like `find /`.",
-                ctx.identity.org_id,
-                ctx.identity.agent_id,
-                ctx.shadow_root.display(),
-                online_peers,
-                global_peers,
+            let mut msg = format_session_start_message(
+                &ctx.identity.org_id,
+                &ctx.identity.agent_id,
+                ctx.shadow_root,
+                &online_peers,
+                &global_peers,
                 unread.len(),
                 refresh.total_updates(),
-                refresh.conflicts.len()
+                refresh.conflicts.len(),
+                ctx.is_claude_payload,
+                cfg!(target_os = "macos"),
             );
             if let Some(warning) = low_disk_warning_for_runtime(ctx.runtime_dir) {
                 msg.push('\n');
@@ -1112,15 +1271,7 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                     msg = format!("{}\n\n{}", msg, onboarding);
                 }
             }
-            Ok(json!({
-                "injectSteps": [
-                    {
-                        "systemMessage": {
-                            "systemMessage": msg
-                        }
-                    }
-                ]
-            }))
+            Ok(format_session_start_response(msg, ctx.is_claude_payload))
         }
 
         "PreInvocation" => {
@@ -1310,11 +1461,10 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                 ));
             }
 
+            let tool_l = tool_name.to_ascii_lowercase();
+
             if ctx.is_enforced_session
-                && matches!(
-                    tool_name.to_ascii_lowercase().as_str(),
-                    "run_command" | "bash" | "shell"
-                )
+                && matches!(tool_l.as_str(), "run_command" | "bash" | "shell")
             {
                 let cmd = tool_args
                     .get("CommandLine")
@@ -1322,7 +1472,11 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if let Some(routing::Route::RedirectToSandbox { reason }) =
-                    routing::classify_enforced_git_redirect(cmd, ctx.effective_workspace)
+                    routing::classify_enforced_git_redirect_for_client(
+                        cmd,
+                        ctx.effective_workspace,
+                        ctx.is_claude_payload,
+                    )
                 {
                     return Ok(format_hook_output_json(
                         hook_decision("deny", &reason),
@@ -1331,8 +1485,52 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                 }
             }
 
-            let broker_covers_tool =
-                is_broker_covered_tool(&tool_name.to_ascii_lowercase());
+            // Redirect native WebFetch/fetch/http directly via routing before broker evaluation so
+            // they don't generate spurious `net.request` ask escalations/notifications.
+            if is_native_net_tool(&tool_l) {
+                let url = extract_target_url(&tool_args);
+                let route =
+                    routing::classify_native_web_fetch_for_client(url, ctx.is_claude_payload);
+                if matches!(route, routing::Route::Deny { .. })
+                    || (ctx.routing_mode == routing::RoutingMode::Enforce
+                        && !matches!(route, routing::Route::Pass))
+                {
+                    coord::log_routing_decision(
+                        ctx.runtime_dir,
+                        &ctx.identity.agent_id,
+                        tool_name,
+                        &format!("{}:{}", ctx.routing_mode.as_str(), route.kind()),
+                        url,
+                    );
+                    let out = route.to_hook_decision(ctx.routing_mode);
+                    return Ok(format_hook_output_json(out, ctx.is_claude_payload));
+                }
+            }
+
+            if is_native_web_search_tool(&tool_l) {
+                let url = extract_target_url(&tool_args);
+                if !url.trim().is_empty() {
+                    let route =
+                        routing::classify_native_web_fetch_for_client(url, ctx.is_claude_payload);
+                    if matches!(route, routing::Route::Deny { .. }) {
+                        coord::log_routing_decision(
+                            ctx.runtime_dir,
+                            &ctx.identity.agent_id,
+                            tool_name,
+                            &format!("{}:{}", ctx.routing_mode.as_str(), route.kind()),
+                            url,
+                        );
+                        let out = route.to_hook_decision(ctx.routing_mode);
+                        return Ok(format_hook_output_json(out, ctx.is_claude_payload));
+                    }
+                }
+                return Ok(format_hook_output_json(
+                    json!({ "decision": "allow" }),
+                    ctx.is_claude_payload,
+                ));
+            }
+
+            let broker_covers_tool = is_broker_covered_tool(&tool_l);
             if broker_covers_tool {
                 let broker_decision = if let Some(bs) = ctx.broker_state {
                     crate::session_broker::evaluate_adapter_inline(bs, tool_name, &tool_args)
@@ -1361,20 +1559,59 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                             .or_else(|| decision.get("suggested_lease_scope"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("Aegis policy denied this tool call");
-                        return Ok(format_hook_output_json(
-                            hook_decision(effect, reason),
-                            ctx.is_claude_payload,
-                        ));
+                        // On macOS/non-Linux project writes, session_broker denies writes to
+                        // ProjectRo with "host writes must go through workspace_commit or
+                        // fs_export_file". Delegate project/Ring-0 writes to
+                        // `routing::classify_native_write` so the agent gets the actionable
+                        // `fs_write`/`fs_edit` redirect instead.
+                        let delegate_write = effect == "deny"
+                            && is_native_write_tool(&tool_l)
+                            && reason
+                                == "host writes must go through workspace_commit or fs_export_file"
+                            && {
+                                let tp = extract_target_path(&tool_args);
+                                let resolved =
+                                    resolve_against_workspace(tp, ctx.effective_workspace);
+                                matches!(
+                                    routing::classify_native_write_for_client(
+                                        &resolved,
+                                        ctx.effective_workspace,
+                                        ctx.is_claude_payload,
+                                    ),
+                                    routing::Route::RedirectToMcpFs { .. }
+                                        | routing::Route::Deny { .. }
+                                )
+                            };
+                        if !delegate_write {
+                            return Ok(format_hook_output_json(
+                                hook_decision(effect, reason),
+                                ctx.is_claude_payload,
+                            ));
+                        }
                     }
                 }
             }
 
-            if is_native_read_tool(&tool_name.to_ascii_lowercase()) {
+            if is_native_read_tool(&tool_l) || is_native_search_or_list_tool(&tool_l) {
                 let target_path = extract_target_path(&tool_args);
-                let route = routing::classify_native_read(
+                let mut route = routing::classify_native_read(
                     Path::new(target_path),
                     &ctx.identity.org_id,
                 );
+                if is_native_read_tool(&tool_l) && matches!(route, routing::Route::Pass) {
+                    if let Some(stale_route) = detect_stale_host_read_redirect(
+                        cfg!(not(target_os = "linux")),
+                        target_path,
+                        ctx.effective_workspace,
+                        ctx.shadow_root,
+                        ctx.workspace_tx,
+                        ctx.is_claude_payload,
+                    )
+                    .await
+                    {
+                        route = stale_route;
+                    }
+                }
                 if !matches!(route, routing::Route::Pass) {
                     coord::log_routing_decision(
                         ctx.runtime_dir,
@@ -1388,12 +1625,15 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                 return Ok(format_hook_output_json(out, ctx.is_claude_payload));
             }
 
-            if is_native_write_tool(&tool_name.to_ascii_lowercase()) {
+            if is_native_write_tool(&tool_l) {
                 let target_path = extract_target_path(&tool_args);
+                let resolved_target =
+                    resolve_against_workspace(target_path, ctx.effective_workspace);
 
-                let mut route = routing::classify_native_write(
-                    Path::new(target_path),
+                let mut route = routing::classify_native_write_for_client(
+                    &resolved_target,
                     ctx.effective_workspace,
+                    ctx.is_claude_payload,
                 );
                 if ctx.force_wrap_cmd
                     && matches!(
@@ -1407,7 +1647,7 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                             ctx.is_claude_payload,
                         ));
                     }
-                    let canon_target = routing::canonicalize_lossy(Path::new(target_path));
+                    let canon_target = routing::canonicalize_lossy(&resolved_target);
                     let canon_ws = routing::canonicalize_lossy(ctx.effective_workspace);
                     if let Ok(rel) = canon_target.strip_prefix(&canon_ws) {
                         if !routing::is_binary_artifact_path(&canon_target) {
@@ -1428,7 +1668,7 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                     }
                 }
                 if let routing::Route::RedirectToMcpFs { ref mut reason } = route {
-                    let rel_path = routing::canonicalize_lossy(Path::new(target_path))
+                    let rel_path = routing::canonicalize_lossy(&resolved_target)
                         .strip_prefix(routing::canonicalize_lossy(ctx.effective_workspace))
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_else(|_| target_path.to_string());
@@ -1453,20 +1693,18 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                 return Ok(format_hook_output_json(out, ctx.is_claude_payload));
             }
 
-            if matches!(
-                tool_name.to_ascii_lowercase().as_str(),
-                "run_command" | "bash" | "shell"
-            ) {
+            if matches!(tool_l.as_str(), "run_command" | "bash" | "shell") {
                 let cmd_line = tool_args
                     .get("CommandLine")
                     .or_else(|| tool_args.get("command"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
-                let mut route = routing::classify_run_command(
+                let mut route = routing::classify_run_command_for_client(
                     cmd_line,
                     ctx.shadow_root,
                     ctx.effective_workspace,
+                    ctx.is_claude_payload,
                 );
                 if ctx.force_wrap_cmd
                     && matches!(
@@ -1550,11 +1788,12 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                     .or_else(|| tool_args.get("script_path"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let route = routing::classify_workflow_script(
+                let route = routing::classify_workflow_script_for_client(
                     script,
                     script_path,
                     ctx.shadow_root,
                     ctx.effective_workspace,
+                    ctx.is_claude_payload,
                 );
                 if !matches!(route, routing::Route::Pass) {
                     let logged_target = if !script_path.trim().is_empty() {
@@ -1574,9 +1813,10 @@ async fn evaluate_hook_core(ctx: HookEvalContext<'_>) -> anyhow::Result<Value> {
                 return Ok(format_hook_output_json(out, ctx.is_claude_payload));
             }
 
-            if is_native_net_tool(&tool_name.to_ascii_lowercase()) {
+            if is_native_net_tool(&tool_l) {
                 let url = extract_target_url(&tool_args);
-                let route = routing::classify_native_web_fetch(url);
+                let route =
+                    routing::classify_native_web_fetch_for_client(url, ctx.is_claude_payload);
                 if !matches!(route, routing::Route::Pass) {
                     coord::log_routing_decision(
                         ctx.runtime_dir,
@@ -1930,7 +2170,7 @@ mod tests {
             webfetch_pub["hookSpecificOutput"]["permissionDecisionReason"]
                 .as_str()
                 .unwrap()
-                .contains("mcp_aegis-os_egress_http_request"),
+                .contains("mcp__aegis-os__egress_http_request"),
             "{webfetch_pub}"
         );
 
@@ -2347,5 +2587,220 @@ mod fail_safe_hook_tests {
                 "evaluate_hook_core must deny {tool}: {eval_resp}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn claude_session_start_web_search_stale_reads_and_relative_writes_behave_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let rt = tmp.path().join("rt");
+        let shadow = tmp.path().join("shadow");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn v1() {}\n").unwrap();
+
+        let cow = aos_vfs::CoWWorkspace::init(&ws, shadow.clone())
+            .await
+            .unwrap();
+        let kernel = AegisRuntimeKernel::new(&rt).await.unwrap();
+        let identity = AgentIdentity::new("aegis-os", "claude-code", "Lead");
+
+        // 1. SessionStart emits Claude's `hookSpecificOutput.additionalContext` with dynamic tool name
+        //    and platform-appropriate `$TMPDIR` guidance.
+        let claude_start = evaluate_hook_core(HookEvalContext {
+            event: "SessionStart",
+            payload: &json!({ "session_id": "ses-claude-start" }),
+            runtime_dir: &rt,
+            effective_workspace: &ws,
+            shadow_root: &shadow,
+            workspace_tx: &cow,
+            kernel: &kernel,
+            identity: &identity,
+            is_claude_payload: true,
+            routing_mode: routing::RoutingMode::Enforce,
+            is_enforced_session: true,
+            inline_approve: true,
+            force_wrap_cmd: false,
+            broker_state: None,
+        })
+        .await
+        .unwrap();
+        assert!(claude_start.get("injectSteps").is_none(), "{claude_start}");
+        assert_eq!(
+            claude_start["hookSpecificOutput"]["hookEventName"],
+            "SessionStart"
+        );
+        let ctx_text = claude_start["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("additionalContext must be present");
+        assert!(
+            ctx_text.contains("mcp__aegis-os__egress_http_request"),
+            "{ctx_text}"
+        );
+        assert!(
+            !ctx_text.contains("mcp_aegis-os_egress_http_request"),
+            "{ctx_text}"
+        );
+
+        let linux_msg = format_session_start_message(
+            "aegis-os",
+            "claude-code",
+            &shadow,
+            &[],
+            &[],
+            0,
+            0,
+            0,
+            true,
+            false,
+        );
+        assert!(linux_msg.contains("$TMPDIR"), "{linux_msg}");
+        assert!(!linux_msg.contains("host /tmp is read-only"), "{linux_msg}");
+        assert!(linux_msg.contains("mcp__aegis-os__egress_http_request"));
+
+        let macos_msg = format_session_start_message(
+            "aegis-os",
+            "agy-agent",
+            &shadow,
+            &[],
+            &[],
+            0,
+            0,
+            0,
+            false,
+            true,
+        );
+        assert!(macos_msg.contains("host /tmp is read-only"), "{macos_msg}");
+        assert!(macos_msg.contains("mcp_aegis-os_egress_http_request"));
+
+        // 2. WebSearch / web_search without URL passes through cleanly (`{}` for Claude, allow for AGY).
+        for (tool, is_claude) in [("WebSearch", true), ("web_search", false), ("search_web", false)] {
+            let resp = evaluate_hook_core(HookEvalContext {
+                event: "PreToolUse",
+                payload: &json!({
+                    "tool_name": tool,
+                    "tool_input": { "query": "rust async traits" }
+                }),
+                runtime_dir: &rt,
+                effective_workspace: &ws,
+                shadow_root: &shadow,
+                workspace_tx: &cow,
+                kernel: &kernel,
+                identity: &identity,
+                is_claude_payload: is_claude,
+                routing_mode: routing::RoutingMode::Enforce,
+                is_enforced_session: true,
+                inline_approve: true,
+                force_wrap_cmd: false,
+                broker_state: None,
+            })
+            .await
+            .unwrap();
+            if is_claude {
+                assert_eq!(resp, json!({}), "{tool} must pass through cleanly");
+            } else {
+                assert_eq!(resp["decision"], "allow", "{tool} must pass through cleanly");
+            }
+        }
+
+        // 3. Relative project write path resolves against workspace -> `fs_write`/`fs_edit` redirect.
+        let rel_write = evaluate_hook_core(HookEvalContext {
+            event: "PreToolUse",
+            payload: &json!({
+                "tool_name": "Edit",
+                "tool_input": { "file_path": "src/lib.rs" }
+            }),
+            runtime_dir: &rt,
+            effective_workspace: &ws,
+            shadow_root: &shadow,
+            workspace_tx: &cow,
+            kernel: &kernel,
+            identity: &identity,
+            is_claude_payload: true,
+            routing_mode: routing::RoutingMode::Enforce,
+            is_enforced_session: true,
+            inline_approve: true,
+            force_wrap_cmd: false,
+            broker_state: None,
+        })
+        .await
+        .unwrap();
+        let rel_reason = rel_write["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap_or("");
+        assert!(rel_reason.contains("mcp__aegis-os__fs_write"), "{rel_reason}");
+        assert!(rel_reason.contains("mcp__aegis-os__fs_edit"), "{rel_reason}");
+
+        // 4. Unified SearchPath/DirectoryPath extraction denies Ring-0 read in fail-safe & core.
+        let grep_ssh = evaluate_hook_core(HookEvalContext {
+            event: "PreToolUse",
+            payload: &json!({
+                "toolCall": {
+                    "name": "grep_search",
+                    "args": { "SearchPath": "/Users/alice/.ssh/id_rsa", "Query": "BEGIN" }
+                }
+            }),
+            runtime_dir: &rt,
+            effective_workspace: &ws,
+            shadow_root: &shadow,
+            workspace_tx: &cow,
+            kernel: &kernel,
+            identity: &identity,
+            is_claude_payload: false,
+            routing_mode: routing::RoutingMode::Enforce,
+            is_enforced_session: true,
+            inline_approve: true,
+            force_wrap_cmd: false,
+            broker_state: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(grep_ssh["decision"], "deny", "{grep_ssh}");
+
+        // 5. Non-Linux (macOS Seatbelt) stale host-repo read redirect when shadow file differs from host.
+        let host_file = ws.join("src/lib.rs");
+        assert!(
+            detect_stale_host_read_redirect(
+                true,
+                &host_file.to_string_lossy(),
+                &ws,
+                &shadow,
+                &cow,
+                true,
+            )
+            .await
+            .is_none(),
+            "unmodified host file must not redirect"
+        );
+        std::fs::create_dir_all(shadow.join("src")).unwrap();
+        std::fs::write(shadow.join("src/lib.rs"), "pub fn v2() {}\n").unwrap();
+        let stale = detect_stale_host_read_redirect(
+            true,
+            &host_file.to_string_lossy(),
+            &ws,
+            &shadow,
+            &cow,
+            true,
+        )
+        .await
+        .expect("modified shadow file must redirect stale host read on non-Linux");
+        let routing::Route::RedirectToMcpFs { reason } = stale else {
+            panic!("expected RedirectToMcpFs");
+        };
+        assert!(reason.contains("mcp__aegis-os__fs_read"), "{reason}");
+        assert!(reason.contains("src/lib.rs"), "{reason}");
+        assert!(
+            detect_stale_host_read_redirect(
+                false,
+                &host_file.to_string_lossy(),
+                &ws,
+                &shadow,
+                &cow,
+                true,
+            )
+            .await
+            .is_none(),
+            "Linux bwrap must not trigger macOS Seatbelt stale host read redirect"
+        );
     }
 }

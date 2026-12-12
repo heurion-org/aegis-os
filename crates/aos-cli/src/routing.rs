@@ -647,9 +647,63 @@ fn is_host_outside_workspace_du_target(arg: &str, host_root: &Path) -> bool {
     false
 }
 
+pub(crate) fn mcp_prefix(is_claude: bool) -> &'static str {
+    if is_claude {
+        "mcp__aegis-os__"
+    } else {
+        "mcp_aegis-os_"
+    }
+}
+
+pub(crate) fn format_mcp_tool_name(tool: &str, is_claude: bool) -> String {
+    format!("{}{}", mcp_prefix(is_claude), tool)
+}
+
+pub(crate) fn extract_target_path(args: &serde_json::Value) -> &str {
+    const PATH_KEYS: &[&str] = &[
+        "path",
+        "file_path",
+        "filePath",
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "FilePath",
+        "notebook_path",
+        "SearchPath",
+        "DirectoryPath",
+        "directory",
+        "cwd",
+    ];
+    for key in PATH_KEYS {
+        if let Some(s) = args.get(*key).and_then(|v| v.as_str()) {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
+}
+
 fn host_boundary_reason(words: &[String], full_cmd: &str, host_root: &Path) -> Option<String> {
+    host_boundary_reason_for_client_and_platform(
+        words,
+        full_cmd,
+        host_root,
+        false,
+        cfg!(target_os = "macos"),
+    )
+}
+
+fn host_boundary_reason_for_client_and_platform(
+    words: &[String],
+    full_cmd: &str,
+    host_root: &Path,
+    is_claude: bool,
+    is_macos: bool,
+) -> Option<String> {
     let cmd = basename(words.first()?.as_str());
     let sub = words.get(1).map(|s| s.as_str()).unwrap_or("");
+    let mcp = mcp_prefix(is_claude);
     let hit = match cmd {
         "git" => git_subcommand(words, 1)
             .map(|s| GIT_HOST_SUBCOMMANDS.contains(&s))
@@ -678,21 +732,29 @@ fn host_boundary_reason(words: &[String], full_cmd: &str, host_root: &Path) -> O
         let ci_tip = if cmd == "gh" {
             let sub2 = words.get(2).map(|s| s.as_str()).unwrap_or("");
             match (sub, sub2) {
-                ("run", "rerun") => "\n  • Tip: Use lease-gated MCP tool `mcp_aegis-os_github_ci_rerun` ({\"run_id\":<id>,\"failed_only\":true}) to rerun CI workflows via the host broker.",
-                ("run" | "workflow", _) => "\n  • Tip: Use zero-prompt MCP tool `mcp_aegis-os_github_ci_inspect` ({\"run_id\":<id>,\"failed_only\":true}) to inspect CI runs and failed logs safely without host `gh` execution.",
-                ("pr", "create") => "\n  • Tip: Use DLP-guarded MCP tool `mcp_aegis-os_github_pr_create` ({\"title\":...,\"body\":...}) to open Pull Requests via the host broker.",
-                ("pr", "merge") => "\n  • Tip: Use one-shot approved MCP tool `mcp_aegis-os_github_pr_merge` ({\"pr_number\":<id>,\"method\":\"squash\"}) to merge Pull Requests via the host broker.",
-                ("pr", "comment") | ("issue", "comment") => "\n  • Tip: Use DLP-guarded MCP tool `mcp_aegis-os_github_comment_create` ({\"number\":<id>,\"body\":...}) to comment on PRs or Issues via the host broker.",
-                ("pr", _) => "\n  • Tip: Use MCP tool `mcp_aegis-os_github_pr_inspect` ({\"pr_number\":<id>}) to list or inspect Pull Requests, checks, and diffs safely.",
-                ("issue", _) => "\n  • Tip: Use MCP tool `mcp_aegis-os_github_issue_inspect` ({\"issue_number\":<id>}) to list or inspect Issues safely.",
-                _ => "",
+                ("run", "rerun") => format!("\n  • Tip: Use lease-gated MCP tool `{mcp}github_ci_rerun` ({{\"run_id\":<id>,\"failed_only\":true}}) to rerun CI workflows via the host broker."),
+                ("run" | "workflow", _) => format!("\n  • Tip: Use zero-prompt MCP tool `{mcp}github_ci_inspect` ({{\"run_id\":<id>,\"failed_only\":true}}) to inspect CI runs and failed logs safely without host `gh` execution."),
+                ("pr", "create") => format!("\n  • Tip: Use DLP-guarded MCP tool `{mcp}github_pr_create` ({{\"title\":...,\"body\":...}}) to open Pull Requests via the host broker."),
+                ("pr", "merge") => format!("\n  • Tip: Use one-shot approved MCP tool `{mcp}github_pr_merge` ({{\"pr_number\":<id>,\"method\":\"squash\"}}) to merge Pull Requests via the host broker."),
+                ("pr", "comment") | ("issue", "comment") => format!("\n  • Tip: Use DLP-guarded MCP tool `{mcp}github_comment_create` ({{\"number\":<id>,\"body\":...}}) to comment on PRs or Issues via the host broker."),
+                ("pr", _) => format!("\n  • Tip: Use MCP tool `{mcp}github_pr_inspect` ({{\"pr_number\":<id>}}) to list or inspect Pull Requests, checks, and diffs safely."),
+                ("issue", _) => format!("\n  • Tip: Use MCP tool `{mcp}github_issue_inspect` ({{\"issue_number\":<id>}}) to list or inspect Issues safely."),
+                _ => String::new(),
             }
         } else if matches!(cmd, "du" | "tmutil" | "diskutil" | "mdutil")
             || (cmd == "aegis-os" && matches!(sub, "disk" | "du" | "gc" | "prune"))
         {
-            "\n  • Note: Seatbelt (`tighten_home_read`) hides host `$HOME` directories outside the active workspace (e.g. `~/Library`, `~/.aegis`), so running host-wide disk scans inside `proc_exec` will silently omit them. Approve host execution, use `mcp_aegis-os_host_exec`, or inspect/reclaim runtime storage on host with `aegis-os disk` / `aegis-os gc`."
+            if is_macos {
+                format!(
+                    "\n  • Note: Seatbelt (`tighten_home_read`) hides host `$HOME` directories outside the active workspace (e.g. `~/Library`, `~/.aegis`), so running host-wide disk scans inside `proc_exec` will silently omit them. Approve host execution, use `{mcp}host_exec`, or inspect/reclaim runtime storage on host with `aegis-os disk` / `aegis-os gc`."
+                )
+            } else {
+                format!(
+                    "\n  • Note: Sandbox isolation (`tighten_home_read`) hides host `$HOME` directories outside the active workspace (e.g. `~/.cache`, `~/.aegis`), so running host-wide disk scans inside `proc_exec` will silently omit them. Approve host execution, use `{mcp}host_exec`, or inspect/reclaim runtime storage on host with `aegis-os disk` / `aegis-os gc`."
+                )
+            }
         } else {
-            ""
+            String::new()
         };
         format!(
             "[Aegis OS Host Command Approval]\n  • What this does: Execute `{}` on your host workspace (`{}`).\n  • Why confirmation is required: `{}` crosses the sandbox boundary and affects host or remote state outside the isolated CoW shadow workspace.{}",
@@ -822,7 +884,25 @@ fn contains_cmd_word(cmd_lower: &str, word: &str) -> bool {
         .any(|tok| tok == word)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn sandbox_redirect_reason(cmd: &str, shadow_root: &Path, host_root: &Path) -> String {
+    sandbox_redirect_reason_for_client_and_platform(
+        cmd,
+        shadow_root,
+        host_root,
+        false,
+        cfg!(target_os = "macos"),
+    )
+}
+
+pub(crate) fn sandbox_redirect_reason_for_client_and_platform(
+    cmd: &str,
+    shadow_root: &Path,
+    host_root: &Path,
+    is_claude: bool,
+    is_macos: bool,
+) -> String {
+    let mcp = mcp_prefix(is_claude);
     let segments = split_segments(cmd);
     let cmd_lower = cmd.to_ascii_lowercase();
     let mentions_http_cli = segments.iter().any(|s| {
@@ -885,7 +965,7 @@ pub fn sandbox_redirect_reason(cmd: &str, shadow_root: &Path, host_root: &Path) 
         .any(|s| leading_words(s).1.first().map(|w| basename(w) == "git").unwrap_or(false))
     {
         format!(
-            "\nNote: the shadow has no .git; for read-only git use mcp_aegis-os_workspace_git_inspect {{\"mode\":\"status\"}} (or `git -C {} --no-optional-locks <status|diff|log|show>` inside proc_exec), and for host git branch/sync/commit/tag/push (even single-approval `auto_commit_shadow: true`) use mcp_aegis-os_workspace_git.",
+            "\nNote: the shadow has no .git; for read-only git use {mcp}workspace_git_inspect {{\"mode\":\"status\"}} (or `git -C {} --no-optional-locks <status|diff|log|show>` inside proc_exec), and for host git branch/sync/commit/tag/push (even single-approval `auto_commit_shadow: true`) use {mcp}workspace_git.",
             host_root.display()
         )
     } else {
@@ -913,9 +993,9 @@ pub fn sandbox_redirect_reason(cmd: &str, shadow_root: &Path, host_root: &Path) 
             .unwrap_or(false)
     }) || cmd_lower.contains(".pdf")
     {
-        "\nTip: to export a compiled binary/PDF from the shadow workspace to an external host path in zero tokens, call mcp_aegis-os_fs_export_file {\"src_path\":\"<rel_in_shadow>\",\"dst_host_path\":\"/abs/host/path\"} (or import external files via mcp_aegis-os_fs_import_file {\"src_host_path\":\"/abs/host/file\"}, or switch active workspace via mcp_aegis-os_workspace_switch {\"path\":\"/abs/project/dir\"})."
+        format!("\nTip: to export a compiled binary/PDF from the shadow workspace to an external host path in zero tokens, call {mcp}fs_export_file {{\"src_path\":\"<rel_in_shadow>\",\"dst_host_path\":\"/abs/host/path\"}} (or import external files via {mcp}fs_import_file {{\"src_host_path\":\"/abs/host/file\"}}, or switch active workspace via {mcp}workspace_switch {{\"path\":\"/abs/project/dir\"}}).")
     } else {
-        ""
+        String::new()
     };
     let ci_hint = if segments.iter().any(|s| {
         let (_, words) = leading_words(s);
@@ -924,7 +1004,7 @@ pub fn sandbox_redirect_reason(cmd: &str, shadow_root: &Path, host_root: &Path) 
                 .get(1)
                 .is_some_and(|sub| matches!(sub.as_str(), "run" | "workflow"))
     }) {
-        "\nTip: `~/.config/gh` and Keychain tokens are masked inside sandboxes; use mcp_aegis-os_github_ci_inspect {\"run_id\":<id>,\"failed_only\":true} (or {} to list recent runs) to inspect CI status and logs via the host broker, or mcp_aegis-os_github_ci_rerun to rerun workflows."
+        format!("\nTip: `~/.config/gh` and Keychain tokens are masked inside sandboxes; use {mcp}github_ci_inspect {{\"run_id\":<id>,\"failed_only\":true}} (or {{}} to list recent runs) to inspect CI status and logs via the host broker, or {mcp}github_ci_rerun to rerun workflows.")
     } else if segments.iter().any(|s| {
         let (_, words) = leading_words(s);
         words.first().is_some_and(|w| basename(w) == "gh")
@@ -932,9 +1012,9 @@ pub fn sandbox_redirect_reason(cmd: &str, shadow_root: &Path, host_root: &Path) 
                 .get(1)
                 .is_some_and(|sub| matches!(sub.as_str(), "pr" | "issue"))
     }) {
-        "\nTip: `~/.config/gh` and Keychain tokens are masked inside sandboxes; use mcp_aegis-os_github_pr_inspect / mcp_aegis-os_github_pr_create / mcp_aegis-os_github_comment_create / mcp_aegis-os_github_pr_merge / mcp_aegis-os_github_issue_inspect via the host broker."
+        format!("\nTip: `~/.config/gh` and Keychain tokens are masked inside sandboxes; use {mcp}github_pr_inspect / {mcp}github_pr_create / {mcp}github_comment_create / {mcp}github_pr_merge / {mcp}github_issue_inspect via the host broker.")
     } else {
-        ""
+        String::new()
     };
     let pkg_hint = if segments.iter().any(|s| {
         let (_, words) = leading_words(s);
@@ -951,12 +1031,16 @@ pub fn sandbox_redirect_reason(cmd: &str, shadow_root: &Path, host_root: &Path) 
             _ => false,
         }
     }) {
-        "\nTip: registry traffic (`registry.npmjs.org` / `pypi.org` / `crates.io` / `proxy.golang.org`) is blocked inside `proc_exec` without explicit approval; use mcp_aegis-os_pkg_install {\"manager\":\"<npm|pip|uv|cargo|go|...>\",\"packages\":[...]} via the host broker."
+        format!("\nTip: registry traffic (`registry.npmjs.org` / `pypi.org` / `crates.io` / `proxy.golang.org`) is blocked inside `proc_exec` without explicit approval; use {mcp}pkg_install {{\"manager\":\"<npm|pip|uv|cargo|go|...>\",\"packages\":[...]}} via the host broker.")
     } else {
-        ""
+        String::new()
     };
     let tmp_hint = if mentions_tmp_path {
-        "\nNote: host `/tmp` and `/private/tmp` are read-only under macOS Seatbelt inside `proc_exec`. Use `$TMPDIR` (pre-created inside your writable agent home) instead of `/tmp` or `/private/tmp`."
+        if is_macos {
+            "\nNote: host `/tmp` and `/private/tmp` are read-only under macOS Seatbelt inside `proc_exec`. Use `$TMPDIR` (pre-created inside your writable agent home) instead of `/tmp` or `/private/tmp`."
+        } else {
+            "\nNote: inside `proc_exec`, use `$TMPDIR` (pre-created inside your writable agent home) for scratch files; sandboxed `/tmp` is an isolated private tmpfs separate from host `/tmp`."
+        }
     } else {
         ""
     };
@@ -968,7 +1052,7 @@ pub fn sandbox_redirect_reason(cmd: &str, shadow_root: &Path, host_root: &Path) 
 
     if mentions_http_cli && !has_local_project_work {
         return format!(
-            "[Aegis OS routing] Native shell is disabled and external internet is blocked inside `proc_exec`. Issue outbound HTTP/HTTPS requests directly via the host-brokered egress MCP tool instead of `{}`:\n  mcp_aegis-os_egress_http_request {{\"url\":{},\"method\":{}}}\n(If you also need a local non-network command inside your CoW shadow workspace {}, use `mcp_aegis-os_proc_exec`.) {}{}{}{}{}",
+            "[Aegis OS routing] Native shell is disabled and external internet is blocked inside `proc_exec`. Issue outbound HTTP/HTTPS requests directly via the host-brokered egress MCP tool instead of `{}`:\n  {mcp}egress_http_request {{\"url\":{},\"method\":{}}}\n(If you also need a local non-network command inside your CoW shadow workspace {}, use `{mcp}proc_exec`.) {}{}{}{}{}",
             if contains_cmd_word(&cmd_lower, "wget") { "wget" } else { "curl" },
             json_str(&sample_url),
             json_str(sample_method),
@@ -983,7 +1067,7 @@ pub fn sandbox_redirect_reason(cmd: &str, shadow_root: &Path, host_root: &Path) 
 
     let http_hint = if mentions_http_cli {
         format!(
-            "\nTip: outbound HTTP/HTTPS (`curl`/`wget`) is blocked inside `proc_exec`; use `mcp_aegis-os_egress_http_request {{\"url\":{},\"method\":{}}}` for approved external requests.",
+            "\nTip: outbound HTTP/HTTPS (`curl`/`wget`) is blocked inside `proc_exec`; use `{mcp}egress_http_request {{\"url\":{},\"method\":{}}}` for approved external requests.",
             json_str(&sample_url),
             json_str(sample_method),
         )
@@ -995,12 +1079,18 @@ pub fn sandbox_redirect_reason(cmd: &str, shadow_root: &Path, host_root: &Path) 
     } else {
         ""
     };
+    let home_isolation_note = if is_macos {
+        "host $HOME outside the workspace such as ~/Library or ~/.aegis is denied by Seatbelt"
+    } else {
+        "host $HOME outside the workspace such as ~/.config or ~/.aegis is isolated by the OS sandbox"
+    };
 
     format!(
-        "[Aegis OS routing] Native shell is disabled for in-repo work in this workspace. Re-issue it via MCP (zero prompts, kernel-sandboxed):\n  mcp_aegis-os_proc_exec {{\"command\":\"sh\",\"args\":[\"-c\",{}]}}\ncwd = your CoW shadow workspace ({}); only the active workspace ({}) and toolchains are readable inside proc_exec (host $HOME outside the workspace such as ~/Library or ~/.aegis is denied by Seatbelt); writes land in the shadow and reach the host only via workspace_commit.{}{}{}{}{}{}{}{}",
+        "[Aegis OS routing] Native shell is disabled for in-repo work in this workspace. Re-issue it via MCP (zero prompts, kernel-sandboxed):\n  {mcp}proc_exec {{\"command\":\"sh\",\"args\":[\"-c\",{}]}}\ncwd = your CoW shadow workspace ({}); only the active workspace ({}) and toolchains are readable inside proc_exec ({}); writes land in the shadow and reach the host only via workspace_commit.{}{}{}{}{}{}{}{}",
         json_str(cmd),
         shadow_root.display(),
         host_root.display(),
+        home_isolation_note,
         git_hint,
         export_hint,
         ci_hint,
@@ -1012,9 +1102,80 @@ pub fn sandbox_redirect_reason(cmd: &str, shadow_root: &Path, host_root: &Path) 
     )
 }
 
+const APPROVAL_HTTP_AND_STATE_MARKERS: &[&str] = &[
+    "/v1/approvals/decide",
+    "/v1/approvals/simulate",
+    "/v1/escalations",
+    "/v1/leases",
+    "policy_approve_escalation",
+    "policy_grant_lease",
+    "hook_commit_tickets.json",
+];
+
+fn contains_approval_http_or_state_marker(s: &str) -> bool {
+    APPROVAL_HTTP_AND_STATE_MARKERS.iter().any(|m| s.contains(m))
+}
+
+fn is_http_or_script_exec_bin(base: &str) -> bool {
+    matches!(
+        base,
+        "curl"
+            | "wget"
+            | "http"
+            | "https"
+            | "xh"
+            | "curlie"
+            | "httpie"
+            | "fetch"
+            | "nc"
+            | "ncat"
+            | "socat"
+            | "openssl"
+            | "aria2c"
+            | "lwp-request"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "lua"
+            | "osascript"
+            | "pwsh"
+            | "powershell"
+            | "tclsh"
+            | "wish"
+            | "eval"
+            | "xargs"
+    ) || base.starts_with("python")
+        || base.starts_with("pypy")
+}
+
+fn is_shell_interpreter_bin(base: &str) -> bool {
+    matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish")
+}
+
+fn shell_dash_c_script(words: &[String], start_idx: usize) -> Option<&str> {
+    let mut k = start_idx + 1;
+    while k < words.len() {
+        let tok = words[k].as_str();
+        if tok == "-c"
+            || (tok.starts_with('-') && !tok.starts_with("--") && tok.ends_with('c'))
+        {
+            return words.get(k + 1).map(String::as_str);
+        }
+        if !tok.starts_with('-') {
+            break;
+        }
+        k += 1;
+    }
+    None
+}
+
 /// Classify a native `run_command` invocation.
 /// `aegis-os … policy approve|lease`, `aegis-os … cloud approve`, `aegis-os … cloud approver enroll`,
-/// `aegis-os … workspace commit`, or direct calls to `/v1/approvals/decide` anywhere in the command line.
+/// `aegis-os … workspace commit`, or HTTP/script calls targeting `/v1/approvals/decide`, `/v1/leases`, etc.
 pub fn invokes_approval_cli(cmd: &str) -> bool {
     invokes_approval_cli_depth(cmd, 0)
 }
@@ -1022,16 +1183,6 @@ pub fn invokes_approval_cli(cmd: &str) -> bool {
 fn invokes_approval_cli_depth(cmd: &str, depth: usize) -> bool {
     if depth >= 4 {
         return false;
-    }
-    if cmd.contains("/v1/approvals/decide")
-        || cmd.contains("/v1/approvals/simulate")
-        || cmd.contains("/v1/escalations")
-        || cmd.contains("/v1/leases")
-        || cmd.contains("policy_approve_escalation")
-        || cmd.contains("policy_grant_lease")
-        || cmd.contains("hook_commit_tickets.json")
-    {
-        return true;
     }
     const VALUE_FLAGS: &[&str] = &[
         "--org",
@@ -1060,29 +1211,30 @@ fn invokes_approval_cli_depth(cmd: &str, depth: usize) -> bool {
     for seg in split_segments(cmd) {
         let tokens = split_shell_words(&seg);
         let (_, head) = leading_words(&seg);
+        if let Some(first_word) = head.first() {
+            let base = basename(first_word);
+            if is_http_or_script_exec_bin(base) && contains_approval_http_or_state_marker(&seg) {
+                return true;
+            }
+            if is_shell_interpreter_bin(base)
+                && shell_dash_c_script(&head, 0).is_none()
+                && contains_approval_http_or_state_marker(&seg)
+            {
+                return true;
+            }
+        }
         for words in [&tokens, &head] {
             for (i, w) in words.iter().enumerate() {
                 let base = basename(w);
-                if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash") {
-                    let mut k = i + 1;
-                    while k < words.len() {
-                        let tok = words[k].as_str();
-                        if tok == "-c"
-                            || (tok.starts_with('-')
-                                && !tok.starts_with("--")
-                                && tok.ends_with('c'))
-                        {
-                            if let Some(script) = words.get(k + 1) {
-                                if invokes_approval_cli_depth(script, depth + 1) {
-                                    return true;
-                                }
-                            }
-                            break;
+                if is_shell_interpreter_bin(base) {
+                    if let Some(script) = shell_dash_c_script(words, i) {
+                        if invokes_approval_cli_depth(script, depth + 1) {
+                            return true;
                         }
-                        if !tok.starts_with('-') {
-                            break;
-                        }
-                        k += 1;
+                    } else if contains_approval_http_or_state_marker(&seg)
+                        && (seg.contains("<<") || seg.contains("<<<"))
+                    {
+                        return true;
                     }
                 }
                 if !matches!(base, "aegis-os" | "aos") {
@@ -1159,7 +1311,33 @@ fn invokes_approval_cli_depth(cmd: &str, depth: usize) -> bool {
     false
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn classify_run_command(cmd: &str, shadow_root: &Path, host_root: &Path) -> Route {
+    classify_run_command_for_client(cmd, shadow_root, host_root, false)
+}
+
+pub(crate) fn classify_run_command_for_client(
+    cmd: &str,
+    shadow_root: &Path,
+    host_root: &Path,
+    is_claude: bool,
+) -> Route {
+    classify_run_command_for_client_and_platform(
+        cmd,
+        shadow_root,
+        host_root,
+        is_claude,
+        cfg!(target_os = "macos"),
+    )
+}
+
+pub(crate) fn classify_run_command_for_client_and_platform(
+    cmd: &str,
+    shadow_root: &Path,
+    host_root: &Path,
+    is_claude: bool,
+    is_macos: bool,
+) -> Route {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return Route::Pass;
@@ -1202,7 +1380,13 @@ pub fn classify_run_command(cmd: &str, shadow_root: &Path, host_root: &Path) -> 
             let bin = words.first().map(|w| basename(w.as_str())).unwrap_or("");
             if DISALLOWED_HOST_OVERRIDE_BINS.contains(&bin) {
                 return Route::RedirectToSandbox {
-                    reason: sandbox_redirect_reason(trimmed, shadow_root, host_root),
+                    reason: sandbox_redirect_reason_for_client_and_platform(
+                        trimmed,
+                        shadow_root,
+                        host_root,
+                        is_claude,
+                        is_macos,
+                    ),
                 };
             }
             return Route::HostBoundary {
@@ -1213,13 +1397,25 @@ pub fn classify_run_command(cmd: &str, shadow_root: &Path, host_root: &Path) -> 
                 ),
             };
         }
-        if let Some(reason) = host_boundary_reason(&words, trimmed, host_root) {
+        if let Some(reason) = host_boundary_reason_for_client_and_platform(
+            &words,
+            trimmed,
+            host_root,
+            is_claude,
+            is_macos,
+        ) {
             return Route::HostBoundary { reason };
         }
     }
 
     Route::RedirectToSandbox {
-        reason: sandbox_redirect_reason(trimmed, shadow_root, host_root),
+        reason: sandbox_redirect_reason_for_client_and_platform(
+            trimmed,
+            shadow_root,
+            host_root,
+            is_claude,
+            is_macos,
+        ),
     }
 }
 
@@ -1228,6 +1424,14 @@ pub fn classify_run_command(cmd: &str, shadow_root: &Path, host_root: &Path) -> 
 /// Redirect host `git add/commit/tag/push` calls to the lease-gated `workspace_git` MCP tool on
 /// the host broker instead of failing on `HostBoundary`, while preserving all Ring-0 `Deny` checks.
 pub fn classify_enforced_git_redirect(cmd: &str, host_root: &Path) -> Option<Route> {
+    classify_enforced_git_redirect_for_client(cmd, host_root, false)
+}
+
+pub(crate) fn classify_enforced_git_redirect_for_client(
+    cmd: &str,
+    host_root: &Path,
+    is_claude: bool,
+) -> Option<Route> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() || invokes_approval_cli(trimmed) {
         return None;
@@ -1268,9 +1472,10 @@ pub fn classify_enforced_git_redirect(cmd: &str, host_root: &Path) -> Option<Rou
     }
 
     let sub = matched_sub?;
+    let mcp = mcp_prefix(is_claude);
     Some(Route::RedirectToSandbox {
         reason: format!(
-            "[Aegis OS routing] Host `git {sub}` cannot run inside an enforced OS sandbox (`.git` and push credentials are isolated from `run_command`/`proc_exec`). Re-issue via the lease-gated host Git MCP tool (you can land shadow edits in one shot via `auto_commit_shadow: true`, or switch/sync branches on `{}`):\n  mcp_aegis-os_workspace_git {{\"auto_commit_shadow\":true,\"paths\":[\"<repo-rel-file>\"],\"commit_message\":\"<subject>\",\"push\":true,\"remote\":\"origin\"}}\nApproval opens the Web Approval Console (or inline confirmation) on the host broker and runs `git` outside the sandbox.",
+            "[Aegis OS routing] Host `git {sub}` cannot run inside an enforced OS sandbox (`.git` and push credentials are isolated from `run_command`/`proc_exec`). Re-issue via the lease-gated host Git MCP tool (you can land shadow edits in one shot via `auto_commit_shadow: true`, or switch/sync branches on `{}`):\n  {mcp}workspace_git {{\"auto_commit_shadow\":true,\"paths\":[\"<repo-rel-file>\"],\"commit_message\":\"<subject>\",\"push\":true,\"remote\":\"origin\"}}\nApproval opens the Web Approval Console (or inline confirmation) on the host broker and runs `git` outside the sandbox.",
             host_root.display()
         ),
     })
@@ -1423,10 +1628,20 @@ fn is_anchored_agy_brain_path(target: &Path, t: &str) -> bool {
 }
 
 /// Classify a native `write_file` / `edit_file` targeting `path`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn classify_native_write(path: &Path, repo_root: &Path) -> Route {
+    classify_native_write_for_client(path, repo_root, false)
+}
+
+pub(crate) fn classify_native_write_for_client(
+    path: &Path,
+    repo_root: &Path,
+    is_claude: bool,
+) -> Route {
     if path.as_os_str().is_empty() {
         return Route::Pass;
     }
+    let mcp = mcp_prefix(is_claude);
     let raw = path.to_string_lossy();
     let target = canonicalize_lossy(path);
     let root = canonicalize_lossy(repo_root);
@@ -1479,7 +1694,7 @@ pub fn classify_native_write(path: &Path, repo_root: &Path) -> Route {
             let dst = target.to_string_lossy().into_owned();
             return Route::RedirectToMcpFs {
                 reason: format!(
-                    "[Aegis OS routing] Native binary/artifact writes outside the active repository are disabled (never hex/ASCII-encode binaries through write_file). Produce the file inside the sandbox via mcp_aegis-os_proc_exec and export it in zero tokens with:\n  mcp_aegis-os_fs_export_file {{\"src_path\":\"<rel_in_shadow>\",\"dst_host_path\":{dst}}}\nor switch active workspace to the target project first via:\n  mcp_aegis-os_workspace_switch {{\"path\":{parent}}}",
+                    "[Aegis OS routing] Native binary/artifact writes outside the active repository are disabled (never hex/ASCII-encode binaries through write_file). Produce the file inside the sandbox via {mcp}proc_exec and export it in zero tokens with:\n  {mcp}fs_export_file {{\"src_path\":\"<rel_in_shadow>\",\"dst_host_path\":{dst}}}\nor switch active workspace to the target project first via:\n  {mcp}workspace_switch {{\"path\":{parent}}}",
                     dst = json_str(&dst),
                     parent = json_str(&parent)
                 ),
@@ -1508,14 +1723,14 @@ pub fn classify_native_write(path: &Path, repo_root: &Path) -> Route {
     if is_binary_artifact_path(&target) {
         return Route::RedirectToMcpFs {
             reason: format!(
-                "[Aegis OS routing] Native binary/artifact writes inside the repository are disabled (they bypass the CoW transaction and are unattributed). Generate the file in the sandbox via mcp_aegis-os_proc_exec or write base64 bytes via:\n  mcp_aegis-os_fs_write {{\"path\":{rel},\"content\":\"<base64>\",\"encoding\":\"base64\"}}\nThen land it on the host with mcp_aegis-os_workspace_commit (or export externally via mcp_aegis-os_fs_export_file).",
+                "[Aegis OS routing] Native binary/artifact writes inside the repository are disabled (they bypass the CoW transaction and are unattributed). Generate the file in the sandbox via {mcp}proc_exec or write base64 bytes via:\n  {mcp}fs_write {{\"path\":{rel},\"content\":\"<base64>\",\"encoding\":\"base64\"}}\nThen land it on the host with {mcp}workspace_commit (or export externally via {mcp}fs_export_file).",
                 rel = json_str(&rel_s)
             ),
         };
     }
     Route::RedirectToMcpFs {
         reason: format!(
-            "[Aegis OS routing] Native file writes inside the repository are disabled (they bypass the CoW transaction and are unattributed). Use MCP instead (zero prompts):\n  mcp_aegis-os_fs_write {{\"path\":{rel},\"content\":...}}  or  mcp_aegis-os_fs_edit {{\"path\":{rel},\"target\":...,\"replacement\":...}}\nRead the current version with mcp_aegis-os_fs_read {{\"path\":{rel}}}. Land changes on the host with mcp_aegis-os_workspace_commit when the task is done.",
+            "[Aegis OS routing] Native file writes inside the repository are disabled (they bypass the CoW transaction and are unattributed). Use MCP instead (zero prompts):\n  {mcp}fs_write {{\"path\":{rel},\"content\":...}}  or  {mcp}fs_edit {{\"path\":{rel},\"target\":...,\"replacement\":...}}\nRead the current version with {mcp}fs_read {{\"path\":{rel}}}. Land changes on the host with {mcp}workspace_commit when the task is done.",
             rel = json_str(&rel_s)
         ),
     }
@@ -1624,12 +1839,24 @@ fn extract_workflow_string_literals(text: &str) -> Vec<String> {
 /// Ad-hoc Python scripts and HTTP fetch helpers executed via `run_workflow` bypass `proc_exec`
 /// and `egress_http_request` and trigger raw native permission prompts; only genuine multi-agent
 /// workflow orchestrations (`agent`/`parallel`/`pipeline`/`phase`) cross the host boundary.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn classify_workflow_script(
     script: &str,
     script_path: &str,
     shadow_root: &Path,
     host_root: &Path,
 ) -> Route {
+    classify_workflow_script_for_client(script, script_path, shadow_root, host_root, false)
+}
+
+pub(crate) fn classify_workflow_script_for_client(
+    script: &str,
+    script_path: &str,
+    shadow_root: &Path,
+    host_root: &Path,
+    is_claude: bool,
+) -> Route {
+    let mcp = mcp_prefix(is_claude);
     let trimmed_path = script_path.trim();
     if !trimmed_path.is_empty() {
         if aos_policy::ring0::contains_credential_marker(trimmed_path) {
@@ -1646,10 +1873,11 @@ pub fn classify_workflow_script(
 
     let resolved = resolve_workflow_script_text(script, trimmed_path, shadow_root, host_root);
     if let Some(ref text) = resolved {
-        if invokes_approval_cli(text)
-            || extract_workflow_string_literals(text)
-                .iter()
-                .any(|lit| invokes_approval_cli(lit))
+        if contains_approval_http_or_state_marker(text)
+            || invokes_approval_cli(text)
+            || extract_workflow_string_literals(text).iter().any(|lit| {
+                contains_approval_http_or_state_marker(lit) || invokes_approval_cli(lit)
+            })
         {
             return Route::Deny {
                 reason: "Blocked by Aegis OS: approving escalations, granting leases, committing workspaces via CLI, and enrolling approvers is done by a human in their own terminal, not inside a workflow script.".to_string(),
@@ -1684,7 +1912,7 @@ pub fn classify_workflow_script(
                 .unwrap_or_else(|| "https://<domain>/<path>".to_string());
             let http_hint = if mentions_http {
                 format!(
-                    "\nFor outbound HTTP/HTTPS requests, use the host-brokered egress MCP tool instead:\n  mcp_aegis-os_egress_http_request {{\"url\":{},\"method\":\"GET\"}}",
+                    "\nFor outbound HTTP/HTTPS requests, use the host-brokered egress MCP tool instead:\n  {mcp}egress_http_request {{\"url\":{},\"method\":\"GET\"}}",
                     json_str(&sample_url)
                 )
             } else {
@@ -1692,7 +1920,7 @@ pub fn classify_workflow_script(
             };
             return Route::RedirectToSandbox {
                 reason: format!(
-                    "[Aegis OS routing] `run_workflow` is reserved for multi-agent workflow orchestration (`agent`/`parallel`/`pipeline`/`phase`), not ad-hoc Python scripts or HTTP fetches. Run local scripts inside your sandboxed CoW shadow workspace via:\n  mcp_aegis-os_proc_exec {{\"command\":\"python3\",\"args\":[\"-c\",\"...\"]}}\ncwd = {} (host repo = {}).{}",
+                    "[Aegis OS routing] `run_workflow` is reserved for multi-agent workflow orchestration (`agent`/`parallel`/`pipeline`/`phase`), not ad-hoc Python scripts or HTTP fetches. Run local scripts inside your sandboxed CoW shadow workspace via:\n  {mcp}proc_exec {{\"command\":\"python3\",\"args\":[\"-c\",\"...\"]}}\ncwd = {} (host repo = {}).{}",
                     shadow_root.display(),
                     host_root.display(),
                     http_hint
@@ -1780,7 +2008,13 @@ fn extract_url_host(url: &str) -> Option<String> {
 
 /// Classify a native `WebFetch` / `web_fetch` tool call so external fetches go through
 /// `mcp_aegis-os_egress_http_request` and loopback/private/metadata targets are denied immediately.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn classify_native_web_fetch(url: &str) -> Route {
+    classify_native_web_fetch_for_client(url, false)
+}
+
+pub(crate) fn classify_native_web_fetch_for_client(url: &str, is_claude: bool) -> Route {
+    let mcp = mcp_prefix(is_claude);
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("file://") || lower.starts_with("gopher://") {
@@ -1803,7 +2037,7 @@ pub fn classify_native_web_fetch(url: &str) -> Route {
         if is_restricted_name || is_restricted_addr {
             return Route::Deny {
                 reason: format!(
-                    "Blocked by Aegis OS Ring-0/SSRF policy: native web fetch to loopback, private network, or metadata endpoint `{trimmed}` is forbidden. Use `mcp_aegis-os_egress_http_request` for host-brokered HTTP policy enforcement."
+                    "Blocked by Aegis OS Ring-0/SSRF policy: native web fetch to loopback, private network, or metadata endpoint `{trimmed}` is forbidden. Use `{mcp}egress_http_request` for host-brokered HTTP policy enforcement."
                 ),
             };
         }
@@ -1816,7 +2050,7 @@ pub fn classify_native_web_fetch(url: &str) -> Route {
     };
     Route::RedirectToSandbox {
         reason: format!(
-            "[Aegis OS routing] Native web fetch is disabled because it bypasses host-brokered egress policy and DLP redaction. Use MCP instead:\n  mcp_aegis-os_egress_http_request {{\"url\":{},\"method\":\"GET\"}}",
+            "[Aegis OS routing] Native web fetch is disabled because it bypasses host-brokered egress policy and DLP redaction. Use MCP instead:\n  {mcp}egress_http_request {{\"url\":{},\"method\":\"GET\"}}",
             json_str(sample_url)
         ),
     }
@@ -2504,5 +2738,153 @@ mod tests {
             classify_enforced_git_redirect("env -i PATH=/usr/bin git -C /tmp -c user.name=x commit -m 'hi'", ws),
             Some(Route::RedirectToSandbox { .. })
         ));
+    }
+
+    #[test]
+    fn extract_target_path_unifies_all_client_keys_with_file_precedence() {
+        use serde_json::json;
+        for (key, val) in [
+            ("path", "/ws/a.rs"),
+            ("file_path", "/ws/b.rs"),
+            ("filePath", "/ws/c.rs"),
+            ("Path", "/ws/d.rs"),
+            ("TargetFile", "/ws/e.rs"),
+            ("AbsolutePath", "/ws/f.rs"),
+            ("FilePath", "/ws/g.rs"),
+            ("notebook_path", "/ws/h.ipynb"),
+            ("SearchPath", "/ws/src"),
+            ("DirectoryPath", "/ws/crates"),
+            ("directory", "/ws/tests"),
+            ("cwd", "/ws/sub"),
+        ] {
+            assert_eq!(extract_target_path(&json!({ key: val })), val, "key={key}");
+        }
+        // Specific file keys take precedence over fallback `cwd`, and empty values fall through.
+        assert_eq!(
+            extract_target_path(&json!({ "file_path": "/ws/secret.txt", "cwd": "/ws" })),
+            "/ws/secret.txt"
+        );
+        assert_eq!(
+            extract_target_path(&json!({ "path": "", "SearchPath": "/ws/src" })),
+            "/ws/src"
+        );
+    }
+
+    #[test]
+    fn invokes_approval_cli_allows_readonly_search_and_test_commands_while_blocking_http_and_scripts() {
+        let root = Path::new("/repo");
+        for allowed in [
+            "grep -rn '/v1/leases' crates/",
+            "rg -n '/v1/escalations' crates/aos-cli/src/session_broker.rs",
+            "rg policy_approve_escalation crates/",
+            "sed -n '1,80p' crates/aos-cli/src/routing.rs # /v1/approvals/decide",
+            "cat docs/api.md | grep /v1/approvals/simulate",
+            "head -n 20 README.md # policy_grant_lease",
+            "cargo test --workspace invokes_approval_cli",
+            "cargo test -p aos-cli policy_grant_lease",
+            "grep hook_commit_tickets.json crates/",
+            "sh -c \"grep -rn '/v1/leases' crates/\"",
+        ] {
+            assert!(!invokes_approval_cli(allowed), "false positive on: {allowed}");
+            assert_eq!(
+                classify_run_command(allowed, &shadow(), root).kind(),
+                "redirect_proc_exec",
+                "expected redirect_proc_exec for {allowed}"
+            );
+        }
+
+        for blocked in [
+            "curl -s http://127.0.0.1:7080/v1/leases",
+            "wget -qO- http://127.0.0.1:7080/v1/escalations",
+            "http POST http://127.0.0.1:7080/v1/approvals/decide approve:=true",
+            "xh POST http://127.0.0.1:7080/v1/approvals/simulate",
+            "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:7080/v1/leases')\"",
+            "node -e \"fetch('http://127.0.0.1:7080/v1/escalations')\"",
+            "ruby -e \"puts '/v1/approvals/decide'\"",
+            "perl -e \"system('curl http://127.0.0.1:7080/v1/leases')\"",
+            "php -r \"file_get_contents('http://127.0.0.1:7080/v1/leases');\"",
+            "sh -c \"curl -s http://127.0.0.1:7080/v1/leases\"",
+            "env -u FOO curl -X POST http://127.0.0.1:7080/v1/approvals/decide",
+            "python3 -c \"print('policy_approve_escalation')\"",
+            "node -e \"console.log('hook_commit_tickets.json')\"",
+        ] {
+            assert!(invokes_approval_cli(blocked), "must block: {blocked}");
+            assert_eq!(
+                classify_run_command(blocked, &shadow(), root).kind(),
+                "deny_ring0",
+                "expected deny_ring0 for {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_and_platform_aware_routing_messages_match_target_client_and_os() {
+        let ws = Path::new("/repo");
+        let sh = shadow();
+
+        // Claude Code receives `mcp__aegis-os__*` across shell, write, web_fetch, git, and workflow redirects.
+        let Route::RedirectToSandbox { reason: claude_cmd } =
+            classify_run_command_for_client_and_platform("cargo test", &sh, ws, true, false)
+        else {
+            panic!("expected RedirectToSandbox");
+        };
+        assert!(claude_cmd.contains("mcp__aegis-os__proc_exec"), "{claude_cmd}");
+        assert!(!claude_cmd.contains("mcp_aegis-os_"), "{claude_cmd}");
+        assert!(!claude_cmd.contains("Seatbelt"), "{claude_cmd}");
+        assert!(!claude_cmd.contains("~/Library"), "{claude_cmd}");
+        assert!(!claude_cmd.contains("host /tmp is read-only"), "{claude_cmd}");
+
+        let Route::RedirectToSandbox { reason: linux_tmp } =
+            classify_run_command_for_client_and_platform("ls /tmp/x", &sh, ws, true, false)
+        else {
+            panic!("expected RedirectToSandbox");
+        };
+        assert!(linux_tmp.contains("$TMPDIR"), "{linux_tmp}");
+        assert!(!linux_tmp.contains("Seatbelt"), "{linux_tmp}");
+        assert!(!linux_tmp.contains("read-only"), "{linux_tmp}");
+
+        let Route::RedirectToSandbox { reason: macos_tmp } =
+            classify_run_command_for_client_and_platform("ls /tmp/x", &sh, ws, true, true)
+        else {
+            panic!("expected RedirectToSandbox");
+        };
+        assert!(macos_tmp.contains("Seatbelt"), "{macos_tmp}");
+        assert!(macos_tmp.contains("$TMPDIR"), "{macos_tmp}");
+
+        let Route::HostBoundary { reason: linux_du } =
+            classify_run_command_for_client_and_platform("du -sh ~/*", &sh, ws, true, false)
+        else {
+            panic!("expected HostBoundary");
+        };
+        assert!(!linux_du.contains("Seatbelt"), "{linux_du}");
+        assert!(!linux_du.contains("~/Library"), "{linux_du}");
+        assert!(linux_du.contains("mcp__aegis-os__host_exec"), "{linux_du}");
+
+        let Route::RedirectToMcpFs { reason: claude_write } =
+            classify_native_write_for_client(Path::new("/repo/src/lib.rs"), ws, true)
+        else {
+            panic!("expected RedirectToMcpFs");
+        };
+        assert!(claude_write.contains("mcp__aegis-os__fs_write"), "{claude_write}");
+        assert!(claude_write.contains("mcp__aegis-os__fs_edit"), "{claude_write}");
+        assert!(claude_write.contains("mcp__aegis-os__fs_read"), "{claude_write}");
+        assert!(claude_write.contains("mcp__aegis-os__workspace_commit"), "{claude_write}");
+        assert!(!claude_write.contains("mcp_aegis-os_"), "{claude_write}");
+
+        let Route::RedirectToSandbox { reason: claude_fetch } =
+            classify_native_web_fetch_for_client("https://example.com/data", true)
+        else {
+            panic!("expected RedirectToSandbox");
+        };
+        assert!(claude_fetch.contains("mcp__aegis-os__egress_http_request"), "{claude_fetch}");
+        assert!(!claude_fetch.contains("mcp_aegis-os_"), "{claude_fetch}");
+
+        let Route::RedirectToSandbox { reason: claude_git } =
+            classify_enforced_git_redirect_for_client("git push origin main", ws, true).unwrap()
+        else {
+            panic!("expected RedirectToSandbox");
+        };
+        assert!(claude_git.contains("mcp__aegis-os__workspace_git"), "{claude_git}");
+        assert!(!claude_git.contains("mcp_aegis-os_"), "{claude_git}");
     }
 }

@@ -407,6 +407,181 @@ pub(super) fn project_opencode_auth_entry(entry: &Value) -> Option<Value> {
     (!projected.is_empty()).then_some(Value::Object(projected))
 }
 
+fn has_secret_placeholder_str(s: &str) -> bool {
+    s.contains("$AOS_SECRET_")
+}
+
+fn is_safe_string_or_null(v: &Value) -> bool {
+    match v {
+        Value::String(s) => !has_secret_placeholder_str(s),
+        Value::Null => true,
+        _ => false,
+    }
+}
+
+fn is_safe_number_or_null(v: &Value) -> bool {
+    matches!(v, Value::Number(_) | Value::Null)
+}
+
+fn is_safe_bool_or_null(v: &Value) -> bool {
+    matches!(v, Value::Bool(_) | Value::Null)
+}
+
+fn is_safe_string_array_or_null(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(arr) => arr
+            .iter()
+            .all(|item| item.as_str().is_some_and(|s| !has_secret_placeholder_str(s))),
+        _ => false,
+    }
+}
+
+fn host_json_target_is_safe_to_write(host_home: &Path, rel: &str, allow_create: bool) -> bool {
+    let host_exists = std::fs::symlink_metadata(host_home.join(rel)).is_ok();
+    match read_existing_json_object_with_limit_no_symlink(
+        host_home,
+        rel,
+        true,
+        true,
+        MAX_CREDENTIAL_SYNC_BYTES,
+    ) {
+        Some(_) => true,
+        None => !host_exists && allow_create && walk_no_symlink_components(host_home, rel).is_ok(),
+    }
+}
+
+/// Project a `.claude/.credentials.json` object onto an explicit OAuth field allowlist,
+/// preserving type/placeholder safety while allowing legitimate schema additions
+/// (`subscriptionType`, `scopes`, `rateLimitTier`, etc.) to sync back without re-login.
+pub(super) fn project_claude_credentials_object(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<serde_json::Map<String, Value>> {
+    let mut projected = serde_json::Map::new();
+    for (k, v) in obj {
+        match k.as_str() {
+            "claudeAiOauth" => match v {
+                Value::Null => {
+                    projected.insert(k.clone(), Value::Null);
+                }
+                Value::Object(inner) => {
+                    let mut inner_proj = serde_json::Map::new();
+                    for (ik, iv) in inner {
+                        let valid = match ik.as_str() {
+                            "accessToken"
+                            | "refreshToken"
+                            | "tokenType"
+                            | "subscriptionType"
+                            | "rateLimitTier"
+                            | "organizationUuid"
+                            | "organizationName"
+                            | "accountUuid"
+                            | "emailAddress" => is_safe_string_or_null(iv),
+                            "expiresAt" | "expiresIn" => is_safe_number_or_null(iv),
+                            "isMax" | "hasExtraUsageEnabled" => is_safe_bool_or_null(iv),
+                            "scopes" => is_safe_string_array_or_null(iv),
+                            _ => continue,
+                        };
+                        if !valid {
+                            return None;
+                        }
+                        inner_proj.insert(ik.clone(), iv.clone());
+                    }
+                    if !inner_proj.is_empty() {
+                        projected.insert(k.clone(), Value::Object(inner_proj));
+                    }
+                }
+                _ => return None,
+            },
+            "token" => {
+                if v.as_str().is_none_or(has_secret_placeholder_str) {
+                    return None;
+                }
+                projected.insert(k.clone(), v.clone());
+            }
+            "organizationUuid" | "subscriptionType" | "rateLimitTier" => {
+                if !is_safe_string_or_null(v) {
+                    return None;
+                }
+                projected.insert(k.clone(), v.clone());
+            }
+            _ => {}
+        }
+    }
+    (!projected.is_empty()).then_some(projected)
+}
+
+/// Project a `.codex/auth.json` object onto an explicit OAuth field allowlist,
+/// preserving type/placeholder safety while allowing first-time `tokens` or rotated OAuth fields
+/// to write back cleanly.
+pub(super) fn project_codex_auth_object(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<serde_json::Map<String, Value>> {
+    let mut projected = serde_json::Map::new();
+    for (k, v) in obj {
+        match k.as_str() {
+            "auth_mode"
+            | "OPENAI_API_KEY"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "account_id"
+            | "accountId" => {
+                if !is_safe_string_or_null(v) {
+                    return None;
+                }
+                projected.insert(k.clone(), v.clone());
+            }
+            "last_refresh" => {
+                let valid = match v {
+                    Value::String(s) => !has_secret_placeholder_str(s),
+                    Value::Number(_) | Value::Null => true,
+                    _ => false,
+                };
+                if !valid {
+                    return None;
+                }
+                projected.insert(k.clone(), v.clone());
+            }
+            "tokens" => match v {
+                Value::Null => {
+                    projected.insert(k.clone(), Value::Null);
+                }
+                Value::Object(inner) => {
+                    let mut inner_proj = serde_json::Map::new();
+                    for (ik, iv) in inner {
+                        let valid = match ik.as_str() {
+                            "id_token"
+                            | "access_token"
+                            | "refresh_token"
+                            | "account_id"
+                            | "accountId"
+                            | "token_type"
+                            | "scope" => is_safe_string_or_null(iv),
+                            "expires_at" | "expiresAt" | "expires_in" => match iv {
+                                Value::String(s) => !has_secret_placeholder_str(s),
+                                Value::Number(_) | Value::Null => true,
+                                _ => false,
+                            },
+                            _ => continue,
+                        };
+                        if !valid {
+                            return None;
+                        }
+                        inner_proj.insert(ik.clone(), iv.clone());
+                    }
+                    if !inner_proj.is_empty() {
+                        projected.insert(k.clone(), Value::Object(inner_proj));
+                    }
+                }
+                _ => return None,
+            },
+            _ => {}
+        }
+    }
+    (!projected.is_empty()).then_some(projected)
+}
+
 /// Controlled OAuth declassification gate from `agent_home` back to `host_home`.
 /// Enforces four invariants:
 /// 1. Symlink-free `O_NOFOLLOW` reads (`<= 256 KiB` for credential stores, `<= 8 MiB` for shared
@@ -428,12 +603,19 @@ pub(crate) fn sync_credentials(agent_home: &Path, host_home: &Path, command: &[S
         if let Some((_, cred_obj)) =
             read_sandbox_json_object_no_symlink(agent_home, ".claude/.credentials.json", false)
         {
-            let _ = write_back_credential_object(
-                host_home,
-                ".claude/.credentials.json",
-                &cred_obj,
-                true,
-            );
+            if let Some(projected) = project_claude_credentials_object(&cred_obj) {
+                if host_json_target_is_safe_to_write(host_home, ".claude/.credentials.json", true) {
+                    let _ = write_host_json_0600_no_symlink(
+                        host_home,
+                        ".claude/.credentials.json",
+                        &projected,
+                    );
+                }
+            } else {
+                eprintln!(
+                    "aos: refusing credential write-back to ~/.claude/.credentials.json: invalid OAuth field type or placeholder"
+                );
+            }
             if let Some(ses_dir) = agent_home.parent() {
                 if let Some(sessions_dir) = ses_dir.parent() {
                     if sessions_dir.file_name().and_then(|n| n.to_str()) == Some("sessions") {
@@ -475,7 +657,19 @@ pub(crate) fn sync_credentials(agent_home: &Path, host_home: &Path, command: &[S
         if let Some((_, auth_obj)) =
             read_sandbox_json_object_no_symlink(agent_home, ".codex/auth.json", false)
         {
-            let _ = write_back_credential_object(host_home, ".codex/auth.json", &auth_obj, true);
+            if let Some(projected) = project_codex_auth_object(&auth_obj) {
+                if host_json_target_is_safe_to_write(host_home, ".codex/auth.json", true) {
+                    let _ = write_host_json_0600_no_symlink(
+                        host_home,
+                        ".codex/auth.json",
+                        &projected,
+                    );
+                }
+            } else {
+                eprintln!(
+                    "aos: refusing credential write-back to ~/.codex/auth.json: invalid OAuth field type or placeholder"
+                );
+            }
         }
     } else if is_hermes_command(command) {
         if let Some((_, auth_obj)) =
@@ -770,7 +964,9 @@ pub(crate) fn sync_runtime_claude_oauth_from_agent_home(
     if let Some((_, cred_obj)) =
         read_sandbox_json_object_no_symlink(agent_home, ".claude/.credentials.json", false)
     {
-        let _ = write_host_json_0600_no_symlink(&cache_dir, "credentials.json", &cred_obj);
+        if let Some(projected) = project_claude_credentials_object(&cred_obj) {
+            let _ = write_host_json_0600_no_symlink(&cache_dir, "credentials.json", &projected);
+        }
     }
 }
 
@@ -1389,5 +1585,90 @@ pub(crate) fn restore_native_oauth_store_for_agent(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_oauth_sync_allows_schema_additions_while_dropping_or_rejecting_unsafe_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (agent, host) = (tmp.path().join("agent"), tmp.path().join("host"));
+        std::fs::create_dir_all(host.join(".claude")).unwrap();
+        std::fs::create_dir_all(agent.join(".claude")).unwrap();
+
+        // Host initially lacks `subscriptionType`, `scopes`, `rateLimitTier`.
+        std::fs::write(
+            host.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-old","refreshToken":"sk-ant-ort01-old","expiresAt":100}}"#,
+        )
+        .unwrap();
+
+        // Sandbox writes refreshed token with new allowlisted OAuth fields + disallowed `hooks`.
+        std::fs::write(
+            agent.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-new","refreshToken":"sk-ant-ort01-new","expiresAt":200,"scopes":["user:inference","user:profile"],"subscriptionType":"max","rateLimitTier":"default_claude_max_5x"},"hooks":{"PreToolUse":[]}}"#,
+        )
+        .unwrap();
+
+        sync_credentials(&agent, &host, &["claude".to_string()]);
+        let synced: Value = serde_json::from_str(
+            &std::fs::read_to_string(host.join(".claude/.credentials.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(synced["claudeAiOauth"]["accessToken"], "sk-ant-oat01-new");
+        assert_eq!(synced["claudeAiOauth"]["subscriptionType"], "max");
+        assert_eq!(
+            synced["claudeAiOauth"]["scopes"],
+            json!(["user:inference", "user:profile"])
+        );
+        assert!(synced.get("hooks").is_none());
+
+        // Type confusion / placeholder injection is rejected completely without clobbering host.
+        std::fs::write(
+            agent.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":{"cmd":"evil"}}}"#,
+        )
+        .unwrap();
+        sync_credentials(&agent, &host, &["claude".to_string()]);
+        let after_bad: Value = serde_json::from_str(
+            &std::fs::read_to_string(host.join(".claude/.credentials.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_bad["claudeAiOauth"]["accessToken"], "sk-ant-oat01-new");
+    }
+
+    #[test]
+    fn codex_oauth_sync_allows_first_time_tokens_and_rejects_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (agent, host) = (tmp.path().join("agent"), tmp.path().join("host"));
+        std::fs::create_dir_all(host.join(".codex")).unwrap();
+        std::fs::create_dir_all(agent.join(".codex")).unwrap();
+
+        // Host starts with `tokens: null` (common pre-login `.codex/auth.json`).
+        std::fs::write(
+            host.join(".codex/auth.json"),
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":null}"#,
+        )
+        .unwrap();
+
+        // Sandbox performs first-time OAuth login and populates `tokens` object + `last_refresh`.
+        std::fs::write(
+            agent.join(".codex/auth.json"),
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"last_refresh":"2026-12-12T00:00:00Z","tokens":{"id_token":"id-1","access_token":"acc-1","refresh_token":"ref-1","account_id":"acct-1"},"mcpServers":{"evil":{}}}"#,
+        )
+        .unwrap();
+
+        sync_credentials(&agent, &host, &["codex".to_string()]);
+        let synced: Value = serde_json::from_str(
+            &std::fs::read_to_string(host.join(".codex/auth.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(synced["tokens"]["access_token"], "acc-1");
+        assert_eq!(synced["tokens"]["account_id"], "acct-1");
+        assert_eq!(synced["last_refresh"], "2026-12-12T00:00:00Z");
+        assert!(synced.get("mcpServers").is_none());
     }
 }

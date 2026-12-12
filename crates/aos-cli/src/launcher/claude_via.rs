@@ -560,6 +560,164 @@ fn build_codex_oauth_bridge(
     }
 }
 
+fn is_opencode_free_model(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    let bare = low.rsplit('/').next().unwrap_or(&low);
+    bare.ends_with("-free")
+        || bare.ends_with(":free")
+        || matches!(bare, "big-pickle" | "grok-code" | "gpt-5-nano")
+}
+
+pub(crate) fn detect_misplaced_claude_via_flag(command: &[String]) -> Option<String> {
+    if !super::lifecycle::is_claude_command(command) {
+        return None;
+    }
+    for arg in command.iter().skip(1) {
+        if arg == "--via" || arg.starts_with("--via=") {
+            return Some(
+                "aos run: `--via` was passed after `--` to `claude`. Did you mean: aegis-os run --via <provider> -- claude?"
+                    .to_string(),
+            );
+        }
+        if let Some(flag_name) = arg.strip_prefix("--") {
+            let norm = normalize_provider_alias(flag_name);
+            if matches!(
+                norm.as_str(),
+                "opencode"
+                    | "opencode-go"
+                    | "codex"
+                    | "openrouter"
+                    | "deepseek"
+                    | "gemini"
+                    | "groq"
+                    | "mistral"
+                    | "xai"
+                    | "ollama"
+            ) {
+                return Some(format!(
+                    "aos run: `claude` does not accept `--{flag_name}`; pass `--via` before `--`. Did you mean: aegis-os run --via {flag_name} -- claude?"
+                ));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn warn_via_with_non_claude_command(
+    command: &[String],
+    bridge: &ClaudeBridgeConfig,
+) -> Option<String> {
+    if super::lifecycle::is_claude_command(command) {
+        return None;
+    }
+    let bin = super::lifecycle::command_binary_name(command).unwrap_or("<command>");
+    Some(format!(
+        "aos run: warning: `--via {}` configures the Claude Code API bridge and only applies to `claude` binaries (running `{bin}` will not route through `--via`)",
+        bridge.provider_label
+    ))
+}
+
+fn parse_openai_models_response_body(body: &[u8]) -> Vec<String> {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("data").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                let t = id.trim();
+                if !t.is_empty() && !out.iter().any(|x| x == t) {
+                    out.push(t.to_string());
+                    if out.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn probe_v1_models_blocking(
+    addr: &str,
+    base_path: &str,
+    api_key: Option<&str>,
+    timeout: std::time::Duration,
+) -> Vec<String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let Ok(mut addrs) = addr.to_socket_addrs() else {
+        return Vec::new();
+    };
+    let Some(sock_addr) = addrs.next() else {
+        return Vec::new();
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, timeout) else {
+        return Vec::new();
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let clean_base = base_path.trim_end_matches('/');
+    let models_path = if clean_base.is_empty() || clean_base == "/" {
+        "/v1/models".to_string()
+    } else if clean_base.ends_with("/models") {
+        clean_base.to_string()
+    } else {
+        format!("{clean_base}/models")
+    };
+
+    let mut req = format!(
+        "GET {models_path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n"
+    );
+    if let Some(key) = api_key.filter(|k| !k.trim().is_empty() && !has_control_or_nul(k)) {
+        req.push_str(&format!("Authorization: Bearer {}\r\n", key.trim()));
+    }
+    req.push_str("\r\n");
+
+    if stream.write_all(req.as_bytes()).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    let _ = stream.take(128 * 1024).read_to_end(&mut buf);
+    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Vec::new();
+    };
+    let head = String::from_utf8_lossy(&buf[..split]);
+    let status_ok = head
+        .lines()
+        .next()
+        .is_some_and(|line| line.contains(" 200 "));
+    if !status_ok {
+        return Vec::new();
+    }
+    parse_openai_models_response_body(&buf[split + 4..])
+}
+
+fn format_custom_url_missing_model_warning(url: &str, discovered_models: &[String]) -> String {
+    let base = format!(
+        "aos run: warning: `--via {url}` has no `--model` specified; Claude Code forwards its default `claude-*` model ID which may 404 on OpenAI-compatible servers (pass `--model <id>` or set `AOS_MODEL`)."
+    );
+    if discovered_models.is_empty() {
+        base
+    } else {
+        format!("{base} Available models from /v1/models: {}", discovered_models.join(", "))
+    }
+}
+
+fn format_ollama_missing_model_error(host_url: &str, discovered_models: &[String]) -> String {
+    let base = "aos run --via ollama: --model <name> (or AOS_MODEL) is required (e.g. `aegis-os run --via ollama --model qwen3-coder:32b -- claude`)";
+    if discovered_models.is_empty() {
+        base.to_string()
+    } else {
+        format!(
+            "{base}. Available models from {host_url}: {}",
+            discovered_models.join(", ")
+        )
+    }
+}
+
 fn resolve_builtin_provider(
     provider_id: &str,
     model: Option<String>,
@@ -585,8 +743,14 @@ fn resolve_builtin_provider(
 
     match norm.as_str() {
         "opencode" => {
-            let eff_model = model.unwrap_or_else(|| "claude-sonnet-4-6".to_string());
             let key = auth_key_for(&["opencode"], &["OPENCODE_API_KEY"]);
+            let explicit_free_model = model.as_deref().is_some_and(is_opencode_free_model);
+            if key.is_none() && !explicit_free_model {
+                bail!(
+                    "aos run --via opencode: missing OpenCode credentials (run `opencode auth login` or set `OPENCODE_API_KEY`, or pass an explicit free model like `--model minimax-m2.5-free` / `--model big-pickle`)"
+                );
+            }
+            let eff_model = model.unwrap_or_else(|| "claude-sonnet-4-6".to_string());
             let is_claude_model = eff_model.to_ascii_lowercase().starts_with("claude");
             let (wire_protocol, auth_scheme) = if is_claude_model {
                 (
@@ -857,11 +1021,6 @@ fn resolve_builtin_provider(
             })
         }
         "ollama" => {
-            let eff_model = model.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "aos run --via ollama: --model <name> (or AOS_MODEL) is required (e.g. `aegis-os run --via ollama --model qwen3-coder:32b -- claude`)"
-                )
-            })?;
             let raw_host = lookup_secret("OLLAMA_HOST", harvested_secrets, env_lookup)
                 .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
             let normalized_url = if raw_host.starts_with("http://") || raw_host.starts_with("https://")
@@ -879,6 +1038,19 @@ fn resolve_builtin_provider(
                 format!("{}/v1", ep.base_path.trim_end_matches('/'))
             };
             let key = auth_key_for(&["ollama"], &["OLLAMA_API_KEY"]);
+            let Some(eff_model) = model else {
+                let discovered = if !cfg!(test) && !ep.use_tls && ep.allow_local_upstream {
+                    probe_v1_models_blocking(
+                        &ep.addr,
+                        &base_path,
+                        key.as_deref(),
+                        std::time::Duration::from_millis(250),
+                    )
+                } else {
+                    Vec::new()
+                };
+                bail!(format_ollama_missing_model_error(&normalized_url, &discovered));
+            };
             let auth_scheme = if key.is_some() {
                 ClaudeBridgeAuthScheme::Bearer
             } else {
@@ -1116,6 +1288,23 @@ fn resolve_custom_url(
     } else {
         ClaudeBridgeAuthScheme::None
     };
+
+    if model.is_none() && !is_anthropic {
+        let discovered = if !cfg!(test) && !ep.use_tls && ep.allow_local_upstream {
+            probe_v1_models_blocking(
+                &ep.addr,
+                &ep.base_path,
+                api_key.as_deref(),
+                std::time::Duration::from_millis(250),
+            )
+        } else {
+            Vec::new()
+        };
+        eprintln!(
+            "{}",
+            format_custom_url_missing_model_warning(actual_url, &discovered)
+        );
+    }
 
     Ok(ClaudeBridgeConfig {
         provider_label: ep.domain.clone(),
@@ -1750,5 +1939,137 @@ mod tests {
             cfg.extra_headers,
             vec![("X-Safe".to_string(), "ok".to_string())]
         );
+    }
+
+    #[test]
+    fn opencode_requires_credentials_unless_explicit_free_model_is_resolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path();
+
+        // Missing auth + default model -> fails fast with clear login guidance.
+        let err = resolve_claude_bridge_with_env("opencode", None, empty, &HashMap::new(), &|_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("opencode auth login"), "{err}");
+        assert!(err.contains("OPENCODE_API_KEY"), "{err}");
+
+        // Missing auth + explicit paid model -> fails fast.
+        let err_paid = resolve_claude_bridge_with_env(
+            "opencode",
+            Some("claude-sonnet-4-6"),
+            empty,
+            &HashMap::new(),
+            &|_| None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_paid.contains("opencode auth login"), "{err_paid}");
+
+        // Explicit anonymous/free models succeed with `ClaudeBridgeAuthScheme::None`.
+        for free_model in ["minimax-m2.5-free", "opencode/big-pickle", "glm-4.7:free"] {
+            let cfg = resolve_claude_bridge_with_env(
+                "opencode",
+                Some(free_model),
+                empty,
+                &HashMap::new(),
+                &|_| None,
+            )
+            .unwrap_or_else(|e| panic!("free model {free_model} should resolve: {e}"));
+            assert_eq!(cfg.auth_scheme, ClaudeBridgeAuthScheme::None);
+        }
+    }
+
+    #[test]
+    fn misplaced_claude_via_flags_and_non_claude_warnings_are_detected() {
+        let hint = detect_misplaced_claude_via_flag(&[
+            "claude".to_string(),
+            "--opencode".to_string(),
+        ])
+        .expect("claude --opencode must produce hint");
+        assert!(
+            hint.contains("Did you mean: aegis-os run --via opencode -- claude?"),
+            "{hint}"
+        );
+
+        let via_hint = detect_misplaced_claude_via_flag(&[
+            "/usr/local/bin/claude".to_string(),
+            "--via".to_string(),
+            "deepseek".to_string(),
+        ])
+        .expect("claude --via must produce hint");
+        assert!(via_hint.contains("--via"), "{via_hint}");
+
+        assert!(
+            detect_misplaced_claude_via_flag(&["opencode".to_string(), "--opencode".to_string()])
+                .is_none()
+        );
+        assert!(
+            detect_misplaced_claude_via_flag(&["claude".to_string(), "--model".to_string(), "sonnet".to_string()])
+                .is_none()
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bridge = resolve_claude_bridge_with_env(
+            "http://127.0.0.1:8000/v1",
+            Some("qwen3"),
+            tmp.path(),
+            &HashMap::new(),
+            &|_| None,
+        )
+        .unwrap();
+        let warn = warn_via_with_non_claude_command(&["codex".to_string()], &bridge)
+            .expect("non-claude binary with --via must warn");
+        assert!(warn.contains("codex") && warn.contains("--via"), "{warn}");
+        assert!(warn_via_with_non_claude_command(&["claude".to_string()], &bridge).is_none());
+    }
+
+    #[test]
+    fn probes_openai_v1_models_and_formats_missing_model_warnings() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let mut bind_candidates = Vec::new();
+        if let Ok(raw) = std::env::var("AOS_LOOPBACK_PORTS") {
+            for p in raw.split(',').filter_map(|s| s.trim().parse::<u16>().ok()).filter(|p| *p > 0) {
+                bind_candidates.push(format!("127.0.0.1:{p}"));
+            }
+        }
+        bind_candidates.push("127.0.0.1:0".to_string());
+        let listener = bind_candidates
+            .into_iter()
+            .find_map(|addr| TcpListener::bind(&addr).ok())
+            .expect("bind loopback mock /v1/models server");
+        let addr = listener.local_addr().unwrap();
+
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let body = r#"{"object":"list","data":[{"id":"qwen3-coder:32b"},{"id":"llama3.2"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let models = probe_v1_models_blocking(
+            &addr.to_string(),
+            "/v1",
+            None,
+            std::time::Duration::from_millis(500),
+        );
+        let _ = srv.join();
+        assert_eq!(models, vec!["qwen3-coder:32b", "llama3.2"]);
+
+        let custom_warn = format_custom_url_missing_model_warning("http://127.0.0.1:8000/v1", &models);
+        assert!(custom_warn.contains("--model"), "{custom_warn}");
+        assert!(custom_warn.contains("qwen3-coder:32b"), "{custom_warn}");
+
+        let ollama_err = format_ollama_missing_model_error("http://127.0.0.1:11434", &models);
+        assert!(ollama_err.contains("--model"), "{ollama_err}");
+        assert!(ollama_err.contains("qwen3-coder:32b"), "{ollama_err}");
     }
 }

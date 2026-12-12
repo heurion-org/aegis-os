@@ -758,8 +758,14 @@ pub(super) async fn start_egress(
     if reg_engine.is_some() {
         gateway.set_registry_engine(reg_engine).await;
     }
+    if let Some(hint) = claude_via::detect_misplaced_claude_via_flag(command) {
+        eprintln!("{hint}");
+    }
     let mut allowed_domains = default_egress_allow_domains_with_registry(registry_enabled);
     if let Some(bridge) = claude_bridge {
+        if let Some(warn) = claude_via::warn_via_with_non_claude_command(command, bridge) {
+            eprintln!("{warn}");
+        }
         if !allowed_domains
             .iter()
             .any(|d| d.eq_ignore_ascii_case(&bridge.upstream_domain))
@@ -767,6 +773,16 @@ pub(super) async fn start_egress(
             allowed_domains.push(bridge.upstream_domain.clone());
         }
         gateway.set_claude_bridge(Some(bridge.clone())).await;
+    }
+    if let Some(hint) = macos_missing_claude_credentials_hint(
+        cfg!(target_os = "macos"),
+        command,
+        host_home,
+        agent_home,
+        harvested_secrets,
+        claude_bridge.is_some(),
+    ) {
+        eprintln!("{hint}");
     }
     gateway
         .allow_domains(&identity.org_id, allowed_domains)
@@ -1091,6 +1107,33 @@ pub(super) fn opencode_l7_config_content(proxy: &str, existing: Option<&str>) ->
     serde_json::to_string(&root).unwrap_or_else(|_| "{}".to_string())
 }
 
+pub(super) fn macos_missing_claude_credentials_hint(
+    is_macos: bool,
+    command: &[String],
+    host_home: &Path,
+    agent_home: &Path,
+    harvested_secrets: &std::collections::HashMap<String, String>,
+    has_claude_bridge: bool,
+) -> Option<&'static str> {
+    if !is_macos || has_claude_bridge || !is_claude_command(command) {
+        return None;
+    }
+    let has_anthropic_secret = harvested_secrets.contains_key("ANTHROPIC_API_KEY")
+        || harvested_secrets.contains_key("ANTHROPIC_AUTH_TOKEN")
+        || harvested_secrets.contains_key("CLAUDE_CODE_OAUTH_TOKEN");
+    if has_anthropic_secret {
+        return None;
+    }
+    if host_home.join(".claude/.credentials.json").is_file()
+        || agent_home.join(".claude/.credentials.json").is_file()
+    {
+        return None;
+    }
+    Some(
+        "aos run: hint: no ~/.claude/.credentials.json or ANTHROPIC_API_KEY found; if your Claude login is stored in macOS Keychain, re-run with `AOS_MACOS_KEYCHAIN_BRIDGE=1` (or run `claude login` inside the session).",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,5 +1186,83 @@ mod tests {
         assert!(tightened.iter().any(|d| d == "api.anthropic.com"));
         assert!(tightened.iter().any(|d| d == "static.crates.io"));
         assert!(tightened.iter().any(|d| d == "files.pythonhosted.org"));
+    }
+
+    #[test]
+    fn macos_missing_claude_credentials_hint_triggers_only_when_appropriate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let agent = tmp.path().join("agent");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::create_dir_all(&agent).unwrap();
+        let claude_cmd = vec!["claude".to_string()];
+        let empty_secrets = std::collections::HashMap::new();
+
+        // Missing creds on macOS -> emits 1-line hint.
+        let hint = macos_missing_claude_credentials_hint(
+            true,
+            &claude_cmd,
+            &host,
+            &agent,
+            &empty_secrets,
+            false,
+        )
+        .expect("should warn on macOS with no creds");
+        assert!(hint.contains("AOS_MACOS_KEYCHAIN_BRIDGE=1"), "{hint}");
+        assert!(hint.contains("claude login"), "{hint}");
+
+        // Non-macOS, --via bridge, non-claude binary, or API key -> None.
+        assert!(macos_missing_claude_credentials_hint(
+            false,
+            &claude_cmd,
+            &host,
+            &agent,
+            &empty_secrets,
+            false,
+        )
+        .is_none());
+        assert!(macos_missing_claude_credentials_hint(
+            true,
+            &claude_cmd,
+            &host,
+            &agent,
+            &empty_secrets,
+            true,
+        )
+        .is_none());
+        assert!(macos_missing_claude_credentials_hint(
+            true,
+            &["codex".to_string()],
+            &host,
+            &agent,
+            &empty_secrets,
+            false,
+        )
+        .is_none());
+
+        let mut with_key = std::collections::HashMap::new();
+        with_key.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-123".to_string());
+        assert!(macos_missing_claude_credentials_hint(
+            true,
+            &claude_cmd,
+            &host,
+            &agent,
+            &with_key,
+            false,
+        )
+        .is_none());
+
+        // Cached `.claude/.credentials.json` in agent_home suppresses hint.
+        std::fs::create_dir_all(agent.join(".claude")).unwrap();
+        std::fs::write(agent.join(".claude/.credentials.json"), "{}").unwrap();
+        assert!(macos_missing_claude_credentials_hint(
+            true,
+            &claude_cmd,
+            &host,
+            &agent,
+            &empty_secrets,
+            false,
+        )
+        .is_none());
     }
 }

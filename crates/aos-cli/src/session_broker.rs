@@ -2161,17 +2161,9 @@ fn effect_for_tool_with_session(
     session_dir: &Path,
 ) -> Option<Effect> {
     let tool_l = tool.to_ascii_lowercase();
-    let path = input
-        .get("path")
-        .or_else(|| input.get("file_path"))
-        .or_else(|| input.get("filePath"))
-        .or_else(|| input.get("Path"))
-        .or_else(|| input.get("AbsolutePath"))
-        .or_else(|| input.get("TargetFile"))
-        .or_else(|| input.get("FilePath"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let scope_path = if path.is_empty() || path.starts_with('/') || path.starts_with("~/") {
+    let path = crate::routing::extract_target_path(input);
+    let is_empty_path = path.trim().is_empty();
+    let scope_path = if is_empty_path || path.starts_with('/') || path.starts_with("~/") {
         path.to_string()
     } else {
         format!(
@@ -2180,9 +2172,13 @@ fn effect_for_tool_with_session(
             path.trim_start_matches("./")
         )
     };
+    let is_search_or_list_read = matches!(
+        tool_l.as_str(),
+        "glob" | "grep" | "ls" | "list" | "find_by_name" | "grep_search" | "list_dir"
+    );
     let kind = match tool_l.as_str() {
         "read" | "read_file" | "fs_read" | "view" | "view_file" | "glob" | "grep" | "ls"
-        | "list" => EffectKind::FsRead,
+        | "list" | "find_by_name" | "grep_search" | "list_dir" => EffectKind::FsRead,
         "write"
         | "write_file"
         | "write_to_file"
@@ -2209,10 +2205,22 @@ fn effect_for_tool_with_session(
         }
         _ => return None,
     };
-    let scope = if matches!(kind, EffectKind::ProcExec | EffectKind::NetRequest) && path.is_empty() {
+    let check_protected_client_config = matches!(
+        kind,
+        EffectKind::FsWrite | EffectKind::FsDelete | EffectKind::BinaryWrite
+    );
+    let scope = if (matches!(kind, EffectKind::ProcExec | EffectKind::NetRequest)
+        || is_search_or_list_read)
+        && is_empty_path
+    {
         ResourceScope::Shadow
     } else {
-        scope_for_path_with_session(&scope_path, session, session_dir)
+        scope_for_path_with_effect(
+            &scope_path,
+            session,
+            session_dir,
+            check_protected_client_config,
+        )
     };
     let artifact_kind = match kind {
         EffectKind::BinaryWrite => ArtifactKind::Binary,
@@ -2255,13 +2263,18 @@ fn effect_for_tool_with_session(
     ))
 }
 
-fn is_credential_or_ring0_path(raw: &str, norm_s: &str) -> bool {
+fn is_credential_or_ring0_path(
+    raw: &str,
+    norm_s: &str,
+    check_protected_client_config: bool,
+) -> bool {
     const RELATIVE_CRED_PREFIXES: &[&str] = &[".ssh/", ".aws/", ".gnupg/", ".kube/"];
     for candidate in [raw, norm_s] {
         let lower = aos_policy::ring0::normalize_for_match(candidate);
         if aos_policy::ring0::contains_credential_marker(&lower)
             || aos_policy::ring0::contains_runtime_state_marker(&lower)
-            || aos_policy::ring0::contains_protected_client_config_marker(&lower)
+            || (check_protected_client_config
+                && aos_policy::ring0::contains_protected_client_config_marker(&lower))
             || RELATIVE_CRED_PREFIXES.iter().any(|p| lower.contains(p))
             || aos_core::security::is_dotenv_secret_path(candidate)
             || lower.ends_with("/.ssh")
@@ -2306,16 +2319,26 @@ fn canonicalize_strict_lossy(p: &Path) -> Option<PathBuf> {
     Some(base)
 }
 
+#[cfg(test)]
 fn scope_for_path_with_session(
     path: &str,
     session: &BrokerSession,
     session_dir: &Path,
 ) -> ResourceScope {
+    scope_for_path_with_effect(path, session, session_dir, true)
+}
+
+fn scope_for_path_with_effect(
+    path: &str,
+    session: &BrokerSession,
+    session_dir: &Path,
+    check_protected_client_config: bool,
+) -> ResourceScope {
     if path.is_empty() {
         return ResourceScope::HostHome;
     }
     let Some(norm) = canonicalize_strict_lossy(Path::new(path)) else {
-        if is_credential_or_ring0_path(path, path) {
+        if is_credential_or_ring0_path(path, path, check_protected_client_config) {
             return ResourceScope::Credential;
         }
         return ResourceScope::HostHome;
@@ -2325,7 +2348,7 @@ fn scope_for_path_with_session(
     // Check credentials and Ring-0 runtime state BEFORE shadow/workspace prefixes so
     // lexical traversal like `/workspace/../../.ssh/id_rsa` or `agent_home/.gemini/oauth_creds.json`
     // can never be classified as Shadow or ProjectRo.
-    if is_credential_or_ring0_path(path, &norm_s)
+    if is_credential_or_ring0_path(path, &norm_s, check_protected_client_config)
         || norm_s == "/run/aegis/control"
         || norm_s.starts_with("/run/aegis/control/")
     {
@@ -3866,7 +3889,6 @@ print("BROKER_PROBE_DONE")
         for case_path in [
             "/Users/alice/.SSH/id_rsa",
             "/Users/alice/.docker/config.json",
-            "/Users/alice/.GEMINI/config/hooks.json",
         ] {
             let eff = effect_for_tool_with_session(
                 "read_file",
@@ -3881,6 +3903,24 @@ print("BROKER_PROBE_DONE")
                 "expected Credential scope for {case_path}"
             );
         }
+
+        // Protected client configs are Credential-scoped for writes/deletes, but NOT for read-only inspection.
+        let write_hooks = effect_for_tool_with_session(
+            "write_file",
+            &json!({ "Path": "/Users/alice/.GEMINI/config/hooks.json" }),
+            &session,
+            session_dir,
+        )
+        .unwrap();
+        assert_eq!(write_hooks.scope, ResourceScope::Credential);
+        let delete_hooks = effect_for_tool_with_session(
+            "delete_file",
+            &json!({ "Path": "/Users/alice/.GEMINI/config/hooks.json" }),
+            &session,
+            session_dir,
+        )
+        .unwrap();
+        assert_eq!(delete_hooks.scope, ResourceScope::Credential);
     }
 
     async fn bind_test_loopback_listener() -> TcpListener {
@@ -4161,5 +4201,140 @@ print("BROKER_PROBE_DONE")
 
         let empty_fs = effect_for_tool_with_session("write_file", &json!({}), &session, tmp.path()).unwrap();
         assert_eq!(empty_fs.scope, ResourceScope::HostHome);
+    }
+
+    #[test]
+    fn glob_grep_empty_path_defaults_to_shadow_and_repo_config_reads_are_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let shadow = tmp.path().join("shadow");
+        let agent_home = tmp.path().join("agent_home");
+        std::fs::create_dir_all(ws.join(".vscode")).unwrap();
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::create_dir_all(&agent_home).unwrap();
+        let session = BrokerSession {
+            session_id: "ses_glob_cfg".to_string(),
+            mode: "implement".to_string(),
+            enforcement: "enforced".to_string(),
+            workspace: ws.to_string_lossy().to_string(),
+            shadow: shadow.to_string_lossy().to_string(),
+            agent_home: agent_home.to_string_lossy().to_string(),
+        };
+
+        // 1. Omitted/empty path in glob/grep/ls/list/find_by_name/grep_search/list_dir -> ResourceScope::Shadow.
+        for tool in [
+            "glob",
+            "Glob",
+            "grep",
+            "Grep",
+            "ls",
+            "list",
+            "find_by_name",
+            "grep_search",
+            "list_dir",
+        ] {
+            let eff = effect_for_tool_with_session(
+                tool,
+                &json!({ "pattern": "**/*.rs" }),
+                &session,
+                tmp.path(),
+            )
+            .unwrap();
+            assert_eq!(eff.kind, EffectKind::FsRead, "tool={tool}");
+            assert_eq!(
+                eff.scope,
+                ResourceScope::Shadow,
+                "empty path for {tool} must default to Shadow, not HostHome"
+            );
+        }
+
+        // 2. Unified path argument keys (`SearchPath`, `DirectoryPath`, `directory`, `cwd`, `notebook_path`).
+        let search_cred = effect_for_tool_with_session(
+            "find_by_name",
+            &json!({ "SearchPath": "~/.ssh" }),
+            &session,
+            tmp.path(),
+        )
+        .unwrap();
+        assert_eq!(search_cred.scope, ResourceScope::Credential);
+
+        let dir_host = effect_for_tool_with_session(
+            "list_dir",
+            &json!({ "DirectoryPath": "/Users/alice/Documents" }),
+            &session,
+            tmp.path(),
+        )
+        .unwrap();
+        assert_eq!(dir_host.scope, ResourceScope::HostHome);
+
+        let dir_ws = effect_for_tool_with_session(
+            "grep_search",
+            &json!({ "directory": "src" }),
+            &session,
+            tmp.path(),
+        )
+        .unwrap();
+        assert_ne!(dir_ws.scope, ResourceScope::HostHome);
+        assert_ne!(dir_ws.scope, ResourceScope::Credential);
+
+        let nb_cred = effect_for_tool_with_session(
+            "NotebookEdit",
+            &json!({ "notebook_path": "/Users/alice/.ssh/nb.ipynb" }),
+            &session,
+            tmp.path(),
+        )
+        .unwrap();
+        assert_eq!(nb_cred.scope, ResourceScope::Credential);
+
+        // 3. Repo config files are readable (`Read`/`read_file`), while writes/deletes stay Credential-blocked.
+        for rel in [
+            ".mcp.json",
+            "opencode.json",
+            ".vscode/mcp.json",
+            ".claude/settings.json",
+            ".git/config",
+        ] {
+            let abs = ws.join(rel);
+            let read_eff = effect_for_tool_with_session(
+                "Read",
+                &json!({ "file_path": abs.to_string_lossy() }),
+                &session,
+                tmp.path(),
+            )
+            .unwrap();
+            assert!(
+                matches!(read_eff.scope, ResourceScope::Shadow | ResourceScope::ProjectRo),
+                "read of repo config {rel} should be allowed (got {:?})",
+                read_eff.scope
+            );
+
+            let write_eff = effect_for_tool_with_session(
+                "write_file",
+                &json!({ "path": abs.to_string_lossy() }),
+                &session,
+                tmp.path(),
+            )
+            .unwrap();
+            assert_eq!(
+                write_eff.scope,
+                ResourceScope::Credential,
+                "write to protected config {rel} must stay Credential-blocked"
+            );
+
+            let del_eff = effect_for_tool_with_session(
+                "delete_file",
+                &json!({ "path": abs.to_string_lossy() }),
+                &session,
+                tmp.path(),
+            )
+            .unwrap();
+            assert_eq!(
+                del_eff.scope,
+                ResourceScope::Credential,
+                "delete of protected config {rel} must stay Credential-blocked"
+            );
+        }
     }
 }
