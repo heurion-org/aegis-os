@@ -502,7 +502,12 @@ async fn main() -> anyhow::Result<()> {
     let runtime_dir = cli.runtime_dir.clone();
 
     match cli.command {
-        Commands::Status { session, json } => {
+        Commands::Status {
+            session_id,
+            session,
+            json,
+        } => {
+            let session = session.or(session_id);
             launcher::status(&runtime_dir, session.as_deref(), json)?;
         }
 
@@ -511,16 +516,23 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Diff {
+            session_id,
             session,
             render,
             names_only,
             json,
         } => {
+            let session = session.or(session_id);
             let show_unified = render || !names_only;
             launcher::diff(&runtime_dir, session.as_deref(), show_unified, json).await?;
         }
 
-        Commands::Verify { session, cmd } => {
+        Commands::Verify {
+            session_id,
+            session,
+            cmd,
+        } => {
+            let session = session.or(session_id);
             launcher::verify(&runtime_dir, session.as_deref(), cmd.as_deref()).await?;
         }
 
@@ -536,6 +548,7 @@ async fn main() -> anyhow::Result<()> {
         },
 
         Commands::Commit {
+            session_id,
             session,
             paths,
             allow_sensitive,
@@ -544,6 +557,7 @@ async fn main() -> anyhow::Result<()> {
             keep_shadow,
             overwrite_binaries,
         } => {
+            let session = session.or(session_id);
             let filter = if paths.is_empty() { None } else { Some(paths) };
             launcher::commit_with_full_options(
                 &runtime_dir,
@@ -558,11 +572,20 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         }
 
-        Commands::Discard { session, yes } => {
+        Commands::Discard {
+            session_id,
+            session,
+            yes,
+        } => {
+            let session = session.or(session_id);
             launcher::discard_with_options(&runtime_dir, session.as_deref(), yes)?;
         }
 
-        Commands::Why { session } => {
+        Commands::Why {
+            session_id,
+            session,
+        } => {
+            let session = session.or(session_id);
             launcher::why(&runtime_dir, session.as_deref())?;
         }
 
@@ -922,19 +945,39 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         }
 
+        Commands::Console {
+            port,
+            tab,
+            no_browser,
+            allow_local_http,
+        } => {
+            mcp_guard::run_local_console(
+                &cli.runtime_dir,
+                &workspace,
+                &identity,
+                port,
+                &tab,
+                no_browser,
+                allow_local_http,
+            )
+            .await?;
+        }
+
         Commands::Approve {
             escalation_id,
             grant_lease,
             ttl_secs,
             deny,
+            list,
             code,
             web,
         } => {
-            cloud::handle_unified_approve(
+            handle_approve_command(
                 escalation_id,
                 grant_lease,
                 ttl_secs,
                 deny,
+                list,
                 code,
                 web,
                 &identity,
@@ -2061,14 +2104,331 @@ async fn run_memory_gateway_command(
     Ok(())
 }
 
-fn build_config_show_report(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingApprovalItem {
+    kind: &'static str,
+    id: String,
+    scope: String,
+    action: String,
+    detail: String,
+}
+
+fn collect_session_commit_tickets(runtime_dir: &Path) -> Vec<(String, i64, Value)> {
+    let mut out = Vec::new();
+    let sessions_dir = runtime_dir.join("sessions");
+    let Ok(entries) = std::fs::read_dir(&sessions_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let approval_path = entry.path().join("approval.json");
+        let Ok(raw) = std::fs::read_to_string(&approval_path) else {
+            continue;
+        };
+        let Ok(ticket) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let ses_name = entry.file_name().to_string_lossy().to_string();
+        let created_at_ms = ticket
+            .get("created_at_ms")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        out.push((ses_name, created_at_ms, ticket));
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+fn has_session_commit_ticket(runtime_dir: &Path, id: &str) -> bool {
+    collect_session_commit_tickets(runtime_dir)
+        .into_iter()
+        .any(|(_, _, ticket)| {
+            ticket.get("escalation_id").and_then(|v| v.as_str()) == Some(id)
+        })
+}
+
+fn latest_pending_session_commit_ticket_id(runtime_dir: &Path) -> Option<String> {
+    collect_session_commit_tickets(runtime_dir)
+        .into_iter()
+        .rev()
+        .find_map(|(_, _, ticket)| {
+            let pending = ticket
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pending")
+                .eq_ignore_ascii_case("pending");
+            if !pending {
+                return None;
+            }
+            ticket
+                .get("escalation_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
+async fn collect_local_pending_approvals(
+    runtime_dir: &Path,
+    org_id: &str,
+) -> anyhow::Result<Vec<PendingApprovalItem>> {
+    let kernel = AegisRuntimeKernel::new(runtime_dir).await?;
+    let mut items = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for (ses_name, _, ticket) in collect_session_commit_tickets(runtime_dir) {
+        let status = ticket
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending");
+        if !status.eq_ignore_ascii_case("pending") {
+            continue;
+        }
+        let Some(id) = ticket
+            .get("escalation_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let action = ticket
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("workspace.commit")
+            .to_string();
+        let path_count = ticket
+            .get("paths")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let evidence = ticket
+            .get("evidence_hash")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|h| {
+                let short: String = h.chars().take(16).collect();
+                format!("{path_count} path(s), hash={short}")
+            })
+            .unwrap_or_else(|| format!("{path_count} path(s)"));
+        seen_ids.insert(id.to_string());
+        items.push(PendingApprovalItem {
+            kind: "commit",
+            id: id.to_string(),
+            scope: ses_name,
+            action,
+            detail: evidence,
+        });
+    }
+
+    for esc in kernel.policy.list_escalations("*").await? {
+        if esc.status != aos_core::EscalationStatus::Pending {
+            continue;
+        }
+        if seen_ids.contains(&esc.escalation_id) {
+            continue;
+        }
+        seen_ids.insert(esc.escalation_id.clone());
+        let detail = if esc.reason.trim().is_empty() {
+            esc.target_resource.clone()
+        } else {
+            format!("{} ({})", esc.target_resource, esc.reason)
+        };
+        items.push(PendingApprovalItem {
+            kind: "policy",
+            id: esc.escalation_id,
+            scope: format!("{}/{}", esc.org_id, esc.agent_id),
+            action: esc.action,
+            detail,
+        });
+    }
+
+    for ticket in kernel
+        .mcp_firewall
+        .list_outbox_tickets(
+            Some(org_id),
+            Some(aos_mcp_gateway::mcp_firewall::OutboxStatus::Pending),
+        )
+        .await
+    {
+        items.push(PendingApprovalItem {
+            kind: "outbox",
+            id: ticket.ticket_id,
+            scope: format!("{}/{}", ticket.org_id, ticket.server_id),
+            action: ticket.tool_name,
+            detail: ticket.payload_sha256.chars().take(16).collect(),
+        });
+    }
+
+    Ok(items)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_approve_command(
+    escalation_id: Option<String>,
+    grant_lease: bool,
+    ttl_secs: u64,
+    deny: bool,
+    list: bool,
+    code: Option<String>,
+    web: bool,
+    identity: &AgentIdentity,
+    workspace: &Path,
+    runtime_dir: &Path,
+) -> anyhow::Result<()> {
+    let canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let is_cloud = cloud::resolve_active_cloud_binding(runtime_dir, &canon).is_some();
+
+    if list {
+        if is_cloud {
+            return cloud::handle_cloud_command(
+                cloud::CloudAction::Approvals,
+                identity,
+                &canon,
+                runtime_dir,
+            )
+            .await;
+        }
+        let items = collect_local_pending_approvals(runtime_dir, &identity.org_id).await?;
+        if items.is_empty() {
+            println!("No pending policy escalations or commit approval tickets.");
+            return Ok(());
+        }
+        println!(
+            "{:<10} {:<18} {:<22} {:<20} DETAIL",
+            "KIND", "ID", "SCOPE", "ACTION"
+        );
+        for item in items {
+            println!(
+                "{:<10} {:<18} {:<22} {:<20} {}",
+                item.kind, item.id, item.scope, item.action, item.detail
+            );
+        }
+        return Ok(());
+    }
+
+    if !is_cloud {
+        if web {
+            return mcp_guard::run_local_console(
+                runtime_dir,
+                &canon,
+                identity,
+                7819,
+                "approve",
+                false,
+                false,
+            )
+            .await;
+        }
+
+        let explicit_id = escalation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(id) = explicit_id {
+            if !id.starts_with("esc-") && !id.starts_with("outbox-") {
+                return launcher::approval_decide(runtime_dir, id, !deny).await;
+            }
+            if id.starts_with("esc-") && has_session_commit_ticket(runtime_dir, id) {
+                let kernel = AegisRuntimeKernel::new(runtime_dir).await?;
+                let in_policy = kernel
+                    .policy
+                    .list_escalations("*")
+                    .await?
+                    .iter()
+                    .any(|e| e.escalation_id == id);
+                if !in_policy {
+                    return launcher::approval_decide(runtime_dir, id, !deny).await;
+                }
+            }
+        } else {
+            let kernel = AegisRuntimeKernel::new(runtime_dir).await?;
+            let has_pending_esc = kernel
+                .policy
+                .list_escalations("*")
+                .await?
+                .iter()
+                .any(|e| e.status == aos_core::EscalationStatus::Pending);
+            let has_pending_outbox = !kernel
+                .mcp_firewall
+                .list_outbox_tickets(
+                    Some(&identity.org_id),
+                    Some(aos_mcp_gateway::mcp_firewall::OutboxStatus::Pending),
+                )
+                .await
+                .is_empty();
+            if !has_pending_esc && !has_pending_outbox {
+                if let Some(ticket_id) = latest_pending_session_commit_ticket_id(runtime_dir) {
+                    return launcher::approval_decide(runtime_dir, &ticket_id, !deny).await;
+                }
+            }
+        }
+    }
+
+    cloud::handle_unified_approve(
+        escalation_id,
+        grant_lease,
+        ttl_secs,
+        deny,
+        code,
+        web,
+        identity,
+        workspace,
+        runtime_dir,
+    )
+    .await
+}
+
+const LEGACY_ENV_REPLACEMENTS: &[(&str, &str)] = &[
+    ("AEGIS_VM_IMAGE_BASE_URL", "AOS_VM_IMAGE_BASE_URL"),
+    ("AEGIS_VM_REQUIRE_SIGNATURE", "AOS_VM_REQUIRE_SIGNATURE"),
+    ("AEGIS_GITHUB_API_BASE", "AOS_GITHUB_API_BASE"),
+    ("AEGIS_RELEASE_BASE_URL", "AOS_RELEASE_BASE_URL"),
+    ("AEGIS_CLOUD_ENDPOINT", "AOS_CLOUD_ENDPOINT"),
+    (
+        "AEGIS_ALLOW_NESTED_TEST_SANDBOX",
+        "AOS_ALLOW_NESTED_TEST_SANDBOX",
+    ),
+];
+
+fn detect_deprecated_env_vars_with<F>(get_var: F) -> Vec<Value>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut warnings = Vec::new();
+    for (legacy, canonical) in LEGACY_ENV_REPLACEMENTS {
+        if get_var(legacy).is_some_and(|v| !v.trim().is_empty()) {
+            let canonical_set = get_var(canonical).is_some_and(|v| !v.trim().is_empty());
+            let message = if canonical_set {
+                format!(
+                    "Legacy `{legacy}` is set and ignored because canonical `{canonical}` is set; unset `{legacy}`."
+                )
+            } else {
+                format!("Legacy `{legacy}` is deprecated; use canonical `{canonical}` instead.")
+            };
+            warnings.push(json!({
+                "legacy": legacy,
+                "canonical": canonical,
+                "canonical_set": canonical_set,
+                "message": message,
+            }));
+        }
+    }
+    warnings
+}
+
+fn build_config_show_report_with_env<F>(
     identity: &AgentIdentity,
     raw_org: &str,
     client: &str,
     workspace: &Path,
     runtime_dir: &Path,
     org_info: Option<&aos_core::session::ResolvedOrgInfo>,
-) -> Value {
+    get_var: F,
+) -> Value
+where
+    F: Fn(&str) -> Option<String>,
+{
     let workspace_id = aos_core::session::workspace_id_for_path(workspace);
     let ws_cfg_path = workspace.join(".aegis/workspace.json");
     let workspace_profile = std::fs::read_to_string(&ws_cfg_path)
@@ -2084,11 +2444,11 @@ fn build_config_show_report(
     };
     let host_config_path = runtime_dir.join("config.toml");
     let cloud_bindings_path = runtime_dir.join("cloud_bindings.json");
-    let mcp_tool_profile = std::env::var("AOS_MCP_TOOL_PROFILE")
-        .ok()
+    let mcp_tool_profile = get_var("AOS_MCP_TOOL_PROFILE")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "core".to_string());
+    let deprecated_env_vars = detect_deprecated_env_vars_with(&get_var);
     let org_source = if raw_org != "auto" && !raw_org.is_empty() {
         "cli:--org".to_string()
     } else {
@@ -2126,7 +2486,27 @@ fn build_config_show_report(
         },
         "mcp_tool_profile": mcp_tool_profile,
         "telemetry_disabled": telemetry::is_telemetry_disabled(),
+        "deprecated_env_vars": deprecated_env_vars,
     })
+}
+
+fn build_config_show_report(
+    identity: &AgentIdentity,
+    raw_org: &str,
+    client: &str,
+    workspace: &Path,
+    runtime_dir: &Path,
+    org_info: Option<&aos_core::session::ResolvedOrgInfo>,
+) -> Value {
+    build_config_show_report_with_env(
+        identity,
+        raw_org,
+        client,
+        workspace,
+        runtime_dir,
+        org_info,
+        |key| std::env::var(key).ok(),
+    )
 }
 
 fn render_config_show(
@@ -2215,6 +2595,16 @@ fn render_config_show(
             "  - project.toml:   {p} (IGNORED — untrusted; set `trust_project_org = true` in {} or `AOS_TRUST_PROJECT_ORG=1`)",
             hc["path"].as_str().unwrap_or("config.toml")
         );
+    }
+    if let Some(warnings) = report.get("deprecated_env_vars").and_then(|v| v.as_array()) {
+        if !warnings.is_empty() {
+            println!("\nDeprecated Environment Variables:");
+            for warning in warnings {
+                if let Some(msg) = warning.get("message").and_then(|v| v.as_str()) {
+                    println!("  - WARNING: {msg}");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2417,6 +2807,149 @@ mod vault_cli_tests {
             .as_str()
             .unwrap()
             .ends_with(".aegis/project.toml"));
+    }
+
+    #[test]
+    fn config_show_detects_deprecated_aegis_env_vars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let ws = tmp.path().join("proj");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let id = AgentIdentity::new("acme", "claude-code", "Claude Code Specialist Agent");
+
+        let report = build_config_show_report_with_env(&id, "acme", "claude", &ws, &rt, None, |k| {
+            match k {
+                "AEGIS_CLOUD_ENDPOINT" => Some("https://legacy.example".to_string()),
+                "AEGIS_VM_IMAGE_BASE_URL" => Some("https://vm.example".to_string()),
+                "AOS_VM_IMAGE_BASE_URL" => Some("https://canonical-vm.example".to_string()),
+                "AEGIS_GITHUB_API_BASE" => Some("   ".to_string()), // blank ignored
+                _ => None,
+            }
+        });
+
+        let warnings = report["deprecated_env_vars"]
+            .as_array()
+            .expect("deprecated_env_vars array");
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[0]["legacy"], "AEGIS_VM_IMAGE_BASE_URL");
+        assert_eq!(warnings[0]["canonical"], "AOS_VM_IMAGE_BASE_URL");
+        assert_eq!(warnings[0]["canonical_set"], true);
+        assert_eq!(warnings[1]["legacy"], "AEGIS_CLOUD_ENDPOINT");
+        assert_eq!(warnings[1]["canonical"], "AOS_CLOUD_ENDPOINT");
+        assert_eq!(warnings[1]["canonical_set"], false);
+    }
+
+    #[tokio::test]
+    async fn unified_approve_lists_and_decides_policy_and_commit_tickets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let kernel = AegisRuntimeKernel::new(&rt).await.unwrap();
+        let id = AgentIdentity::new("acme", "claude-code", "Lead");
+        let ask = kernel
+            .policy
+            .evaluate(&aos_core::PolicyContext {
+                principal: id.clone(),
+                action: "fs_write".to_string(),
+                target_org_id: "acme".to_string(),
+                target_resource: "/tmp/file.rs".to_string(),
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+        let aos_core::PolicyDecision::Ask { escalation_id, .. } = ask else {
+            panic!("expected Ask");
+        };
+
+        let ses_dir = rt.join("sessions/ses_commit_1");
+        std::fs::create_dir_all(&ses_dir).unwrap();
+        std::fs::write(
+            ses_dir.join("session.json"),
+            serde_json::to_vec_pretty(&json!({
+                "session_id": "ses_commit_1",
+                "org_id": "acme",
+                "agent_id": "claude-code",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            ses_dir.join("approval.json"),
+            serde_json::to_vec_pretty(&json!({
+                "escalation_id": "commit-ticket-1",
+                "action": "workspace.commit",
+                "paths": ["src/lib.rs"],
+                "evidence_hash": "sha256:0123456789abcdef",
+                "status": "pending",
+                "created_at_ms": 100,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. --list collector returns BOTH policy escalation (`esc-*`) and commit ticket (`commit-ticket-1`).
+        let pending = collect_local_pending_approvals(&rt, "acme").await.unwrap();
+        assert!(pending
+            .iter()
+            .any(|p| p.kind == "policy" && p.id == escalation_id));
+        assert!(pending
+            .iter()
+            .any(|p| p.kind == "commit" && p.id == "commit-ticket-1"));
+
+        // 2. Explicit non-`esc-` ID approves the launcher commit ticket cleanly.
+        handle_approve_command(
+            Some("commit-ticket-1".to_string()),
+            true,
+            3600,
+            false,
+            false,
+            None,
+            false,
+            &id,
+            &ws,
+            &rt,
+        )
+        .await
+        .unwrap();
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(ses_dir.join("approval.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["status"], "approved");
+
+        // 3. With no pending `esc-*`, omitted ID auto-picks the latest pending commit ticket.
+        kernel
+            .policy
+            .deny_escalation(&escalation_id, "test")
+            .await
+            .unwrap();
+        let ses_dir2 = rt.join("sessions/ses_commit_2");
+        std::fs::create_dir_all(&ses_dir2).unwrap();
+        std::fs::write(
+            ses_dir2.join("approval.json"),
+            serde_json::to_vec_pretty(&json!({
+                "escalation_id": "commit-ticket-2",
+                "action": "workspace.commit",
+                "paths": ["src/main.rs"],
+                "evidence_hash": "sha256:fedcba9876543210",
+                "status": "pending",
+                "created_at_ms": 200,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        handle_approve_command(None, true, 3600, true, false, None, false, &id, &ws, &rt)
+            .await
+            .unwrap();
+        let saved2: Value = serde_json::from_str(
+            &std::fs::read_to_string(ses_dir2.join("approval.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved2["status"], "denied");
     }
 }
 

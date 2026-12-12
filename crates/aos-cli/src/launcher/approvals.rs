@@ -219,6 +219,7 @@ pub(crate) async fn approvals_serve(
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let addr = listener.local_addr()?;
+    eprintln!("Note: `aegis-os approvals serve` is deprecated; use `aegis-os console --tab approvals`.");
     println!(
         "Aegis approval console: http://{addr}/?token={token} (Ctrl-C to stop)"
     );

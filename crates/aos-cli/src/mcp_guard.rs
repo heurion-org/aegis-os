@@ -162,6 +162,125 @@ fn resolve_home_dir(home_dir: Option<PathBuf>) -> PathBuf {
     })
 }
 
+fn console_tab_target(
+    daemon_addr: std::net::SocketAddr,
+    enc_org: &str,
+    local_q: &str,
+    initial_tab: &str,
+) -> (&'static str, String) {
+    match initial_tab.trim().to_ascii_lowercase().as_str() {
+        "approvals" | "approve" => (
+            "approve",
+            format!("http://{daemon_addr}/approve?org={enc_org}&mode=local{local_q}"),
+        ),
+        "mcp" | "mcp-ui" => (
+            "mcp-ui",
+            format!("http://{daemon_addr}/mcp-ui?org={enc_org}&mode=local{local_q}"),
+        ),
+        "devices" => (
+            "devices",
+            format!("http://{daemon_addr}/dashboard?tab=devices&org={enc_org}&mode=local{local_q}"),
+        ),
+        _ => (
+            "dashboard",
+            format!("http://{daemon_addr}/dashboard?org={enc_org}&mode=local{local_q}"),
+        ),
+    }
+}
+
+fn console_bootstrap_url(
+    daemon_addr: std::net::SocketAddr,
+    code: &str,
+    enc_org: &str,
+    local_q: &str,
+    next: &str,
+) -> String {
+    format!(
+        "http://{daemon_addr}/mcp-ui/session?code={code}&org={enc_org}&mode=local{local_q}&next={next}"
+    )
+}
+
+pub(crate) async fn run_local_console(
+    runtime_dir: &Path,
+    workspace: &Path,
+    identity: &AgentIdentity,
+    port: u16,
+    initial_tab: &str,
+    no_browser: bool,
+    allow_local_http: bool,
+) -> anyhow::Result<()> {
+    let kernel = std::sync::Arc::new(AegisRuntimeKernel::new(runtime_dir).await?);
+    let bind_addr = format!("127.0.0.1:{port}");
+    let daemon_addr = match kernel
+        .clone()
+        .start_http_daemon_with_auth(
+            &bind_addr,
+            workspace.to_path_buf(),
+            aos_mcp_gateway::DaemonAuth::Required,
+        )
+        .await
+    {
+        Ok(addr) => addr,
+        Err(_) if port != 0 => kernel
+            .clone()
+            .start_http_daemon_with_auth(
+                "127.0.0.1:0",
+                workspace.to_path_buf(),
+                aos_mcp_gateway::DaemonAuth::Required,
+            )
+            .await?,
+        Err(e) => return Err(e),
+    };
+    let enc_org = aos_mcp_gateway::mcp_http::percent_encode_component(&identity.org_id);
+    let local_q = if allow_local_http {
+        "&allow_local_http=1"
+    } else {
+        ""
+    };
+    let (next, public_url) = console_tab_target(daemon_addr, &enc_org, local_q, initial_tab);
+    let mut opened = false;
+    let mut fallback_url: Option<String> = None;
+    if !no_browser {
+        let code = kernel.issue_mcp_ui_bootstrap_code(60).await;
+        let bootstrap_url = console_bootstrap_url(daemon_addr, &code, &enc_org, local_q, next);
+        opened = crate::cloud::client::open_url_in_browser(&bootstrap_url);
+        if !opened {
+            let manual_code = kernel.issue_mcp_ui_bootstrap_code(300).await;
+            fallback_url = Some(console_bootstrap_url(
+                daemon_addr,
+                &manual_code,
+                &enc_org,
+                local_q,
+                next,
+            ));
+        }
+    } else {
+        let manual_code = kernel.issue_mcp_ui_bootstrap_code(300).await;
+        fallback_url = Some(console_bootstrap_url(
+            daemon_addr,
+            &manual_code,
+            &enc_org,
+            local_q,
+            next,
+        ));
+    }
+    if next == "mcp-ui" {
+        println!("Aegis MCP Registry & Control Hub: {public_url}");
+    } else {
+        println!("Aegis Console ({next}): {public_url}");
+    }
+    if opened {
+        println!(
+            "Opened in default browser (single-use session bootstrap cookie; operator token kept out of CLI args). Press Ctrl+C to stop."
+        );
+    } else if let Some(manual_url) = fallback_url {
+        println!("One-time browser login URL (single-use, expires in 5 min): {manual_url}");
+        println!("Press Ctrl+C to stop.");
+    }
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
 pub(crate) async fn handle_mcp_command(
     action: McpAction,
     identity: &AgentIdentity,
@@ -174,68 +293,16 @@ pub(crate) async fn handle_mcp_command(
             no_browser,
             allow_local_http,
         } => {
-            let kernel = std::sync::Arc::new(AegisRuntimeKernel::new(runtime_dir).await?);
-            let bind_addr = format!("127.0.0.1:{port}");
-            let daemon_addr = match kernel
-                .clone()
-                .start_http_daemon_with_auth(
-                    &bind_addr,
-                    workspace.to_path_buf(),
-                    aos_mcp_gateway::DaemonAuth::Required,
-                )
-                .await
-            {
-                Ok(addr) => addr,
-                Err(_) if port != 0 => kernel
-                    .clone()
-                    .start_http_daemon_with_auth(
-                        "127.0.0.1:0",
-                        workspace.to_path_buf(),
-                        aos_mcp_gateway::DaemonAuth::Required,
-                    )
-                    .await?,
-                Err(e) => return Err(e),
-            };
-            let enc_org = aos_mcp_gateway::mcp_http::percent_encode_component(&identity.org_id);
-            let local_q = if allow_local_http {
-                "&allow_local_http=1"
-            } else {
-                ""
-            };
-            let public_url =
-                format!("http://{daemon_addr}/mcp-ui?org={enc_org}&mode=local{local_q}");
-            let mut opened = false;
-            let mut fallback_url: Option<String> = None;
-            if !no_browser {
-                let code = kernel.issue_mcp_ui_bootstrap_code(60).await;
-                let bootstrap_url = format!(
-                    "http://{daemon_addr}/mcp-ui/session?code={code}&org={enc_org}&mode=local{local_q}"
-                );
-                opened = crate::cloud::client::open_url_in_browser(&bootstrap_url);
-                if !opened {
-                    let manual_code = kernel.issue_mcp_ui_bootstrap_code(300).await;
-                    fallback_url = Some(format!(
-                        "http://{daemon_addr}/mcp-ui/session?code={manual_code}&org={enc_org}&mode=local{local_q}"
-                    ));
-                }
-            } else {
-                let manual_code = kernel.issue_mcp_ui_bootstrap_code(300).await;
-                fallback_url = Some(format!(
-                    "http://{daemon_addr}/mcp-ui/session?code={manual_code}&org={enc_org}&mode=local{local_q}"
-                ));
-            }
-            println!("Aegis MCP Registry & Control Hub: {public_url}");
-            if opened {
-                println!(
-                    "Opened in default browser (single-use session bootstrap cookie; operator token kept out of CLI args). Press Ctrl+C to stop."
-                );
-            } else if let Some(manual_url) = fallback_url {
-                println!(
-                    "One-time browser login URL (single-use, expires in 5 min): {manual_url}"
-                );
-                println!("Press Ctrl+C to stop.");
-            }
-            tokio::signal::ctrl_c().await?;
+            run_local_console(
+                runtime_dir,
+                workspace,
+                identity,
+                port,
+                "mcp-ui",
+                no_browser,
+                allow_local_http,
+            )
+            .await?;
         }
 
         McpAction::Scan { home_dir, json } => {
@@ -3091,5 +3158,45 @@ for line in sys.stdin:
         assert!(text.contains("linear-tools"));
         assert!(text.contains("mcp.linear.app"));
         assert!(text.contains("check scopes"));
+    }
+
+    #[test]
+    fn console_tab_target_and_bootstrap_urls_map_all_tabs() {
+        let addr: std::net::SocketAddr = "127.0.0.1:7819".parse().unwrap();
+
+        let (next, url) = console_tab_target(addr, "acme", "", "approvals");
+        assert_eq!(next, "approve");
+        assert_eq!(url, "http://127.0.0.1:7819/approve?org=acme&mode=local");
+        assert_eq!(
+            console_bootstrap_url(addr, "uic_1", "acme", "", next),
+            "http://127.0.0.1:7819/mcp-ui/session?code=uic_1&org=acme&mode=local&next=approve"
+        );
+
+        let (next, url) = console_tab_target(addr, "acme", "&allow_local_http=1", "approve");
+        assert_eq!(next, "approve");
+        assert_eq!(
+            url,
+            "http://127.0.0.1:7819/approve?org=acme&mode=local&allow_local_http=1"
+        );
+
+        for tab in ["mcp", "mcp-ui"] {
+            let (next, url) = console_tab_target(addr, "acme", "", tab);
+            assert_eq!(next, "mcp-ui");
+            assert_eq!(url, "http://127.0.0.1:7819/mcp-ui?org=acme&mode=local");
+        }
+
+        let (next, url) = console_tab_target(addr, "acme", "", "devices");
+        assert_eq!(next, "devices");
+        assert_eq!(
+            url,
+            "http://127.0.0.1:7819/dashboard?tab=devices&org=acme&mode=local"
+        );
+
+        for tab in ["dashboard", "overview", "unknown"] {
+            let (next, url) = console_tab_target(addr, "acme", "", tab);
+            assert_eq!(next, "dashboard");
+            assert_eq!(url, "http://127.0.0.1:7819/dashboard?org=acme&mode=local");
+            assert!(console_bootstrap_url(addr, "uic_2", "acme", "", next).ends_with("&next=dashboard"));
+        }
     }
 }

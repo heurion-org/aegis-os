@@ -321,6 +321,9 @@ pub(crate) enum Commands {
     /// Show the latest (or named) enforced session
     #[command(next_help_heading = "Core Workflow")]
     Status {
+        /// Session ID (e.g. `ses_...`); defaults to the latest session
+        #[arg(value_name = "SESSION_ID", conflicts_with = "session")]
+        session_id: Option<String>,
         #[arg(long)]
         session: Option<String>,
         #[arg(long, default_value_t = false)]
@@ -330,6 +333,9 @@ pub(crate) enum Commands {
     /// Diff the latest (or named) session shadow against its baseline snapshot
     #[command(next_help_heading = "Core Workflow")]
     Diff {
+        /// Session ID (e.g. `ses_...`); defaults to the latest session
+        #[arg(value_name = "SESSION_ID", conflicts_with = "session")]
+        session_id: Option<String>,
         #[arg(long)]
         session: Option<String>,
         /// Print unified-diff previews (enabled by default; kept for compatibility)
@@ -344,8 +350,11 @@ pub(crate) enum Commands {
     },
 
     /// Run the domain verification gate for the latest (or named) session
-    #[command(next_help_heading = "Core Workflow")]
+    #[command(hide = true)]
     Verify {
+        /// Session ID (e.g. `ses_...`); defaults to the latest session
+        #[arg(value_name = "SESSION_ID", conflicts_with = "session")]
+        session_id: Option<String>,
         #[arg(long)]
         session: Option<String>,
         /// Override `.aegis/verify.json` / AOS_VERIFY_CMD
@@ -356,6 +365,9 @@ pub(crate) enum Commands {
     /// Commit the latest (or named) session shadow to the host workspace (human action)
     #[command(next_help_heading = "Core Workflow")]
     Commit {
+        /// Session ID (e.g. `ses_...`); defaults to the latest session
+        #[arg(value_name = "SESSION_ID", conflicts_with = "session")]
+        session_id: Option<String>,
         #[arg(long)]
         session: Option<String>,
         /// Optional path filter
@@ -381,6 +393,9 @@ pub(crate) enum Commands {
     /// Discard the latest (or named) session shadow
     #[command(next_help_heading = "Core Workflow")]
     Discard {
+        /// Session ID (e.g. `ses_...`); defaults to the latest session
+        #[arg(value_name = "SESSION_ID", conflicts_with = "session")]
+        session_id: Option<String>,
         #[arg(long)]
         session: Option<String>,
         /// Confirm discarding a live or dirty session with uncommitted shadow changes
@@ -433,25 +448,35 @@ pub(crate) enum Commands {
     },
 
     /// Explore K isolated CoW strategy/hypothesis paths in parallel (`run`, `status`, `diff`, `apply`, `resume`, `discard`)
-    #[command(visible_alias = "paths", next_help_heading = "Core Workflow")]
+    #[command(visible_alias = "paths", hide = true)]
     Explore {
         #[command(subcommand)]
         action: explore::ExploreAction,
     },
 
-    /// Manage Aegis Cloud Sandbox bindings (`up`/`down`), source-only sync (`push`/`pull`), and Scale-to-Zero
-    #[command(next_help_heading = "Core Workflow")]
-    Cloud {
-        #[command(subcommand)]
-        action: cloud::CloudAction,
+    // ------------------------------------------------------------------------
+    // Security & Console
+    // ------------------------------------------------------------------------
+
+    /// Open the local Aegis Web Console (`dashboard`, `approvals`, `mcp`, `devices`)
+    #[command(visible_aliases = ["ui", "web"], next_help_heading = "Security & Console")]
+    Console {
+        /// Loopback TCP port to listen on (falls back to an ephemeral port if default port is busy)
+        #[arg(long, default_value_t = 7819)]
+        port: u16,
+        /// Initial tab (`dashboard`, `approvals`, `mcp`, `devices`)
+        #[arg(long, default_value = "dashboard")]
+        tab: String,
+        /// Do not auto-open the system browser
+        #[arg(long, default_value_t = false)]
+        no_browser: bool,
+        /// Pre-enable plaintext http:// loopback registries for local testing
+        #[arg(long, default_value_t = false)]
+        allow_local_http: bool,
     },
 
-    // ------------------------------------------------------------------------
-    // Security & Credentials
-    // ------------------------------------------------------------------------
-
     /// Run a 5-second local Coding Agent Security & Approval Fatigue Audit and generate a shareable report (`audit-me`)
-    #[command(name = "audit-me", visible_aliases = ["checkup", "risk-scan"], next_help_heading = "Security & Credentials")]
+    #[command(name = "audit-me", visible_aliases = ["checkup", "risk-scan"], hide = true)]
     AuditMe {
         /// Optional custom home directory (defaults to `$HOME`)
         #[arg(long)]
@@ -464,10 +489,10 @@ pub(crate) enum Commands {
         json: bool,
     },
 
-    /// Approve (or `--deny`) the latest pending boundary escalation (auto-detects Local vs. Cloud mode)
-    #[command(next_help_heading = "Security & Credentials")]
+    /// Approve (or `--deny`) the latest pending boundary escalation or commit ticket (auto-detects Local vs. Cloud mode)
+    #[command(next_help_heading = "Security & Console")]
     Approve {
-        /// Escalation ID (e.g. `esc-...`); defaults to the latest pending escalation when omitted
+        /// Escalation or commit ticket ID (e.g. `esc-...`); defaults to the latest pending item when omitted
         escalation_id: Option<String>,
         /// Grant a scoped Session Lease (`--grant-lease=false` for one-shot approval)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -477,6 +502,9 @@ pub(crate) enum Commands {
         /// Reject the escalation instead of approving it
         #[arg(long, default_value_t = false)]
         deny: bool,
+        /// List pending policy escalations (`esc-*`) and launcher commit approval tickets
+        #[arg(long, default_value_t = false)]
+        list: bool,
         /// Approver's 6-digit authenticator code (Cloud mode only; prompted when omitted)
         #[arg(long)]
         code: Option<String>,
@@ -486,81 +514,91 @@ pub(crate) enum Commands {
     },
 
     /// Manage launcher commit approval tickets
-    #[command(next_help_heading = "Security & Credentials")]
+    #[command(hide = true)]
     Approvals {
         #[command(subcommand)]
         action: ApprovalAction,
     },
 
     /// Explain the latest (or named) session's approval and audit trail
-    #[command(next_help_heading = "Security & Credentials")]
+    #[command(next_help_heading = "Security & Console")]
     Why {
+        /// Session ID (e.g. `ses_...`); defaults to the latest session
+        #[arg(value_name = "SESSION_ID", conflicts_with = "session")]
+        session_id: Option<String>,
         #[arg(long)]
         session: Option<String>,
     },
 
     /// Inspect pending boundary escalations and grant Session Leases
-    #[command(next_help_heading = "Security & Credentials")]
+    #[command(hide = true)]
     Policy {
         #[command(subcommand)]
         action: PolicyAction,
     },
 
     /// Manage per-organization encrypted OrgVault persistence & crash recovery
-    #[command(next_help_heading = "Security & Credentials")]
+    #[command(next_help_heading = "Security & Console")]
     Vault {
         #[command(subcommand)]
         action: VaultAction,
     },
 
-    /// Zero-Trust MCP Registry, Hub & Firewall (`ui`, `search`, `install`, `uninstall`, `status`, `doctor`, `login`, `sync`, `adopt`)
-    #[command(next_help_heading = "Security & Credentials")]
+    // ------------------------------------------------------------------------
+    // Extensions & Cloud
+    // ------------------------------------------------------------------------
+
+    /// Zero-Trust MCP Registry, Hub & Firewall (`ui`, `search`, `install`, `remove`, `status`, `doctor`, `login`, `adopt`, `outbox`)
+    #[command(next_help_heading = "Extensions & Cloud")]
     Mcp {
         #[command(subcommand)]
         action: mcp_guard::McpAction,
     },
 
-    // ------------------------------------------------------------------------
-    // Memory & Collaboration
-    // ------------------------------------------------------------------------
-
     /// Local memory commands
-    #[command(next_help_heading = "Memory & Collaboration")]
+    #[command(next_help_heading = "Extensions & Cloud")]
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
     },
 
+    /// Manage Aegis Cloud Sandbox bindings (`up`/`down`), source-only sync (`push`/`pull`), and Scale-to-Zero
+    #[command(next_help_heading = "Extensions & Cloud")]
+    Cloud {
+        #[command(subcommand)]
+        action: cloud::CloudAction,
+    },
+
     /// Monitor and interact with the Organization's Inter-Agent Communication (IPC) Bus
-    #[command(next_help_heading = "Memory & Collaboration")]
+    #[command(hide = true)]
     Ipc {
         #[command(subcommand)]
         action: IpcAction,
     },
 
     /// Inspect Google A2A multi-agent tasks
-    #[command(next_help_heading = "Memory & Collaboration")]
+    #[command(hide = true)]
     A2a {
         #[command(subcommand)]
         action: A2aAction,
     },
 
     /// Manage paired devices in your E2EE cross-device trust ring (`pair`, `join`, `list`, `revoke`)
-    #[command(next_help_heading = "Memory & Collaboration")]
+    #[command(hide = true)]
     Devices {
         #[command(subcommand)]
         action: DeviceAction,
     },
 
     /// Encrypt, deduplicate, and restore offline session handoff bundles (`push`, `pull`, `list`, `rm`)
-    #[command(next_help_heading = "Memory & Collaboration")]
+    #[command(hide = true)]
     Handoff {
         #[command(subcommand)]
         action: HandoffAction,
     },
 
     /// Publish session artifacts to the organization SHA-256 CAS
-    #[command(next_help_heading = "Memory & Collaboration")]
+    #[command(hide = true)]
     Publish {
         #[arg(long)]
         session: Option<String>,
@@ -570,29 +608,22 @@ pub(crate) enum Commands {
     },
 
     /// Inspect or fetch organization CAS artifacts
-    #[command(next_help_heading = "Memory & Collaboration")]
+    #[command(hide = true)]
     Artifacts {
         #[command(subcommand)]
         action: ArtifactAction,
     },
 
     /// Display the Mission Control dashboard for all Agents, CoW Workspaces, IPC & Escalations
-    #[command(next_help_heading = "Memory & Collaboration")]
+    #[command(hide = true)]
     Top,
 
     // ------------------------------------------------------------------------
-    // Maintenance / Diagnostics
+    // Maintenance & Diagnostics
     // ------------------------------------------------------------------------
 
-    /// Inspect effective resolved organization, workspace, execution mode, and config sources
-    #[command(next_help_heading = "Maintenance / Diagnostics")]
-    Config {
-        #[command(subcommand)]
-        action: ConfigAction,
-    },
-
     /// Check installation health for AGY, Claude Code, Codex CLI, and sandbox readiness
-    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    #[command(next_help_heading = "Maintenance & Diagnostics")]
     Doctor {
         #[arg(long)]
         home_dir: Option<PathBuf>,
@@ -601,15 +632,22 @@ pub(crate) enum Commands {
         json: bool,
     },
 
+    /// Inspect effective resolved organization, workspace, execution mode, and config sources
+    #[command(next_help_heading = "Maintenance & Diagnostics")]
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+
     /// Inspect Agent support and Phase 1 enforcement readiness
-    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    #[command(hide = true)]
     Agent {
         #[command(subcommand)]
         action: AgentAction,
     },
 
     /// Inspect Aegis OS runtime disk usage across vaults, CoW shadows, build caches, and sessions
-    #[command(visible_alias = "du", next_help_heading = "Maintenance / Diagnostics")]
+    #[command(visible_alias = "du", hide = true)]
     Disk {
         /// Maximum number of largest entries to show in the top consumers list
         #[arg(long, default_value_t = 20)]
@@ -620,7 +658,7 @@ pub(crate) enum Commands {
     },
 
     /// Reclaim offline agent caches, scratch dirs, old exited sessions, and clean shadows under `--runtime-dir` (default `~/.aegis`)
-    #[command(visible_alias = "prune", next_help_heading = "Maintenance / Diagnostics")]
+    #[command(visible_alias = "prune", next_help_heading = "Maintenance & Diagnostics")]
     Gc {
         /// Only prune items older than N days (`0` skips age filtering for eligible offline items)
         #[arg(long, default_value_t = 7)]
@@ -655,7 +693,7 @@ pub(crate) enum Commands {
     },
 
     /// View local usage analytics (pass `--fleet` for GitHub Release downloads & remote fleet metrics)
-    #[command(visible_alias = "telemetry", next_help_heading = "Maintenance / Diagnostics")]
+    #[command(visible_alias = "telemetry", hide = true)]
     Stats {
         /// Optional Aegis Cloud endpoint URL (e.g. `https://cloud.aegis-os.dev`)
         #[arg(long)]
@@ -675,7 +713,7 @@ pub(crate) enum Commands {
     },
 
     /// Diagnose local agent sandbox stalls & retries from zero-PII friction telemetry (`~/.aegis/friction_events.jsonl`)
-    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    #[command(hide = true)]
     Insights {
         /// Trailing window in days (default: 30)
         #[arg(long, default_value_t = 30)]
@@ -686,7 +724,7 @@ pub(crate) enum Commands {
     },
 
     /// Preview or submit anonymized aggregate friction metrics (defaults to `--dry-run`; passes NO code, paths, domains, or commands)
-    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    #[command(hide = true)]
     Feedback {
         /// Trailing window in days (default: 30)
         #[arg(long, default_value_t = 30)]
@@ -703,14 +741,14 @@ pub(crate) enum Commands {
     },
 
     /// Inspect host MicroVM readiness and manage verified kernel/initramfs images (`status`, `pull`, `verify`)
-    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    #[command(hide = true)]
     Vm {
         #[command(subcommand)]
         action: vm::VmAction,
     },
 
     /// Upgrade Aegis OS in-place (Homebrew / Source / Cargo / Signed Release) and refresh client integrations
-    #[command(visible_aliases = ["update", "self-update"], next_help_heading = "Maintenance / Diagnostics")]
+    #[command(visible_aliases = ["update", "self-update"], next_help_heading = "Maintenance & Diagnostics")]
     Upgrade {
         /// Check current version vs latest available release and inspect client config drift
         #[arg(long, default_value_t = false)]
@@ -745,7 +783,7 @@ pub(crate) enum Commands {
     },
 
     /// Remove Aegis PATH shims, client MCP/Hook/rule integrations, and optionally runtime/vault data
-    #[command(next_help_heading = "Maintenance / Diagnostics")]
+    #[command(next_help_heading = "Maintenance & Diagnostics")]
     Uninstall {
         /// Only remove ~/.aegis/bin shims and shell PATH block; keep client MCP/Hook integrations
         #[arg(long, default_value_t = false)]
@@ -927,6 +965,7 @@ pub(crate) enum MemoryAction {
         db: Option<PathBuf>,
     },
     /// Read one memory item by key
+    #[command(hide = true)]
     Read {
         key: String,
         #[arg(long)]
@@ -955,6 +994,7 @@ pub(crate) enum MemoryAction {
         db: Option<PathBuf>,
     },
     /// Run an MCP stdio bridge with on-demand consent
+    #[command(hide = true)]
     Mcp {
         #[arg(long)]
         store: Option<PathBuf>,
@@ -964,6 +1004,7 @@ pub(crate) enum MemoryAction {
         token: Option<String>,
     },
     /// Start the local Aegis memory server
+    #[command(hide = true)]
     Serve {
         #[arg(long, default_value = "127.0.0.1:9374")]
         listen: String,
@@ -995,6 +1036,7 @@ pub(crate) enum MemoryAction {
         no_server: bool,
     },
     /// List pending consent requests
+    #[command(hide = true)]
     Pending {
         #[arg(long, default_value = "http://127.0.0.1:9374")]
         url: String,
@@ -1010,6 +1052,7 @@ pub(crate) enum MemoryAction {
         admin_token: Option<String>,
     },
     /// Deny a pending consent request
+    #[command(hide = true)]
     Deny {
         id: String,
         #[arg(long, default_value = "http://127.0.0.1:9374")]
@@ -1030,12 +1073,14 @@ pub(crate) enum MemoryAction {
         no_server: bool,
     },
     /// Remove a client config and revoke its session
+    #[command(hide = true)]
     Disconnect {
         client: String,
         #[arg(long)]
         config: Option<PathBuf>,
     },
     /// List memory sessions
+    #[command(hide = true)]
     Sessions {
         #[arg(long, default_value = "http://127.0.0.1:9374")]
         url: String,
@@ -1046,6 +1091,7 @@ pub(crate) enum MemoryAction {
         task_id: Option<String>,
     },
     /// Revoke a memory session
+    #[command(hide = true)]
     Revoke {
         id: String,
         #[arg(long, default_value = "http://127.0.0.1:9374")]
@@ -1054,6 +1100,7 @@ pub(crate) enum MemoryAction {
         admin_token: Option<String>,
     },
     /// Show the access audit log
+    #[command(hide = true)]
     Audit {
         #[arg(long, default_value = "http://127.0.0.1:9374")]
         url: String,
@@ -1063,6 +1110,7 @@ pub(crate) enum MemoryAction {
         limit: usize,
     },
     /// Alias for `pending`
+    #[command(hide = true)]
     Approvals {
         #[arg(long, default_value = "http://127.0.0.1:9374")]
         url: String,
@@ -1070,6 +1118,7 @@ pub(crate) enum MemoryAction {
         admin_token: Option<String>,
     },
     /// Stop the background memory server
+    #[command(hide = true)]
     Stop {
         #[arg(long)]
         pid_file: Option<PathBuf>,
@@ -1086,16 +1135,19 @@ pub(crate) enum MemoryAction {
         no_open: bool,
     },
     /// Review staged Agent writes
+    #[command(hide = true)]
     Staged {
         #[command(subcommand)]
         action: StagedAction,
     },
     /// Inspect encrypted Agent payloads
+    #[command(hide = true)]
     Payload {
         #[command(subcommand)]
         action: PayloadAction,
     },
     /// Start the local Aegis Memory Gateway for remote UOMP Agents
+    #[command(hide = true)]
     Gateway {
         /// Listen address (put a TLS 1.3 / mTLS terminator in front in production).
         #[arg(long, default_value = "127.0.0.1:9443")]
@@ -1485,6 +1537,7 @@ mod tests {
                     assert!(matches!(
                         status.command,
                         Commands::Status {
+                            session_id: None,
                             session: Some(_),
                             json: true,
                         }
@@ -1830,6 +1883,195 @@ mod tests {
                             action: MemoryAction::Gateway { .. }
                         }
                     ));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn cli_batch6_positional_session_console_approve_list_and_visible_counts() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                use clap::CommandFactory;
+
+                // 1. Visible command counts: 21 top-level, 10 mcp, 10 memory.
+                let cmd = Cli::command();
+                let top_visible: Vec<&str> = cmd
+                    .get_subcommands()
+                    .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+                    .map(|s| s.get_name())
+                    .collect();
+                assert_eq!(
+                    top_visible.len(),
+                    21,
+                    "expected 21 visible top-level commands, got {:?} (len={})",
+                    top_visible,
+                    top_visible.len()
+                );
+
+                let mcp_cmd = cmd.find_subcommand("mcp").expect("mcp subcommand");
+                let mcp_visible: Vec<&str> = mcp_cmd
+                    .get_subcommands()
+                    .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+                    .map(|s| s.get_name())
+                    .collect();
+                assert_eq!(
+                    mcp_visible.len(),
+                    10,
+                    "expected 10 visible mcp subcommands, got {:?} (len={})",
+                    mcp_visible,
+                    mcp_visible.len()
+                );
+
+                let memory_cmd = cmd.find_subcommand("memory").expect("memory subcommand");
+                let memory_visible: Vec<&str> = memory_cmd
+                    .get_subcommands()
+                    .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+                    .map(|s| s.get_name())
+                    .collect();
+                assert_eq!(
+                    memory_visible.len(),
+                    10,
+                    "expected 10 visible memory subcommands, got {:?} (len={})",
+                    memory_visible,
+                    memory_visible.len()
+                );
+
+                // 2. Positional `[session_id]` alongside `--session` on Status, Diff, Commit, Discard, Why, Verify.
+                let st_pos = Cli::try_parse_from(["aegis-os", "status", "ses_123"]).unwrap();
+                assert!(matches!(
+                    st_pos.command,
+                    Commands::Status {
+                        session_id: Some(ref id),
+                        session: None,
+                        ..
+                    } if id == "ses_123"
+                ));
+                assert!(Cli::try_parse_from([
+                    "aegis-os",
+                    "status",
+                    "ses_1",
+                    "--session",
+                    "ses_2"
+                ])
+                .is_err());
+
+                let diff_pos =
+                    Cli::try_parse_from(["aegis-os", "diff", "ses_123", "--names-only"]).unwrap();
+                assert!(matches!(
+                    diff_pos.command,
+                    Commands::Diff {
+                        session_id: Some(ref id),
+                        session: None,
+                        names_only: true,
+                        ..
+                    } if id == "ses_123"
+                ));
+
+                let commit_pos = Cli::try_parse_from([
+                    "aegis-os",
+                    "commit",
+                    "ses_123",
+                    "--path",
+                    "src/main.rs",
+                    "-y",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    commit_pos.command,
+                    Commands::Commit {
+                        session_id: Some(ref id),
+                        session: None,
+                        ref paths,
+                        yes: true,
+                        ..
+                    } if id == "ses_123" && paths == &vec!["src/main.rs".to_string()]
+                ));
+
+                let discard_pos =
+                    Cli::try_parse_from(["aegis-os", "discard", "ses_123", "-y"]).unwrap();
+                assert!(matches!(
+                    discard_pos.command,
+                    Commands::Discard {
+                        session_id: Some(ref id),
+                        session: None,
+                        yes: true,
+                    } if id == "ses_123"
+                ));
+
+                let why_pos = Cli::try_parse_from(["aegis-os", "why", "ses_123"]).unwrap();
+                assert!(matches!(
+                    why_pos.command,
+                    Commands::Why {
+                        session_id: Some(ref id),
+                        session: None,
+                    } if id == "ses_123"
+                ));
+
+                let verify_pos =
+                    Cli::try_parse_from(["aegis-os", "verify", "ses_123", "--cmd", "cargo test"])
+                        .unwrap();
+                assert!(matches!(
+                    verify_pos.command,
+                    Commands::Verify {
+                        session_id: Some(ref id),
+                        session: None,
+                        cmd: Some(ref c),
+                    } if id == "ses_123" && c == "cargo test"
+                ));
+
+                // 3. `console --tab approvals` and aliases (`ui`, `web`).
+                let console_cmd =
+                    Cli::try_parse_from(["aegis-os", "console", "--tab", "approvals"]).unwrap();
+                assert!(matches!(
+                    console_cmd.command,
+                    Commands::Console {
+                        port: 7819,
+                        ref tab,
+                        no_browser: false,
+                        allow_local_http: false,
+                    } if tab == "approvals"
+                ));
+                for alias in ["ui", "web"] {
+                    let alias_cmd = Cli::try_parse_from(["aegis-os", alias]).unwrap();
+                    assert!(matches!(
+                        alias_cmd.command,
+                        Commands::Console {
+                            port: 7819,
+                            ref tab,
+                            ..
+                        } if tab == "dashboard"
+                    ));
+                }
+
+                // 4. `approve --list`.
+                let approve_list = Cli::try_parse_from(["aegis-os", "approve", "--list"]).unwrap();
+                assert!(matches!(
+                    approve_list.command,
+                    Commands::Approve {
+                        escalation_id: None,
+                        list: true,
+                        ..
+                    }
+                ));
+
+                // 5. Hidden legacy commands still parse cleanly.
+                for hidden_args in [
+                    vec!["aegis-os", "verify"],
+                    vec!["aegis-os", "policy", "status"],
+                    vec!["aegis-os", "approvals", "list"],
+                    vec!["aegis-os", "top"],
+                    vec!["aegis-os", "mcp", "audit"],
+                    vec!["aegis-os", "memory", "read", "foo"],
+                ] {
+                    assert!(
+                        Cli::try_parse_from(hidden_args.clone()).is_ok(),
+                        "hidden command {:?} must still parse",
+                        hidden_args
+                    );
                 }
             })
             .unwrap()

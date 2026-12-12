@@ -43,6 +43,7 @@ pub(crate) enum McpAction {
     },
 
     /// Sync zero-secret workspace `.aegis/mcp.json` (and optional client configs) into Aegis MCP Vault
+    #[command(hide = true)]
     Sync {
         /// Optional custom home directory for client config sync (defaults to `$HOME`)
         #[arg(long)]
@@ -80,6 +81,7 @@ pub(crate) enum McpAction {
     },
 
     /// Check/apply upstream version updates for Registry/package/bundle MCPs while preserving Vault secrets & policy
+    #[command(hide = true)]
     Upgrade {
         /// Server ID to upgrade (omit with `--all` to check every managed server)
         server_id: Option<String>,
@@ -98,6 +100,7 @@ pub(crate) enum McpAction {
     },
 
     /// Manage private Enterprise MCP Registries and air-gapped public registry lockouts
+    #[command(hide = true)]
     Registry {
         #[command(subcommand)]
         action: McpRegistryAction,
@@ -122,6 +125,7 @@ pub(crate) enum McpAction {
     },
 
     /// Recommend MCP servers based on `.aegis/mcp.json`, `.mcp.json`, and local workspace signals
+    #[command(hide = true)]
     Recommend {
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -182,6 +186,7 @@ pub(crate) enum McpAction {
     },
 
     /// Scan client configs (`claude`, `.mcp.json`, `agy`, `cursor`, `opencode`, `codex`) for MCP servers and exposed secrets
+    #[command(hide = true)]
     Scan {
         /// Optional custom home directory (defaults to `$HOME`)
         #[arg(long)]
@@ -213,6 +218,7 @@ pub(crate) enum McpAction {
     },
 
     /// Restore adopted client MCP configs from sealed backups and remove Vault entries
+    #[command(hide = true)]
     Unadopt {
         /// Server ID to unadopt (omit with `--all` to unadopt all servers in org)
         server_id: Option<String>,
@@ -228,6 +234,7 @@ pub(crate) enum McpAction {
     },
 
     /// Directly register a new stdio or HTTP MCP server behind Aegis MCP Firewall
+    #[command(hide = true)]
     Add {
         /// Unique server identifier (e.g. `github`, `postgres`, `gmail`)
         server_id: String,
@@ -273,12 +280,14 @@ pub(crate) enum McpAction {
     },
 
     /// List all Aegis-managed MCP servers and their security policies
+    #[command(hide = true)]
     List {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
 
     /// Update trust, DLP, isolation, timeout, auth-realm, or per-tool risk policy for an MCP server
+    #[command(hide = true)]
     Policy {
         server_id: String,
         #[arg(long)]
@@ -360,12 +369,14 @@ pub(crate) enum McpAction {
     },
 
     /// Inspect authentication status & host allowlists for all MCP Auth Realms
+    #[command(hide = true)]
     AuthStatus {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
 
     /// Install, inspect, or remove declarative multi-server MCP Bundles (`.well-known/mcp-bundle.json`)
+    #[command(hide = true)]
     Bundle {
         #[command(subcommand)]
         action: McpBundleAction,
@@ -382,6 +393,7 @@ pub(crate) enum McpAction {
     },
 
     /// Inspect or verify the tamper-evident MCP Flight Recorder audit log
+    #[command(hide = true)]
     Audit {
         #[arg(long)]
         server: Option<String>,
@@ -394,6 +406,7 @@ pub(crate) enum McpAction {
     },
 
     /// Inspect or clear dynamic UntrustedExternal session taint markers
+    #[command(hide = true)]
     Taint {
         #[command(subcommand)]
         action: McpTaintAction,
