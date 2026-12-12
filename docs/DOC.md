@@ -142,13 +142,13 @@ Host User Space (Trusted Control Plane & Supervisor)
 | **R3** | 声明式 Cedar `permit` 绿区（如自己 CoW 工作区 `fs_*`、`proc_exec`、同组织 IPC/CAS） | Declarative Cedar green-zone rules (`policy/default.cedar` + custom) |
 | **R4** | 黄区边界升级：生成带结构化 `evidence` 的待批工单（CLI / Web `/approve` / Cloud TOTP） | Human escalation with 30m default ticket TTL |
 
-**协议能力总览 | Protocol Surface (3 `GatewayToolProfile` Tiers: `standard`=55 default, `collab`=27, `minimal`=10 + 8 Resources)**:
-- **VFS 与宿主机桥 (15)**：`fs_read`、`fs_write`、`fs_edit`、`fs_delete`、`fs_glob`、`fs_export_file`、`fs_import_file`、`workspace_status`、`workspace_sync`、`workspace_snapshot`、`workspace_diff`、`workspace_rollback`、`workspace_commit`、`workspace_export_pr`、`workspace_switch`。
-- **Git / GitHub 宿主机代理 (9)**：`workspace_git_inspect`、`workspace_git`、`github_ci_inspect`、`github_ci_rerun`、`github_pr_inspect`、`github_issue_inspect`、`github_pr_create`、`github_comment_create`、`github_pr_merge`。
-- **沙箱执行与包管理 (3)**：`proc_exec`、`pkg_install`（`npm`/`pnpm`/`yarn`/`bun`/`pip`/`uv`/`cargo`/`go`）、`host_exec`。
-- **IPC / 文件认领 / A2A / 组织 CAS (19)**：`ipc_{send,recv,request,reply,ack,wait,publish,subscribe,list_peers}`、`coord_{claim,release}`、`ipc_{update_card,task_update,task_get,task_list}`、`org_{artifact_publish,artifact_fetch,kv_put,kv_get}`；含 HTTP A2A 端点 `/.well-known/agent.json`、`/a2a`、`/v1/a2a`。
-- **Egress / Policy / UOMP (4)**：`egress_http_request`、`policy_list_escalations`、`runtime_configure_mode`、`memory_policy_evaluate`。
-- **外部 MCP 控制面与方案 B 热桥接 (5)**：`mcp_list_installed`、`mcp_discover`、`mcp_request_install`（SHA-256 锁定 + Web `/approve` 宿主机内联 Vault 凭据直封）、`mcp_hot_list_tools`、`mcp_hot_call_tool`。
+**协议能力总览 | Protocol Surface (4 `GatewayToolProfile` Tiers: `core`=17 default + dynamic capability unlocking, `minimal`=14, `collab`=27, `full`=36 + 8 Resources)**:
+- **VFS 与宿主机桥 (13)**：`fs_read`（支持 PNG/JPEG/GIF/WebP 多模态直读）、`fs_write`、`fs_edit`（默认唯一匹配防误改）、`fs_delete`、`fs_glob`、`fs_grep`、`fs_export_file`、`fs_import_file`、`workspace_status`、`workspace_sync`、`workspace_checkpoint`（`snapshot`/`diff`/`rollback`）、`workspace_commit`、`workspace_switch`。
+- **Git / GitHub 宿主机代理 (4)**：`workspace_git_inspect`、`workspace_git`、`github_inspect`（`ci`/`pr`/`issue`）、`github_mutate`（`ci_rerun`/`pr_create`/`comment_create`/`pr_merge`）。
+- **沙箱执行与包管理 (3)**：`proc_exec`、`pkg_install`（`npm`/`pnpm`/`yarn`/`bun`/`pip`/`uv`/`cargo`/`go`）、`host_exec`（按需动态解锁）。
+- **IPC / 文件认领 / A2A / 组织 CAS (7，多 Agent 协作时自动解锁)**：`ipc_list_peers`、`ipc_send`（`send`/`publish`/`request`/`reply`）、`ipc_inbox`（`recv`/`ack`/`wait`）、`ipc_task`（`list`/`get`/`update`）、`coord_lock`（`claim`/`release`）、`org_artifact`（`publish`/`fetch`）、`org_kv`（`put`/`get`）；含 HTTP A2A 端点 `/.well-known/agent.json`、`/a2a`、`/v1/a2a`。
+- **Egress / Policy / UOMP (4)**：`egress_http_request`、`policy_list_escalations`、`runtime_configure_mode`（仅 stdio bridge 暴露）、`memory_policy_evaluate`（配置 `AOS_MEMORY_URL` 时动态解锁）。
+- **外部 MCP 控制面与方案 B 热桥接 (5，按安装/热桥接状态动态解锁)**：`mcp_list_installed`、`mcp_discover`、`mcp_request_install`、`mcp_hot_list_tools`、`mcp_hot_call_tool`。
 - **8 个动态 MCP 资源**：`aegis://workspace/status`、`aegis://ipc/inbox`、`aegis://org/peers`、`aegis://global/peers`、`aegis://a2a/agent-cards`、`aegis://a2a/tasks`、`aegis://org/shared/catalog`、`aegis://mcp/installed`。
 - **外部 MCP 数据面与控制面边界 | External MCP Data/Control Plane**：受限沙箱内的 `agy`、`claude`、`opencode`、`codex`、`cursor` 通过无凭证 1:1 代理桩（`aegis-os mcp proxy <id>` / `/__aegis/mcp/<id>`）经宿主机 `SessionBroker` (`McpProxySessionPool`) 原生调用外部 MCP；开放生态发现（Official MCP Registry / `.well-known`）、审批安装与 `v0.10.0` **方案 B（会话内临时热桥接 + 下次启动自动扶正）** 详见 [外部 MCP 对接架构设计 (`EXTERNAL_MCP_DESIGN.md`)](EXTERNAL_MCP_DESIGN.md)。
 
@@ -438,7 +438,7 @@ aegis-os explore apply --pick minimal:src/** --pick refactor:tests/**  # 跨路�
 aegis-os explore resume --path minimal -- claude                       # 零拷贝克隆并进入交互式 run 会话微调
 aegis-os explore discard --yes
 ```
-在 MCP 侧，协作 Agent 通过 `coord_claim` / `coord_release` 申请路径锁、`org_artifact_publish` / `org_artifact_fetch` 移交大产物，并通过 `ipc_request` / `ipc_reply` 自动流转任务状态与挂载任务绑定租约。`aegis-os explore`（别名 `paths`）为每条路径创建独立 `__explore_*` 隔离组织空间与 CoW 影子副本，防止同组 `pub` 串读，并在合入前于 Clean-Room 离线沙箱验证代码与测试。
+在 MCP 侧，协作 Agent 通过 `coord_lock`（`claim`/`release`）申请路径锁、`org_artifact`（`publish`/`fetch`）移交大产物，并通过 `ipc_send`（`request`/`reply`）/ `ipc_inbox` 自动流转任务状态与挂载任务绑定租约。`aegis-os explore`（别名 `paths`）为每条路径创建独立 `__explore_*` 隔离组织空间与 CoW 影子副本，防止同组 `pub` 串读，并在合入前于 Clean-Room 离线沙箱验证代码与测试。
 
 ---
 
@@ -459,7 +459,7 @@ aegis-os memory import ~/notes --tag notes
 aegis-os memory serve --listen 127.0.0.1:9374
 
 # 为远程 Agent（如 Aegis Cloud）启动强校验 audience 与 mTLS 的独立网关（切勿明文暴露）
-aegis-os memory-gateway \
+aegis-os memory gateway \
   --listen 127.0.0.1:9443 \
   --guard-url http://127.0.0.1:9374 \
   --public-key ~/.uomp/.secrets/ed25519-public.jwk \

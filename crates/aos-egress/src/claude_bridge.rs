@@ -657,6 +657,96 @@ pub fn maybe_handle_auxiliary_endpoint(
     None
 }
 
+fn format_anthropic_document_block(block: &Value) -> Option<String> {
+    let source = block.get("source");
+    let src_type = source
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let title = block
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if src_type == "text" {
+        if let Some(data) = source
+            .and_then(|s| s.get("data"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(match title {
+                Some(t) => format!("[Document: {t}]\n{data}"),
+                None => data.to_string(),
+            });
+        }
+    }
+
+    let media_type = source
+        .and_then(|s| s.get("media_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let desc = match title {
+        Some(t) => format!("{t}, {media_type}"),
+        None => media_type.to_string(),
+    };
+    Some(format!(
+        "[Attached document ({desc}) cannot be forwarded natively over this OpenAI-compatible bridge; extract text or render pages to PNG to inspect]"
+    ))
+}
+
+fn extract_anthropic_tool_result_content(val: &Value) -> (String, Vec<Value>) {
+    match val {
+        Value::String(s) => (s.clone(), Vec::new()),
+        Value::Array(arr) => {
+            let mut parts = Vec::new();
+            let mut images = Vec::new();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        parts.push(s.to_string());
+                    }
+                    continue;
+                }
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "text" => {
+                        if let Some(t) = item.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                parts.push(t.to_string());
+                            }
+                        }
+                    }
+                    "image" => {
+                        if let Some(img) = convert_anthropic_image_part_to_openai(item) {
+                            images.push(img);
+                            parts.push("[image attached in following user message]".to_string());
+                        } else {
+                            parts.push("[image omitted: unsupported source]".to_string());
+                        }
+                    }
+                    "document" => {
+                        if let Some(doc_text) = format_anthropic_document_block(item) {
+                            parts.push(doc_text);
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = item.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                parts.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            (parts.join("\n"), images)
+        }
+        _ => (String::new(), Vec::new()),
+    }
+}
+
 fn extract_text_from_anthropic_content(val: &Value) -> String {
     match val {
         Value::String(s) => s.clone(),
@@ -679,6 +769,11 @@ fn extract_text_from_anthropic_content(val: &Value) -> String {
                         }
                     }
                     "image" => parts.push("[image omitted]".to_string()),
+                    "document" => {
+                        if let Some(doc_text) = format_anthropic_document_block(item) {
+                            parts.push(doc_text);
+                        }
+                    }
                     _ => {
                         if let Some(t) = item.get("text").and_then(Value::as_str) {
                             if !t.is_empty() {
@@ -846,9 +941,9 @@ pub fn translate_anthropic_request_to_openai(
                                         .get("is_error")
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false);
-                                    let raw_text = block
+                                    let (raw_text, attached_images) = block
                                         .get("content")
-                                        .map(extract_text_from_anthropic_content)
+                                        .map(extract_anthropic_tool_result_content)
                                         .unwrap_or_default();
                                     let final_text = if is_err && !raw_text.starts_with("Error:") {
                                         if raw_text.is_empty() {
@@ -864,6 +959,14 @@ pub fn translate_anthropic_request_to_openai(
                                         "tool_call_id": tool_use_id,
                                         "content": final_text,
                                     }));
+                                    if !attached_images.is_empty() {
+                                        has_image = true;
+                                        user_parts.push(json!({
+                                            "type": "text",
+                                            "text": format!("[Attached image(s) from tool_result {tool_use_id}]"),
+                                        }));
+                                        user_parts.extend(attached_images);
+                                    }
                                 }
                                 "text" => {
                                     if let Some(t) = block.get("text").and_then(Value::as_str) {
@@ -873,6 +976,14 @@ pub fn translate_anthropic_request_to_openai(
                                                 "text": t,
                                             }));
                                         }
+                                    }
+                                }
+                                "document" => {
+                                    if let Some(doc_text) = format_anthropic_document_block(block) {
+                                        user_parts.push(json!({
+                                            "type": "text",
+                                            "text": doc_text,
+                                        }));
                                     }
                                 }
                                 "image" => {
@@ -2142,9 +2253,9 @@ pub fn translate_anthropic_request_to_codex_responses(
                                         .get("is_error")
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false);
-                                    let raw_text = block
+                                    let (raw_text, attached_images) = block
                                         .get("content")
-                                        .map(extract_text_from_anthropic_content)
+                                        .map(extract_anthropic_tool_result_content)
                                         .unwrap_or_default();
                                     let output = if is_err && !raw_text.starts_with("Error:") {
                                         if raw_text.is_empty() {
@@ -2160,6 +2271,22 @@ pub fn translate_anthropic_request_to_codex_responses(
                                         "call_id": call_id,
                                         "output": output,
                                     }));
+                                    if !attached_images.is_empty() {
+                                        user_parts.push(json!({
+                                            "type": "input_text",
+                                            "text": format!("[Attached image(s) from tool_result {call_id}]"),
+                                        }));
+                                        for img in attached_images {
+                                            if let Some(url) =
+                                                img.pointer("/image_url/url").and_then(Value::as_str)
+                                            {
+                                                user_parts.push(json!({
+                                                    "type": "input_image",
+                                                    "image_url": url,
+                                                }));
+                                            }
+                                        }
+                                    }
                                 }
                                 "text" => {
                                     if let Some(t) = block.get("text").and_then(Value::as_str) {
@@ -2169,6 +2296,14 @@ pub fn translate_anthropic_request_to_codex_responses(
                                                 "text": t,
                                             }));
                                         }
+                                    }
+                                }
+                                "document" => {
+                                    if let Some(doc_text) = format_anthropic_document_block(block) {
+                                        user_parts.push(json!({
+                                            "type": "input_text",
+                                            "text": doc_text,
+                                        }));
                                     }
                                 }
                                 "image" => {
@@ -3754,5 +3889,136 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openai_chat_forwards_tool_result_images_and_formats_document_blocks() {
+        let cfg = sample_openai_cfg();
+        let req = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "title": "spec.txt",
+                            "source": { "type": "text", "media_type": "text/plain", "data": "hello spec" }
+                        },
+                        {
+                            "type": "document",
+                            "title": "design.pdf",
+                            "source": { "type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK" }
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_img_1",
+                            "content": [
+                                { "type": "text", "text": "Captured sprite:" },
+                                {
+                                    "type": "image",
+                                    "source": { "type": "base64", "media_type": "image/png", "data": "AQID" }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let (bytes, _, _) =
+            translate_anthropic_request_to_openai(&serde_json::to_vec(&req).unwrap(), &cfg).unwrap();
+        let out: Value = serde_json::from_slice(&bytes).unwrap();
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "{out}");
+        let doc_msg = msgs[0]["content"].as_str().unwrap();
+        assert!(doc_msg.contains("[Document: spec.txt]\nhello spec"), "{doc_msg}");
+        assert!(doc_msg.contains("design.pdf, application/pdf"), "{doc_msg}");
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["tool_call_id"], "toolu_img_1");
+        assert!(
+            msgs[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[image attached in following user message]"),
+            "{}",
+            msgs[1]
+        );
+        assert_eq!(msgs[2]["role"], "user");
+        let parts = msgs[2]["content"].as_array().unwrap();
+        assert!(parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tool_result toolu_img_1"));
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn openai_responses_forwards_tool_result_images_and_formats_document_blocks() {
+        let mut cfg = sample_openai_cfg();
+        cfg.wire_protocol = ClaudeBridgeWireProtocol::OpenAiCodexResponses;
+        let req = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "title": "manual.pdf",
+                            "source": { "type": "base64", "media_type": "application/pdf", "data": "JVBERi0=" }
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_img_2",
+                            "content": [
+                                { "type": "text", "text": "Chart ready" },
+                                {
+                                    "type": "image",
+                                    "source": { "type": "base64", "media_type": "image/webp", "data": "UklGRg==" }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let (bytes, _, _) =
+            translate_anthropic_request_to_codex_responses(&serde_json::to_vec(&req).unwrap(), &cfg)
+                .unwrap();
+        let out: Value = serde_json::from_slice(&bytes).unwrap();
+        let input = out["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3, "{out}");
+        assert_eq!(input[0]["role"], "user");
+        assert!(input[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("manual.pdf, application/pdf"));
+        assert_eq!(input[1]["type"], "function_call_output");
+        assert_eq!(input[1]["call_id"], "call_img_2");
+        assert!(input[1]["output"]
+            .as_str()
+            .unwrap()
+            .contains("[image attached in following user message]"));
+        assert_eq!(input[2]["role"], "user");
+        assert_eq!(input[2]["content"][1]["type"], "input_image");
+        assert_eq!(
+            input[2]["content"][1]["image_url"],
+            "data:image/webp;base64,UklGRg=="
+        );
     }
 }
