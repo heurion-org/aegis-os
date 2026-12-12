@@ -434,6 +434,20 @@ struct SessionBreakerInner {
     tripped: Option<CircuitTripReason>,
 }
 
+/// Maximum per-turn output tokens reserved during pre-flight checks so large client
+/// `max_tokens` defaults (e.g. Claude Code's 32000/64000) do not brick Turn 1.
+const PREFLIGHT_MAX_OUTPUT_RESERVE: u64 = 2048;
+
+/// Detailed pre-flight rejection returned to the HTTP proxy layer so error responses can
+/// display `spent + projected vs limit` without altering `CircuitTripReason` telemetry.
+#[derive(Debug, Clone)]
+pub(crate) struct PreFlightRejection {
+    pub reason: CircuitTripReason,
+    pub event: Option<EgressGuardEvent>,
+    pub projected_cost_micro_usd: Option<u64>,
+    pub projected_tokens: Option<u64>,
+}
+
 /// Per-agent session breaker state managing request caps, cost caps, loop streaks, and pool linkage.
 pub struct SessionBreakerState {
     org_id: String,
@@ -570,6 +584,17 @@ impl SessionBreakerState {
         req_body: &[u8],
         pricing: &ModelPricingTable,
     ) -> Result<PreFlightReservation, Box<(CircuitTripReason, Option<EgressGuardEvent>)>> {
+        self.pre_flight_check_and_reserve_with_detail(req_body, pricing)
+            .map_err(|rej| Box::new((rej.reason, rej.event)))
+    }
+
+    /// Detailed variant of [`Self::pre_flight_check_and_reserve`] carrying projected request
+    /// cost/tokens for clear pre-flight error messages.
+    pub(crate) fn pre_flight_check_and_reserve_with_detail(
+        self: &Arc<Self>,
+        req_body: &[u8],
+        pricing: &ModelPricingTable,
+    ) -> Result<PreFlightReservation, Box<PreFlightRejection>> {
         let parsed = serde_json::from_slice::<Value>(req_body).ok();
         let model = parsed
             .as_ref()
@@ -589,8 +614,12 @@ impl SessionBreakerState {
                 .and_then(|n| n.as_u64())
                 .filter(|&n| n > 0)
         });
-        let est_out_for_cost = requested_max_output.unwrap_or(512);
-        let est_out_for_tokens = requested_max_output.unwrap_or_else(|| est_in.clamp(64, 512));
+        let est_out_for_cost = requested_max_output
+            .map(|n| n.min(PREFLIGHT_MAX_OUTPUT_RESERVE))
+            .unwrap_or(512);
+        let est_out_for_tokens = requested_max_output
+            .map(|n| n.min(PREFLIGHT_MAX_OUTPUT_RESERVE))
+            .unwrap_or_else(|| est_in.clamp(64, 512));
         let est_tokens = est_in.saturating_add(est_out_for_tokens);
         let est_cost = pricing.estimate_preflight_cost_with_output_micro_usd(
             &model,
@@ -599,23 +628,47 @@ impl SessionBreakerState {
         );
 
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(g.tripped, Some(CircuitTripReason::LoopDetected { .. }))
+            && parsed.as_ref().is_some_and(is_fresh_non_tool_human_turn)
+        {
+            g.tripped = None;
+            g.loop_streak = 0;
+            g.last_tool_turn = None;
+        }
         if let Some(ref existing) = g.tripped {
-            return Err(Box::new((existing.clone(), None)));
+            return Err(Box::new(PreFlightRejection {
+                reason: existing.clone(),
+                event: None,
+                projected_cost_micro_usd: None,
+                projected_tokens: None,
+            }));
         }
 
-        let make_trip_err = |g: &mut SessionBreakerInner, reason: CircuitTripReason| {
-            g.tripped = Some(reason.clone());
-            let snap = self.snapshot_locked(g);
-            Box::new((
-                reason.clone(),
-                Some(EgressGuardEvent::CircuitTripped {
-                    org_id: self.org_id.clone(),
-                    agent_id: self.agent_id.clone(),
+        let make_trip_err =
+            |g: &mut SessionBreakerInner,
+             reason: CircuitTripReason,
+             latch: bool,
+             proj_cost: Option<u64>,
+             proj_tokens: Option<u64>| {
+                let event = if latch {
+                    g.tripped = Some(reason.clone());
+                    let snap = self.snapshot_locked(g);
+                    Some(EgressGuardEvent::CircuitTripped {
+                        org_id: self.org_id.clone(),
+                        agent_id: self.agent_id.clone(),
+                        reason: reason.clone(),
+                        usage: snap,
+                    })
+                } else {
+                    None
+                };
+                Box::new(PreFlightRejection {
                     reason,
-                    usage: snap,
-                }),
-            ))
-        };
+                    event,
+                    projected_cost_micro_usd: proj_cost,
+                    projected_tokens: proj_tokens,
+                })
+            };
 
         if let Some(max_req) = g.policy.max_requests {
             if g.requests >= max_req {
@@ -623,7 +676,7 @@ impl SessionBreakerState {
                     requests: g.requests,
                     limit_requests: max_req,
                 };
-                return Err(make_trip_err(&mut g, reason));
+                return Err(make_trip_err(&mut g, reason, true, None, None));
             }
         }
 
@@ -641,7 +694,7 @@ impl SessionBreakerState {
                         threshold: g.policy.max_identical_loop_streak,
                         tool_signature: turn.display_name.clone(),
                     };
-                    return Err(make_trip_err(&mut g, reason));
+                    return Err(make_trip_err(&mut g, reason, true, None, None));
                 }
             } else {
                 g.last_tool_turn = None;
@@ -656,11 +709,18 @@ impl SessionBreakerState {
             .saturating_add(g.inflight_tokens);
         if let Some(max_tok) = g.policy.max_tokens {
             if cur_tokens.saturating_add(est_tokens) > max_tok {
+                let latch = cur_tokens >= max_tok;
                 let reason = CircuitTripReason::TokenLimitExceeded {
                     used_tokens: cur_tokens,
                     limit_tokens: max_tok,
                 };
-                return Err(make_trip_err(&mut g, reason));
+                return Err(make_trip_err(
+                    &mut g,
+                    reason,
+                    latch,
+                    Some(est_cost),
+                    Some(est_tokens),
+                ));
             }
         }
 
@@ -669,11 +729,18 @@ impl SessionBreakerState {
             .saturating_add(g.inflight_cost_micro_usd);
         if let Some(max_cost) = g.policy.max_cost_micro_usd {
             if cur_cost.saturating_add(est_cost) > max_cost {
+                let latch = cur_cost >= max_cost;
                 let reason = CircuitTripReason::SessionBudgetExceeded {
                     spent_micro_usd: cur_cost,
                     limit_micro_usd: max_cost,
                 };
-                return Err(make_trip_err(&mut g, reason));
+                return Err(make_trip_err(
+                    &mut g,
+                    reason,
+                    latch,
+                    Some(est_cost),
+                    Some(est_tokens),
+                ));
             }
         }
 
@@ -682,7 +749,25 @@ impl SessionBreakerState {
             match pool.try_reserve(est_cost, est_tokens, g.soft_cap_bps, lane_after) {
                 Ok(res) => Some(res),
                 Err(reason) => {
-                    return Err(make_trip_err(&mut g, reason));
+                    let latch = match &reason {
+                        CircuitTripReason::PoolBudgetExceeded {
+                            spent_micro_usd,
+                            limit_micro_usd,
+                            ..
+                        } => *spent_micro_usd >= *limit_micro_usd && cur_cost >= *limit_micro_usd,
+                        CircuitTripReason::TokenLimitExceeded {
+                            used_tokens,
+                            limit_tokens,
+                        } => *used_tokens >= *limit_tokens,
+                        _ => true,
+                    };
+                    return Err(make_trip_err(
+                        &mut g,
+                        reason,
+                        latch,
+                        Some(est_cost),
+                        Some(est_tokens),
+                    ));
                 }
             }
         } else {
@@ -907,50 +992,99 @@ pub fn maybe_inject_openai_include_usage(domain: &str, path: &str, body: &[u8]) 
     serde_json::to_vec(&val).ok()
 }
 
-/// Formats an SDK-compatible HTTP `429 Too Many Requests` JSON response when tripped.
-pub fn format_tripwire_http_429(reason: &CircuitTripReason) -> String {
-    let msg = match reason {
+/// Formats a non-retryable SDK-compatible HTTP JSON error response (`402 Payment Required` for
+/// budget/token/request caps, `400 Bad Request` for loop detection) with NO `Retry-After` header
+/// so upstream SDKs fail fast with actionable operator recovery guidance instead of hanging.
+pub(crate) fn format_tripwire_http_response(
+    reason: &CircuitTripReason,
+    projected_cost_micro_usd: Option<u64>,
+    projected_tokens: Option<u64>,
+) -> String {
+    let (status_line, err_type, msg) = match reason {
         CircuitTripReason::SessionBudgetExceeded {
             spent_micro_usd,
             limit_micro_usd,
-        } => format!(
-            "Aegis OS budget circuit breaker tripped: session spent ${:.4} >= limit ${:.4}. Stop retrying and report progress to the user.",
-            *spent_micro_usd as f64 / 1_000_000.0,
-            *limit_micro_usd as f64 / 1_000_000.0,
-        ),
+        } => {
+            let spent = *spent_micro_usd as f64 / 1_000_000.0;
+            let limit = *limit_micro_usd as f64 / 1_000_000.0;
+            let message = match projected_cost_micro_usd {
+                Some(proj) if proj > 0 && *spent_micro_usd < *limit_micro_usd => {
+                    let proj_usd = proj as f64 / 1_000_000.0;
+                    let total_usd = spent_micro_usd.saturating_add(proj) as f64 / 1_000_000.0;
+                    format!(
+                        "Aegis OS budget circuit breaker blocked request: spent ${spent:.4} + projected ${proj_usd:.4} = ${total_usd:.4} > limit ${limit:.4}. Raise --max-cost, switch to a lower-cost model, or shorten the prompt/max_tokens."
+                    )
+                }
+                _ => format!(
+                    "Aegis OS budget circuit breaker tripped: spent ${spent:.4} / limit ${limit:.4}. Raise --max-cost or extend the session budget before retrying."
+                ),
+            };
+            ("HTTP/1.1 402 Payment Required", "billing_error", message)
+        }
         CircuitTripReason::PoolBudgetExceeded {
             pool_id,
             spent_micro_usd,
             limit_micro_usd,
-        } => format!(
-            "Aegis OS shared pool '{pool_id}' budget tripped (${:.4} / ${:.4}). Stop retrying and summarize work completed.",
-            *spent_micro_usd as f64 / 1_000_000.0,
-            *limit_micro_usd as f64 / 1_000_000.0,
-        ),
+        } => {
+            let spent = *spent_micro_usd as f64 / 1_000_000.0;
+            let limit = *limit_micro_usd as f64 / 1_000_000.0;
+            let message = match projected_cost_micro_usd {
+                Some(proj) if proj > 0 && *spent_micro_usd < *limit_micro_usd => {
+                    let proj_usd = proj as f64 / 1_000_000.0;
+                    let total_usd = spent_micro_usd.saturating_add(proj) as f64 / 1_000_000.0;
+                    format!(
+                        "Aegis OS shared pool '{pool_id}' budget blocked request: spent ${spent:.4} + projected ${proj_usd:.4} = ${total_usd:.4} > limit ${limit:.4}. Raise the pool --max-cost budget or reduce request size."
+                    )
+                }
+                _ => format!(
+                    "Aegis OS shared pool '{pool_id}' budget tripped (${spent:.4} / limit ${limit:.4}). Raise the pool --max-cost budget or extend the pool budget before retrying."
+                ),
+            };
+            ("HTTP/1.1 402 Payment Required", "billing_error", message)
+        }
         CircuitTripReason::TokenLimitExceeded {
             used_tokens,
             limit_tokens,
-        } => format!(
-            "Aegis OS token circuit breaker tripped ({used_tokens} / {limit_tokens} tokens). Stop retrying and report progress."
-        ),
+        } => {
+            let message = match projected_tokens {
+                Some(proj) if proj > 0 && *used_tokens < *limit_tokens => {
+                    let total = used_tokens.saturating_add(proj);
+                    format!(
+                        "Aegis OS token circuit breaker blocked request: used {used_tokens} + projected {proj} = {total} tokens > limit {limit_tokens}. Raise --max-tokens, reduce max_tokens, or shorten the conversation."
+                    )
+                }
+                _ => format!(
+                    "Aegis OS token circuit breaker tripped ({used_tokens} / {limit_tokens} tokens). Raise --max-tokens or extend the session token budget before retrying."
+                ),
+            };
+            ("HTTP/1.1 402 Payment Required", "billing_error", message)
+        }
         CircuitTripReason::RequestLimitExceeded {
             requests,
             limit_requests,
-        } => format!(
-            "Aegis OS request circuit breaker tripped ({requests} / {limit_requests} requests). Stop retrying and report progress."
+        } => (
+            "HTTP/1.1 402 Payment Required",
+            "billing_error",
+            format!(
+                "Aegis OS request circuit breaker tripped ({requests} / {limit_requests} requests). Raise --max-requests or extend the session request budget before retrying."
+            ),
         ),
         CircuitTripReason::LoopDetected {
             streak,
             threshold,
             tool_signature,
-        } => format!(
-            "Aegis OS loop detector tripped: repeated tool call '{tool_signature}' {streak} times (threshold {threshold}). Change approach or ask the user for guidance."
+        } => (
+            "HTTP/1.1 400 Bad Request",
+            "invalid_request_error",
+            format!(
+                "Aegis OS loop detector tripped: repeated tool call '{tool_signature}' {streak} times (threshold {threshold}). Send a fresh non-tool user prompt to auto-reset, change approach, or raise --max-loop-streak."
+            ),
         ),
     };
     let body = json!({
         "type": "error",
         "error": {
-            "type": "rate_limit_error",
+            "type": err_type,
             "code": "aegis_circuit_tripped",
             "message": msg,
         },
@@ -958,10 +1092,16 @@ pub fn format_tripwire_http_429(reason: &CircuitTripReason) -> String {
     })
     .to_string();
     format!(
-        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     )
+}
+
+/// Legacy wrapper kept for API compatibility; emits non-retryable `402`/`400` responses
+/// without `Retry-After`.
+pub fn format_tripwire_http_429(reason: &CircuitTripReason) -> String {
+    format_tripwire_http_response(reason, None, None)
 }
 
 struct ToolTurnFingerprint {
@@ -973,6 +1113,72 @@ fn sha256_short(input: &str) -> String {
     let mut h = Sha256::new();
     h.update(input.as_bytes());
     hex::encode(&h.finalize()[..12])
+}
+
+fn make_tool_fingerprint(
+    provider: &str,
+    name: &str,
+    failing: bool,
+    input_str: &str,
+    output_str: &str,
+) -> ToolTurnFingerprint {
+    let state = if failing { "fail" } else { "same" };
+    let key = format!(
+        "{provider}:{name}:{state}:{}:{}",
+        sha256_short(input_str),
+        sha256_short(output_str)
+    );
+    ToolTurnFingerprint {
+        signature: sha256_short(&key),
+        display_name: name.to_string(),
+    }
+}
+
+fn is_fresh_non_tool_human_turn(req: &Value) -> bool {
+    if let Some(messages) = req.get("messages").and_then(|v| v.as_array()) {
+        if let Some(last) = messages.last() {
+            if last.get("role").and_then(|v| v.as_str()) == Some("user") {
+                return match last.get("content") {
+                    Some(Value::String(_)) => true,
+                    Some(Value::Array(blocks)) => {
+                        !blocks.is_empty()
+                            && !blocks
+                                .iter()
+                                .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+                    }
+                    _ => false,
+                };
+            }
+            return false;
+        }
+    }
+    if let Some(input_val) = req.get("input") {
+        if input_val.is_string() {
+            return true;
+        }
+        if let Some(items) = input_val.as_array() {
+            if let Some(last) = items.last() {
+                return last.get("type").and_then(|v| v.as_str()) != Some("function_call_output")
+                    && last.get("role").and_then(|v| v.as_str()) == Some("user");
+            }
+            return false;
+        }
+    }
+    if let Some(contents) = req.get("contents").and_then(|v| v.as_array()) {
+        if let Some(last) = contents.last() {
+            let role = last.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if role == "user" {
+                return last
+                    .get("parts")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|parts| {
+                        !parts.is_empty()
+                            && !parts.iter().any(|p| p.get("functionResponse").is_some())
+                    });
+            }
+        }
+    }
+    false
 }
 
 fn result_looks_like_failure(text: &str) -> bool {
@@ -1020,19 +1226,13 @@ fn extract_latest_tool_turn_fingerprint(req: &Value) -> Option<ToolTurnFingerpri
                                 }) {
                                     let name = tu.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
                                     let input_str = tu.get("input").map(|v| v.to_string()).unwrap_or_default();
-                                    let key = if failing {
-                                        format!("anthropic:{name}:fail:{}", sha256_short(&input_str))
-                                    } else {
-                                        format!(
-                                            "anthropic:{name}:same:{}:{}",
-                                            sha256_short(&input_str),
-                                            sha256_short(&res_text)
-                                        )
-                                    };
-                                    return Some(ToolTurnFingerprint {
-                                        signature: sha256_short(&key),
-                                        display_name: name.to_string(),
-                                    });
+                                    return Some(make_tool_fingerprint(
+                                        "anthropic",
+                                        name,
+                                        failing,
+                                        &input_str,
+                                        &res_text,
+                                    ));
                                 }
                             }
                         }
@@ -1064,19 +1264,13 @@ fn extract_latest_tool_turn_fingerprint(req: &Value) -> Option<ToolTurnFingerpri
                                 .pointer("/function/arguments")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            let key = if failing {
-                                format!("openai:{name}:fail:{}", sha256_short(args_str))
-                            } else {
-                                format!(
-                                    "openai:{name}:same:{}:{}",
-                                    sha256_short(args_str),
-                                    sha256_short(&res_text)
-                                )
-                            };
-                            return Some(ToolTurnFingerprint {
-                                signature: sha256_short(&key),
-                                display_name: name.to_string(),
-                            });
+                            return Some(make_tool_fingerprint(
+                                "openai",
+                                name,
+                                failing,
+                                args_str,
+                                &res_text,
+                            ));
                         }
                     }
                 }
@@ -1098,19 +1292,13 @@ fn extract_latest_tool_turn_fingerprint(req: &Value) -> Option<ToolTurnFingerpri
                     {
                         let name = prev.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
                         let args_str = prev.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
-                        let key = if failing {
-                            format!("responses:{name}:fail:{}", sha256_short(args_str))
-                        } else {
-                            format!(
-                                "responses:{name}:same:{}:{}",
-                                sha256_short(args_str),
-                                sha256_short(&out_str)
-                            )
-                        };
-                        return Some(ToolTurnFingerprint {
-                            signature: sha256_short(&key),
-                            display_name: name.to_string(),
-                        });
+                        return Some(make_tool_fingerprint(
+                            "responses",
+                            name,
+                            failing,
+                            args_str,
+                            &out_str,
+                        ));
                     }
                 }
             }
@@ -1130,19 +1318,13 @@ fn extract_latest_tool_turn_fingerprint(req: &Value) -> Option<ToolTurnFingerpri
                             if let Some(fc) = pparts.iter().rev().find_map(|p| p.get("functionCall")) {
                                 if fc.get("name").and_then(|v| v.as_str()) == Some(name) {
                                     let args_str = fc.get("args").map(|v| v.to_string()).unwrap_or_default();
-                                    let key = if failing {
-                                        format!("gemini:{name}:fail:{}", sha256_short(&args_str))
-                                    } else {
-                                        format!(
-                                            "gemini:{name}:same:{}:{}",
-                                            sha256_short(&args_str),
-                                            sha256_short(&resp_str)
-                                        )
-                                    };
-                                    return Some(ToolTurnFingerprint {
-                                        signature: sha256_short(&key),
-                                        display_name: name.to_string(),
-                                    });
+                                    return Some(make_tool_fingerprint(
+                                        "gemini",
+                                        name,
+                                        failing,
+                                        &args_str,
+                                        &resp_str,
+                                    ));
                                 }
                             }
                         }
@@ -1723,14 +1905,15 @@ mod tests {
     #[test]
     fn preflight_reserves_requested_max_output_tokens_and_anthropic_cache_creation_not_discounted() {
         let pricing = ModelPricingTable::new();
-        // Budget = $0.05 (50_000 micro-USD); claude-sonnet-4-5 output = $15/MTok.
-        // Requesting max_tokens=4000 reserves >= 4000 * 15 = 60_000 micro-USD -> blocked preflight.
+        // Budget = $0.02 (20_000 micro-USD); claude-sonnet-4-5 output = $15/MTok.
+        // Requesting max_tokens=4000 caps preflight output reserve at 2048 -> 2048 * 15 = 30_720 micro-USD > 20_000 -> blocked preflight.
+        // Unexecuted oversize preflight rejection must NOT permanently latch `tripped`, so a smaller request succeeds!
         let breaker = Arc::new(SessionBreakerState::new(
             "acme",
             "coder-1",
             BudgetPolicy {
                 max_tokens: None,
-                max_cost_micro_usd: Some(50_000),
+                max_cost_micro_usd: Some(20_000),
                 max_requests: None,
                 max_identical_loop_streak: 0,
             },
@@ -1743,10 +1926,39 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         }))
         .unwrap();
-        let err = breaker
-            .pre_flight_check_and_reserve(&req_body, &pricing)
+        let rej = breaker
+            .pre_flight_check_and_reserve_with_detail(&req_body, &pricing)
             .unwrap_err();
-        assert!(matches!(err.0, CircuitTripReason::SessionBudgetExceeded { .. }));
+        assert!(matches!(
+            rej.reason,
+            CircuitTripReason::SessionBudgetExceeded {
+                spent_micro_usd: 0,
+                limit_micro_usd: 20_000
+            }
+        ));
+        assert!(rej.event.is_none(), "single oversize preflight must not latch CircuitTripped");
+        assert!(breaker.snapshot(0, 0).tripped.is_none());
+        let http_err = format_tripwire_http_response(
+            &rej.reason,
+            rej.projected_cost_micro_usd,
+            rej.projected_tokens,
+        );
+        assert!(http_err.starts_with("HTTP/1.1 402 Payment Required"), "{http_err}");
+        assert!(!http_err.contains("Retry-After"), "{http_err}");
+        assert!(http_err.contains("spent $0.0000 + projected $"), "{http_err}");
+        assert!(!http_err.contains("$0.0000 >="), "{http_err}");
+
+        // A smaller request on the same un-tripped session succeeds.
+        let small_body = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let ok_res = breaker
+            .pre_flight_check_and_reserve(&small_body, &pricing)
+            .expect("unlatched session must accept smaller follow-up request");
+        breaker.cancel_reservation(ok_res);
 
         // Anthropic cache_creation_input_tokens is not discounted to 0.1x cached rate.
         let mut acc = UsageAccumulator::new();
@@ -1763,6 +1975,138 @@ mod tests {
         assert_eq!(report.input_tokens, 1100);
         assert_eq!(report.cached_input_tokens, 2000);
         assert_eq!(report.output_tokens, 50);
+    }
+
+    #[test]
+    fn turn1_with_64k_max_tokens_does_not_brick_2_dollar_budget() {
+        let pricing = ModelPricingTable::new();
+        let breaker = Arc::new(SessionBreakerState::new(
+            "acme",
+            "claude-code",
+            BudgetPolicy {
+                max_tokens: None,
+                max_cost_micro_usd: Some(2_000_000), // $2.00
+                max_requests: None,
+                max_identical_loop_streak: 4,
+            },
+            None,
+            None,
+        ));
+        let turn1 = serde_json::to_vec(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 64000,
+            "messages": [{"role": "user", "content": "Hello"}]
+        }))
+        .unwrap();
+        let res = breaker
+            .pre_flight_check_and_reserve(&turn1, &pricing)
+            .expect("64k max_tokens must not brick Turn 1 on $2.00 budget");
+        assert!(res.reserved_cost_micro_usd < 200_000);
+        breaker.cancel_reservation(res);
+    }
+
+    #[test]
+    fn loop_detector_allows_changing_failing_outputs_and_autoclears_on_human_turn() {
+        let pricing = ModelPricingTable::new();
+        let breaker = Arc::new(SessionBreakerState::new(
+            "acme",
+            "coder-loop",
+            BudgetPolicy {
+                max_tokens: None,
+                max_cost_micro_usd: Some(5_000_000),
+                max_requests: None,
+                max_identical_loop_streak: 3,
+            },
+            None,
+            None,
+        ));
+
+        // 1. Failing tool turns with CHANGING outputs (iterative debugging / polling) do not trip.
+        for i in 1..=5 {
+            let body = serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-5",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": format!("tu_{i}"),
+                            "name": "proc_exec",
+                            "input": { "command": "cargo test" }
+                        }]
+                    },
+                    {
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": format!("tu_{i}"),
+                            "is_error": true,
+                            "content": format!("error: test_{i} failed on line {i}")
+                        }]
+                    }
+                ]
+            }))
+            .unwrap();
+            let res = breaker
+                .pre_flight_check_and_reserve(&body, &pricing)
+                .unwrap_or_else(|e| panic!("changing output turn {i} should not trip: {e:?}"));
+            breaker.cancel_reservation(res);
+        }
+
+        // 2. Identical failing outputs DO trip on streak 3 -> formatted as 400 invalid_request_error.
+        let same_body = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "tu_same",
+                        "name": "proc_exec",
+                        "input": { "command": "cargo test" }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "tu_same",
+                        "is_error": true,
+                        "content": "error: identical failure"
+                    }]
+                }
+            ]
+        }))
+        .unwrap();
+        for _ in 0..2 {
+            let res = breaker.pre_flight_check_and_reserve(&same_body, &pricing).unwrap();
+            breaker.cancel_reservation(res);
+        }
+        let err = breaker
+            .pre_flight_check_and_reserve(&same_body, &pricing)
+            .unwrap_err();
+        assert!(matches!(err.0, CircuitTripReason::LoopDetected { .. }));
+        let http_err = format_tripwire_http_response(&err.0, None, None);
+        assert!(http_err.starts_with("HTTP/1.1 400 Bad Request"), "{http_err}");
+        assert!(http_err.contains("invalid_request_error"), "{http_err}");
+        assert!(!http_err.contains("Retry-After"), "{http_err}");
+
+        // Retrying the same tool turn remains blocked.
+        assert!(breaker.pre_flight_check_and_reserve(&same_body, &pricing).is_err());
+
+        // 3. A fresh non-tool_result human turn auto-clears LoopDetected.
+        let human_turn = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                { "role": "user", "content": "Stop running cargo test and read src/lib.rs instead." }
+            ]
+        }))
+        .unwrap();
+        let ok = breaker
+            .pre_flight_check_and_reserve(&human_turn, &pricing)
+            .expect("fresh human turn must auto-clear LoopDetected");
+        breaker.cancel_reservation(ok);
+        assert!(breaker.snapshot(0, 0).tripped.is_none());
     }
 
     #[test]

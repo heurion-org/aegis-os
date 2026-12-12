@@ -93,7 +93,30 @@ impl ModelPricingTable {
     }
 
     fn builtin_rate_for(lower: &str) -> ModelRate {
-        if lower.contains("claude-opus")
+        if lower.contains("ollama")
+            || lower.contains("vllm")
+            || lower.contains("lmstudio")
+            || lower.contains("lm-studio")
+            || lower.contains("llama")
+            || lower.contains("qwen")
+            || lower.ends_with(":latest")
+        {
+            ModelRate {
+                input_micro_usd_per_mtok: 0,
+                output_micro_usd_per_mtok: 0,
+                cached_input_micro_usd_per_mtok: 0,
+            }
+        } else if lower.contains("opus-4-5")
+            || lower.contains("opus-4.5")
+            || lower.contains("opus-4-6")
+            || lower.contains("opus-4.6")
+        {
+            ModelRate {
+                input_micro_usd_per_mtok: 5_000_000,
+                output_micro_usd_per_mtok: 25_000_000,
+                cached_input_micro_usd_per_mtok: 500_000,
+            }
+        } else if lower.contains("claude-opus")
             || lower.contains("claude-3-opus")
             || lower.contains("opus-4")
         {
@@ -152,11 +175,29 @@ impl ModelPricingTable {
                 output_micro_usd_per_mtok: 8_000_000,
                 cached_input_micro_usd_per_mtok: 500_000,
             }
+        } else if lower.contains("gpt-5-nano") {
+            ModelRate {
+                input_micro_usd_per_mtok: 50_000,
+                output_micro_usd_per_mtok: 400_000,
+                cached_input_micro_usd_per_mtok: 5_000,
+            }
+        } else if lower.contains("gpt-5-mini") {
+            ModelRate {
+                input_micro_usd_per_mtok: 250_000,
+                output_micro_usd_per_mtok: 2_000_000,
+                cached_input_micro_usd_per_mtok: 25_000,
+            }
         } else if lower.contains("gpt-5") {
             ModelRate {
                 input_micro_usd_per_mtok: 1_250_000,
                 output_micro_usd_per_mtok: 10_000_000,
                 cached_input_micro_usd_per_mtok: 125_000,
+            }
+        } else if lower.contains("gpt-4.1-nano") {
+            ModelRate {
+                input_micro_usd_per_mtok: 100_000,
+                output_micro_usd_per_mtok: 400_000,
+                cached_input_micro_usd_per_mtok: 25_000,
             }
         } else if lower.contains("gpt-4.1-mini") || lower.contains("gpt-4o-mini") {
             ModelRate {
@@ -170,9 +211,16 @@ impl ModelPricingTable {
                 output_micro_usd_per_mtok: 10_000_000,
                 cached_input_micro_usd_per_mtok: 1_250_000,
             }
+        } else if lower.contains("gemini") && lower.contains("flash-lite") {
+            ModelRate {
+                input_micro_usd_per_mtok: 100_000,
+                output_micro_usd_per_mtok: 400_000,
+                cached_input_micro_usd_per_mtok: 25_000,
+            }
         } else if lower.contains("gemini-3-flash")
             || lower.contains("gemini-2.5-flash")
             || lower.contains("gemini-flash")
+            || (lower.contains("gemini") && lower.contains("flash"))
         {
             ModelRate {
                 input_micro_usd_per_mtok: 300_000,
@@ -257,6 +305,14 @@ mod tests {
         let table = ModelPricingTable::with_overrides(overrides);
         assert_eq!(
             table.rate_for("claude-opus-4-6").output_micro_usd_per_mtok,
+            25_000_000
+        );
+        assert_eq!(
+            table.rate_for("claude-opus-4-5").input_micro_usd_per_mtok,
+            5_000_000
+        );
+        assert_eq!(
+            table.rate_for("claude-opus-4-1").output_micro_usd_per_mtok,
             75_000_000
         );
         assert_eq!(
@@ -287,9 +343,34 @@ mod tests {
         assert_eq!(table.rate_for("o3").input_micro_usd_per_mtok, 2_000_000);
         assert_eq!(table.rate_for("openai/o3-2025-04-16").input_micro_usd_per_mtok, 2_000_000);
         assert_eq!(table.rate_for("custom-foo3-model").input_micro_usd_per_mtok, ModelRate::default().input_micro_usd_per_mtok);
-        // gemini-3-flash must match flash before gemini-3
+        // gemini-3-flash / gemini-2.5-flash must match flash before gemini-3 / pro
         assert_eq!(table.rate_for("gemini-3-flash").input_micro_usd_per_mtok, 300_000);
+        assert_eq!(table.rate_for("gemini-3.0-flash").input_micro_usd_per_mtok, 300_000);
+        assert_eq!(table.rate_for("gemini-2.5-flash").input_micro_usd_per_mtok, 300_000);
         assert_eq!(table.rate_for("gemini-3-pro").input_micro_usd_per_mtok, 1_250_000);
+        // gpt-5-mini / gpt-5-nano / gpt-4.1-nano must match before gpt-5 / gpt-4.1
+        assert_eq!(table.rate_for("gpt-5-nano").input_micro_usd_per_mtok, 50_000);
+        assert_eq!(table.rate_for("gpt-5-mini").input_micro_usd_per_mtok, 250_000);
+        assert_eq!(table.rate_for("gpt-5").input_micro_usd_per_mtok, 1_250_000);
+        assert_eq!(table.rate_for("gpt-4.1-nano").input_micro_usd_per_mtok, 100_000);
+        assert_eq!(table.rate_for("gpt-4.1").input_micro_usd_per_mtok, 2_500_000);
+        // Free local models must bill at $0
+        for local in [
+            "ollama/qwen3:32b",
+            "llama-3.3-70b-instruct",
+            "qwen2.5-coder:14b",
+            "vllm/deepseek-r1",
+            "lmstudio/mistral",
+            "deepseek-r1:latest",
+        ] {
+            let r = table.rate_for(local);
+            assert_eq!(
+                (r.input_micro_usd_per_mtok, r.output_micro_usd_per_mtok, r.cached_input_micro_usd_per_mtok),
+                (0, 0, 0),
+                "expected $0 rate for local model {local}"
+            );
+            assert_eq!(table.compute_cost_micro_usd(local, 100_000, 50_000, 10_000), 0);
+        }
         assert_eq!(
             table.compute_cost_micro_usd("custom-test-model", 1_000_000, 500_000, 500_000),
             2_000_000 + 4_000_000 + 100_000

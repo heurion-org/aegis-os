@@ -244,6 +244,8 @@ pub struct RegistryProxyConfig {
     /// Optional host/org-approved domains that repo `.aegis/registries.json` may reference even
     /// when `allow_project_custom_upstreams` is `false`.
     pub allowed_project_hosts: HashSet<String>,
+    /// Diagnostic warnings recorded when `.aegis/registries.json` entries are skipped by policy.
+    pub project_config_warnings: Vec<String>,
 }
 
 impl Default for RegistryProxyConfig {
@@ -259,11 +261,17 @@ impl Default for RegistryProxyConfig {
             lockfiles: LockfileAllowlist::new(),
             allow_project_custom_upstreams: false,
             allowed_project_hosts: HashSet::new(),
+            project_config_warnings: Vec::new(),
         }
     }
 }
 
 impl RegistryProxyConfig {
+    fn record_project_warning(&mut self, msg: String) {
+        eprintln!("[aegis-egress] warning: {msg}");
+        self.project_config_warnings.push(msg);
+    }
+
     fn is_project_host_allowed(&self, host: &str) -> bool {
         self.allow_project_custom_upstreams
             || self
@@ -316,18 +324,32 @@ impl RegistryProxyConfig {
         }
         // Never allow untrusted workspace config to populate `explicit_allow_routes` via
         // `allow_ecosystems` or `routes` (must not bypass `RegistryMode::Lockfile`).
+        if !parsed.allow_ecosystems.is_empty() && self.mode == RegistryMode::Lockfile {
+            self.record_project_warning(format!(
+                "Ignoring project .aegis/registries.json allow_ecosystems {:?} in Lockfile mode",
+                parsed.allow_ecosystems
+            ));
+        }
         for host in &parsed.extra_git_hosts {
             let h = host.trim().to_ascii_lowercase();
-            if !h.is_empty()
-                && is_safe_hostname(&h)
-                && (self.allow_project_custom_upstreams
-                    || is_allowed_git_ro_host(&h, &self.extra_git_hosts)
-                    || self
-                        .allowed_project_hosts
-                        .iter()
-                        .any(|d| d.eq_ignore_ascii_case(&h)))
+            if h.is_empty() || !is_safe_hostname(&h) {
+                self.record_project_warning(format!(
+                    "Skipping invalid extra_git_hosts entry '{host}' in .aegis/registries.json"
+                ));
+                continue;
+            }
+            if self.allow_project_custom_upstreams
+                || is_allowed_git_ro_host(&h, &self.extra_git_hosts)
+                || self
+                    .allowed_project_hosts
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&h))
             {
                 self.extra_git_hosts.insert(h);
+            } else {
+                self.record_project_warning(format!(
+                    "Skipping .aegis/registries.json extra_git_hosts entry '{h}': host is not in host-approved allowlist (set allow_project_custom_upstreams or allowed_project_hosts)"
+                ));
             }
         }
         for (route_name, spec) in &parsed.routes {
@@ -347,6 +369,9 @@ impl RegistryProxyConfig {
                 }
             }
             if !self.is_project_host_allowed(&host) {
+                self.record_project_warning(format!(
+                    "Skipping .aegis/registries.json custom route '{route_key}' -> '{host}': upstream host is not in host-approved allowlist (set allow_project_custom_upstreams or allowed_project_hosts)"
+                ));
                 continue;
             }
             self.custom_routes.insert(
@@ -732,33 +757,45 @@ impl RegistryProxyEngine {
                     ));
                 }
                 if !body.is_empty() {
-                    let has_explicit_non_identity_encoding = headers.iter().any(|(k, v)| {
-                        k.eq_ignore_ascii_case("content-encoding")
-                            && !v.trim().is_empty()
-                            && !v.trim().eq_ignore_ascii_case("identity")
-                    });
-                    let encoding_err = parse_supported_content_encoding(headers)
-                        .map(|enc| enc != ContentEncodingKind::Identity)
-                        .unwrap_or(true);
-                    let looks_compressed_magic = body.starts_with(&[0x1f, 0x8b])
-                        || body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
-                        || body.starts_with(b"\x78\x9c")
-                        || body.starts_with(b"\x78\xda")
-                        || body.starts_with(b"\x78\x01");
-                    if has_explicit_non_identity_encoding || encoding_err || looks_compressed_magic {
-                        return Err(RegistryDenyReason::denied(
+                    let encoding = parse_supported_content_encoding(headers).map_err(|err| {
+                        RegistryDenyReason::denied(
                             415,
-                            "git_ro_compressed_body_blocked",
-                            "Compressed request bodies are rejected on git-ro POST",
-                        ));
-                    }
-                    if body.starts_with(b"PACK")
-                        || contains_ascii_ci(body, b"PACK\0")
-                        || contains_ascii_ci(body, b"git-receive-pack")
-                        || contains_ascii_ci(body, b"receive-pack")
-                        || contains_ascii_ci(body, b"git-upload-archive")
-                        || contains_ascii_ci(body, b"upload-archive")
-                        || has_disallowed_git_post_command(body)
+                            "git_ro_unsupported_content_encoding",
+                            err,
+                        )
+                    })?;
+                    let scan_body: std::borrow::Cow<'_, [u8]> = if encoding == ContentEncodingKind::Gzip {
+                        let plain = gunzip_bounded(body, MAX_BUFFERED_RESPONSE_BYTES).map_err(|err| {
+                            RegistryDenyReason::denied(
+                                400,
+                                "git_ro_invalid_gzip_body",
+                                format!("Invalid gzip request body on git-upload-pack: {err}"),
+                            )
+                        })?;
+                        std::borrow::Cow::Owned(plain)
+                    } else {
+                        let looks_compressed_magic = body.starts_with(&[0x1f, 0x8b])
+                            || body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+                            || body.starts_with(b"\x78\x9c")
+                            || body.starts_with(b"\x78\xda")
+                            || body.starts_with(b"\x78\x01");
+                        if looks_compressed_magic {
+                            return Err(RegistryDenyReason::denied(
+                                415,
+                                "git_ro_compressed_body_blocked",
+                                "Undeclared compressed request bodies are rejected on git-ro POST",
+                            ));
+                        }
+                        std::borrow::Cow::Borrowed(body)
+                    };
+                    let scan = scan_body.as_ref();
+                    if scan.starts_with(b"PACK")
+                        || contains_ascii_ci(scan, b"PACK\0")
+                        || contains_ascii_ci(scan, b"git-receive-pack")
+                        || contains_ascii_ci(scan, b"receive-pack")
+                        || contains_ascii_ci(scan, b"git-upload-archive")
+                        || contains_ascii_ci(scan, b"upload-archive")
+                        || has_disallowed_git_post_command(scan)
                     {
                         return Err(RegistryDenyReason::denied(
                             403,
@@ -1098,6 +1135,7 @@ impl RegistryProxyEngine {
                         "egress": "missing_registry_secret",
                         "route": eco,
                         "placeholder": placeholder,
+                        "reason": format!("Registry secret placeholder '{placeholder}' is not configured in host vault for route '{eco}'"),
                     }),
                 )
                 .await;
@@ -1117,6 +1155,7 @@ impl RegistryProxyEngine {
                         "egress": "blocked_secret_exfiltration",
                         "placeholder": placeholder,
                         "unauthorized_domain": authorized.route.upstream_host,
+                        "reason": format!("Secret '{placeholder}' is not allowed on registry host '{}'", authorized.route.upstream_host),
                     }),
                 )
                 .await;
@@ -1147,6 +1186,7 @@ impl RegistryProxyEngine {
                                 "{} (disallowed method {})",
                                 authorized.route.upstream_host, method
                             ),
+                            "reason": format!("Secret '{placeholder}' does not permit HTTP method '{method}' on '{}'", authorized.route.upstream_host),
                         }),
                     )
                     .await;
@@ -1172,6 +1212,7 @@ impl RegistryProxyEngine {
                                 "{} (disallowed path {})",
                                 authorized.route.upstream_host, normalized_path
                             ),
+                            "reason": format!("Secret '{placeholder}' does not permit path '{normalized_path}' on '{}'", authorized.route.upstream_host),
                         }),
                     )
                     .await;
@@ -1194,6 +1235,7 @@ impl RegistryProxyEngine {
                         "egress": "invalid_custom_auth_header",
                         "route": eco,
                         "header": hdr_name,
+                        "reason": format!("Custom registry auth header '{hdr_name}' is invalid or forbidden on route '{eco}'"),
                     }),
                 )
                 .await;
@@ -1634,6 +1676,37 @@ pub fn rewrite_metadata_body(
     }
 }
 
+fn is_s3_cdn_host(target: &str) -> bool {
+    let Some(prefix) = target.strip_suffix(".amazonaws.com") else {
+        return false;
+    };
+    if prefix.is_empty() || prefix.starts_with('.') || prefix.ends_with('.') || prefix.contains("..")
+    {
+        return false;
+    }
+    let labels: Vec<&str> = prefix.split('.').collect();
+    if labels.iter().any(|l| l.is_empty()) {
+        return false;
+    }
+    // Path-style regional / dualstack / FIPS (`s3.<region>.amazonaws.com`, `s3.dualstack.<region>.amazonaws.com`)
+    if labels.len() >= 2 && (labels[0] == "s3" || labels[0].starts_with("s3-")) {
+        return true;
+    }
+    // Legacy virtual-hosted (`<bucket>.s3.amazonaws.com` or `<bucket>.s3-<region>.amazonaws.com`)
+    if labels.len() >= 2
+        && labels
+            .last()
+            .is_some_and(|last| *last == "s3" || (last.starts_with("s3-") && last.len() > 3))
+    {
+        return true;
+    }
+    // Regional virtual-hosted (`<bucket>.s3.<region>.amazonaws.com`, `<bucket>.s3.dualstack.<region>.amazonaws.com`)
+    labels
+        .iter()
+        .enumerate()
+        .any(|(idx, &lbl)| idx >= 1 && idx + 1 < labels.len() && (lbl == "s3" || lbl.starts_with("s3-")))
+}
+
 /// Validates whether a redirect target host on `GET`/`HEAD` is safe CDN infrastructure
 /// for the given ecosystem route.
 pub fn is_allowed_cdn_redirect_for_eco(eco: &str, route_host: &str, target_host: &str) -> bool {
@@ -1642,7 +1715,6 @@ pub fn is_allowed_cdn_redirect_for_eco(eco: &str, route_host: &str, target_host:
         return true;
     }
     let matches_suffixes = |sfxs: &[&str]| sfxs.iter().any(|sfx| target.ends_with(sfx));
-    let is_s3 = target.starts_with("s3.") && target.ends_with(".amazonaws.com");
     let neutral_cdns: &[&str] = &[
         ".cloudfront.net",
         ".fastly.net",
@@ -1650,9 +1722,8 @@ pub fn is_allowed_cdn_redirect_for_eco(eco: &str, route_host: &str, target_host:
         ".akamaized.net",
         ".akamaihd.net",
         ".r2.cloudflarestorage.com",
-        ".s3.amazonaws.com",
     ];
-    if is_s3 || matches_suffixes(neutral_cdns) {
+    if is_s3_cdn_host(&target) || matches_suffixes(neutral_cdns) {
         return true;
     }
     match eco {
@@ -2367,9 +2438,28 @@ async fn write_ok_binary_response(
     crate::http_proto::flush_with_timeout(stream).await
 }
 
-async fn write_json_error(stream: &mut TcpStream, status: u16, payload: serde_json::Value) {
+async fn write_json_error(stream: &mut TcpStream, status: u16, mut payload: serde_json::Value) {
+    let code_opt = payload
+        .get("egress")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if let Some(obj) = payload.as_object_mut() {
+        if !obj.contains_key("error") {
+            let reason_text = obj
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let err_str = match (code_opt.as_deref(), reason_text) {
+                (Some(code), Some(reason)) if !reason.is_empty() => format!("[aegis:{code}] {reason}"),
+                (Some(code), _) => code.to_string(),
+                (None, Some(reason)) => reason,
+                (None, None) => format!("HTTP {status}"),
+            };
+            obj.insert("error".to_string(), serde_json::Value::String(err_str));
+        }
+    }
     let body = payload.to_string();
-    let reason = match status {
+    let base_reason = match status {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -2377,6 +2467,21 @@ async fn write_json_error(stream: &mut TcpStream, status: u16, payload: serde_js
         429 => "Too Many Requests",
         502 => "Bad Gateway",
         _ => "Error",
+    };
+    let reason = match code_opt {
+        Some(code) => {
+            let clean_code: String = code
+                .chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .take(64)
+                .collect();
+            if clean_code.is_empty() {
+                base_reason.to_string()
+            } else {
+                format!("{base_reason} (aegis: {clean_code})")
+            }
+        }
+        None => base_reason.to_string(),
     };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

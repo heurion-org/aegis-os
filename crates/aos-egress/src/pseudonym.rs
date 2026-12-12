@@ -1418,6 +1418,10 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize, String)> {
                 continue;
             }
         }
+        // Skip URLs with userinfo (`ssh://git@github.com/...`, `https://user@host/...`).
+        if text[..start].ends_with("://") {
+            continue;
+        }
 
         let mut end = at + 1;
         while end < bytes.len() {
@@ -1436,6 +1440,17 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize, String)> {
         }
         if end < bytes.len() && matches!(bytes[end], b'@' | b'/') {
             continue;
+        }
+        // Skip SCP-style Git/SSH remotes (`git@github.com:org/repo`, `deploy@host:2222/org/repo`).
+        if end < bytes.len() && bytes[end] == b':' {
+            let after_colon = &text[end + 1..];
+            let token_end = after_colon
+                .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '}' | '>' | ','))
+                .unwrap_or(after_colon.len());
+            let rhs = &after_colon[..token_end];
+            if !rhs.is_empty() && rhs.contains('/') {
+                continue;
+            }
         }
 
         let domain = &text[at + 1..end];
@@ -1534,6 +1549,180 @@ fn find_private_ipv4_spans(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+fn contains_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = haystack_lower[from..].find(word) {
+        let start = from + rel;
+        let end = start + word.len();
+        let left_ok = start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        let right_ok =
+            end == bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+fn is_valid_internal_host_context(text: &str, start: usize, end: usize, cand: &str) -> bool {
+    let before_all = &text[..start];
+    let after_all = &text[end..];
+
+    // 1. Explicit URL authority (`https://db.internal`, `postgres://user:pass@db.internal:5432`).
+    let line_before = before_all.rsplit('\n').next().unwrap_or(before_all);
+    let has_url_scheme = line_before.ends_with("://") || {
+        // Handle `scheme://userinfo@host`
+        if let Some(scheme_pos) = line_before.rfind("://") {
+            let between = &line_before[scheme_pos + 3..];
+            between.ends_with('@')
+                && !between.contains([' ', '\t', '\r', '\n', '/', '?', '#'])
+        } else {
+            false
+        }
+    };
+    if has_url_scheme {
+        return true;
+    }
+
+    // 2. Explicit `host:port` suffix (e.g. `db.internal:5432`, not `state.internal: string`).
+    if let Some(rest_after_colon) = after_all.strip_prefix(':') {
+        let port_digits: String = rest_after_colon
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if (1..=5).contains(&port_digits.len()) {
+            let after_port = &rest_after_colon[port_digits.len()..];
+            if after_port.is_empty()
+                || after_port
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+            {
+                return true;
+            }
+        }
+    }
+
+    // 3. Reject obvious code member-access syntax (`if (repo.private)`, `state.internal =`, `self.state.internal`).
+    let trimmed_before = before_all.trim_end_matches([' ', '\t']);
+    if trimmed_before
+        .bytes()
+        .last()
+        .is_some_and(|b| matches!(b, b'(' | b'!' | b'&' | b'|' | b'[' | b'{' | b';'))
+        || trimmed_before.ends_with("->")
+        || trimmed_before.ends_with("::")
+    {
+        return false;
+    }
+    if after_all
+        .bytes()
+        .next()
+        .is_some_and(|b| matches!(b, b')' | b']' | b'}' | b';' | b'(' | b'['))
+    {
+        return false;
+    }
+    let trimmed_after = after_all.trim_start_matches([' ', '\t']);
+    if trimmed_after
+        .bytes()
+        .next()
+        .is_some_and(|b| matches!(b, b'=' | b'!' | b'&' | b'|' | b'+' | b'*' | b'%' | b'<' | b'>' | b'?'))
+    {
+        return false;
+    }
+    if after_all.starts_with(": ") {
+        return false;
+    }
+
+    let first_label_lower = cand.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let lower_cand = cand.to_ascii_lowercase();
+    if lower_cand.ends_with(".svc.cluster.local") {
+        return true;
+    }
+
+    // 4. URL path suffix (`/api/...`) when preceded by whitespace, quote, or `=`.
+    if after_all.starts_with('/')
+        && after_all.len() > 1
+        && !after_all.as_bytes()[1].is_ascii_whitespace()
+        && before_all
+            .bytes()
+            .last()
+            .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'='))
+    {
+        return true;
+    }
+
+    // 5. Network/host context on the same line (e.g., `connect ... or db.internal`, `host=app.corp`, `at db.corp.internal (10.24.8.12)`).
+    let mut win_start = start.saturating_sub(64);
+    while win_start > 0 && !text.is_char_boundary(win_start) {
+        win_start -= 1;
+    }
+    if let Some(nl) = text[win_start..start].rfind('\n') {
+        win_start += nl + 1;
+    }
+    let mut win_end = (end + 32).min(text.len());
+    while win_end < text.len() && !text.is_char_boundary(win_end) {
+        win_end += 1;
+    }
+    if let Some(nl) = text[end..win_end].find('\n') {
+        win_end = end + nl;
+    }
+    let line_win = format!(
+        "{} {}",
+        text[win_start..start].to_ascii_lowercase(),
+        text[end..win_end].to_ascii_lowercase()
+    );
+    const HOST_CONTEXT_WORDS: &[&str] = &[
+        "host",
+        "hostname",
+        "server",
+        "endpoint",
+        "url",
+        "uri",
+        "domain",
+        "connect",
+        "ssh",
+        "curl",
+        "wget",
+        "ping",
+        "proxy",
+        "upstream",
+        "database",
+        "postgres",
+        "redis",
+        "mysql",
+        "dns",
+        "cluster",
+        "vpc",
+        "intranet",
+        "http",
+        "https",
+        "grpc",
+        "tcp",
+        "udp",
+        "ip_",
+    ];
+    if HOST_CONTEXT_WORDS
+        .iter()
+        .any(|kw| contains_ascii_word(&line_win, kw))
+        || line_win.contains("://")
+        || line_win.contains("10.")
+        || line_win.contains("192.168.")
+        || line_win.contains("172.")
+    {
+        return true;
+    }
+
+    // 6. Multi-label FQDN (`>= 3` labels, e.g. `db.corp.internal`) unless first label is a code receiver.
+    let label_count = cand.split('.').count();
+    let code_receiver = matches!(
+        first_label_lower.as_str(),
+        "self" | "this" | "super" | "crate" | "state" | "repo" | "props" | "ctx" | "cfg" | "config" | "obj" | "item"
+    );
+    label_count >= 3 && !code_receiver
+}
+
 fn find_internal_host_spans(text: &str) -> Vec<(usize, usize, String)> {
     const INTERNAL_SUFFIXES: &[&str] = &[
         ".internal",
@@ -1587,6 +1776,7 @@ fn find_internal_host_spans(text: &str) -> Vec<(usize, usize, String)> {
             && cand
                 .split('.')
                 .all(|lbl| !lbl.is_empty() && !lbl.starts_with('-') && !lbl.ends_with('-'))
+            && is_valid_internal_host_context(text, start, end, cand)
         {
             out.push((start, end, cand.to_string()));
         }
@@ -1599,33 +1789,28 @@ fn has_phone_context(text: &str, start: usize, end: usize) -> bool {
     while win_start > 0 && !text.is_char_boundary(win_start) {
         win_start -= 1;
     }
+    if let Some(nl) = text[win_start..start].rfind('\n') {
+        win_start += nl + 1;
+    }
     let mut win_end = (end + 24).min(text.len());
     while win_end < text.len() && !text.is_char_boundary(win_end) {
         win_end += 1;
     }
+    if let Some(nl) = text[end..win_end].find('\n') {
+        win_end = end + nl;
+    }
     let before = text[win_start..start].to_ascii_lowercase();
     let after = text[end..win_end].to_ascii_lowercase();
-    const KEYWORDS: &[&str] = &[
-        "phone",
-        "tel",
-        "mobile",
-        "cell",
-        "contact",
-        "call",
-        "sms",
-        "fax",
-        "whatsapp",
-        "wechat",
-        "电话",
-        "手机",
-        "联系",
-        "热线",
-        "号码",
-        "拨打",
+    const ASCII_KEYWORDS: &[&str] = &[
+        "phone", "tel", "mobile", "cell", "contact", "call", "sms", "fax", "whatsapp", "wechat",
     ];
-    KEYWORDS
+    const CJK_KEYWORDS: &[&str] = &["电话", "手机", "联系", "热线", "号码", "拨打"];
+    ASCII_KEYWORDS
         .iter()
-        .any(|kw| before.contains(kw) || after.contains(kw))
+        .any(|kw| contains_ascii_word(&before, kw) || contains_ascii_word(&after, kw))
+        || CJK_KEYWORDS
+            .iter()
+            .any(|kw| before.contains(kw) || after.contains(kw))
 }
 
 fn find_phone_spans(text: &str) -> Vec<(usize, usize, String)> {
@@ -1642,6 +1827,7 @@ fn find_phone_spans(text: &str) -> Vec<(usize, usize, String)> {
                 let mut digits = 0usize;
                 let mut bad_sep = false;
                 let mut prev_sep = false;
+                let mut has_sep = false;
                 while cur < bytes.len() && cur - start <= 22 {
                     let c = bytes[cur];
                     if c.is_ascii_digit() {
@@ -1654,6 +1840,7 @@ fn find_phone_spans(text: &str) -> Vec<(usize, usize, String)> {
                             break;
                         }
                         prev_sep = true;
+                        has_sep = true;
                         cur += 1;
                     } else {
                         break;
@@ -1664,7 +1851,13 @@ fn find_phone_spans(text: &str) -> Vec<(usize, usize, String)> {
                 }
                 let next_ok = cur == bytes.len()
                     || (!bytes[cur].is_ascii_alphanumeric() && !matches!(bytes[cur], b'.' | b'_'));
-                if !bad_sep && next_ok && (9..=15).contains(&digits) {
+                let in_parens =
+                    start > 0 && bytes[start - 1] == b'(' && cur < bytes.len() && bytes[cur] == b')';
+                if !bad_sep
+                    && next_ok
+                    && (9..=15).contains(&digits)
+                    && (has_sep || in_parens || has_phone_context(text, start, cur))
+                {
                     out.push((start, cur, text[start..cur].to_string()));
                     i = cur;
                     continue;
@@ -1973,5 +2166,34 @@ mod tests {
                 .unwrap()
                 .contains("db.corp.internal")
         );
+    }
+
+    #[test]
+    fn code_syntax_ssh_remotes_and_diff_timestamps_are_not_corrupted() {
+        let table = PseudonymSessionTable::new();
+        let safe_samples = [
+            "if (repo.private) { return state.internal; }",
+            "let x = self.state.internal; check config.corp and app.lan;",
+            "tool_call id 13812345678 telemetry 13812345679 RefCell 13812345670",
+            "--- a/ts.txt\n+++ b/ts.txt\n+1712345678\n+1712345678901",
+            "git clone git@github.com:org/repo.git",
+            "git remote add origin ssh://git@gitlab.com:2222/group/sub/repo.git",
+        ];
+        for sample in safe_samples {
+            assert_eq!(
+                table.pseudonymize_text(sample, &[]),
+                None,
+                "false positive pseudonymization on: {sample:?}"
+            );
+        }
+
+        // Valid URL/host/phone contexts still pseudonymize cleanly.
+        let mixed = "host=db.internal:5432 url=https://repo.private/api tel: 13812345678 and +1-415-555-2671";
+        let masked = table.pseudonymize_text(mixed, &[]).unwrap();
+        assert!(!masked.contains("db.internal"), "{masked}");
+        assert!(!masked.contains("repo.private"), "{masked}");
+        assert!(!masked.contains("13812345678"), "{masked}");
+        assert!(!masked.contains("+1-415-555-2671"), "{masked}");
+        assert_eq!(table.restore_all_in_str(&masked, false), mixed);
     }
 }

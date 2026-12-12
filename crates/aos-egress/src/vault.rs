@@ -2,7 +2,7 @@
 //! secret injection.
 
 use crate::dlp::{
-    detect_dlp_patterns, has_bound_secret_placeholder, percent_decode_lossy,
+    detect_dlp_patterns, has_bound_secret_placeholder, percent_decode_lossy, redact_dlp_secrets,
     replace_query_key_param, sanitize_llm_tool_history_json,
 };
 use crate::http_proto::{has_unsafe_scoped_path, normalize_request_path, path_matches_prefix};
@@ -123,6 +123,208 @@ pub(crate) async fn list_redacted_secrets_for_org(
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DlpHitDetail {
+    pub json_path: String,
+    pub rule_label: String,
+    pub masked_preview: String,
+}
+
+fn build_masked_preview(
+    candidate: &str,
+    entries: &[(&String, &SecretVaultEntry)],
+    org_id: &str,
+) -> String {
+    let org_prefix = format!("{org_id}::");
+    let mut working = candidate.to_string();
+    for &(vault_key, secret_entry) in entries {
+        if vault_key.starts_with(&org_prefix)
+            && !secret_entry.real_secret_value.is_empty()
+            && working.contains(&secret_entry.real_secret_value)
+        {
+            working = working.replace(
+                &secret_entry.real_secret_value,
+                "[REDACTED_BY_AEGIS_DLP:VAULT_SECRET]",
+            );
+        }
+    }
+    let (mut redacted, hits) = redact_dlp_secrets(&working);
+    if hits.is_empty() && working.contains('%') {
+        if let Cow::Owned(decoded) = percent_decode_lossy(&working) {
+            let (dec_redacted, dec_hits) = redact_dlp_secrets(&decoded);
+            if !dec_hits.is_empty() {
+                redacted = dec_redacted;
+            }
+        }
+    }
+    if let Some(pos) = redacted.find("[REDACTED_BY_AEGIS_DLP") {
+        let mut start = pos.saturating_sub(24);
+        while start > 0 && !redacted.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut end = (pos + 64).min(redacted.len());
+        while end < redacted.len() && !redacted.is_char_boundary(end) {
+            end += 1;
+        }
+        let mut snippet = String::new();
+        if start > 0 {
+            snippet.push_str("...");
+        }
+        snippet.push_str(&redacted[start..end]);
+        if end < redacted.len() {
+            snippet.push_str("...");
+        }
+        snippet
+    } else {
+        "[REDACTED_BY_AEGIS_DLP]".to_string()
+    }
+}
+
+fn check_dlp_surface(
+    candidate: &str,
+    entries: &[(&String, &SecretVaultEntry)],
+    org_id: &str,
+) -> Option<String> {
+    let check_raw_or_decoded = |text: &str| -> Option<String> {
+        if has_bound_secret_placeholder(text).is_some() {
+            return Some("$AOS_SECRET_* (outbound DLP)".to_string());
+        }
+        let org_prefix = format!("{org_id}::");
+        for &(vault_key, secret_entry) in entries {
+            if vault_key.starts_with(&org_prefix)
+                && !secret_entry.real_secret_value.is_empty()
+                && text.contains(&secret_entry.real_secret_value)
+            {
+                return Some(format!("{} (outbound DLP)", secret_entry.placeholder));
+            }
+        }
+        None
+    };
+    if let Some(hit) = check_raw_or_decoded(candidate) {
+        return Some(hit);
+    }
+    if candidate.contains('%') {
+        if let Cow::Owned(decoded) = percent_decode_lossy(candidate) {
+            if let Some(hit) = check_raw_or_decoded(&decoded) {
+                return Some(hit);
+            }
+        }
+    }
+    detect_dlp_patterns(candidate)
+        .into_iter()
+        .next()
+        .map(str::to_string)
+}
+
+fn find_json_dlp_detail(
+    node: &serde_json::Value,
+    path: &str,
+    entries: &[(&String, &SecretVaultEntry)],
+    org_id: &str,
+) -> Option<DlpHitDetail> {
+    match node {
+        serde_json::Value::String(s) => check_dlp_surface(s, entries, org_id).map(|rule_label| {
+            DlpHitDetail {
+                json_path: path.to_string(),
+                rule_label,
+                masked_preview: build_masked_preview(s, entries, org_id),
+            }
+        }),
+        serde_json::Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                let child_path = format!("{path}[{idx}]");
+                if let Some(hit) = find_json_dlp_detail(item, &child_path, entries, org_id) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let key_path = format!("{path}.{k}");
+                if let Some(rule_label) = check_dlp_surface(k, entries, org_id) {
+                    return Some(DlpHitDetail {
+                        json_path: key_path,
+                        rule_label,
+                        masked_preview: build_masked_preview(k, entries, org_id),
+                    });
+                }
+                if let Some(hit) = find_json_dlp_detail(v, &key_path, entries, org_id) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn inspect_payload_dlp_detail(
+    text: &str,
+    entries: &[(&String, &SecretVaultEntry)],
+    org_id: &str,
+) -> Option<DlpHitDetail> {
+    if text.is_empty() {
+        return None;
+    }
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"') {
+        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(hit) = find_json_dlp_detail(&json_val, "$", entries, org_id) {
+                return Some(hit);
+            }
+        }
+    }
+    check_dlp_surface(text, entries, org_id).map(|rule_label| DlpHitDetail {
+        json_path: "$".to_string(),
+        rule_label,
+        masked_preview: build_masked_preview(text, entries, org_id),
+    })
+}
+
+pub(crate) async fn inspect_outbound_dlp_detail(
+    vault_lock: &RwLock<HashMap<String, SecretVaultEntry>>,
+    org_id: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    body: Option<&str>,
+    fallback_rule: &str,
+) -> DlpHitDetail {
+    let vault = vault_lock.read().await;
+    let entries: Vec<(&String, &SecretVaultEntry)> = vault.iter().collect();
+    if let Some(mut hit) = inspect_payload_dlp_detail(path, &entries, org_id) {
+        hit.json_path = "$url".to_string();
+        return hit;
+    }
+    for (k, v) in headers {
+        if is_standard_auth_header(k) {
+            continue;
+        }
+        if let Some(mut hit) = inspect_payload_dlp_detail(v, &entries, org_id) {
+            hit.json_path = format!("$header.{k}");
+            return hit;
+        }
+    }
+    if let Some(b) = body {
+        if let Some(hit) = inspect_payload_dlp_detail(b, &entries, org_id) {
+            return hit;
+        }
+    }
+    for (k, v) in headers {
+        if is_standard_auth_header(k) {
+            if let Some(mut hit) = inspect_payload_dlp_detail(v, &entries, org_id) {
+                hit.json_path = format!("$header.{k}");
+                return hit;
+            }
+        }
+    }
+    DlpHitDetail {
+        json_path: "$".to_string(),
+        rule_label: fallback_rule.to_string(),
+        masked_preview: "[REDACTED_BY_AEGIS_DLP]".to_string(),
+    }
+}
+
 /// Scans outbound URL query strings and HTTP request bodies for credential exfiltration:
 /// 1. Raw `$AOS_SECRET_*` placeholders or registered vault secret values leaked into query/body.
 /// 2. High-confidence secret/key signatures (PEM private keys, AWS `AKIA*`/`ASIA*` keys,
@@ -133,78 +335,7 @@ pub(crate) fn inspect_payload_dlp(
     entries: &[(&String, &SecretVaultEntry)],
     org_id: &str,
 ) -> Option<String> {
-    if text.is_empty() {
-        return None;
-    }
-    let check_raw_or_decoded = |candidate: &str| -> Option<String> {
-        if has_bound_secret_placeholder(candidate).is_some() {
-            return Some("$AOS_SECRET_* (outbound DLP)".to_string());
-        }
-        let org_prefix = format!("{}::", org_id);
-        for &(vault_key, secret_entry) in entries {
-            if vault_key.starts_with(&org_prefix)
-                && !secret_entry.real_secret_value.is_empty()
-                && candidate.contains(&secret_entry.real_secret_value)
-            {
-                return Some(format!("{} (outbound DLP)", secret_entry.placeholder));
-            }
-        }
-        None
-    };
-    let check_text_surface = |candidate: &str| -> Option<String> {
-        if let Some(hit) = check_raw_or_decoded(candidate) {
-            return Some(hit);
-        }
-        if candidate.contains('%') {
-            if let Cow::Owned(decoded) = percent_decode_lossy(candidate) {
-                if let Some(hit) = check_raw_or_decoded(&decoded) {
-                    return Some(hit);
-                }
-            }
-        }
-        detect_dlp_patterns(candidate)
-            .into_iter()
-            .next()
-            .map(str::to_string)
-    };
-
-    if let Some(hit) = check_text_surface(text) {
-        return Some(hit);
-    }
-
-    // When payload appears to be JSON, parse and scan decoded string leaves and object keys so
-    // `\u00XX` Unicode escapes cannot evade registered secret, placeholder, or DLP detection.
-    let trimmed = text.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"') {
-        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            let mut stack = vec![&json_val];
-            while let Some(node) = stack.pop() {
-                match node {
-                    serde_json::Value::String(s) => {
-                        if let Some(hit) = check_text_surface(s) {
-                            return Some(hit);
-                        }
-                    }
-                    serde_json::Value::Array(arr) => {
-                        for item in arr {
-                            stack.push(item);
-                        }
-                    }
-                    serde_json::Value::Object(map) => {
-                        for (k, v) in map {
-                            if let Some(hit) = check_text_surface(k) {
-                                return Some(hit);
-                            }
-                            stack.push(v);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    None
+    inspect_payload_dlp_detail(text, entries, org_id).map(|d| d.rule_label)
 }
 
 pub(crate) async fn maybe_sanitize_llm_tool_history(

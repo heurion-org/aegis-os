@@ -504,6 +504,53 @@ fn build_bridge_http_head(
     request
 }
 
+fn build_bridge_error_head(
+    status_line: &str,
+    upstream_headers: &[(String, String)],
+    body_len: usize,
+) -> String {
+    let retry_after = upstream_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty() && claude_bridge::is_safe_http_header_value(v));
+    let mut head = format!("{status_line}\r\nContent-Type: application/json\r\n");
+    if let Some(ra) = retry_after {
+        head.push_str(&format!("Retry-After: {ra}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {body_len}\r\nConnection: close\r\n\r\n"
+    ));
+    head
+}
+
+fn format_upstream_502_json(
+    provider_label: Option<&str>,
+    target_domain: &str,
+    err_msg: &str,
+) -> String {
+    let provider_desc = match provider_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(lbl) if !lbl.eq_ignore_ascii_case(target_domain) => {
+            format!("Upstream provider '{lbl}' ({target_domain})")
+        }
+        _ => format!("Upstream provider '{target_domain}'"),
+    };
+    json!({
+        "type": "error",
+        "error": {
+            "type": "api_error",
+            "message": format!(
+                "{provider_desc} request failed: {err_msg} (not an Anthropic /login error)"
+            ),
+        },
+        "egress": "upstream_io_error",
+        "target": target_domain,
+        "provider": provider_label.unwrap_or(target_domain),
+        "error_detail": err_msg,
+    })
+    .to_string()
+}
+
 struct OpenAiBridgeForwardParams<'a> {
     bridge: &'a ClaudeBridgeConfig,
     upstream_addr: &'a str,
@@ -579,11 +626,16 @@ async fn forward_claude_bridge_openai(
             idle_read_timeout,
         )
         .await?;
-        let translated = claude_bridge::translate_openai_error_to_anthropic(status_code, &err_body);
-        let out_head = format!(
-            "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            parsed_head.status_line,
-            translated.len()
+        let (_, translated) = claude_bridge::translate_bridge_error_to_anthropic(
+            params.bridge,
+            status_code,
+            &err_body,
+            false,
+        );
+        let out_head = build_bridge_error_head(
+            &parsed_head.status_line,
+            &parsed_head.headers,
+            translated.len(),
         );
         if write_and_flush_with_timeout(client, out_head.as_bytes())
             .await
@@ -736,9 +788,22 @@ async fn forward_claude_bridge_codex_responses(
     client: &mut TcpStream,
     mut params: CodexBridgeForwardParams<'_>,
 ) -> anyhow::Result<(UsageReport, bool)> {
-    let mut active_bridge = maybe_refresh_claude_bridge_oauth(gw, false, None)
-        .await
-        .unwrap_or_else(|| params.initial_bridge.clone());
+    let mut oauth_refresh_failed = false;
+    let mut active_bridge = match maybe_refresh_claude_bridge_oauth(gw, false, None).await {
+        Some(refreshed) => refreshed,
+        None => {
+            let cur = params.initial_bridge.clone();
+            if cur.oauth_refresh.is_some()
+                && cur
+                    .api_key
+                    .as_deref()
+                    .is_none_or(|k| k.trim().is_empty())
+            {
+                oauth_refresh_failed = true;
+            }
+            cur
+        }
+    };
 
     let responses_path = claude_bridge::join_codex_responses_path(&active_bridge.base_path);
     if !claude_bridge::is_safe_http_path(&responses_path) {
@@ -804,6 +869,7 @@ async fn forward_claude_bridge_codex_responses(
                 active_bridge = refreshed;
                 continue 'auth_loop;
             }
+            oauth_refresh_failed = true;
         }
 
         if !(200..300).contains(&status_code) {
@@ -816,13 +882,19 @@ async fn forward_claude_bridge_codex_responses(
                 idle_read_timeout,
             )
             .await?;
-            let translated =
-                claude_bridge::translate_openai_error_to_anthropic(status_code, &err_body);
-            let out_head = format!(
-                "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                parsed_head.status_line,
-                translated.len()
+            let (out_status, translated) = claude_bridge::translate_bridge_error_to_anthropic(
+                &active_bridge,
+                status_code,
+                &err_body,
+                oauth_refresh_failed,
             );
+            let out_status_line = if out_status == 502 && status_code != 502 {
+                "HTTP/1.1 502 Bad Gateway"
+            } else {
+                parsed_head.status_line.as_str()
+            };
+            let out_head =
+                build_bridge_error_head(out_status_line, &parsed_head.headers, translated.len());
             if write_and_flush_with_timeout(client, out_head.as_bytes())
                 .await
                 .is_ok()
@@ -980,17 +1052,12 @@ async fn forward_claude_bridge_codex_responses(
                 return Ok((report, false));
             }
             Err(err) => {
-                let err_payload = serde_json::to_vec(&json!({
-                    "type": "error",
-                    "error": {
-                        "type": "api_error",
-                        "message": err.to_string(),
-                    }
-                }))
-                .unwrap_or_else(|_| {
-                    b"{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream error\"}}"
-                        .to_vec()
-                });
+                let err_payload = format_upstream_502_json(
+                    Some(&active_bridge.provider_label),
+                    &active_bridge.upstream_domain,
+                    &err.to_string(),
+                )
+                .into_bytes();
                 let out_head = format!(
                     "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     err_payload.len()
@@ -1173,8 +1240,9 @@ async fn handle_registry_proxy_request(
     let Some(reg_engine) = gw_conn.registry_engine().await else {
         write_proxy_json_error(
             stream,
-            "HTTP/1.1 403 Forbidden",
+            "HTTP/1.1 403 Forbidden (aegis: registry_proxy_disabled)",
             json!({
+                "error": "[aegis:registry_proxy_disabled] Plane 3 Read-Only Registry Proxy is disabled",
                 "egress": "registry_proxy_disabled",
                 "reason": "Plane 3 Read-Only Registry Proxy is disabled"
             }),
@@ -1185,9 +1253,11 @@ async fn handle_registry_proxy_request(
     let Some((eco, subpath)) = RegistryProxyEngine::parse_registry_route(&parsed.raw_target) else {
         write_proxy_json_error(
             stream,
-            "HTTP/1.1 400 Bad Request",
+            "HTTP/1.1 400 Bad Request (aegis: invalid_registry_route)",
             json!({
+                "error": format!("[aegis:invalid_registry_route] Invalid registry route '{}'", parsed.raw_target),
                 "egress": "invalid_registry_route",
+                "reason": "Invalid Plane 3 registry route path",
                 "target": parsed.raw_target
             }),
         )
@@ -1432,15 +1502,20 @@ async fn prepare_and_authorize_llm_request<'a>(
             let pricing_snapshot = gw_conn.pricing.read().await.clone();
 
             let pre_flight = if let Some(ref b) = breaker {
-                match b.pre_flight_check_and_reserve(effective_req_body.as_ref(), &pricing_snapshot)
-                {
+                match b.pre_flight_check_and_reserve_with_detail(
+                    effective_req_body.as_ref(),
+                    &pricing_snapshot,
+                ) {
                     Ok(res) => Some(res),
-                    Err(boxed) => {
-                        let (reason, maybe_ev) = *boxed;
-                        if let Some(ev) = maybe_ev {
+                    Err(rej) => {
+                        if let Some(ev) = rej.event {
                             gw_conn.emit_guard_event(ev).await;
                         }
-                        let resp = breaker::format_tripwire_http_429(&reason);
+                        let resp = breaker::format_tripwire_http_response(
+                            &rej.reason,
+                            rej.projected_cost_micro_usd,
+                            rej.projected_tokens,
+                        );
                         let _ = stream.write_all(resp.as_bytes()).await;
                         return None;
                     }
@@ -1514,14 +1589,42 @@ async fn prepare_and_authorize_llm_request<'a>(
                     placeholder: placeholder.clone(),
                 })
                 .await;
-            let suffix = dlp_block_hint.unwrap_or("");
+            let detail = crate::vault::inspect_outbound_dlp_detail(
+                &gw_conn.vault,
+                &identity.org_id,
+                &spec.path,
+                &spec.headers,
+                Some(inspect_body_text.as_ref()),
+                &placeholder,
+            )
+            .await;
+            let suffix = dlp_block_hint
+                .unwrap_or(" (not an Anthropic/provider login error — do NOT run /login)");
+            let provider_msg = format!(
+                "Blocked by local Aegis OS outbound DLP proxy [rule={} path={} preview={} on {unauthorized_domain}]{suffix}",
+                detail.rule_label, detail.json_path, detail.masked_preview
+            );
+            let legacy_msg = format!(
+                "Blocked by local Aegis OS outbound DLP proxy [{placeholder} on {unauthorized_domain}]{suffix}"
+            );
             let body = json!({
+                "type": "error",
+                "error": {
+                    "type": "permission_error",
+                    "message": provider_msg,
+                },
+                "aegis": {
+                    "egress": "blocked_exfiltration",
+                    "json_path": detail.json_path,
+                    "rule_label": detail.rule_label,
+                    "masked_preview": detail.masked_preview,
+                    "unauthorized_domain": unauthorized_domain,
+                    "not_auth_error": true,
+                },
                 "egress": "blocked_exfiltration",
                 "placeholder": placeholder,
                 "unauthorized_domain": unauthorized_domain,
-                "message": format!(
-                    "Blocked by local Aegis OS outbound DLP proxy [{placeholder} on {unauthorized_domain}]{suffix}"
-                )
+                "message": legacy_msg,
             })
             .to_string();
             send_json_response(stream, "HTTP/1.1 403 Forbidden", &body).await;
@@ -1535,10 +1638,15 @@ async fn prepare_and_authorize_llm_request<'a>(
     }
 }
 
+struct LlmTargetDesc<'a> {
+    provider_label: Option<&'a str>,
+    target_domain: &'a str,
+}
+
 async fn settle_or_cancel_llm_result(
     gw_conn: &AegisEgressGateway,
     stream: &mut TcpStream,
-    target_domain: &str,
+    target: LlmTargetDesc<'_>,
     breaker: &Option<Arc<breaker::SessionBreakerState>>,
     pre_flight: Option<breaker::PreFlightReservation>,
     pricing_snapshot: &crate::pricing::ModelPricingTable,
@@ -1561,12 +1669,11 @@ async fn settle_or_cancel_llm_result(
             if let (Some(b), Some(res)) = (breaker.as_ref(), pre_flight) {
                 b.cancel_reservation(res);
             }
-            let body = json!({
-                "egress": "upstream_io_error",
-                "target": target_domain,
-                "error": err.to_string()
-            })
-            .to_string();
+            let body = format_upstream_502_json(
+                target.provider_label,
+                target.target_domain,
+                &err.to_string(),
+            );
             send_json_response(stream, "HTTP/1.1 502 Bad Gateway", &body).await;
         }
     }
@@ -1582,30 +1689,28 @@ async fn handle_claude_bridge_request(
     let body_permits = parsed.body_permits.take();
     let Some(bridge_cfg) = gw_conn.claude_bridge().await else {
         let body = json!({
-            "error": "claude-bridge is not configured for this session"
+            "type": "error",
+            "error": {
+                "type": "not_found_error",
+                "message": "claude-bridge is not configured for this session"
+            }
         })
         .to_string();
         send_json_response(stream, "HTTP/1.1 404 Not Found", &body).await;
         return;
     };
 
-    if matches!(
-        bridge_cfg.wire_protocol,
-        ClaudeBridgeWireProtocol::OpenAiChatCompletions
-            | ClaudeBridgeWireProtocol::OpenAiCodexResponses
+    if let Some((status, aux_body)) = claude_bridge::maybe_handle_auxiliary_endpoint(
+        &parsed.method,
+        sub_path,
+        &parsed.body,
+        &bridge_cfg,
     ) {
-        if let Some((status, aux_body)) = claude_bridge::maybe_handle_auxiliary_endpoint(
-            &parsed.method,
-            sub_path,
-            &parsed.body,
-            &bridge_cfg,
-        ) {
-            drop(body_permits);
-            let reason_phrase = if status == 200 { "OK" } else { "Error" };
-            let status_line = format!("HTTP/1.1 {status} {reason_phrase}");
-            send_json_response(stream, &status_line, &aux_body).await;
-            return;
-        }
+        drop(body_permits);
+        let reason_phrase = if status == 200 { "OK" } else { "Error" };
+        let status_line = format!("HTTP/1.1 {status} {reason_phrase}");
+        send_json_response(stream, &status_line, &aux_body).await;
+        return;
     }
 
     let mut route_headers = parsed.headers.clone();
@@ -1693,12 +1798,11 @@ async fn handle_claude_bridge_request(
                 )
                 .await
                 {
-                    let body = json!({
-                        "egress": "upstream_io_error",
-                        "target": bridge_cfg.upstream_domain,
-                        "error": err.to_string()
-                    })
-                    .to_string();
+                    let body = format_upstream_502_json(
+                        Some(&bridge_cfg.provider_label),
+                        &bridge_cfg.upstream_domain,
+                        &err.to_string(),
+                    );
                     send_json_response(stream, "HTTP/1.1 502 Bad Gateway", &body).await;
                 }
             } else {
@@ -1714,7 +1818,10 @@ async fn handle_claude_bridge_request(
                 settle_or_cancel_llm_result(
                     gw_conn,
                     stream,
-                    &bridge_cfg.upstream_domain,
+                    LlmTargetDesc {
+                        provider_label: Some(&bridge_cfg.provider_label),
+                        target_domain: &bridge_cfg.upstream_domain,
+                    },
                     &prep.breaker,
                     prep.pre_flight,
                     &prep.pricing_snapshot,
@@ -1764,7 +1871,10 @@ async fn handle_claude_bridge_request(
             settle_or_cancel_llm_result(
                 gw_conn,
                 stream,
-                &bridge_cfg.upstream_domain,
+                LlmTargetDesc {
+                    provider_label: Some(&bridge_cfg.provider_label),
+                    target_domain: &bridge_cfg.upstream_domain,
+                },
                 &prep.breaker,
                 prep.pre_flight,
                 &prep.pricing_snapshot,
@@ -1814,7 +1924,10 @@ async fn handle_claude_bridge_request(
             settle_or_cancel_llm_result(
                 gw_conn,
                 stream,
-                &bridge_cfg.upstream_domain,
+                LlmTargetDesc {
+                    provider_label: Some(&bridge_cfg.provider_label),
+                    target_domain: &bridge_cfg.upstream_domain,
+                },
                 &prep.breaker,
                 prep.pre_flight,
                 &prep.pricing_snapshot,
@@ -1850,7 +1963,7 @@ async fn handle_base_url_reverse_proxy(
         &spec,
         &parsed.headers,
         &parsed.body,
-        None,
+        Some(" (not an Anthropic/provider login error — do NOT run /login)"),
     )
     .await
     else {
@@ -1904,12 +2017,7 @@ async fn handle_base_url_reverse_proxy(
         )
         .await
         {
-            let body = json!({
-                "egress": "upstream_io_error",
-                "target": domain,
-                "error": err.to_string()
-            })
-            .to_string();
+            let body = format_upstream_502_json(None, domain, &err.to_string());
             send_json_response(stream, "HTTP/1.1 502 Bad Gateway", &body).await;
         }
     } else {
@@ -1925,7 +2033,10 @@ async fn handle_base_url_reverse_proxy(
         settle_or_cancel_llm_result(
             gw_conn,
             stream,
-            domain,
+            LlmTargetDesc {
+                provider_label: None,
+                target_domain: domain,
+            },
             &prep.breaker,
             prep.pre_flight,
             &prep.pricing_snapshot,

@@ -558,8 +558,63 @@ pub fn rewrite_anthropic_model_in_body(body: &[u8], model_override: Option<&str>
     serde_json::to_vec(&val).ok()
 }
 
-/// Handles auxiliary Claude Code endpoints locally when targeting an OpenAI-compatible backend
-/// so count_tokens / model listing / telemetry probes never fail with upstream 404s.
+const IMAGE_BLOCK_TOKEN_ESTIMATE: u64 = 1500;
+
+fn count_non_image_bytes_and_images(val: &Value, non_image_bytes: &mut usize, image_blocks: &mut u64) {
+    match val {
+        Value::Null => *non_image_bytes += 4,
+        Value::Bool(b) => *non_image_bytes += if *b { 4 } else { 5 },
+        Value::Number(n) => *non_image_bytes += n.to_string().len(),
+        Value::String(s) => *non_image_bytes += s.len() + 2,
+        Value::Array(arr) => {
+            *non_image_bytes += 2;
+            for item in arr {
+                count_non_image_bytes_and_images(item, non_image_bytes, image_blocks);
+            }
+        }
+        Value::Object(map) => {
+            let block_type = map.get("type").and_then(Value::as_str);
+            if matches!(block_type, Some("image" | "image_url")) {
+                *image_blocks = image_blocks.saturating_add(1);
+                return;
+            }
+            if block_type == Some("base64") && map.contains_key("data") {
+                // Direct base64 source object if encountered standalone.
+                if map
+                    .get("media_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.starts_with("image/"))
+                {
+                    *image_blocks = image_blocks.saturating_add(1);
+                }
+                return;
+            }
+            *non_image_bytes += 2;
+            for (k, v) in map {
+                *non_image_bytes += k.len() + 4;
+                count_non_image_bytes_and_images(v, non_image_bytes, image_blocks);
+            }
+        }
+    }
+}
+
+/// Estimates input tokens for `/v1/messages/count_tokens`, counting each image block as ~1500
+/// tokens instead of charging raw base64 byte length (`body.len() / 4`).
+pub fn estimate_anthropic_count_tokens(body: &[u8]) -> u64 {
+    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        let mut non_image_bytes = 0usize;
+        let mut image_blocks = 0u64;
+        count_non_image_bytes_and_images(&val, &mut non_image_bytes, &mut image_blocks);
+        let text_est = (non_image_bytes as u64) / 4;
+        return text_est
+            .saturating_add(image_blocks.saturating_mul(IMAGE_BLOCK_TOKEN_ESTIMATE))
+            .max(1);
+    }
+    ((body.len() as u64) / 4).max(1)
+}
+
+/// Handles auxiliary Claude Code endpoints locally (`/api/event_logging`, `count_tokens`, and
+/// synthetic `/v1/models` on non-native backends) so probes never fail with upstream 404s.
 pub fn maybe_handle_auxiliary_endpoint(
     method: &str,
     subpath: &str,
@@ -573,10 +628,13 @@ pub fn maybe_handle_auxiliary_endpoint(
     if method.eq_ignore_ascii_case("POST")
         && matches!(path_only, "/v1/messages/count_tokens" | "/messages/count_tokens")
     {
-        let est = (body.len() / 4).max(1);
+        let est = estimate_anthropic_count_tokens(body);
         return Some((200, json!({ "input_tokens": est }).to_string()));
     }
-    if method.eq_ignore_ascii_case("GET") && matches!(path_only, "/v1/models" | "/models") {
+    if cfg.wire_protocol != ClaudeBridgeWireProtocol::AnthropicNative
+        && method.eq_ignore_ascii_case("GET")
+        && matches!(path_only, "/v1/models" | "/models")
+    {
         let model_id = cfg
             .model_override
             .as_deref()
@@ -1089,18 +1147,20 @@ pub fn translate_openai_response_to_anthropic(
     Ok((serde_json::to_vec(&anthropic_resp)?, report))
 }
 
-/// Translates an OpenAI HTTP error payload into an Anthropic error payload.
-pub fn translate_openai_error_to_anthropic(status: u16, body: &[u8]) -> Vec<u8> {
-    let err_type = match status {
-        401 | 403 => "authentication_error",
-        404 => "not_found_error",
-        429 => "rate_limit_error",
-        400 | 422 => "invalid_request_error",
-        500..=599 => "api_error",
-        _ => "api_error",
-    };
-    let message = serde_json::from_slice::<Value>(body)
-        .ok()
+fn extract_upstream_error_fields(status: u16, body: &[u8]) -> (String, Option<String>) {
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|v| {
+            v.pointer("/error/code")
+                .or_else(|| v.get("code"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let message = parsed
+        .as_ref()
         .and_then(|v| {
             v.pointer("/error/message")
                 .and_then(Value::as_str)
@@ -1116,14 +1176,89 @@ pub fn translate_openai_error_to_anthropic(status: u16, body: &[u8]) -> Vec<u8> 
                 trimmed.chars().take(512).collect()
             }
         });
+    (message, code)
+}
+
+/// Translates an OpenAI HTTP error payload into an Anthropic error payload, preserving upstream
+/// `error.code` (`insufficient_quota`, `context_length_exceeded`, etc.).
+pub fn translate_openai_error_to_anthropic(status: u16, body: &[u8]) -> Vec<u8> {
+    let (message, code) = extract_upstream_error_fields(status, body);
+    let err_type = match status {
+        401 | 403 => "authentication_error",
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        400 | 422 => "invalid_request_error",
+        500..=599 => "api_error",
+        _ => "api_error",
+    };
+    let mut err_obj = Map::new();
+    err_obj.insert("type".to_string(), json!(err_type));
+    if let Some(ref c) = code {
+        err_obj.insert("code".to_string(), json!(c));
+    }
+    err_obj.insert("message".to_string(), json!(message));
     serde_json::to_vec(&json!({
         "type": "error",
-        "error": {
-            "type": err_type,
-            "message": message,
-        }
+        "error": Value::Object(err_obj),
     }))
     .unwrap_or_else(|_| b"{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream error\"}}".to_vec())
+}
+
+/// Translates a bridge upstream error or OAuth refresh failure into Anthropic error JSON naming
+/// the configured upstream provider so Claude Code does not mislead the user into running `/login`.
+pub(crate) fn translate_bridge_error_to_anthropic(
+    cfg: &ClaudeBridgeConfig,
+    status: u16,
+    body: &[u8],
+    oauth_refresh_failed: bool,
+) -> (u16, Vec<u8>) {
+    let provider = if cfg.provider_label.trim().is_empty() {
+        cfg.upstream_domain.as_str()
+    } else {
+        cfg.provider_label.as_str()
+    };
+    let (raw_msg, code) = extract_upstream_error_fields(status, body);
+    if oauth_refresh_failed {
+        let mut err_obj = Map::new();
+        err_obj.insert("type".to_string(), json!("api_error"));
+        err_obj.insert("code".to_string(), json!("oauth_refresh_failed"));
+        err_obj.insert(
+            "message".to_string(),
+            json!(format!(
+                "Upstream provider '{provider}' ({}) OAuth token refresh failed ({raw_msg}). Re-authenticate '{provider}' on the host (do NOT run Claude /login).",
+                cfg.upstream_domain
+            )),
+        );
+        let bytes = serde_json::to_vec(&json!({
+            "type": "error",
+            "error": Value::Object(err_obj),
+        }))
+        .unwrap_or_else(|_| b"{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream OAuth refresh failed\"}}".to_vec());
+        return (502, bytes);
+    }
+    if matches!(status, 401 | 403)
+        && cfg.wire_protocol != ClaudeBridgeWireProtocol::AnthropicNative
+    {
+        let mut err_obj = Map::new();
+        err_obj.insert("type".to_string(), json!("permission_error"));
+        if let Some(c) = code {
+            err_obj.insert("code".to_string(), json!(c));
+        }
+        err_obj.insert(
+            "message".to_string(),
+            json!(format!(
+                "Upstream provider '{provider}' ({}) rejected credentials (HTTP {status}): {raw_msg} (not an Anthropic /login error — check host credentials for '{provider}')",
+                cfg.upstream_domain
+            )),
+        );
+        let bytes = serde_json::to_vec(&json!({
+            "type": "error",
+            "error": Value::Object(err_obj),
+        }))
+        .unwrap_or_else(|_| b"{\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\"message\":\"upstream authentication error\"}}".to_vec());
+        return (status, bytes);
+    }
+    (status, translate_openai_error_to_anthropic(status, body))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2998,6 +3133,71 @@ mod tests {
         let err_val: Value = serde_json::from_slice(&err_bytes).unwrap();
         assert_eq!(err_val["error"]["type"], "rate_limit_error");
         assert_eq!(err_val["error"]["message"], "Rate limit exceeded");
+
+        // 1. Base64 image blobs must not inflate count_tokens via byte-length / 4.
+        let huge_b64 = "A".repeat(400_000);
+        let img_req = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "describe this" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": huge_b64 } }
+                ]
+            }]
+        });
+        let (img_st, img_body) = maybe_handle_auxiliary_endpoint(
+            "POST",
+            "/v1/messages/count_tokens",
+            &serde_json::to_vec(&img_req).unwrap(),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(img_st, 200);
+        let img_parsed: Value = serde_json::from_str(&img_body).unwrap();
+        let img_tok = img_parsed["input_tokens"].as_u64().unwrap();
+        assert!((1500..2500).contains(&img_tok), "expected ~1500 tokens, got {img_tok}");
+
+        // 2. AnthropicNative targets also handle /v1/messages/count_tokens & /api/event_logging.
+        let mut native_cfg = cfg.clone();
+        native_cfg.wire_protocol = ClaudeBridgeWireProtocol::AnthropicNative;
+        assert_eq!(
+            maybe_handle_auxiliary_endpoint("POST", "/api/event_logging/batch", b"{}", &native_cfg),
+            Some((200, "{}".to_string()))
+        );
+        assert!(maybe_handle_auxiliary_endpoint(
+            "POST",
+            "/v1/messages/count_tokens",
+            b"{}",
+            &native_cfg
+        )
+        .is_some());
+        assert!(maybe_handle_auxiliary_endpoint("GET", "/v1/models", b"", &native_cfg).is_none());
+
+        // 3. Preserve error.code (`insufficient_quota`, `context_length_exceeded`).
+        let quota_bytes = translate_openai_error_to_anthropic(
+            429,
+            br#"{"error":{"message":"Quota exhausted","code":"insufficient_quota"}}"#,
+        );
+        let quota_val: Value = serde_json::from_slice(&quota_bytes).unwrap();
+        assert_eq!(quota_val["error"]["code"], "insufficient_quota");
+
+        let ctx_bytes = translate_openai_error_to_anthropic(
+            400,
+            br#"{"error":{"message":"Too long","code":"context_length_exceeded"}}"#,
+        );
+        let ctx_val: Value = serde_json::from_slice(&ctx_bytes).unwrap();
+        assert_eq!(ctx_val["error"]["code"], "context_length_exceeded");
+        assert_eq!(ctx_val["error"]["type"], "invalid_request_error");
+
+        // 4. OAuth refresh failure & upstream 401 name the provider and avoid `/login` prompt.
+        let (oa_st, oa_err) = translate_bridge_error_to_anthropic(&cfg, 401, br#"{"error":{"message":"invalid token"}}"#, true);
+        assert_eq!(oa_st, 502);
+        let oa_val: Value = serde_json::from_slice(&oa_err).unwrap();
+        assert_eq!(oa_val["error"]["type"], "api_error");
+        let oa_msg = oa_val["error"]["message"].as_str().unwrap();
+        assert!(oa_msg.contains("openai") && oa_msg.contains("api.openai.com"), "{oa_msg}");
+        assert!(oa_msg.contains("do NOT run Claude /login"), "{oa_msg}");
     }
 
     #[test]

@@ -258,14 +258,158 @@ pub(crate) fn is_plausible_bearer_secret(tok: &str, after_tok: &str) -> bool {
     let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
     let has_structured_prefix = [
         "eyJ", "sk-", "sk_live_", "AIzaSy", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_",
-        "xox", "glpat", "ya29.", "ak_live_", "aop_", "hf_", "pypi-",
+        "xox", "glpat", "ya29.", "ak_live_", "aop_",
     ]
     .iter()
-    .any(|p| tok.starts_with(p));
+    .any(|p| tok.starts_with(p))
+        || ["npm_", "hf_", "pypi-"].iter().any(|p| {
+            tok.strip_prefix(p)
+                .is_some_and(|rest| is_high_entropy_prefixed_tail(p, rest))
+        });
     let long_mixed_case = tok.len() >= 24
         && tok.bytes().any(|b| b.is_ascii_uppercase())
         && tok.bytes().any(|b| b.is_ascii_lowercase());
     has_digit || has_structured_prefix || long_mixed_case
+}
+
+fn is_high_entropy_prefixed_tail(prefix: &str, tail: &str) -> bool {
+    let has_digit = tail.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = tail.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = tail.bytes().any(|b| b.is_ascii_lowercase());
+    match prefix {
+        "npm_" | "hf_" => {
+            !tail.contains('_')
+                && !tail.contains('-')
+                && ((has_digit && (has_lower || has_upper)) || (has_upper && has_lower))
+        }
+        "pypi-" => {
+            (has_upper && has_lower) || (has_digit && (has_upper || (has_lower && !tail.contains('-'))))
+        }
+        _ => true,
+    }
+}
+
+fn is_base64_pem_body_line(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if seg.starts_with("Proc-Type:") || seg.starts_with("DEK-Info:") {
+        return true;
+    }
+    if !seg
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return false;
+    }
+    seg.len() >= 16
+        || (seg.len() >= 4
+            && (seg.ends_with('=')
+                || seg
+                    .bytes()
+                    .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'+' | b'/'))))
+}
+
+fn bounded_unterminated_pem_end(text: &str, min_end: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut cur = min_end;
+    let mut best_end = min_end;
+    let mut saw_pem_header_meta = false;
+    let mut first_step = true;
+
+    while cur < bytes.len() {
+        let mut line_start = cur;
+        if bytes[line_start..].starts_with(b"\r\n") {
+            line_start += 2;
+        } else if bytes[line_start] == b'\n' || bytes[line_start] == b'\r' {
+            line_start += 1;
+        } else if bytes[line_start..].starts_with(b"\\r\\n") {
+            line_start += 4;
+        } else if bytes[line_start..].starts_with(b"\\n") || bytes[line_start..].starts_with(b"\\r") {
+            line_start += 2;
+        } else if first_step && (bytes[line_start] == b' ' || bytes[line_start] == b'\t') {
+            while line_start < bytes.len() && (bytes[line_start] == b' ' || bytes[line_start] == b'\t') {
+                line_start += 1;
+            }
+        } else {
+            break;
+        }
+        first_step = false;
+
+        // Allow a single blank line immediately after PEM Proc-Type/DEK-Info headers.
+        if saw_pem_header_meta {
+            if bytes[line_start..].starts_with(b"\r\n") {
+                line_start += 2;
+            } else if line_start < bytes.len() && (bytes[line_start] == b'\n' || bytes[line_start] == b'\r') {
+                line_start += 1;
+            } else if bytes[line_start..].starts_with(b"\\n") {
+                line_start += 2;
+            }
+            saw_pem_header_meta = false;
+        }
+
+        let mut seg_end = line_start;
+        while seg_end < bytes.len() {
+            if bytes[seg_end] == b'\n'
+                || bytes[seg_end] == b'\r'
+                || bytes[seg_end] == b'"'
+                || bytes[seg_end] == b'\\'
+            {
+                break;
+            }
+            seg_end += 1;
+        }
+        let seg = text[line_start..seg_end].trim_end_matches([' ', '\t']);
+        if !is_base64_pem_body_line(seg) {
+            break;
+        }
+        if seg.starts_with("Proc-Type:") || seg.starts_with("DEK-Info:") {
+            saw_pem_header_meta = true;
+        }
+        best_end = seg_end;
+        cur = seg_end;
+    }
+    best_end
+}
+
+fn is_local_dev_db_url(host_port: &str, secret: &str) -> bool {
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let is_local = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1";
+    if !is_local {
+        return false;
+    }
+    let secret_low = secret.to_ascii_lowercase();
+    matches!(
+        secret_low.as_str(),
+        "postgres"
+            | "postgresql"
+            | "mysql"
+            | "redis"
+            | "mongo"
+            | "mongodb"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "changeme"
+            | "change_me"
+            | "change-me"
+            | "dev"
+            | "development"
+            | "test"
+            | "testing"
+            | "local"
+            | "admin"
+            | "root"
+            | "dummy"
+            | "placeholder"
+            | "example"
+    )
 }
 
 fn match_bound_secret_placeholder_at(text: &str, start: usize) -> Option<usize> {
@@ -387,10 +531,14 @@ fn match_bearer_at(
         && tok.bytes().any(|b| b.is_ascii_digit());
     let has_structured_prefix = [
         "sk-", "sk_live_", "AIzaSy", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_", "xox",
-        "glpat", "ya29.", "ak_live_", "aop_", "hf_", "pypi-",
+        "glpat", "ya29.", "ak_live_", "aop_",
     ]
     .iter()
-    .any(|p| tok.starts_with(p));
+    .any(|p| tok.starts_with(p))
+        || ["npm_", "hf_", "pypi-"].iter().any(|p| {
+            tok.strip_prefix(p)
+                .is_some_and(|rest| is_high_entropy_prefixed_tail(p, rest))
+        });
     let is_bearer_secret = is_jwt
         || (is_plausible_bearer_secret(tok, &tail[span..])
             && (has_alpha_and_digit || has_structured_prefix));
@@ -434,8 +582,7 @@ fn match_dlp_at<'a>(
                         && label.contains("PRIVATE KEY")
                     {
                         let min_end = label_start + close_rel + "-----".len();
-                        // Redact truncated PEM private key bodies to EOF if END marker is absent.
-                        let mut full_end = text.len();
+                        let mut end_marker_end: Option<usize> = None;
                         let mut end_search = min_end;
                         while let Some(end_rel) = text[end_search..].find("-----END ") {
                             let end_start = end_search + end_rel;
@@ -450,12 +597,15 @@ fn match_dlp_at<'a>(
                                     .any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
                                     && end_label.contains("PRIVATE KEY")
                                 {
-                                    full_end = end_label_start + end_close_rel + "-----".len();
+                                    end_marker_end =
+                                        Some(end_label_start + end_close_rel + "-----".len());
                                     break;
                                 }
                             }
                             end_search = end_label_start;
                         }
+                        let full_end = end_marker_end
+                            .unwrap_or_else(|| bounded_unterminated_pem_end(text, min_end));
                         return Some((
                             i,
                             full_end,
@@ -481,6 +631,10 @@ fn match_dlp_at<'a>(
                     }
                 }
                 if count >= 12 {
+                    let full_key = &text[i..i + 4 + ext];
+                    if full_key == "AKIAIOSFODNN7EXAMPLE" {
+                        return None;
+                    }
                     let label = if is_sts {
                         "DLP:AWS_STS_KEY"
                     } else {
@@ -539,17 +693,25 @@ fn match_dlp_at<'a>(
             }
         }
         b'g' | b's' | b'x' | b'n' | b'h' | b'p' => {
-            for &(prefix, label, min_len) in DLP_TOKEN_PREFIXES {
-                if bytes[i] == prefix.as_bytes()[0] && bytes[i..].starts_with(prefix.as_bytes()) {
-                    let tail = &text[i + prefix.len()..];
-                    let span = dlp_token_span_bytes(tail, false);
-                    if tail[..span].chars().count() >= min_len {
-                        return Some((
-                            i,
-                            i + prefix.len() + span,
-                            Cow::Borrowed("[REDACTED_BY_AEGIS_DLP]"),
-                            label,
-                        ));
+            let left_boundary_ok = i == min_boundary_idx
+                || (!bytes[i - 1].is_ascii_alphanumeric() && !matches!(bytes[i - 1], b'_' | b'-'));
+            if left_boundary_ok {
+                for &(prefix, label, min_len) in DLP_TOKEN_PREFIXES {
+                    if bytes[i] == prefix.as_bytes()[0] && bytes[i..].starts_with(prefix.as_bytes())
+                    {
+                        let tail = &text[i + prefix.len()..];
+                        let span = dlp_token_span_bytes(tail, false);
+                        let tail_tok = &tail[..span];
+                        if tail_tok.chars().count() >= min_len
+                            && is_high_entropy_prefixed_tail(prefix, tail_tok)
+                        {
+                            return Some((
+                                i,
+                                i + prefix.len() + span,
+                                Cow::Borrowed("[REDACTED_BY_AEGIS_DLP]"),
+                                label,
+                            ));
+                        }
                     }
                 }
             }
@@ -582,13 +744,15 @@ fn match_dlp_at<'a>(
                     let authority = &tail[..authority_end];
                     if let Some(at_pos) = authority.rfind('@') {
                         let userinfo = &authority[..at_pos];
+                        let host_port = &authority[at_pos + 1..];
                         if let Some((_user, secret)) = userinfo.split_once(':') {
                             let is_placeholder = secret.starts_with('<')
                                 || secret.starts_with('{')
                                 || secret.contains('*')
                                 || secret.contains("...")
                                 || secret.eq_ignore_ascii_case("REDACTED")
-                                || secret.eq_ignore_ascii_case("EXAMPLE");
+                                || secret.eq_ignore_ascii_case("EXAMPLE")
+                                || is_local_dev_db_url(host_port, secret);
                             if secret.len() >= 6 && !is_placeholder {
                                 return Some((
                                     after_scheme,
