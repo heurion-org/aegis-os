@@ -321,7 +321,7 @@ impl DomainProfile {
 
         for rel in changed_paths {
             let full = Self::verify_safe_relative_path(shadow_root, rel)?;
-            match std::fs::symlink_metadata(&full) {
+            let meta = match std::fs::symlink_metadata(&full) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     return Err(format!(
@@ -330,7 +330,15 @@ impl DomainProfile {
                     ))
                 }
                 Ok(meta) if !meta.file_type().is_file() => continue,
-                Ok(_) => {}
+                Ok(meta) => meta,
+            };
+            let remaining_bytes = max_total_bytes.saturating_sub(total_bytes);
+            if meta.len() > remaining_bytes {
+                return Err(format!(
+                    "DomainProfile({:?}): total delta bytes ({}) exceeds limit ({max_total_bytes})",
+                    self.domain,
+                    total_bytes.saturating_add(meta.len())
+                ));
             }
             let rel_path = std::path::Path::new(rel);
             let mut norm_rel = std::path::PathBuf::new();
@@ -342,8 +350,59 @@ impl DomainProfile {
             if norm_rel.as_os_str().is_empty() {
                 continue;
             }
-            let bytes = crate::security::read_file_no_symlink_under_root(shadow_root, &norm_rel)
-                .map_err(|e| format!("DomainProfile({:?}): failed reading '{rel}': {e}", self.domain))?;
+            let bytes = {
+                use std::io::Read as _;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                let mut file = opts.open(&full).map_err(|e| {
+                    format!(
+                        "DomainProfile({:?}): failed opening '{rel}': {e}",
+                        self.domain
+                    )
+                })?;
+                let fmeta = file.metadata().map_err(|e| {
+                    format!(
+                        "DomainProfile({:?}): failed statting '{rel}': {e}",
+                        self.domain
+                    )
+                })?;
+                if !fmeta.file_type().is_file() {
+                    return Err(format!(
+                        "DomainProfile({:?}): non-regular file disallowed for '{rel}'",
+                        self.domain
+                    ));
+                }
+                if fmeta.len() > remaining_bytes {
+                    return Err(format!(
+                        "DomainProfile({:?}): total delta bytes ({}) exceeds limit ({max_total_bytes})",
+                        self.domain,
+                        total_bytes.saturating_add(fmeta.len())
+                    ));
+                }
+                let mut buf = Vec::with_capacity((fmeta.len().min(remaining_bytes) as usize).min(1024 * 1024));
+                (&mut file)
+                    .take(remaining_bytes.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|e| {
+                        format!(
+                            "DomainProfile({:?}): failed reading '{rel}': {e}",
+                            self.domain
+                        )
+                    })?;
+                if buf.len() as u64 > remaining_bytes {
+                    return Err(format!(
+                        "DomainProfile({:?}): total delta bytes ({}) exceeds limit ({max_total_bytes})",
+                        self.domain,
+                        total_bytes.saturating_add(buf.len() as u64)
+                    ));
+                }
+                buf
+            };
             total_bytes = total_bytes.saturating_add(bytes.len() as u64);
             if total_bytes > max_total_bytes {
                 return Err(format!(
@@ -359,12 +418,11 @@ impl DomainProfile {
 
             match self.domain {
                 WorkspaceDomain::Code | WorkspaceDomain::Mixed => {
-                    if let Ok(text) = std::str::from_utf8(&bytes) {
-                        if let Some(sig) = Self::contains_secret_signature(text) {
-                            return Err(format!(
-                                "DomainProfile(code): leaked secret signature ({sig}) in '{rel}'"
-                            ));
-                        }
+                    let text = String::from_utf8_lossy(&bytes);
+                    if let Some(sig) = Self::contains_secret_signature(&text) {
+                        return Err(format!(
+                            "DomainProfile(code): leaked secret signature ({sig}) in '{rel}'"
+                        ));
                     }
                 }
                 WorkspaceDomain::Documents => {
@@ -382,17 +440,16 @@ impl DomainProfile {
                             "DomainProfile(docs): executable binary magic header smuggled in '{rel}'"
                         ));
                     }
-                    if let Ok(text) = std::str::from_utf8(&bytes) {
-                        if text.starts_with("#!/") {
-                            return Err(format!(
-                                "DomainProfile(docs): executable shebang script disallowed in '{rel}'"
-                            ));
-                        }
-                        if let Some(sig) = Self::contains_secret_signature(text) {
-                            return Err(format!(
-                                "DomainProfile(docs): leaked secret signature ({sig}) in '{rel}'"
-                            ));
-                        }
+                    let text = String::from_utf8_lossy(&bytes);
+                    if text.starts_with("#!/") {
+                        return Err(format!(
+                            "DomainProfile(docs): executable shebang script disallowed in '{rel}'"
+                        ));
+                    }
+                    if let Some(sig) = Self::contains_secret_signature(&text) {
+                        return Err(format!(
+                            "DomainProfile(docs): leaked secret signature ({sig}) in '{rel}'"
+                        ));
                     }
                 }
                 WorkspaceDomain::Data => {
@@ -630,5 +687,31 @@ mod tests {
                 .verify_workspace_changes(root, &["link.rs".to_string()])
                 .is_err());
         }
+
+        // 6. Invalid UTF-8 (0xFF) must not bypass secret scanning in Code or Documents.
+        std::fs::write(
+            root.join("bypass.rs"),
+            b"\xff\xfe// AKIA1234567890ABCDEF\n",
+        )
+        .unwrap();
+        assert!(code
+            .verify_workspace_changes(root, &["bypass.rs".to_string()])
+            .is_err());
+        std::fs::write(
+            root.join("bypass.md"),
+            b"\xffsecret=ghp_0123456789abcdefghij\n",
+        )
+        .unwrap();
+        assert!(docs
+            .verify_workspace_changes(root, &["bypass.md".to_string()])
+            .is_err());
+
+        // 7. Huge sparse file exceeding max_total_bytes is rejected via meta.len() before reading.
+        let huge = root.join("huge.md");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(2 * 1024 * 1024).unwrap();
+        assert!(memory
+            .verify_workspace_changes(root, &["huge.md".to_string()])
+            .is_err());
     }
 }

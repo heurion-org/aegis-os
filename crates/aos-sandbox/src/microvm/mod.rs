@@ -1654,7 +1654,7 @@ mod tests {
             memory_mb: 1024,
             kernel: PathBuf::from("/vm/vmlinuz"),
             initrd: PathBuf::from("/vm/initrd"),
-            cmdline: "console=hvc0,115200".to_string(),
+            cmdline: "console=hvc0".to_string(),
             serial_log: PathBuf::from("/tmp/serial.log"),
             rest_sock: PathBuf::from("/tmp/rest.s"),
             exec_vsock_sock: PathBuf::from("/tmp/exec.s"),

@@ -106,26 +106,37 @@ impl CoWWorkspace {
         hunks
     }
 
-    /// Returns true if `line` is a single-line commutative import/module declaration (`use ...;`,
-    /// `pub mod ...;`, `import ...`, `from ... import ...`, `#include ...`) that can be safely union-merged
-    /// when two agents concurrently insert declarations at the same anchor.
+    /// Returns true if `line` is a single-line pure Rust `use` or `mod` item (`use ...;`,
+    /// `pub use ...;`, `pub(crate) use ...;`, `mod ...;`, `pub mod ...;`) that can be safely
+    /// union-merged when two agents concurrently insert declarations at the same anchor.
     pub(crate) fn is_commutative_declaration_line(line: &str) -> bool {
         let t = line.trim();
-        if t.is_empty() || t.starts_with("//") || (t.starts_with('#') && !t.starts_with("#include"))
-        {
+        if t.is_empty() || t.starts_with("//") || t.starts_with('#') || t.contains("//") || t.contains("/*") {
             return false;
         }
-        ((t.starts_with("use ") || t.starts_with("pub use ") || t.starts_with("pub(crate) use "))
-            && t.ends_with(';')
-            && !t.contains('{'))
-            || ((t.starts_with("mod ")
-                || t.starts_with("pub mod ")
-                || t.starts_with("pub(crate) mod "))
-                && t.ends_with(';')
-                && !t.contains('{'))
-            || (t.starts_with("import ") && !t.contains('{'))
-            || (t.starts_with("from ") && t.contains(" import ") && !t.contains('('))
-            || t.starts_with("#include ")
+        let after_vis = t
+            .strip_prefix("pub(crate) ")
+            .or_else(|| t.strip_prefix("pub(super) "))
+            .or_else(|| t.strip_prefix("pub "))
+            .unwrap_or(t)
+            .trim_start();
+        let body = after_vis
+            .strip_prefix("use ")
+            .or_else(|| after_vis.strip_prefix("mod "))
+            .map(str::trim_start);
+        let Some(body) = body else {
+            return false;
+        };
+        let Some(item) = body.strip_suffix(';') else {
+            return false;
+        };
+        let item = item.trim();
+        !item.is_empty()
+            && !item.contains(';')
+            && !item.contains('{')
+            && !item.contains('}')
+            && !item.contains('(')
+            && !item.contains(')')
     }
 
     pub(crate) fn try_merge_commutative_hunk<'a>(
@@ -233,28 +244,6 @@ impl CoWWorkspace {
                         b_pos = th.1;
                         ti += 1;
                         oi += 1;
-                    } else if th.0 == oh.0
-                        && th.1 == oh.1
-                        && !th.2.is_empty()
-                        && Self::is_subsequence(&th.2, &oh.2)
-                    {
-                        // Superset merge: `ours` already incorporates all lines of `theirs` in order plus additions
-                        merged.extend_from_slice(&base_lines[b_pos..oh.0]);
-                        merged.extend_from_slice(&oh.2);
-                        b_pos = oh.1;
-                        ti += 1;
-                        oi += 1;
-                    } else if th.0 == oh.0
-                        && th.1 == oh.1
-                        && !oh.2.is_empty()
-                        && Self::is_subsequence(&oh.2, &th.2)
-                    {
-                        // Superset merge: `theirs` already incorporates all lines of `ours` in order plus additions
-                        merged.extend_from_slice(&base_lines[b_pos..th.0]);
-                        merged.extend_from_slice(&th.2);
-                        b_pos = th.1;
-                        ti += 1;
-                        oi += 1;
                     } else {
                         let commutative_union = if th.0 == oh.0 && th.1 == oh.1 {
                             Self::try_merge_commutative_hunk(&base_lines[th.0..th.1], &th.2, &oh.2)
@@ -286,9 +275,32 @@ impl CoWWorkspace {
             merged.extend_from_slice(&base_lines[b_pos..]);
         }
 
-        let mut result = merged.join("\n");
-        if ours.ends_with('\n') || theirs.ends_with('\n') {
-            result.push('\n');
+        let base_crlf = base.contains("\r\n");
+        let their_crlf = theirs.contains("\r\n");
+        let our_crlf = ours.contains("\r\n");
+        let use_crlf = if their_crlf == our_crlf {
+            their_crlf
+        } else if their_crlf == base_crlf {
+            our_crlf
+        } else {
+            their_crlf
+        };
+        let eol = if use_crlf { "\r\n" } else { "\n" };
+
+        let base_ends_nl = base.ends_with('\n');
+        let their_ends_nl = theirs.ends_with('\n');
+        let our_ends_nl = ours.ends_with('\n');
+        let result_ends_nl = if their_ends_nl == our_ends_nl {
+            their_ends_nl
+        } else if their_ends_nl == base_ends_nl {
+            our_ends_nl
+        } else {
+            their_ends_nl
+        };
+
+        let mut result = merged.join(eol);
+        if !merged.is_empty() && result_ends_nl {
+            result.push_str(eol);
         }
         Ok(result)
     }
@@ -754,5 +766,79 @@ impl CoWWorkspace {
         }
 
         Ok(diffs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superset_subsequence_changes_conflict_instead_of_silently_dropping_intent() {
+        let base = "fn f() {\n    work();\n}\n";
+        let theirs = "fn f() {\n    step1();\n    step2();\n}\n";
+        let ours =
+            "fn f() {\n    if false {\n    step1();\n        other();\n    step2();\n    }\n}\n";
+        assert!(CoWWorkspace::three_way_merge_lines(base, theirs, ours).is_err());
+    }
+
+    #[test]
+    fn preserves_crlf_and_trailing_newline_semantics() {
+        // CRLF with trailing CRLF
+        let base = "a\r\nb\r\nc\r\n";
+        let theirs = "a1\r\nb\r\nc\r\n";
+        let ours = "a\r\nb\r\nc2\r\n";
+        assert_eq!(
+            CoWWorkspace::three_way_merge_lines(base, theirs, ours).unwrap(),
+            "a1\r\nb\r\nc2\r\n"
+        );
+
+        // CRLF without trailing newline
+        assert_eq!(
+            CoWWorkspace::three_way_merge_lines("a\r\nb\r\nc", "a1\r\nb\r\nc", "a\r\nb\r\nc2")
+                .unwrap(),
+            "a1\r\nb\r\nc2"
+        );
+
+        // Removing trailing newline on one side is preserved rather than forced back
+        assert_eq!(
+            CoWWorkspace::three_way_merge_lines("a\nb\n", "a1\nb\n", "a\nb").unwrap(),
+            "a1\nb"
+        );
+
+        // Empty trailing line preserved on roundtrip (via actual diff3 merge, not fast path)
+        assert_eq!(
+            CoWWorkspace::three_way_merge_lines("a\r\n", "x\r\na\r\n", "a\r\n\r\n")
+                .unwrap(),
+            "x\r\na\r\n\r\n"
+        );
+        assert_eq!(
+            CoWWorkspace::three_way_merge_lines("a\n\n", "x\n\n", "a\n\n\n").unwrap(),
+            "x\n\n\n"
+        );
+    }
+
+    #[test]
+    fn commutative_auto_merge_is_narrowed_to_pure_rust_use_and_mod() {
+        assert!(CoWWorkspace::is_commutative_declaration_line("use std::io;"));
+        assert!(CoWWorkspace::is_commutative_declaration_line("pub use crate::foo::*;"));
+        assert!(CoWWorkspace::is_commutative_declaration_line("pub(crate) mod helper;"));
+        assert!(CoWWorkspace::is_commutative_declaration_line("pub(super) use super::x as y;"));
+
+        assert!(!CoWWorkspace::is_commutative_declaration_line("import os"));
+        assert!(!CoWWorkspace::is_commutative_declaration_line("from sys import path"));
+        assert!(!CoWWorkspace::is_commutative_declaration_line("#include <stdio.h>"));
+        assert!(!CoWWorkspace::is_commutative_declaration_line("use a::b; evil();"));
+        assert!(!CoWWorkspace::is_commutative_declaration_line("use a::{b, c};"));
+
+        let base = "import os\n\ndef f(): pass\n";
+        let theirs = "import os\nimport sys\n\ndef f(): pass\n";
+        let ours = "import os\nimport json\n\ndef f(): pass\n";
+        assert!(CoWWorkspace::three_way_merge_lines(base, theirs, ours).is_err());
+
+        let c_base = "#include <stdio.h>\n";
+        let c_theirs = "#include <stdio.h>\n#include <stdlib.h>\n";
+        let c_ours = "#include <stdio.h>\n#include <string.h>\n";
+        assert!(CoWWorkspace::three_way_merge_lines(c_base, c_theirs, c_ours).is_err());
     }
 }

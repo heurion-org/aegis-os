@@ -46,9 +46,26 @@ pub struct Claim {
 pub type ClaimTable = BTreeMap<String, Claim>;
 
 const CLAIM_KEY_SEP: char = '\u{1f}';
+pub const MAX_CLAIM_GLOB_CHARS: usize = 512;
+pub const MAX_CLAIM_GLOB_SEGMENTS: usize = 64;
+const MAX_MATCH_PATH_CHARS: usize = 4096;
+const MAX_MATCH_PATH_SEGMENTS: usize = 256;
 
 fn normalize_claim_segments(input: &str, is_pattern: bool) -> Option<Vec<String>> {
     if input.contains(CLAIM_KEY_SEP) || input.contains('\0') {
+        return None;
+    }
+    let max_chars = if is_pattern {
+        MAX_CLAIM_GLOB_CHARS
+    } else {
+        MAX_MATCH_PATH_CHARS
+    };
+    let max_segs = if is_pattern {
+        MAX_CLAIM_GLOB_SEGMENTS
+    } else {
+        MAX_MATCH_PATH_SEGMENTS
+    };
+    if input.chars().count() > max_chars {
         return None;
     }
     let norm = input.replace('\\', "/");
@@ -62,15 +79,24 @@ fn normalize_claim_segments(input: &str, is_pattern: bool) -> Option<Vec<String>
             return None;
         }
         segs.push(seg.to_string());
+        if segs.len() > max_segs {
+            return None;
+        }
     }
     if has_trailing_slash && !segs.is_empty() && segs.last().map(String::as_str) != Some("**") {
+        if segs.len() >= max_segs {
+            return None;
+        }
         segs.push("**".to_string());
     }
     Some(segs)
 }
 
 fn sanitize_claim_glob_for_key(glob: &str) -> String {
-    if glob.contains(CLAIM_KEY_SEP) || glob.contains('\0') {
+    if glob.contains(CLAIM_KEY_SEP)
+        || glob.contains('\0')
+        || glob.chars().count() > MAX_CLAIM_GLOB_CHARS
+    {
         return String::new();
     }
     let norm = glob.replace('\\', "/");
@@ -84,8 +110,17 @@ fn sanitize_claim_glob_for_key(glob: &str) -> String {
             return String::new();
         }
         segs.push(seg);
+        if segs.len() > MAX_CLAIM_GLOB_SEGMENTS {
+            return String::new();
+        }
     }
     if segs.is_empty() {
+        return String::new();
+    }
+    if has_trailing_slash
+        && segs.last().copied() != Some("**")
+        && segs.len() >= MAX_CLAIM_GLOB_SEGMENTS
+    {
         return String::new();
     }
     let mut out = segs.join("/");
@@ -159,7 +194,7 @@ fn match_segments(p: &[&str], s: &[&str]) -> bool {
             star_pi = Some(pi);
             pi += 1;
             star_si = si;
-        } else if pi < p.len() && match_one(p[pi].as_bytes(), s[si].as_bytes()) {
+        } else if pi < p.len() && match_one(p[pi], s[si]) {
             pi += 1;
             si += 1;
         } else if let Some(sp) = star_pi {
@@ -177,18 +212,20 @@ fn match_segments(p: &[&str], s: &[&str]) -> bool {
     pi == p.len()
 }
 
-fn match_one(p: &[u8], s: &[u8]) -> bool {
+fn match_one(pat: &str, seg: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let s: Vec<char> = seg.chars().collect();
     let mut pi = 0usize;
     let mut si = 0usize;
     let mut star_pi: Option<usize> = None;
     let mut star_si = 0usize;
 
     while si < s.len() {
-        if pi < p.len() && p[pi] == b'*' {
+        if pi < p.len() && p[pi] == '*' {
             star_pi = Some(pi);
             pi += 1;
             star_si = si;
-        } else if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
             pi += 1;
             si += 1;
         } else if let Some(sp) = star_pi {
@@ -200,7 +237,7 @@ fn match_one(p: &[u8], s: &[u8]) -> bool {
         }
     }
 
-    while pi < p.len() && p[pi] == b'*' {
+    while pi < p.len() && p[pi] == '*' {
         pi += 1;
     }
     pi == p.len()
@@ -265,76 +302,91 @@ fn normalize_glob_segments(pattern: &str) -> Option<Vec<String>> {
     normalize_claim_segments(pattern, true).filter(|segs| !segs.is_empty())
 }
 
-fn segment_patterns_may_overlap(a: &[u8], b: &[u8]) -> bool {
+fn segment_patterns_may_overlap(pat_a: &str, pat_b: &str) -> bool {
+    let a: Vec<char> = pat_a.chars().collect();
+    let b: Vec<char> = pat_b.chars().collect();
     let m = a.len();
     let n = b.len();
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[0][0] = true;
+    let mut row = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    row[0] = true;
 
     for i in 0..=m {
+        next.fill(false);
+        let a_ch = a.get(i).copied();
         for j in 0..=n {
-            if !dp[i][j] {
+            if !row[j] {
                 continue;
             }
-            if i < m && a[i] == b'*' {
-                dp[i + 1][j] = true;
+            if a_ch == Some('*') {
+                next[j] = true;
                 if j < n {
-                    dp[i][j + 1] = true;
+                    row[j + 1] = true;
                 }
             }
-            if j < n && b[j] == b'*' {
-                dp[i][j + 1] = true;
-                if i < m {
-                    dp[i + 1][j] = true;
+            if let Some(&b_ch) = b.get(j) {
+                if b_ch == '*' {
+                    row[j + 1] = true;
+                    if a_ch.is_some() {
+                        next[j] = true;
+                    }
                 }
-            }
-            if i < m
-                && j < n
-                && a[i] != b'*'
-                && b[j] != b'*'
-                && (a[i] == b'?' || b[j] == b'?' || a[i] == b[j])
-            {
-                dp[i + 1][j + 1] = true;
+                if let Some(ach) = a_ch {
+                    if ach != '*' && b_ch != '*' && (ach == '?' || b_ch == '?' || ach == b_ch) {
+                        next[j + 1] = true;
+                    }
+                }
             }
         }
+        if a_ch.is_some() {
+            std::mem::swap(&mut row, &mut next);
+        }
     }
-    dp[m][n]
+    row[n]
 }
 
 fn segments_may_overlap(pa: &[String], pb: &[String]) -> bool {
     let m = pa.len();
     let n = pb.len();
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[0][0] = true;
+    let mut row = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    row[0] = true;
 
     for i in 0..=m {
+        next.fill(false);
+        let a_seg = pa.get(i).map(String::as_str);
         for j in 0..=n {
-            if !dp[i][j] {
+            if !row[j] {
                 continue;
             }
-            if i < m && pa[i] == "**" {
-                dp[i + 1][j] = true;
+            if a_seg == Some("**") {
+                next[j] = true;
                 if j < n {
-                    dp[i][j + 1] = true;
+                    row[j + 1] = true;
                 }
             }
-            if j < n && pb[j] == "**" {
-                dp[i][j + 1] = true;
-                if i < m {
-                    dp[i + 1][j] = true;
+            if let Some(b_seg) = pb.get(j).map(String::as_str) {
+                if b_seg == "**" {
+                    row[j + 1] = true;
+                    if a_seg.is_some() {
+                        next[j] = true;
+                    }
                 }
-            }
-            if i < m
-                && j < n
-                && pa[i] != "**"
-                && pb[j] != "**"
-                && segment_patterns_may_overlap(pa[i].as_bytes(), pb[j].as_bytes())
-            {
-                dp[i + 1][j + 1] = true;
+                if let Some(aseg) = a_seg {
+                    if aseg != "**"
+                        && b_seg != "**"
+                        && segment_patterns_may_overlap(aseg, b_seg)
+                    {
+                        next[j + 1] = true;
+                    }
+                }
             }
         }
+        if a_seg.is_some() {
+            std::mem::swap(&mut row, &mut next);
+        }
     }
-    dp[m][n]
+    row[n]
 }
 
 /// Checks whether two glob patterns `pat_a` and `pat_b` can match a common file path, either
@@ -618,5 +670,32 @@ mod tests {
         }));
         let rel = release_claims_matching_paths(&mut table, "agy-a", &["docs/*.md".to_string()]);
         assert!(rel.is_empty(), "literal path must not be treated as a wildcard pattern: {rel:?}");
+    }
+
+    #[test]
+    fn glob_caps_length_and_segments_and_handles_pathological_overlap_and_utf8() {
+        let too_long = "a".repeat(MAX_CLAIM_GLOB_CHARS + 1);
+        assert!(!glob_match(&too_long, &too_long));
+        assert!(!globs_may_overlap(&too_long, "**", &[]));
+        assert_eq!(claim_key(&too_long, "me", ClaimMode::Write), "");
+
+        let too_many_segs = vec!["a"; MAX_CLAIM_GLOB_SEGMENTS + 1].join("/");
+        assert!(!glob_match(&too_many_segs, &too_many_segs));
+        assert!(!globs_may_overlap(&too_many_segs, "**", &[]));
+        assert_eq!(claim_key(&too_many_segs, "me", ClaimMode::Write), "");
+
+        let at_limit = "a".repeat(MAX_CLAIM_GLOB_CHARS);
+        assert!(glob_match(&at_limit, &at_limit));
+
+        // Pathological wildcards with rolling-row char DP finish quickly without exponential blowup.
+        let patho_a = format!("**/{}b", "*a".repeat(40));
+        let patho_b = format!("**/{}c", "*a".repeat(40));
+        assert!(!globs_may_overlap(&patho_a, &patho_b, &[]));
+        assert!(globs_may_overlap(&patho_a, &format!("**/{}*", "*a".repeat(40)), &[]));
+
+        // `?` matches a single Unicode char, not a single byte.
+        assert!(glob_match("docs/?_note.md", "docs/é_note.md"));
+        assert!(globs_may_overlap("docs/?_note.md", "docs/é_note.md", &[]));
+        assert!(!globs_may_overlap("docs/??_note.md", "docs/é_note.md", &[]));
     }
 }

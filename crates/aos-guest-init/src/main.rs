@@ -2,7 +2,52 @@
 
 use anyhow::{bail, Context};
 use aos_guest_init::{GuestBootConfig, DEFAULT_GUEST_PROXY_PORT};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[cfg(any(target_os = "linux", test))]
+fn write_dmesg_restrict_at(path: &Path) -> anyhow::Result<()> {
+    std::fs::write(path, b"1\n").with_context(|| {
+        format!(
+            "writing 1 to {} to restrict unprivileged dmesg access",
+            path.display()
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn mask_proc_cmdline_pid1() -> anyhow::Result<()> {
+    // SAFETY: `/dev/null` and `/proc/cmdline` are static NUL-terminated strings; NULL fstype/data are valid for bind mounts.
+    let rc_bind = unsafe {
+        libc::mount(
+            c"/dev/null".as_ptr(),
+            c"/proc/cmdline".as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND | libc::MS_RDONLY,
+            std::ptr::null(),
+        )
+    };
+    if rc_bind != 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!("aegis-guest-init PID 1 error: failed to bind-mount /dev/null over /proc/cmdline: {err}");
+        bail!("failed to mask /proc/cmdline with /dev/null: {err}");
+    }
+    // SAFETY: `/proc/cmdline` is a static NUL-terminated string; NULL source/fstype/data are valid for MS_BIND | MS_REMOUNT.
+    let rc_remount = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            c"/proc/cmdline".as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+            std::ptr::null(),
+        )
+    };
+    if rc_remount != 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!("aegis-guest-init PID 1 error: failed to remount /proc/cmdline read-only: {err}");
+        bail!("failed to remount masked /proc/cmdline read-only: {err}");
+    }
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -12,27 +57,17 @@ async fn main() -> anyhow::Result<()> {
         {
             async fn run_pid1() -> anyhow::Result<()> {
                 aos_guest_init::bootstrap_linux_early()?;
+                if let Err(err) =
+                    write_dmesg_restrict_at(Path::new("/proc/sys/kernel/dmesg_restrict"))
+                {
+                    eprintln!("aegis-guest-init PID 1 error: {err:#}");
+                    return Err(err);
+                }
                 let cmdline = std::fs::read_to_string("/proc/cmdline")
                     .context("reading /proc/cmdline in MicroVM guest")?;
                 let cfg = GuestBootConfig::from_kernel_cmdline(&cmdline)?;
-                // Mask /proc/cmdline best-effort so non-root guest processes cannot read boot tokens.
-                // SAFETY: `/dev/null` and `/proc/cmdline` are static NUL-terminated strings; NULL fstype/data are valid for bind mounts.
-                unsafe {
-                    let _ = libc::mount(
-                        c"/dev/null".as_ptr(),
-                        c"/proc/cmdline".as_ptr(),
-                        std::ptr::null(),
-                        libc::MS_BIND | libc::MS_RDONLY,
-                        std::ptr::null(),
-                    );
-                    let _ = libc::mount(
-                        std::ptr::null(),
-                        c"/proc/cmdline".as_ptr(),
-                        std::ptr::null(),
-                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
-                        std::ptr::null(),
-                    );
-                }
+                // Mask /proc/cmdline so non-root guest processes cannot read boot tokens.
+                mask_proc_cmdline_pid1()?;
                 aos_guest_init::mount_linux_virtiofs_shares(&cfg)?;
                 let mut sigchld =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
@@ -160,4 +195,20 @@ async fn main() -> anyhow::Result<()> {
         aos_guest_init::serve_guest_unix(&exec_sock, egress_sock, &proxy_bind, cfg).await?;
     handle.await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_dmesg_restrict_writes_one_newline_and_fails_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("dmesg_restrict");
+        write_dmesg_restrict_at(&target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "1\n");
+
+        let missing = tmp.path().join("nonexistent_dir/dmesg_restrict");
+        assert!(write_dmesg_restrict_at(&missing).is_err());
+    }
 }

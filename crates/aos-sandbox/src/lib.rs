@@ -517,17 +517,20 @@ impl NativeOsSandboxInstance {
     }
 
     /// Pure helper for [`Self::resolve_org_shared_cache_dir`]: resolves `<org>/shared_cache`
-    /// when `config.org_shared_ro_dir` ends with `shared_ro` and `shared_cache_env` does not
-    /// disable sharing (`"0"` or `"false"`, case-insensitive).
+    /// only when explicitly opted in via `AOS_SHARED_ORG_CACHE=1` (or `true`) and
+    /// `config.org_shared_ro_dir` ends with `shared_ro`. By default (`None` / unset), caches are
+    /// isolated per-agent under `agent_home_dir` so untrusted agents cannot poison org-wide
+    /// build/package caches.
     fn shared_cache_dir_from_config(
         config: &SandboxConfig,
         shared_cache_env: Option<&str>,
     ) -> Option<PathBuf> {
-        if let Some(val) = shared_cache_env {
+        let opted_in = shared_cache_env.is_some_and(|val| {
             let trimmed = val.trim();
-            if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
-                return None;
-            }
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        });
+        if !opted_in {
+            return None;
         }
         if config.org_shared_ro_dir.file_name() == Some(std::ffi::OsStr::new("shared_ro")) {
             return config
@@ -539,12 +542,12 @@ impl NativeOsSandboxInstance {
         None
     }
 
-    /// Resolves the org-level shared cache directory (`<org>/shared_cache`) when enabled and
-    /// `org_shared_ro_dir` ends with `shared_ro`. Set `AOS_SHARED_ORG_CACHE=0` or `false` to
-    /// fall back to per-agent isolation under `agent_home_dir`.
+    /// Resolves the org-level shared cache directory (`<org>/shared_cache`) when explicitly opted
+    /// in via `AOS_SHARED_ORG_CACHE=1` (or `true`) and `org_shared_ro_dir` ends with `shared_ro`.
+    /// Defaults to `None` (per-agent isolation under `agent_home_dir`).
     pub fn resolve_org_shared_cache_dir(&self) -> Option<PathBuf> {
-        let opt_out = std::env::var("AOS_SHARED_ORG_CACHE").ok();
-        Self::shared_cache_dir_from_config(&self.config, opt_out.as_deref())
+        let opt_in = std::env::var("AOS_SHARED_ORG_CACHE").ok();
+        Self::shared_cache_dir_from_config(&self.config, opt_in.as_deref())
     }
 
     fn effective_cargo_target_dir_for(
@@ -567,18 +570,18 @@ impl NativeOsSandboxInstance {
         }
     }
 
-    /// Returns the `CARGO_TARGET_DIR` path for sandboxed commands (org-shared when available,
-    /// otherwise per-agent `<agent_home>/cargo_target`).
+    /// Returns the `CARGO_TARGET_DIR` path for sandboxed commands (per-agent `<agent_home>/cargo_target`
+    /// by default, or org-shared when `AOS_SHARED_ORG_CACHE=1`).
     pub fn effective_cargo_target_dir(&self) -> PathBuf {
-        let opt_out = std::env::var("AOS_SHARED_ORG_CACHE").ok();
-        Self::effective_cargo_target_dir_for(&self.config, opt_out.as_deref())
+        let opt_in = std::env::var("AOS_SHARED_ORG_CACHE").ok();
+        Self::effective_cargo_target_dir_for(&self.config, opt_in.as_deref())
     }
 
     /// Returns the `PNPM_STORE_DIR` / `npm_config_store_dir` path for sandboxed commands
-    /// (org-shared when available, otherwise per-agent `<agent_home>/deps/cache/pnpm-store`).
+    /// (per-agent `<agent_home>/deps/cache/pnpm-store` by default, or org-shared when `AOS_SHARED_ORG_CACHE=1`).
     pub fn effective_pnpm_store_dir(&self) -> PathBuf {
-        let opt_out = std::env::var("AOS_SHARED_ORG_CACHE").ok();
-        Self::effective_pnpm_store_dir_for(&self.config, opt_out.as_deref())
+        let opt_in = std::env::var("AOS_SHARED_ORG_CACHE").ok();
+        Self::effective_pnpm_store_dir_for(&self.config, opt_in.as_deref())
     }
 
     fn effective_loopback_ports(&self, extra: &[u16]) -> Vec<u16> {
@@ -682,6 +685,45 @@ impl NativeOsSandboxInstance {
             .replace('"', "\\\"")
     }
 
+    /// Expands ASCII alphabetic literals outside `[...]` character classes and `\` escapes into
+    /// `[aA]` pairs so macOS Seatbelt POSIX-ERE regexes match case-insensitively on APFS.
+    fn sbpl_ci_regex_pattern(pattern: &str) -> String {
+        let mut out = String::with_capacity(pattern.len() * 2);
+        let mut in_bracket = false;
+        let mut escaped = false;
+        for ch in pattern.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+                continue;
+            }
+            if ch == '[' && !in_bracket {
+                in_bracket = true;
+                out.push(ch);
+                continue;
+            }
+            if ch == ']' && in_bracket {
+                in_bracket = false;
+                out.push(ch);
+                continue;
+            }
+            if !in_bracket && ch.is_ascii_alphabetic() {
+                out.push('[');
+                out.push(ch.to_ascii_lowercase());
+                out.push(ch.to_ascii_uppercase());
+                out.push(']');
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
     /// Generates an Apple Seatbelt (`.sb`) profile that locks `file-write*` strictly to:
     /// - The Agent's CoW Shadow Workspace (`workspace_dir`)
     /// - The Agent's private persistent Home (`agent_home_dir`)
@@ -696,13 +738,23 @@ impl NativeOsSandboxInstance {
     }
 
     pub fn generate_macos_seatbelt_profile_with_ports(&self, extra_loopback_ports: &[u16]) -> String {
+        let shared = self.resolve_org_shared_cache_dir();
+        self.generate_macos_seatbelt_profile_with_ports_and_shared_cache(
+            extra_loopback_ports,
+            shared.as_deref(),
+        )
+    }
+
+    fn generate_macos_seatbelt_profile_with_ports_and_shared_cache(
+        &self,
+        extra_loopback_ports: &[u16],
+        shared_cache_dir: Option<&Path>,
+    ) -> String {
         let ws = Self::sbpl_path(&self.config.workspace_dir);
         let home = Self::sbpl_path(&self.config.agent_home_dir);
         let shared_ro_sbpl = Self::sbpl_path(&self.config.org_shared_ro_dir);
         let pub_dir = Self::sbpl_path(&self.config.org_agent_pub_dir);
-        let shared_cache_sbpl = self
-            .resolve_org_shared_cache_dir()
-            .map(|p| Self::sbpl_path(&p));
+        let shared_cache_sbpl = shared_cache_dir.map(Self::sbpl_path);
 
         let loopback_ports = self.effective_loopback_ports(extra_loopback_ports);
         let net_enforced = !aos_core::ablated("net_isolation")
@@ -720,11 +772,19 @@ impl NativeOsSandboxInstance {
                 outbound_targets.push(format!(r#"(remote ip "localhost:{port}")"#));
             }
             outbound_targets.push(format!(r#"(remote unix-socket (subpath "{home}"))"#));
-            outbound_targets.push(
-                r#"(remote unix-socket (path-literal "/private/var/run/mDNSResponder"))"#.to_string(),
-            );
+
+            let bind_inbound_allows = if loopback_ports.is_empty() {
+                String::new()
+            } else {
+                let local_targets: Vec<String> = loopback_ports
+                    .iter()
+                    .map(|port| format!(r#"(local ip "localhost:{port}")"#))
+                    .collect();
+                let joined = local_targets.join("\n    ");
+                format!("\n(allow network-bind\n    {joined}\n)\n(allow network-inbound\n    {joined}\n)")
+            };
             format!(
-                "\n(deny network-bind (local ip))\n(deny network-inbound (local ip))\n(allow network-bind (local ip \"localhost:*\"))\n(allow network-inbound (local ip \"localhost:*\"))\n(deny network-outbound)\n(allow network-outbound\n    {}\n)",
+                "\n(deny mach-lookup\n    (global-name-regex #\"^com\\.apple\\.(mDNSResponder|dnssd)\")\n)\n(deny network-bind (local ip))\n(deny network-inbound (local ip)){bind_inbound_allows}\n(deny network-outbound)\n(allow network-outbound\n    {}\n)",
                 outbound_targets.join("\n    ")
             )
         } else {
@@ -803,6 +863,34 @@ impl NativeOsSandboxInstance {
                     Self::sbpl_path(root)
                 ));
             }
+            const SENSITIVE_PATH_REGEXES: &[&str] = &[
+                r".*/\.ssh(/.*)?$",
+                r".*/\.aws(/.*)?$",
+                r".*/\.gnupg(/.*)?$",
+                r".*/\.kube(/.*)?$",
+                r".*/\.docker(/.*)?$",
+                r".*/\.config/gh(/.*)?$",
+                r".*/\.config/gcloud(/.*)?$",
+                r".*/\.config/aegis-os(/.*)?$",
+                r".*/\.azure(/.*)?$",
+                r".*/\.npmrc$",
+                r".*/\.pypirc$",
+                r".*/\.netrc$",
+                r".*/\.git-credentials$",
+                r".*/\.vault-token$",
+                r".*/\.cargo/credentials(\.toml)?$",
+                r".*/(custom_vault|\.secrets)(/.*)?$",
+                r".*/\.env(\.[^/]+)?$",
+                r".*/Library/Keychains(/.*)?$",
+                r".*/com\.apple\.launchd\.[^/]+/Listeners$",
+                r".*/var/run/docker\.sock$",
+                r".*/(\.orbstack|\.colima|\.lima)(/.*)?$",
+            ];
+            let deny_read_regexes = SENSITIVE_PATH_REGEXES
+                .iter()
+                .map(|pat| format!("    (regex #\"{}\")", Self::sbpl_ci_regex_pattern(pat)))
+                .collect::<Vec<_>>()
+                .join("\n");
             format!(
                 r##"
 (deny process-exec (literal "/usr/bin/security"))
@@ -811,27 +899,7 @@ impl NativeOsSandboxInstance {
     (global-name "com.apple.security.agent.login")
 )
 (deny file-read*
-    (regex #".*/\.[sS][sS][hH](/.*)?$")
-    (regex #".*/\.aws(/.*)?$")
-    (regex #".*/\.gnupg(/.*)?$")
-    (regex #".*/\.kube(/.*)?$")
-    (regex #".*/\.docker(/.*)?$")
-    (regex #".*/\.config/gh(/.*)?$")
-    (regex #".*/\.config/gcloud(/.*)?$")
-    (regex #".*/\.config/aegis-os(/.*)?$")
-    (regex #".*/\.azure(/.*)?$")
-    (regex #".*/\.npmrc$")
-    (regex #".*/\.pypirc$")
-    (regex #".*/\.netrc$")
-    (regex #".*/\.git-credentials$")
-    (regex #".*/\.vault-token$")
-    (regex #".*/\.cargo/credentials(\.toml)?$")
-    (regex #".*/(custom_vault|\.secrets)(/.*)?$")
-    (regex #".*/\.[eE][nN][vV](\.[^/]+)?$")
-    (regex #".*/Library/Keychains(/.*)?$")
-    (regex #".*/com\.apple\.launchd\.[^/]+/Listeners$")
-    (regex #".*/var/run/docker\.sock$")
-    (regex #".*/(\.orbstack|\.colima|\.lima)(/.*)?$")
+{deny_read_regexes}
     (literal "/etc/shadow")
 )
 (deny file-write*
@@ -1317,6 +1385,17 @@ impl NativeOsSandboxInstance {
 
     /// Generates Linux `bwrap` (Bubblewrap) namespace confinement flags.
     pub fn generate_linux_bwrap_args(&self) -> Vec<String> {
+        let shared = self.resolve_org_shared_cache_dir();
+        self.generate_linux_bwrap_args_with_shared_cache(shared.as_deref())
+    }
+
+    fn generate_linux_bwrap_args_with_shared_cache(
+        &self,
+        shared_cache_dir: Option<&Path>,
+    ) -> Vec<String> {
+        let share_net = (self.config.egress_proxy_addr.is_none()
+            && !self.config.isolate_loopback_only)
+            || aos_core::ablated("net_isolation");
         let mut args = vec![
             "--unshare-all".to_string(),
             "--die-with-parent".to_string(),
@@ -1347,12 +1426,29 @@ impl NativeOsSandboxInstance {
             "--tmpfs".to_string(),
             "/run".to_string(),
         ];
-        if Path::new("/run/systemd/resolve").is_dir() {
-            args.extend([
-                "--ro-bind".to_string(),
-                "/run/systemd/resolve".to_string(),
-                "/run/systemd/resolve".to_string(),
-            ]);
+        if share_net {
+            // Bind-mount ONLY specific resolv.conf file(s) when DNS is needed; never bind-mount
+            // the entire `/run/systemd/resolve` directory (which exposes Varlink IPC sockets).
+            let mut resolv_files: Vec<PathBuf> = [
+                "/run/systemd/resolve/stub-resolv.conf",
+                "/run/systemd/resolve/resolv.conf",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+            if let Ok(canon) = std::fs::canonicalize("/etc/resolv.conf") {
+                if canon.starts_with("/run/systemd/resolve")
+                    && canon.is_file()
+                    && !resolv_files.contains(&canon)
+                {
+                    resolv_files.push(canon);
+                }
+            }
+            for resolv_file in resolv_files {
+                let s = resolv_file.to_string_lossy().into_owned();
+                args.extend(["--ro-bind".to_string(), s.clone(), s]);
+            }
         }
 
         // Default-Deny Host Home Protection on Linux: mount `--tmpfs` over every candidate host home
@@ -1440,7 +1536,7 @@ impl NativeOsSandboxInstance {
             self.config.org_agent_pub_dir.to_string_lossy().to_string(),
             self.config.org_agent_pub_dir.to_string_lossy().to_string(),
         ]);
-        if let Some(shared_cache) = self.resolve_org_shared_cache_dir() {
+        if let Some(shared_cache) = shared_cache_dir {
             let shared_str = shared_cache.to_string_lossy().into_owned();
             args.extend(["--bind".to_string(), shared_str.clone(), shared_str]);
         }
@@ -1479,9 +1575,7 @@ impl NativeOsSandboxInstance {
                 args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), env_path]);
             }
         }
-        if (self.config.egress_proxy_addr.is_none() && !self.config.isolate_loopback_only)
-            || aos_core::ablated("net_isolation")
-        {
+        if share_net {
             args.push("--share-net".to_string());
         }
         args
@@ -3115,17 +3209,29 @@ mod tests {
             allowed_loopback_ports: vec![51234, 51235],
             isolate_loopback_only: true,
         };
-        let sbx = NativeOsSandboxInstance::new(cfg);
+        let sbx = NativeOsSandboxInstance::new(cfg.clone());
         assert_eq!(sbx.allocated_loopback_ports(), vec![51234, 51235]);
         let profile = sbx.generate_macos_seatbelt_profile();
         assert!(profile.contains("(deny network-bind (local ip))"), "{profile}");
         assert!(profile.contains("(deny network-inbound (local ip))"), "{profile}");
         assert!(
-            profile.contains(r#"(allow network-bind (local ip "localhost:*"))"#),
+            !profile.contains(r#"(local ip "localhost:*")"#),
+            "must never emit wildcard localhost:* for bind/inbound: {profile}"
+        );
+        assert!(
+            !profile.contains("mDNSResponder\"))"),
+            "mDNSResponder unix-socket must not be allowed when net_enforced: {profile}"
+        );
+        assert!(
+            profile.contains(r#"(global-name-regex #"^com\.apple\.(mDNSResponder|dnssd)")"#),
+            "mDNSResponder mach-lookup must be denied when net_enforced: {profile}"
+        );
+        assert!(
+            profile.contains("(allow network-bind\n    (local ip \"localhost:51234\")\n    (local ip \"localhost:51235\")\n)"),
             "{profile}"
         );
         assert!(
-            profile.contains(r#"(allow network-inbound (local ip "localhost:*"))"#),
+            profile.contains("(allow network-inbound\n    (local ip \"localhost:51234\")\n    (local ip \"localhost:51235\")\n)"),
             "{profile}"
         );
         assert!(profile.contains("(deny network-outbound)"), "{profile}");
@@ -3145,6 +3251,16 @@ mod tests {
             !profile.contains(r#"(remote ip "localhost:*")"#),
             "{profile}"
         );
+
+        let no_ports_profile = NativeOsSandboxInstance::new(SandboxConfig {
+            allowed_loopback_ports: Vec::new(),
+            ..cfg
+        })
+        .generate_macos_seatbelt_profile();
+        assert!(no_ports_profile.contains("(deny network-bind (local ip))"));
+        assert!(no_ports_profile.contains("(deny network-inbound (local ip))"));
+        assert!(!no_ports_profile.contains("(allow network-bind"));
+        assert!(!no_ports_profile.contains("(allow network-inbound"));
     }
 
     #[test]
@@ -3321,8 +3437,11 @@ print("EPHEMERAL_BIND_OK")
             })
             .await
             .unwrap();
-        assert_eq!(ephem_out.exit_code, Some(0), "ephem_out: {ephem_out:?}");
-        assert_eq!(ephem_out.stdout.trim(), "EPHEMERAL_BIND_OK");
+        assert_ne!(
+            ephem_out.exit_code,
+            Some(0),
+            "binding unallocated ephemeral port must be denied by Seatbelt: {ephem_out:?}"
+        );
 
         let wan_blocked_out = sbx
             .exec(ExecSpec {
@@ -3568,7 +3687,7 @@ t.join(timeout=2)
     }
 
     #[test]
-    fn shared_org_cache_resolves_sibling_and_respects_opt_out() {
+    fn shared_org_cache_is_opt_in_and_isolated_by_default() {
         let tmp = tempfile::tempdir().unwrap();
         let org = tmp.path().join("orgs/acme");
         let agent_home = org.join("agents/coder-1/home");
@@ -3588,7 +3707,7 @@ t.join(timeout=2)
         };
 
         let expected_shared = org.join("shared_cache");
-        for enabled in [None, Some("1"), Some("true")] {
+        for enabled in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE")] {
             assert_eq!(
                 NativeOsSandboxInstance::shared_cache_dir_from_config(&cfg, enabled),
                 Some(expected_shared.clone())
@@ -3603,7 +3722,7 @@ t.join(timeout=2)
             );
         }
 
-        for disabled in [Some("0"), Some("false"), Some("FALSE"), Some(" 0 ")] {
+        for disabled in [None, Some(""), Some("0"), Some("false"), Some("FALSE"), Some(" 0 ")] {
             assert_eq!(
                 NativeOsSandboxInstance::shared_cache_dir_from_config(&cfg, disabled),
                 None
@@ -3623,11 +3742,11 @@ t.join(timeout=2)
             ..cfg.clone()
         };
         assert_eq!(
-            NativeOsSandboxInstance::shared_cache_dir_from_config(&non_shared_ro, None),
+            NativeOsSandboxInstance::shared_cache_dir_from_config(&non_shared_ro, Some("1")),
             None
         );
         assert_eq!(
-            NativeOsSandboxInstance::effective_cargo_target_dir_for(&non_shared_ro, None),
+            NativeOsSandboxInstance::effective_cargo_target_dir_for(&non_shared_ro, Some("1")),
             agent_home.join("cargo_target")
         );
 
@@ -3636,7 +3755,7 @@ t.join(timeout=2)
             ..cfg
         };
         assert_eq!(
-            NativeOsSandboxInstance::shared_cache_dir_from_config(&bare_shared_ro, None),
+            NativeOsSandboxInstance::shared_cache_dir_from_config(&bare_shared_ro, Some("1")),
             None
         );
     }
@@ -3675,13 +3794,26 @@ t.join(timeout=2)
             isolate_loopback_only: false,
         };
         let sbx = NativeOsSandboxInstance::new(cfg);
-        if sbx.resolve_org_shared_cache_dir().is_none() {
-            // Respect outer AOS_SHARED_ORG_CACHE=0/false if set in caller environment.
-            return;
-        }
 
-        let profile = sbx.generate_macos_seatbelt_profile();
+        // When isolated (None), shared_cache must not be mounted/allowed.
+        let iso_profile = sbx.generate_macos_seatbelt_profile_with_ports_and_shared_cache(&[], None);
         let shared_sbpl = NativeOsSandboxInstance::sbpl_path(&shared_cache);
+        assert!(
+            !iso_profile.contains(&format!("(subpath \"{shared_sbpl}\")")),
+            "isolated profile must not expose shared_cache: {iso_profile}"
+        );
+        let iso_args = sbx.generate_linux_bwrap_args_with_shared_cache(None);
+        let shared_str = shared_cache.to_string_lossy().into_owned();
+        assert!(
+            !iso_args.iter().any(|a| a == &shared_str),
+            "isolated bwrap args must not bind shared_cache: {iso_args:?}"
+        );
+
+        // When opted in (Some(shared_cache)), shared_cache is mounted without exposing vaults/keys.
+        let profile = sbx.generate_macos_seatbelt_profile_with_ports_and_shared_cache(
+            &[],
+            Some(&shared_cache),
+        );
         let vaults_sbpl = NativeOsSandboxInstance::sbpl_path(&rt.join("vaults"));
         let keys_sbpl = NativeOsSandboxInstance::sbpl_path(&rt.join("keys"));
         let org_sbpl = NativeOsSandboxInstance::sbpl_path(&org);
@@ -3710,8 +3842,7 @@ t.join(timeout=2)
             "org parent dir must never be exposed: {profile}"
         );
 
-        let args = sbx.generate_linux_bwrap_args();
-        let shared_str = shared_cache.to_string_lossy().into_owned();
+        let args = sbx.generate_linux_bwrap_args_with_shared_cache(Some(&shared_cache));
         let bind_pos = args
             .windows(3)
             .position(|w| w == ["--bind", shared_str.as_str(), shared_str.as_str()])
@@ -3724,6 +3855,56 @@ t.join(timeout=2)
             tmpfs_pos < bind_pos,
             "--bind shared_cache must appear after --tmpfs masks: {args:?}"
         );
+    }
+
+    #[test]
+    fn bwrap_never_mounts_resolve_dir_and_seatbelt_regexes_are_case_insensitive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SandboxConfig {
+            identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+            tier: IsolationTier::NativeOsSandbox,
+            limits: ResourceLimits::default(),
+            workspace_dir: tmp.path().join("ws"),
+            agent_home_dir: tmp.path().join("home"),
+            org_shared_ro_dir: tmp.path().join("ro"),
+            org_agent_pub_dir: tmp.path().join("pub"),
+            egress_proxy_addr: None,
+            host_source_dir: None,
+            tighten_home_read: true,
+            allowed_loopback_ports: Vec::new(),
+            isolate_loopback_only: false,
+        };
+        let sbx = NativeOsSandboxInstance::new(cfg.clone());
+        let args = sbx.generate_linux_bwrap_args();
+        assert!(
+            !args.iter().any(|a| a == "/run/systemd/resolve"),
+            "must never bind-mount entire /run/systemd/resolve directory: {args:?}"
+        );
+        let iso_args = NativeOsSandboxInstance::new(SandboxConfig {
+            isolate_loopback_only: true,
+            ..cfg
+        })
+        .generate_linux_bwrap_args();
+        assert!(
+            !iso_args.iter().any(|a| a.starts_with("/run/systemd/resolve")),
+            "isolated netns must not bind systemd-resolved files: {iso_args:?}"
+        );
+
+        let profile = sbx.generate_macos_seatbelt_profile();
+        for expected in [
+            r#"(regex #".*/\.[aA][wW][sS](/.*)?$")"#,
+            r#"(regex #".*/\.[gG][nN][uU][pP][gG](/.*)?$")"#,
+            r#"(regex #".*/\.[kK][uU][bB][eE](/.*)?$")"#,
+            r#"(regex #".*/\.[dD][oO][cC][kK][eE][rR](/.*)?$")"#,
+            r#"(regex #".*/[lL][iI][bB][rR][aA][rR][yY]/[kK][eE][yY][cC][hH][aA][iI][nN][sS](/.*)?$")"#,
+            r#"(regex #".*/[vV][aA][rR]/[rR][uU][nN]/[dD][oO][cC][kK][eE][rR]\.[sS][oO][cC][kK]$")"#,
+            r#"(regex #".*/[cC][oO][mM]\.[aA][pP][pP][lL][eE]\.[lL][aA][uU][nN][cC][hH][dD]\.[^/]+/[lL][iI][sS][tT][eE][nN][eE][rR][sS]$")"#,
+        ] {
+            assert!(
+                profile.contains(expected),
+                "expected case-insensitive Seatbelt rule {expected} in:\n{profile}"
+            );
+        }
     }
 
     #[test]

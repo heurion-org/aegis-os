@@ -48,8 +48,8 @@ fn validate_vmm_path_or_tag(label: &str, value: &str) -> anyhow::Result<()> {
 }
 
 fn validate_vmm_cmdline(cmdline: &str) -> anyhow::Result<()> {
-    if cmdline.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
-        bail!("vfkit kernel cmdline contains forbidden control character");
+    if cmdline.chars().any(|c| matches!(c, ',' | '\n' | '\r' | '\0')) {
+        bail!("vfkit kernel cmdline contains forbidden delimiter or control character");
     }
     Ok(())
 }
@@ -156,4 +156,46 @@ pub async fn vfkit_set_vm_state(rest_sock: &Path, state: &str) -> anyhow::Result
         bail!("VMM state transition '{state}' failed: {status_line}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec(cmdline: &str) -> VfkitLaunchSpec {
+        VfkitLaunchSpec {
+            flavor: VfkitFlavor::Vfkit,
+            cpus: 2,
+            memory_mb: 512,
+            kernel: PathBuf::from("/vm/vmlinuz"),
+            initrd: PathBuf::from("/vm/initrd"),
+            cmdline: cmdline.to_string(),
+            serial_log: PathBuf::from("/tmp/serial.log"),
+            rest_sock: PathBuf::from("/tmp/rest.s"),
+            exec_vsock_sock: PathBuf::from("/tmp/exec.s"),
+            egress_vsock_sock: PathBuf::from("/tmp/egress.s"),
+            mounts: vec![VfkitMountSpec {
+                shared_dir: PathBuf::from("/tmp/ws"),
+                mount_tag: "aegis_ws".to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn validate_vmm_cmdline_rejects_commas_and_control_chars() {
+        assert!(try_build_vfkit_args(&sample_spec("console=hvc0 rdinit=/init quiet")).is_ok());
+        for bad in [
+            "console=hvc0,initrd=/evil",
+            "console=hvc0,115200",
+            "console=hvc0\nevil=1",
+            "console=hvc0\revil=1",
+            "console=hvc0\0evil=1",
+        ] {
+            let err = try_build_vfkit_args(&sample_spec(bad)).unwrap_err();
+            assert!(
+                err.to_string().contains("forbidden"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
 }

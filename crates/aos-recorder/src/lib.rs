@@ -14,6 +14,7 @@ use tokio::sync::RwLock;
 
 const MAX_IN_MEMORY_EVENTS: usize = 4096;
 const DEFAULT_MAX_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_AUDIT_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct AegisFlightRecorder {
     events: Arc<RwLock<VecDeque<AuditEvent>>>,
@@ -52,6 +53,60 @@ impl AegisFlightRecorder {
         self
     }
 
+    fn open_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(aos_core::session::UNIX_O_NOFOLLOW);
+        }
+        let file = opts.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular audit log '{}'", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+
+    fn open_rw_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(aos_core::session::UNIX_O_NOFOLLOW);
+        }
+        let file = opts.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular audit log '{}'", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+
+    fn read_bounded_audit_line<R: BufRead>(
+        reader: &mut R,
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<usize> {
+        buf.clear();
+        let n = reader
+            .by_ref()
+            .take((MAX_AUDIT_LINE_BYTES as u64).saturating_add(1))
+            .read_until(b'\n', buf)?;
+        if buf.len() > MAX_AUDIT_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("audit log line exceeded {MAX_AUDIT_LINE_BYTES} byte limit"),
+            ));
+        }
+        Ok(n)
+    }
+
     fn segment_prefix_suffix(active_path: &Path) -> Option<(PathBuf, String, String)> {
         let parent = active_path.parent()?.to_path_buf();
         let file_name = active_path.file_name()?.to_str()?;
@@ -63,6 +118,59 @@ impl AegisFlightRecorder {
             _ => (format!("{file_name}.seg-"), String::new()),
         };
         Some((parent, prefix, suffix))
+    }
+
+    fn inspect_rotated_segments(active_path: &Path) -> Result<Vec<(u64, PathBuf)>, String> {
+        let Some((parent, prefix, suffix)) = Self::segment_prefix_suffix(active_path) else {
+            return Ok(Vec::new());
+        };
+        let entries = match std::fs::read_dir(&parent) {
+            Ok(e) => e,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(format!("failed reading audit dir '{}': {err}", parent.display())),
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(rest) = name_str.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(seq_str) = rest.strip_suffix(&suffix) else {
+                continue;
+            };
+            if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(seq) = seq_str.parse::<u64>() else {
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                return Err(format!(
+                    "failed inspecting audit segment '{}'",
+                    entry.path().display()
+                ));
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                return Err(format!(
+                    "refusing symlink or non-regular audit segment '{}'",
+                    entry.path().display()
+                ));
+            }
+            out.push((seq, entry.path()));
+        }
+        out.sort_by_key(|(seq, _)| *seq);
+        for (idx, (seq, _)) in out.iter().enumerate() {
+            let expected = (idx as u64) + 1;
+            if *seq != expected {
+                return Err(format!(
+                    "audit log rotated segment numbering gap: expected segment {expected}, found {seq}"
+                ));
+            }
+        }
+        Ok(out)
     }
 
     fn list_rotated_segments(active_path: &Path) -> Vec<(u64, PathBuf)> {
@@ -103,7 +211,7 @@ impl AegisFlightRecorder {
             .into_iter()
             .map(|(_, p)| p)
             .collect();
-        if active_path.exists() {
+        if Self::open_readonly_nofollow(active_path).is_ok() {
             segs.push(active_path.to_path_buf());
         }
         segs
@@ -126,14 +234,13 @@ impl AegisFlightRecorder {
     fn load_events_from_disk(path: &Path) -> VecDeque<AuditEvent> {
         let mut ring = VecDeque::new();
         for seg in Self::all_segments_chronological(path) {
-            let Ok(file) = std::fs::File::open(&seg) else {
+            let Ok(file) = Self::open_readonly_nofollow(&seg) else {
                 continue;
             };
             let mut reader = BufReader::new(file);
             let mut buf = Vec::new();
             loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
+                match Self::read_bounded_audit_line(&mut reader, &mut buf) {
                     Ok(0) => break,
                     Ok(_) => {
                         let Ok(s) = std::str::from_utf8(&buf) else {
@@ -173,7 +280,7 @@ impl AegisFlightRecorder {
             if remaining == 0 {
                 break;
             }
-            let file = match std::fs::File::open(&seg) {
+            let file = match Self::open_readonly_nofollow(&seg) {
                 Ok(f) => f,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err.into()),
@@ -182,8 +289,7 @@ impl AegisFlightRecorder {
             let mut buf = Vec::new();
             let mut seg_ring = VecDeque::with_capacity(remaining.min(256));
             loop {
-                buf.clear();
-                let n = reader.read_until(b'\n', &mut buf)?;
+                let n = Self::read_bounded_audit_line(&mut reader, &mut buf)?;
                 if n == 0 {
                     break;
                 }
@@ -216,7 +322,7 @@ impl AegisFlightRecorder {
         let mut out = Vec::new();
         let task_res = format!("task:{task_id}");
         for seg in Self::all_segments_chronological(path) {
-            let file = match std::fs::File::open(&seg) {
+            let file = match Self::open_readonly_nofollow(&seg) {
                 Ok(f) => f,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err.into()),
@@ -224,8 +330,7 @@ impl AegisFlightRecorder {
             let mut reader = BufReader::new(file);
             let mut buf = Vec::new();
             loop {
-                buf.clear();
-                if reader.read_until(b'\n', &mut buf)? == 0 {
+                if Self::read_bounded_audit_line(&mut reader, &mut buf)? == 0 {
                     break;
                 }
                 let Ok(s) = std::str::from_utf8(&buf) else {
@@ -253,7 +358,7 @@ impl AegisFlightRecorder {
     }
 
     fn last_hash_from_disk(path: &Path) -> anyhow::Result<Option<String>> {
-        let mut file = match std::fs::File::open(path) {
+        let mut file = match Self::open_readonly_nofollow(path) {
             Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
@@ -265,7 +370,7 @@ impl AegisFlightRecorder {
         let start = len.saturating_sub(65_536);
         file.seek(SeekFrom::Start(start))?;
         let mut tail = Vec::new();
-        file.read_to_end(&mut tail)?;
+        (&mut file).take(65_537).read_to_end(&mut tail)?;
 
         let slices: Vec<&[u8]> = tail.split(|&b| b == b'\n').collect();
         for (idx, slice) in slices.into_iter().enumerate().rev() {
@@ -301,14 +406,13 @@ impl AegisFlightRecorder {
         }
 
         if start > 0 {
-            let file = std::fs::File::open(path)?;
+            let file = Self::open_readonly_nofollow(path)?;
             let mut reader = BufReader::new(file);
             let mut buf = Vec::new();
             let mut last_ev: Option<AuditEvent> = None;
             let mut line_idx = 0usize;
             loop {
-                buf.clear();
-                if reader.read_until(b'\n', &mut buf)? == 0 {
+                if Self::read_bounded_audit_line(&mut reader, &mut buf)? == 0 {
                     break;
                 }
                 let s = std::str::from_utf8(&buf).map_err(|e| {
@@ -333,12 +437,10 @@ impl AegisFlightRecorder {
                 }
                 line_idx += 1;
             }
-            let last = last_ev.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "audit log '{}' is non-empty but contains no audit events",
-                    path.display()
-                )
-            })?;
+            let Some(last) = last_ev else {
+                // File (>64 KiB) contains only ASCII whitespace.
+                return Ok(None);
+            };
             let h = last.event_hash.clone().ok_or_else(|| {
                 anyhow::anyhow!(
                     "last audit event '{}' in '{}' is missing event_hash",
@@ -349,10 +451,8 @@ impl AegisFlightRecorder {
             return Ok(Some(h));
         }
 
-        anyhow::bail!(
-            "audit log '{}' is non-empty but contains no valid audit event",
-            path.display()
-        )
+        // File (<=64 KiB) contains only ASCII whitespace.
+        Ok(None)
     }
 
     /// Detects an unterminated (no trailing `\n`) crash-truncated final line in `path`, writes it
@@ -373,7 +473,7 @@ impl AegisFlightRecorder {
             return Ok(None);
         }
 
-        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let mut file = Self::open_rw_nofollow(path)?;
         file.seek(SeekFrom::End(-1))?;
         let mut last_byte = [0u8; 1];
         file.read_exact(&mut last_byte)?;
@@ -388,8 +488,7 @@ impl AegisFlightRecorder {
         let mut last_line_start = 0u64;
         let mut buf = Vec::new();
         loop {
-            buf.clear();
-            let n = reader.read_until(b'\n', &mut buf)?;
+            let n = Self::read_bounded_audit_line(&mut reader, &mut buf)?;
             if n == 0 {
                 break;
             }
@@ -410,12 +509,13 @@ impl AegisFlightRecorder {
         }
 
         let quarantine_name = format!(
-            "{}.quarantine.{}-{}",
+            "{}.quarantine.{}-{}-{}",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("audit.jsonl"),
             chrono::Utc::now().timestamp_millis(),
-            std::process::id()
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
         );
         let quarantine_path = path
             .parent()
@@ -426,7 +526,9 @@ impl AegisFlightRecorder {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            q_opts.mode(0o600);
+            q_opts
+                .mode(0o600)
+                .custom_flags(aos_core::session::UNIX_O_NOFOLLOW);
         }
         let mut q_file = q_opts.open(&quarantine_path)?;
         q_file.write_all(&buf)?;
@@ -439,7 +541,7 @@ impl AegisFlightRecorder {
     }
 
     fn file_needs_leading_newline(path: &Path) -> bool {
-        let Ok(mut file) = std::fs::File::open(path) else {
+        let Ok(mut file) = Self::open_readonly_nofollow(path) else {
             return false;
         };
         let Ok(meta) = file.metadata() else {
@@ -469,21 +571,31 @@ impl AegisFlightRecorder {
         }
         let _ = Self::quarantine_incomplete_tail_blocking(path)?;
 
-        let active_len = match std::fs::metadata(path) {
-            Ok(m) => m.len(),
+        let active_len = match std::fs::symlink_metadata(path) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.is_file() {
+                    anyhow::bail!("refusing symlink or non-regular audit log '{}'", path.display());
+                }
+                m.len()
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
             Err(err) => return Err(err.into()),
         };
 
         if active_len > 0 {
-            let last_hash = Self::last_hash_from_disk(path)?;
-            if active_len >= max_segment_bytes {
-                let rotated_path = Self::next_rotated_segment_path(path)?;
-                std::fs::rename(path, &rotated_path)?;
-                return Ok((last_hash, false));
+            if let Some(last_hash) = Self::last_hash_from_disk(path)? {
+                if active_len >= max_segment_bytes {
+                    let rotated_path = Self::next_rotated_segment_path(path)?;
+                    std::fs::rename(path, &rotated_path)?;
+                    return Ok((Some(last_hash), false));
+                }
+                let needs_nl = Self::file_needs_leading_newline(path);
+                return Ok((Some(last_hash), needs_nl));
             }
-            let needs_nl = Self::file_needs_leading_newline(path);
-            return Ok((last_hash, needs_nl));
+            // Active file is whitespace-only: truncate cleanly and chain from latest rotated segment.
+            let file = Self::open_rw_nofollow(path)?;
+            file.set_len(0)?;
+            file.sync_all()?;
         }
 
         // Active segment does not exist or is empty: chain from the latest rotated segment if present.
@@ -508,7 +620,7 @@ impl AegisFlightRecorder {
         let mut org_events = 0usize;
 
         for seg in segments {
-            let file = match std::fs::File::open(&seg) {
+            let file = match Self::open_readonly_nofollow(&seg) {
                 Ok(f) => f,
                 Err(err) => {
                     return Ok(serde_json::json!({
@@ -527,8 +639,7 @@ impl AegisFlightRecorder {
             let mut buf = Vec::new();
             let mut line_num = 0usize;
             loop {
-                buf.clear();
-                let n = match reader.read_until(b'\n', &mut buf) {
+                let n = match Self::read_bounded_audit_line(&mut reader, &mut buf) {
                     Ok(n) => n,
                     Err(err) => {
                         return Ok(serde_json::json!({
@@ -666,6 +777,45 @@ impl AegisFlightRecorder {
         };
 
         if let Some(ref path) = self.jsonl_log_path {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                    return Ok(serde_json::json!({
+                        "verified": false,
+                        "total_events": 0,
+                        "chained_events": 0,
+                        "org_events": 0,
+                        "head_hash": AuditEvent::GENESIS_HASH,
+                        "tampered_event_id": serde_json::Value::Null,
+                        "tampered_index": 0,
+                        "error": format!("refusing symlink or non-regular audit log '{}'", path.display()),
+                    }));
+                }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    return Ok(serde_json::json!({
+                        "verified": false,
+                        "total_events": 0,
+                        "chained_events": 0,
+                        "org_events": 0,
+                        "head_hash": AuditEvent::GENESIS_HASH,
+                        "tampered_event_id": serde_json::Value::Null,
+                        "tampered_index": 0,
+                        "error": format!("failed inspecting audit log '{}': {}", path.display(), err),
+                    }));
+                }
+                _ => {}
+            }
+            if let Err(err) = Self::inspect_rotated_segments(path) {
+                return Ok(serde_json::json!({
+                    "verified": false,
+                    "total_events": 0,
+                    "chained_events": 0,
+                    "org_events": 0,
+                    "head_hash": AuditEvent::GENESIS_HASH,
+                    "tampered_event_id": serde_json::Value::Null,
+                    "tampered_index": 0,
+                    "error": err,
+                }));
+            }
             let segments = Self::all_segments_chronological(path);
             if !segments.is_empty() {
                 let org_owned = org_id.map(str::to_string);
@@ -786,7 +936,8 @@ impl FlightRecorder for AegisFlightRecorder {
             let mut opts = tokio::fs::OpenOptions::new();
             opts.create(true).append(true);
             #[cfg(unix)]
-            opts.mode(0o600);
+            opts.mode(0o600)
+                .custom_flags(aos_core::session::UNIX_O_NOFOLLOW);
             let mut file = opts.open(path).await?;
             let json_line = serde_json::to_string(&event)?;
             let line = if needs_leading_newline {
@@ -1221,5 +1372,100 @@ mod tests {
         let report_after = rec.verify_chain(None).await.unwrap();
         assert_eq!(report_after["verified"], true, "report_after: {report_after}");
         assert_eq!(report_after["chained_events"], 7);
+    }
+
+    #[tokio::test]
+    async fn symlink_active_log_segment_gaps_whitespace_recovery_uuid_quarantine_and_bounded_lines() {
+        let dir = std::env::temp_dir().join(format!("aos-rec-p1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_ev = |id: &str| AuditEvent {
+            event_id: id.to_string(),
+            timestamp_ms: 1000,
+            org_id: "acme".to_string(),
+            agent_id: "agy-lead".to_string(),
+            action: "fs_write".to_string(),
+            resource: "a.rs".to_string(),
+            policy_decision: "allow".to_string(),
+            snapshot_id: None,
+            details: json!({}),
+            task_id: None,
+            prev_hash: None,
+            event_hash: None,
+        };
+
+        // 1. Whitespace-only active audit file recovers safely without breaking chain or verification.
+        let ws_log = dir.join("ws.jsonl");
+        std::fs::write(&ws_log, "   \n\t  \n   ").unwrap();
+        let rec_ws = AegisFlightRecorder::new(Some(ws_log.clone()));
+        assert_eq!(rec_ws.verify_chain(None).await.unwrap()["verified"], true);
+        rec_ws.record(make_ev("ev-ws-1")).await.unwrap();
+        let ws_rep = rec_ws.verify_chain(None).await.unwrap();
+        assert_eq!(ws_rep["verified"], true, "ws_rep: {ws_rep}");
+        assert_eq!(ws_rep["chained_events"], 1);
+
+        // Whitespace-only active file after rotated segments chains from the latest rotated segment.
+        let rot_ws_log = dir.join("rot_ws.jsonl");
+        let rec_rot = AegisFlightRecorder::new(Some(rot_ws_log.clone())).with_max_segment_bytes(10);
+        rec_rot.record(make_ev("ev-r1")).await.unwrap();
+        rec_rot.record(make_ev("ev-r2")).await.unwrap();
+        rec_rot.record(make_ev("ev-r3")).await.unwrap();
+        // `ev-r1` and `ev-r2` are now in rotated segments 1 and 2; `ev-r3` was in active `rot_ws.jsonl`.
+        std::fs::write(&rot_ws_log, "   \n  ").unwrap();
+        assert_eq!(rec_rot.verify_chain(None).await.unwrap()["verified"], true);
+        rec_rot.record(make_ev("ev-r4")).await.unwrap();
+        let rot_rep = rec_rot.verify_chain(None).await.unwrap();
+        assert_eq!(rot_rep["verified"], true, "rot_rep: {rot_rep}");
+        assert_eq!(rot_rep["chained_events"], 3);
+
+        // 2. Active symlink fails verification and is excluded by all_segments_chronological.
+        #[cfg(unix)]
+        {
+            let target = dir.join("real_target.jsonl");
+            std::fs::write(&target, "").unwrap();
+            let sym_log = dir.join("sym.jsonl");
+            std::os::unix::fs::symlink(&target, &sym_log).unwrap();
+            assert!(AegisFlightRecorder::all_segments_chronological(&sym_log).is_empty());
+            let rec_sym = AegisFlightRecorder::new(Some(sym_log));
+            let sym_rep = rec_sym.verify_chain(None).await.unwrap();
+            assert_eq!(sym_rep["verified"], false, "sym_rep: {sym_rep}");
+        }
+
+        // 3. Segment numbering gap returns verified: false.
+        let gap_log = dir.join("gap.jsonl");
+        let rec_gap = AegisFlightRecorder::new(Some(gap_log.clone())).with_max_segment_bytes(10);
+        rec_gap.record(make_ev("ev-g1")).await.unwrap();
+        rec_gap.record(make_ev("ev-g2")).await.unwrap();
+        rec_gap.record(make_ev("ev-g3")).await.unwrap();
+        let seg1 = dir.join("gap.seg-000001.jsonl");
+        assert!(seg1.exists());
+        std::fs::remove_file(&seg1).unwrap();
+        let gap_rep = rec_gap.verify_chain(None).await.unwrap();
+        assert_eq!(gap_rep["verified"], false, "gap_rep: {gap_rep}");
+
+        // 4. Repeated quarantines get unique UUID suffixes and don't clobber each other.
+        let q_log = dir.join("quar.jsonl");
+        let rec_q = AegisFlightRecorder::new(Some(q_log.clone()));
+        rec_q.record(make_ev("ev-q1")).await.unwrap();
+        for n in 1..=2 {
+            let mut raw = std::fs::read(&q_log).unwrap();
+            raw.extend_from_slice(format!("{{\"partial\":{n}").as_bytes());
+            std::fs::write(&q_log, raw).unwrap();
+            rec_q.quarantine_truncated_tail().await.unwrap().unwrap();
+        }
+        let q_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("quar.jsonl.quarantine."))
+            .count();
+        assert_eq!(q_count, 2);
+
+        // 5. Oversized malformed line is bounded and fails closed without OOM.
+        let big_log = dir.join("big.jsonl");
+        let mut big_bytes = vec![b'a'; MAX_AUDIT_LINE_BYTES + 128];
+        big_bytes.push(b'\n');
+        std::fs::write(&big_log, big_bytes).unwrap();
+        let rec_big = AegisFlightRecorder::new(Some(big_log));
+        let big_rep = rec_big.verify_chain(None).await.unwrap();
+        assert_eq!(big_rep["verified"], false, "big_rep: {big_rep}");
     }
 }
