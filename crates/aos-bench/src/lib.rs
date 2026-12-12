@@ -138,7 +138,11 @@ pub async fn run_full_benchmark_suite(
     println!("  AEGIS OS — LIVE EMPIRICAL BENCHMARK SUITE (Real Processes, Sockets, CoW & Cargo Builds)");
     println!("==========================================================================================\n");
 
-    if std::env::var("AEGIS_BENCH_EXP3_ONLY").as_deref() == Ok("1") {
+    if aos_core::security::env_var_with_legacy("AOS_BENCH_EXP3_ONLY", "AEGIS_BENCH_EXP3_ONLY")
+        .as_deref()
+        .map(str::trim)
+        == Some("1")
+    {
         let (exp3_cow, exp3_lat) = run_exp3_live_cow_and_daemon_latencies().await?;
         return Ok(EmpiricalBenchmarkReport {
             timestamp_utc: chrono::Utc::now().to_rfc3339(),
@@ -152,7 +156,14 @@ pub async fn run_full_benchmark_suite(
         });
     }
 
-    if std::env::var("AEGIS_BENCH_ABLATION_FAST").as_deref() == Ok("1") {
+    if aos_core::security::env_var_with_legacy(
+        "AOS_BENCH_ABLATION_FAST",
+        "AEGIS_BENCH_ABLATION_FAST",
+    )
+    .as_deref()
+    .map(str::trim)
+        == Some("1")
+    {
         let exp2 = run_exp2_live_redteam_attacks().await?;
         let exp4 = run_exp4_live_multi_agent_cargo_builds().await?;
         return Ok(EmpiricalBenchmarkReport {

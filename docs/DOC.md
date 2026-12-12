@@ -98,7 +98,7 @@ Host User Space (Trusted Control Plane & Supervisor)
 | `aos-memory-server` | 本地 UOMP Memory Guard HTTP 服务：Ed25519 JWT 签发/验证、`verify_active_session`（`token_hash`+库内 scope）、consent 流 | Local UOMP Memory Guard server (`EdDSA` JWT issuer, `verify_active_session` DB binding, consent & payload APIs) |
 | `aos-memory-gateway` | 面向远程 Agent 的 TLS 1.3 / mTLS UOMP 代理网关：限流、并发信号量、I/O 超时、防 HTTP 走私帧校验 | TLS 1.3 / mTLS UOMP remote memory gateway with concurrency semaphore, rate limiting, timeouts, and framing checks |
 | `aos-mcp-gateway` | 默认 55 项（3 档 `GatewayToolProfile`）MCP 工具 + 8 动态资源、Streamable HTTP/GET SSE 异步客户端（`mcp_http.rs`）、开放/企业私有 Registry 发现与气隙锁定（`mcp_registry.rs`）、`.mcpb` 安全校验（`mcp_mcpb.rs`）、OAuth 2.1 Auth Realms（`mcp_oauth.rs`）、声明式 MCP Bundle（`mcp_bundle.rs`）、全通道零信任 MCP 防火墙/暂存箱（`mcp_firewall.rs`）与方案 B 会话热桥接 | MCP JSON-RPC + A2A server (3 `GatewayToolProfile` tiers, 8 resources), async Streamable HTTP/SSE (`mcp_http.rs`), Open & Enterprise/Airgapped MCP Registry (`mcp_registry.rs`), `.mcpb` verifier (`mcp_mcpb.rs`), OAuth 2.1 Auth Realms (`mcp_oauth.rs`), Declarative Bundles (`mcp_bundle.rs`), Full-Channel Zero-Trust MCP Firewall/Outbox (`mcp_firewall.rs`) & Option B Hot Session Bridge |
-| `aos-cli` | `aegis-os` 单一二进制入口：`install`、`run`（含 `--isolated`/`--tool-profile` 及 `agy`/`claude` 沙箱 MCP 桥接）、`vm`、`explore`、`mcp`（`status`/`doctor --probe`/`search`/`recommend`/`install`/`sync`/`upgrade`/`remove`/`registry`/`scan`/`adopt`/`add`/`policy`/`proxy`/`login`/`logout`/`auth-status`/`bundle`/`outbox`/`audit`/`taint`）、`approve`、`diff`/`verify`/`commit`、`vault`、`cloud`、`upgrade`/`uninstall` | Single `aegis-os` binary: installer, `run` (`--isolated`, `--tool-profile`, confined `agy`/`claude` MCP bridge), `vm`, `explore`, `mcp` Lifecycle/Firewall/OAuth/Registry/Bundles/Audit, unified `approve`, CoW `diff`/`commit`/`verify`, `vault`, `cloud`, `upgrade`/`uninstall` |
+| `aos-cli` | `aegis-os` 单一二进制入口：精简后的约 21 个顶层可见命令（4 大分组）、10 个可见 `mcp` 与 10 个可见 `memory` 子命令（旧/专家命令仍保留兼容），含 `install`、`run`（`--isolated`/`--tool-profile` 与 `agy`/`claude` 桥接）、`console`（`ui`/`web` 单端口本地控制台）、`vm`、`explore`、`approve`（统一处理 `esc-*` 升级与提交工单）、支持可选位置参数 `[session_id]` 的 `status`/`diff`/`verify`/`commit`/`discard`/`why`、`vault`、`cloud`、`config show`、`upgrade`/`uninstall` | Single `aegis-os` binary: streamlined ~21 visible top-level commands (4 categories), 10 visible `mcp` & 10 visible `memory` subcommands (legacy/expert commands preserved); `install`, `run` (`--isolated`, `--tool-profile`, confined bridge), `console` (`ui`/`web` single-port Web Console), `vm`, `explore`, unified `approve` (`--list`, `--web`, `esc-*` & commit tickets), positional `[session_id]` on `status`/`diff`/`verify`/`commit`/`discard`/`why`, `vault`, `cloud`, `config show`, `upgrade`/`uninstall` |
 
 ---
 
@@ -317,23 +317,24 @@ aegis-os run --dlp-config .aegis/dlp.json -- opencode
 aegis-os run --profile docs -- opencode --model ...
 aegis-os run --read-only -- claude
 
-# 2. 查看当前会话状态与沙箱位置
+# 2. 查看当前会话状态与沙箱位置（status / diff / verify / commit / discard / why 均支持可选位置参数 [session_id]）
 aegis-os status --json
+aegis-os status <session_id>
 aegis-os last
 
 # 3. 审阅沙箱相对宿主机的完整差异与密码学哈希 evidence_hash
 aegis-os diff --render
-aegis-os diff --json
+aegis-os diff <session_id> --json
 
 # 4. 在沙箱内运行领域验证门（可配置项目根目录 .aegis/verify.json 或 AOS_VERIFY_CMD）
 aegis-os verify
-aegis-os verify --cmd "cargo test --workspace"
+aegis-os verify <session_id> --cmd "cargo test --workspace"
 
 # 5. 使用 SHA-256 防 TOCTOU 锚定提交已审变更回宿主机（涉及构建/CI/Hook 文件需加 --allow-sensitive）
 aegis-os commit --expected-diff-hash <sha256>
 # 或放弃本次影子修改 / 事后追溯完整审计轨迹
-aegis-os discard
-aegis-os why
+aegis-os discard [session_id]
+aegis-os why [session_id]
 ```
 
 - **智能 DLP 与预算策略配置 (`.aegis/dlp.json`)**：可在项目根目录配置 `pseudonym_mode`（`block` / `pseudonymize` / `off`）、`budget_usd`、`max_tokens`、`max_identical_loop_streak`、`custom_literals`（自定义敏字字面量脱敏）与 `pricing`（模型费率覆盖）。会话 Token/USD/假名化统计与熔断记录持久化于 `~/.aegis/sessions/<sid>/egress_usage.json` 与 `effects.jsonl`，运行中可通过携带 `human.token` 访问 `SessionBroker` 的 `GET /v1/egress/usage` 与 `POST /v1/egress/extend-budget` 实时查看或扩容预算。
@@ -360,15 +361,21 @@ aegis-os run --isolated --vcpus 2 --mem-mb 2048 -- claude
 
 ### 4.3 审批控制、自定义 Cedar 策略与受控越界能力 | Approvals, Cedar Policy & Brokered Capabilities
 
-#### 1) CLI 与浏览器控制台审批 | CLI & Web Console Approvals
+#### 1) CLI 与单端口本地 Web 控制台审批 | CLI & Single-Port Local Web Console
 ```bash
-# 本地独立 Terminal 持续监听并交互审批，或单次批准（默认带 TTL 租约 / 支持浏览器 /approve）
+# 统一单端口本地 Web 控制台（别名 `ui` / `web`）：将 Overview、Approvals、MCP Hub 与 Devices 聚合在统一 loopback 会话 Cookie (`Path=/`) 下
+aegis-os console                                  # 默认打开仪表盘并自动拉起浏览器
+aegis-os console --tab approvals --port 7817      # 指定页签 (dashboard|approvals|mcp|devices) 与端口
+aegis-os ui --tab mcp --no-browser                # 无浏览器环境仅打印带鉴权入口 URL
+
+# 统一审批命令：同时处理 `esc-*` 边界升级工单与本地 Launcher 提交工单
+aegis-os approve --list                           # 列出所有待批 `esc-*` 升级与提交工单
+aegis-os approve                                  # 自动探测 Local vs. Cloud 并审批；加 --web 打开控制台，--deny 拒绝
 aegis-os policy watch
 aegis-os policy diff
-aegis-os approve               # 自动探测 Local vs. Cloud；加 --web 打开 Web 控制台，--deny 拒绝
 aegis-os policy lease --action-pattern workspace_commit --ttl 1800
 ```
-- Web 控制台启动命令：`aegis-os daemon --listen 127.0.0.1:7080 --egress-listen 127.0.0.1:18080`（默认强制鉴权，使用 `#key=` 管理员密码或单笔作用域 `ast_*` 票据访问 `/approve` 与 `/dashboard`；`--insecure-no-auth` **仅限本地调试**，生产严禁使用）。
+- 守护进程模式控制台：`aegis-os daemon --listen 127.0.0.1:7080 --egress-listen 127.0.0.1:18080`（默认强制鉴权，使用 `#key=` 管理员密码、单笔 `ast_*` 票据或 `Path=/` 会话 Cookie 访问 `/approve` 与 `/dashboard`；`--insecure-no-auth` **仅限本地调试**，生产严禁使用）。
 
 #### 2) 自定义 Cedar 策略 (`AOS_CEDAR_POLICY_FILE`) | Custom Cedar Policies
 `aos-policy` 在启动时读取环境变量 `AOS_CEDAR_POLICY_FILE` 指定的 Cedar 文件（语法无效直接 Fail-Closed 拦截全部绿区放行）：
@@ -543,6 +550,11 @@ aegis-os cloud down
 ---
 
 ### 4.6 CLI 命令速查与常见故障排查 | CLI Quick Reference & Troubleshooting
+
+#### 精简 CLI 与规范环境变量 | Streamlined CLI Surface & Canonical `AOS_*` Env Vars
+- **精简命令面 | Streamlined Surface**：顶层精简为约 21 个可见命令（分 4 组：Core Workflow / Security & Credentials / Memory & Collaboration / Maintenance & Diagnostics），`aegis-os mcp` 与 `aegis-os memory` 各保留 10 个核心可见子命令；`approvals`、`policy`、`ipc`、`a2a`、`artifacts`、`agent`、`stats`、`insights`、`feedback` 等旧/专家命令仍完整保留兼容。
+- **单端口控制台与统一审批 | Web Console & Unified Approve**：`aegis-os console`（别名 `ui` / `web`，支持 `--tab dashboard|approvals|mcp|devices`、`--port`、`--no-browser`）以单一 `Path=/` loopback Cookie 统一 Overview、Approvals、MCP Hub 与 Devices；`aegis-os approve`（`--list`、`--web`）统一处理 `esc-*` 升级与 Launcher 提交工单；`status`、`diff`、`commit`、`discard`、`why`、`verify` 均支持可选位置参数 `[session_id]`。
+- **规范环境变量 | Canonical `AOS_*` Environment Variables**：所有面向用户与运维的环境变量统一以 `AOS_*` 为规范名（如 `AOS_RUNTIME_DIR`、`AOS_ORG`、`AOS_CLOUD_ENDPOINT`、`AOS_GITHUB_API_BASE`、`AOS_RELEASE_BASE_URL`、`AOS_VM_IMAGE_BASE_URL`、`AOS_VM_REQUIRE_SIGNATURE`、`AOS_ALLOW_NESTED_TEST_SANDBOX`、`AOS_BENCH_EXP3_ONLY`、`AOS_BENCH_ABLATION_FAST`、`AOS_MCP_TOOL_PROFILE`、`AOS_UNSANDBOXED`）；旧 `AEGIS_*` 变量仍作为向后兼容回退继续生效，且执行 `aegis-os config show` 时若检测到旧 `AEGIS_*` 覆盖会输出迁移告警。
 
 | 问题现象 Symptom | 常见原因与排查方案 Root Cause & Resolution |
 |---|---|

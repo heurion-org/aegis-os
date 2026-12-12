@@ -2154,7 +2154,7 @@ impl SandboxInstance for NativeOsSandboxInstance {
         let mut preview_bridge: Option<PreviewBridge> = None;
         let active_loopback_ports = self.allocated_loopback_ports();
         let nested_bg_inherited = spec.background
-            && std::env::var("AEGIS_ALLOW_NESTED_TEST_SANDBOX").as_deref() == Ok("1")
+            && aos_core::security::allow_nested_test_sandbox_env()
             && std::env::var("AOS_SANDBOX_ID").is_ok()
             && current_process_is_macos_sandboxed();
 
@@ -2463,7 +2463,7 @@ impl SandboxInstance for NativeOsSandboxInstance {
         if cfg!(target_os = "macos")
             && output.status.code() == Some(71)
             && stderr_str.contains("sandbox-exec: sandbox_apply: Operation not permitted")
-            && std::env::var("AEGIS_ALLOW_NESTED_TEST_SANDBOX").as_deref() == Ok("1")
+            && aos_core::security::allow_nested_test_sandbox_env()
             && current_process_is_macos_sandboxed()
         {
             let mut fallback = Command::new(&spec.command);

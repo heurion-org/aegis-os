@@ -1037,6 +1037,29 @@ pub fn read_dir_entries_no_symlink_under_root(
     unix_anchored::read_dir_entries(root, &segs)
 }
 
+/// Reads `primary` from the process environment, falling back to `legacy` if `primary` is unset
+/// or whitespace-only.
+pub fn env_var_with_legacy(primary: &str, legacy: &str) -> Option<String> {
+    for key in [primary, legacy] {
+        if let Ok(val) = std::env::var(key) {
+            if !val.trim().is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when nested test sandbox execution is explicitly enabled via
+/// `AOS_ALLOW_NESTED_TEST_SANDBOX=1` (with legacy fallback `AEGIS_ALLOW_NESTED_TEST_SANDBOX=1`).
+pub fn allow_nested_test_sandbox_env() -> bool {
+    env_var_with_legacy(
+        "AOS_ALLOW_NESTED_TEST_SANDBOX",
+        "AEGIS_ALLOW_NESTED_TEST_SANDBOX",
+    )
+    .is_some_and(|v| v.trim() == "1")
+}
+
 /// Strips outer nested test harness temp prefixes so red-line path checks inside nested test
 /// sandboxes inspect the inner relative/logical path rather than the outer `/agent_home/.tmp...`
 /// wrapper. Compiled out to an identity function in release builds without `nested-test-sandbox`.
@@ -1047,10 +1070,11 @@ pub const fn strip_nested_test_tmpdir(s: &str) -> &str {
 }
 
 /// Strips outer nested test harness temp prefixes when running unit/integration tests inside an
-/// Aegis sandbox (`AEGIS_ALLOW_NESTED_TEST_SANDBOX=1` or `AOS_SANDBOX_ID`).
+/// Aegis sandbox (`AOS_ALLOW_NESTED_TEST_SANDBOX=1` or `AOS_SANDBOX_ID`, with legacy fallback
+/// `AEGIS_ALLOW_NESTED_TEST_SANDBOX=1`).
 #[cfg(any(test, feature = "nested-test-sandbox"))]
 pub fn strip_nested_test_tmpdir(s: &str) -> &str {
-    if std::env::var("AEGIS_ALLOW_NESTED_TEST_SANDBOX").as_deref() != Ok("1")
+    if !allow_nested_test_sandbox_env()
         && std::env::var_os("AOS_SANDBOX_ID").is_none()
     {
         return s;
@@ -1449,5 +1473,56 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn nested_test_sandbox_env_prefers_aos_with_legacy_aegis_fallback() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "AOS_ALLOW_NESTED_TEST_SANDBOX",
+            "AEGIS_ALLOW_NESTED_TEST_SANDBOX",
+            "AOS_SANDBOX_ID",
+        ];
+        let _guard = EnvGuard(
+            keys.iter()
+                .map(|&k| (k, std::env::var_os(k)))
+                .collect(),
+        );
+        for k in keys {
+            std::env::remove_var(k);
+        }
+
+        assert!(!allow_nested_test_sandbox_env());
+        let sample = "/tmp/agent_home/.tmp123/workspace/src/main.rs";
+        assert_eq!(strip_nested_test_tmpdir(sample), sample);
+
+        // Legacy AEGIS_ALLOW_NESTED_TEST_SANDBOX=1 works as fallback.
+        std::env::set_var("AEGIS_ALLOW_NESTED_TEST_SANDBOX", "1");
+        assert!(allow_nested_test_sandbox_env());
+        assert_eq!(strip_nested_test_tmpdir(sample), "/workspace/src/main.rs");
+
+        // Canonical AOS_ALLOW_NESTED_TEST_SANDBOX=0 overrides legacy AEGIS_=1.
+        std::env::set_var("AOS_ALLOW_NESTED_TEST_SANDBOX", "0");
+        assert!(!allow_nested_test_sandbox_env());
+        assert_eq!(strip_nested_test_tmpdir(sample), sample);
+
+        // Canonical AOS_ALLOW_NESTED_TEST_SANDBOX=1 overrides legacy AEGIS_=0.
+        std::env::set_var("AEGIS_ALLOW_NESTED_TEST_SANDBOX", "0");
+        std::env::set_var("AOS_ALLOW_NESTED_TEST_SANDBOX", "1");
+        assert!(allow_nested_test_sandbox_env());
+        assert_eq!(strip_nested_test_tmpdir(sample), "/workspace/src/main.rs");
     }
 }

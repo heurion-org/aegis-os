@@ -190,11 +190,13 @@ pub(super) fn read_local_repo_version(repo_dir: &Path) -> Option<String> {
 const MAX_GITHUB_API_BYTES: u64 = 1024 * 1024;
 const MAX_RELEASE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
+fn resolve_github_api_base() -> String {
+    aos_core::security::env_var_with_legacy("AOS_GITHUB_API_BASE", "AEGIS_GITHUB_API_BASE")
+        .unwrap_or_else(|| "https://api.github.com".to_string())
+}
+
 pub(super) async fn fetch_latest_github_release_tag() -> anyhow::Result<String> {
-    let api_base = std::env::var("AEGIS_GITHUB_API_BASE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "https://api.github.com".to_string());
+    let api_base = resolve_github_api_base();
     let url = format!(
         "{}/repos/heurion-org/aegis-os/releases/latest",
         api_base.trim_end_matches('/')
@@ -435,7 +437,9 @@ pub(crate) fn verify_openssh_signature(bin_path: &Path, sig_path: &Path, work_di
 
 pub(super) fn signed_release_base_candidates(tag: Option<&str>) -> Vec<String> {
     if let Some(t) = tag {
-        if let Ok(override_base) = std::env::var("AEGIS_RELEASE_BASE_URL") {
+        if let Some(override_base) =
+            aos_core::security::env_var_with_legacy("AOS_RELEASE_BASE_URL", "AEGIS_RELEASE_BASE_URL")
+        {
             let trimmed = override_base.trim().trim_end_matches('/');
             if !trimmed.is_empty() {
                 return vec![format!("{}/{}", trimmed, t)];
@@ -446,9 +450,7 @@ pub(super) fn signed_release_base_candidates(tag: Option<&str>) -> Vec<String> {
             t
         )];
     }
-    let endpoint = std::env::var("AEGIS_CLOUD_ENDPOINT")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    let endpoint = aos_core::security::env_var_with_legacy("AOS_CLOUD_ENDPOINT", "AEGIS_CLOUD_ENDPOINT")
         .unwrap_or_else(|| "https://heurion.org".to_string());
     vec![
         format!("{}/aegis-cloud/releases", endpoint.trim_end_matches('/')),
@@ -1308,5 +1310,71 @@ mod tests {
             let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755);
         }
+    }
+
+    #[test]
+    fn upgrade_env_vars_prefer_aos_with_legacy_aegis_fallback() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "AOS_GITHUB_API_BASE",
+            "AEGIS_GITHUB_API_BASE",
+            "AOS_RELEASE_BASE_URL",
+            "AEGIS_RELEASE_BASE_URL",
+            "AOS_CLOUD_ENDPOINT",
+            "AEGIS_CLOUD_ENDPOINT",
+        ];
+        let _guard = EnvGuard(
+            keys.iter()
+                .map(|&k| (k, std::env::var_os(k)))
+                .collect(),
+        );
+        for k in keys {
+            std::env::remove_var(k);
+        }
+
+        assert_eq!(resolve_github_api_base(), "https://api.github.com");
+        std::env::set_var("AEGIS_GITHUB_API_BASE", "https://legacy-gh.example.com");
+        assert_eq!(resolve_github_api_base(), "https://legacy-gh.example.com");
+        std::env::set_var("AOS_GITHUB_API_BASE", "https://canonical-gh.example.com");
+        assert_eq!(resolve_github_api_base(), "https://canonical-gh.example.com");
+
+        std::env::set_var("AEGIS_RELEASE_BASE_URL", "https://legacy-rel.example.com/");
+        assert_eq!(
+            signed_release_base_candidates(Some("v1.2.3")),
+            vec!["https://legacy-rel.example.com/v1.2.3".to_string()]
+        );
+        std::env::set_var("AOS_RELEASE_BASE_URL", "https://canonical-rel.example.com/");
+        assert_eq!(
+            signed_release_base_candidates(Some("v1.2.3")),
+            vec!["https://canonical-rel.example.com/v1.2.3".to_string()]
+        );
+
+        assert_eq!(
+            signed_release_base_candidates(None)[0],
+            "https://heurion.org/aegis-cloud/releases"
+        );
+        std::env::set_var("AEGIS_CLOUD_ENDPOINT", "https://legacy-cloud.example.com/");
+        assert_eq!(
+            signed_release_base_candidates(None)[0],
+            "https://legacy-cloud.example.com/aegis-cloud/releases"
+        );
+        std::env::set_var("AOS_CLOUD_ENDPOINT", "https://canonical-cloud.example.com/");
+        assert_eq!(
+            signed_release_base_candidates(None)[0],
+            "https://canonical-cloud.example.com/aegis-cloud/releases"
+        );
     }
 }

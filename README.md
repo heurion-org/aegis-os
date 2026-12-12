@@ -145,6 +145,7 @@ aegis-os uninstall           # or: aegis-os uninstall --workspace-clean --purge 
 - **Controlled `127.0.0.1` loopback & `pkg_install`**: Per-session isolated loopback ports (`$AOS_DEV_PORT`, incl. Linux `--unshare-net` preview bridge) and ecosystem-allowlisted dependency installation (`npm`/`pnpm`/`yarn`/`bun`/`pip`/`uv`/`cargo`/`go`) with `#sha256:` pinning and `allow_scripts: true` escalation.
 - **Split-plane L4/L7 proxy + `SessionBroker`**: Model API traffic goes through a local L7 Base-URL reverse proxy (`+0.221 ms` mean TTFT) performing 64 KiB outbound DLP scanning and host-boundary `$AOS_SECRET_*` injection with **zero TLS MITM**; general HTTPS uses L4 `CONNECT` allowlists. Commits pass through `commit_frozen_stage`, `human.token` separation, and 6 `DomainProfile` verifiers (`code`, `docs`, `data`, `binary`, `app_state`, `memory`).
 - **Brokered `host_exec` & Git/GitHub bridge**: `host_exec` runs approved sibling host commands with SHA-256 frozen bundles and `423` control-plane interlock; `workspace_git*` and `github_{ci,pr,issue}_*` provide DLP-redacted inspections and gated mutations.
+- **Single-port Local Web Console (`aegis-os console`)**: `aegis-os console` (aliases `ui`, `web`; `--tab dashboard|approvals|mcp|devices`, `--port`, `--no-browser`) unifies Overview, Approvals, MCP Hub, and Devices behind one loopback session cookie (`Path=/`). Unified `aegis-os approve` (`--list`, `--web`) handles both `esc-*` boundary escalations and launcher commit tickets.
 
 ### 2. Zero-Trust External MCP Firewall (`aegis-os mcp`)
 - **Credential-free 1:1 proxy stubs**: Stages `aegis-os mcp proxy <id>` / `/__aegis/mcp/<id>` into confined `claude`, `agy`, `opencode`, `codex`, and `cursor` sessions while keeping real OAuth/API tokens sealed in host AES-256-GCM vaults.
@@ -172,12 +173,15 @@ aegis-os uninstall           # or: aegis-os uninstall --workspace-clean --purge 
 - **Non-model HTTPS inspection**: General allowlisted HTTPS uses L4 `CONNECT` domain filtering without TLS MITM decryption.
 
 <details>
-<summary><strong>CLI Command Reference</strong></summary>
+<summary><strong>CLI Command Reference (Streamlined Surface &amp; Canonical <code>AOS_*</code> Env Vars)</strong></summary>
 
-- **Core Workflow:** `install` · `init` · `run [--isolated] -- <agent>` · `status` · `diff [--json]` · `verify` · `commit [-y] [--expected-diff-hash]` · `discard` · `sessions` · `attach` · `explore` · `cloud`
-- **Security & Credentials:** `audit-me [--share|--json]` · `approve [--grant-lease=false]` · `approvals` · `why` · `policy` · `vault` · `mcp`
-- **Memory & Collaboration:** `memory {add,delete,read,list,ui,gateway,...}` · `ipc` · `a2a` · `devices` · `handoff` · `publish` · `artifacts` · `top`
-- **Maintenance & Diagnostics:** `config show` · `doctor [--json]` · `disk` · `gc` · `stats [--fleet]` · `insights` · `feedback` · `vm` · `upgrade [--check]` · `uninstall`
+Aegis OS exposes a streamlined primary CLI (~21 visible top-level commands across 4 categories, 10 visible `mcp` subcommands, and 10 visible `memory` subcommands; legacy/expert commands remain supported for backwards compatibility). `status`, `diff`, `verify`, `commit`, `discard`, and `why` accept an optional positional `[session_id]`.
+
+- **Core Workflow:** `install` · `init` · `run [--isolated] -- <agent>` · `status [session_id]` · `diff [session_id] [--json]` · `verify [session_id]` · `commit [session_id] [-y] [--expected-diff-hash]` · `discard [session_id]` · `sessions` · `attach` · `explore` · `cloud`
+- **Security & Credentials:** `audit-me [--share|--json]` · `approve [--list] [--web] [--grant-lease=false]` (both `esc-*` escalations and launcher commit tickets) · `console` (`ui`, `web`; `--tab dashboard|approvals|mcp|devices`, `--port`, `--no-browser`) · `why [session_id]` · `vault` · `mcp` (10 visible subcommands; `approvals`/`policy` legacy commands still supported)
+- **Memory & Collaboration:** `memory` (10 visible subcommands: `add`, `delete`, `read`, `list`, `ui`, `gateway`, …) · `devices` · `handoff` · `publish` · `top` (`ipc`, `a2a`, `artifacts` legacy/expert commands still supported)
+- **Maintenance & Diagnostics:** `config show` (warns on legacy `AEGIS_*` overrides) · `doctor [--json]` · `disk` · `gc` · `vm` · `upgrade [--check]` · `uninstall` (`agent`, `stats`, `insights`, `feedback` still supported)
+- **Environment Variables:** Canonical `AOS_*` names (`AOS_RUNTIME_DIR`, `AOS_ORG`, `AOS_CLOUD_ENDPOINT`, `AOS_GITHUB_API_BASE`, `AOS_RELEASE_BASE_URL`, `AOS_VM_IMAGE_BASE_URL`, `AOS_VM_REQUIRE_SIGNATURE`, `AOS_ALLOW_NESTED_TEST_SANDBOX`, `AOS_MCP_TOOL_PROFILE`, `AOS_UNSANDBOXED`, `AOS_TELEMETRY_URL`, `AOS_TELEMETRY_DISABLED`). Legacy `AEGIS_*` overrides remain supported as fallbacks and trigger a warning in `aegis-os config show`.
 
 </details>
 
@@ -235,6 +239,6 @@ Full reproduction guides and raw datasets: [`BENCHMARK_REPORT.md`](BENCHMARK_REP
 ## Privacy, Optional Cloud, Contributing & License
 
 - **100% Local & Zero Outbound Telemetry by Default:** `aegis-os` writes anonymous local counters only to your local `<runtime_dir>/paas_state.json` for `aegis-os stats` (local-first by default; pass `--fleet` to query GitHub/remote fleet stats), and makes **zero** outbound telemetry requests unless you explicitly configure `AOS_TELEMETRY_URL` or `AOS_CLOUD_ENDPOINT` (or run `aegis-os feedback --send`). Disable even local recording anytime via `DO_NOT_TRACK=1`, `AOS_TELEMETRY_DISABLED=1`, or `touch ~/.aegis/telemetry-opt-out`.
-- **Optional Aegis Cloud:** Need remote 64 GB microVM workers with cryptographic scale-to-zero hibernation and a web approval console? See [Cloud Dashboard](https://heurion.org/aegis-cloud/dashboard) and [Approval Console](https://heurion.org/aegis-cloud/approve) (or use `aegis-os approve --web` locally for free).
+- **Optional Aegis Cloud:** Need remote 64 GB microVM workers with cryptographic scale-to-zero hibernation and a web approval console? See [Cloud Dashboard](https://heurion.org/aegis-cloud/dashboard) and [Approval Console](https://heurion.org/aegis-cloud/approve) (or use `aegis-os console` / `aegis-os approve --web` locally for free).
 - **Contributing & Security:** PRs and new agent adapters/bypass tests are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md). Please disclose Enforced/Isolated bypasses privately via [`SECURITY.md`](SECURITY.md).
 - **License:** Apache License 2.0 ([`LICENSE`](LICENSE)).

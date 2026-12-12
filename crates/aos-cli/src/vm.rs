@@ -284,12 +284,12 @@ fn validate_vm_image_base_url(url: &str) -> anyhow::Result<()> {
         if !authority.is_empty() && !authority.contains('@') {
             return Ok(());
         }
-        bail!("invalid AEGIS_VM_IMAGE_BASE_URL '{url}'");
+        bail!("invalid AOS_VM_IMAGE_BASE_URL '{url}'");
     }
     if is_loopback_http_url(url) {
         return Ok(());
     }
-    bail!("AEGIS_VM_IMAGE_BASE_URL must use https:// for non-loopback URLs (got '{url}')");
+    bail!("AOS_VM_IMAGE_BASE_URL must use https:// for non-loopback URLs (got '{url}')");
 }
 
 fn resolve_vm_image_base_url_with(
@@ -308,9 +308,22 @@ fn resolve_vm_image_base_url_with(
 }
 
 fn resolve_vm_image_base_url(tag: Option<&str>) -> anyhow::Result<String> {
-    let custom = std::env::var_os("AEGIS_VM_IMAGE_BASE_URL")
-        .map(|s| s.to_string_lossy().into_owned());
+    let custom = aos_core::security::env_var_with_legacy(
+        "AOS_VM_IMAGE_BASE_URL",
+        "AEGIS_VM_IMAGE_BASE_URL",
+    );
     resolve_vm_image_base_url_with(tag, custom.as_deref())
+}
+
+fn vm_require_signature_from_env() -> bool {
+    aos_core::security::env_var_with_legacy(
+        "AOS_VM_REQUIRE_SIGNATURE",
+        "AEGIS_VM_REQUIRE_SIGNATURE",
+    )
+    .is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true")
+    })
 }
 
 fn ensure_safe_rel_name(raw: &str) -> anyhow::Result<&str> {
@@ -479,8 +492,7 @@ fn pull_vm_images_with_base(
         || manifest_sig.is_some()
         || kernel_sig.is_some()
         || initrd_sig.is_some()
-        || std::env::var("AEGIS_VM_REQUIRE_SIGNATURE")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        || vm_require_signature_from_env();
 
     maybe_verify_sig_bytes(
         "manifest.json",
@@ -826,5 +838,68 @@ mod tests {
             Some("http://127.0.0.1:1"),
         );
         assert!(miss.is_err(), "mismatched --tag must bypass cache and attempt fetch");
+    }
+
+    #[test]
+    fn vm_env_vars_prefer_aos_with_legacy_aegis_fallback() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "AOS_VM_IMAGE_BASE_URL",
+            "AEGIS_VM_IMAGE_BASE_URL",
+            "AOS_VM_REQUIRE_SIGNATURE",
+            "AEGIS_VM_REQUIRE_SIGNATURE",
+        ];
+        let _guard = EnvGuard(
+            keys.iter()
+                .map(|&k| (k, std::env::var_os(k)))
+                .collect(),
+        );
+        for k in keys {
+            std::env::remove_var(k);
+        }
+
+        // Legacy AEGIS_VM_IMAGE_BASE_URL works as fallback.
+        std::env::set_var("AEGIS_VM_IMAGE_BASE_URL", "https://legacy.example.com/vm/");
+        assert_eq!(
+            resolve_vm_image_base_url(Some("v0.9.0")).unwrap(),
+            "https://legacy.example.com/vm"
+        );
+
+        // Canonical AOS_VM_IMAGE_BASE_URL takes precedence over AEGIS_VM_IMAGE_BASE_URL.
+        std::env::set_var("AOS_VM_IMAGE_BASE_URL", "https://canonical.example.com/vm/");
+        assert_eq!(
+            resolve_vm_image_base_url(Some("v0.9.0")).unwrap(),
+            "https://canonical.example.com/vm"
+        );
+
+        // Validation errors cite canonical AOS_VM_IMAGE_BASE_URL.
+        std::env::set_var("AOS_VM_IMAGE_BASE_URL", "http://insecure.example.com/vm");
+        let err = resolve_vm_image_base_url(Some("v0.9.0")).unwrap_err();
+        assert!(
+            err.to_string().contains("AOS_VM_IMAGE_BASE_URL"),
+            "unexpected error: {err}"
+        );
+
+        // Signature requirement prefers AOS_VM_REQUIRE_SIGNATURE and falls back to AEGIS_.
+        assert!(!vm_require_signature_from_env());
+        std::env::set_var("AEGIS_VM_REQUIRE_SIGNATURE", "true");
+        assert!(vm_require_signature_from_env());
+        std::env::set_var("AOS_VM_REQUIRE_SIGNATURE", "0");
+        assert!(!vm_require_signature_from_env());
+        std::env::set_var("AOS_VM_REQUIRE_SIGNATURE", "1");
+        assert!(vm_require_signature_from_env());
     }
 }
