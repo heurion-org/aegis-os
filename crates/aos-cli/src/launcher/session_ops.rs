@@ -402,14 +402,21 @@ pub(super) fn update_session_state(session_dir: &Path, status: &str, exit_code: 
     }
 }
 
-pub(super) fn latest_session(runtime_dir: &Path) -> anyhow::Result<Option<(PathBuf, Value)>> {
+pub(super) fn latest_session_for_dir(
+    runtime_dir: &Path,
+    cwd: Option<&Path>,
+) -> anyhow::Result<(Option<(PathBuf, Value)>, bool)> {
     let sessions = runtime_dir.join("sessions");
     let Ok(entries) = std::fs::read_dir(&sessions) else {
-        return Ok(None);
+        return Ok((None, false));
     };
-    let mut best: Option<(PathBuf, Value)> = None;
+    let cwd_canon = cwd.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let mut best_cwd: Option<(i64, String, PathBuf, Value)> = None;
+    let mut best_global: Option<(i64, String, PathBuf, Value)> = None;
+
     for entry in entries.flatten() {
-        let path = entry.path().join("session.json");
+        let dir = entry.path();
+        let path = dir.join("session.json");
         let Ok(raw) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -420,16 +427,71 @@ pub(super) fn latest_session(runtime_dir: &Path) -> anyhow::Result<Option<(PathB
             .get("created_at_ms")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let best_created = best
-            .as_ref()
-            .and_then(|(_, v)| v.get("created_at_ms"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(-1);
-        if created >= best_created {
-            best = Some((entry.path(), value));
+        let name = entry.file_name().to_string_lossy().to_string();
+
+        let global_better = match &best_global {
+            None => true,
+            Some((bc, bn, _, _)) => (created, &name) >= (*bc, bn),
+        };
+        if global_better {
+            best_global = Some((created, name.clone(), dir.clone(), value.clone()));
+        }
+
+        if let Some(ref target_ws) = cwd_canon {
+            if let Some(ws_str) = value.get("workspace").and_then(|v| v.as_str()) {
+                let ws_path = Path::new(ws_str);
+                let ws_canon =
+                    std::fs::canonicalize(ws_path).unwrap_or_else(|_| ws_path.to_path_buf());
+                if &ws_canon == target_ws {
+                    let cwd_better = match &best_cwd {
+                        None => true,
+                        Some((bc, bn, _, _)) => (created, &name) >= (*bc, bn),
+                    };
+                    if cwd_better {
+                        best_cwd = Some((created, name, dir, value));
+                    }
+                }
+            }
         }
     }
-    Ok(best)
+
+    if let Some((_, _, dir, val)) = best_cwd {
+        return Ok((Some((dir, val)), false));
+    }
+    if let Some((_, _, dir, val)) = best_global {
+        return Ok((Some((dir, val)), cwd_canon.is_some()));
+    }
+    Ok((None, false))
+}
+
+pub(super) fn latest_session(runtime_dir: &Path) -> anyhow::Result<Option<(PathBuf, Value)>> {
+    let target_cwd = std::env::var("AOS_WORKSPACE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    let (found, fell_back) = latest_session_for_dir(runtime_dir, target_cwd.as_deref())?;
+    if fell_back {
+        if let Some((_, ref value)) = found {
+            let sid = value
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let ses_ws = value
+                .get("workspace")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let cwd_disp = target_cwd
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| ".".to_string());
+            eprintln!(
+                "warning: no sessions match current directory ({cwd_disp}); falling back to latest global session {sid} (workspace: {ses_ws})"
+            );
+        }
+    }
+    Ok(found)
 }
 
 pub(crate) fn status(
@@ -654,6 +716,49 @@ pub(crate) fn list_sessions_for_workspace(
     out.into_iter().map(|(_, dir, value)| (dir, value)).collect()
 }
 
+fn detect_concurrent_host_changes(
+    base_dir: &Path,
+    host_dir: &Path,
+    shadow_dir: &Path,
+    changes: &[aos_core::FileDiffEntry],
+) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    if base_dir == host_dir {
+        return out;
+    }
+    for change in changes {
+        let rel = &change.relative_path;
+        let base_p = base_dir.join(rel);
+        let host_p = host_dir.join(rel);
+        let shadow_p = shadow_dir.join(rel);
+        if base_p.is_file() {
+            if !host_p.is_file() {
+                out.insert(rel.clone());
+                continue;
+            }
+            if let (Ok(bb), Ok(hb)) = (std::fs::read(&base_p), std::fs::read(&host_p)) {
+                if bb != hb {
+                    let matches_shadow = std::fs::read(&shadow_p)
+                        .map(|sb| sb == hb)
+                        .unwrap_or(false);
+                    if !matches_shadow {
+                        out.insert(rel.clone());
+                    }
+                }
+            }
+        } else if host_p.is_file() {
+            if let (Ok(hb), Ok(sb)) = (std::fs::read(&host_p), std::fs::read(&shadow_p)) {
+                if hb != sb {
+                    out.insert(rel.clone());
+                }
+            } else {
+                out.insert(rel.clone());
+            }
+        }
+    }
+    out
+}
+
 pub(crate) async fn diff(
     runtime_dir: &Path,
     session_id: Option<&str>,
@@ -702,7 +807,18 @@ pub(crate) async fn diff(
         }
         return Ok(());
     }
-    let changes = CoWWorkspace::diff_dirs(Path::new(workspace), Path::new(shadow), None).await?;
+    let base_dir = session_cow_dir_for_diff(runtime_dir, &dir)
+        .map(|cow| cow.join("baseline_snapshot"))
+        .filter(|b| b.is_dir())
+        .unwrap_or_else(|| PathBuf::from(workspace));
+    let changes = CoWWorkspace::diff_dirs(&base_dir, Path::new(shadow), None).await?;
+    let concurrent = detect_concurrent_host_changes(
+        &base_dir,
+        Path::new(workspace),
+        Path::new(shadow),
+        &changes,
+    );
+    let concurrent_list: Vec<&String> = concurrent.iter().collect();
     let (evidence, evidence_hash) = approval_evidence(&changes)?;
     if as_json {
         println!(
@@ -712,7 +828,9 @@ pub(crate) async fn diff(
                 "session_dir": dir.display().to_string(),
                 "workspace": workspace,
                 "shadow": shadow,
+                "baseline": base_dir.display().to_string(),
                 "changed_count": changes.len(),
+                "concurrent_host_changes": concurrent_list,
                 "evidence_hash": format!("sha256:{evidence_hash}"),
                 "raw_diff_hash": evidence_hash,
                 "pinned_commit_command": format!(
@@ -728,8 +846,13 @@ pub(crate) async fn diff(
         return Ok(());
     }
     if render {
-        // Text preview only; PDF/Office rendering remains a DomainProfile/Phase 5 feature.
-        print_evidence(&changes);
+        print_evidence_with_annotations(&changes, &concurrent);
+        if !concurrent.is_empty() {
+            println!(
+                "\nNote: {} file(s) also changed concurrently on host (3-way merge candidates on commit).",
+                concurrent.len()
+            );
+        }
         println!("\nEvidence:   sha256:{evidence_hash}");
         println!(
             "Pin-commit: aegis-os commit --session {sid} --expected-diff-hash sha256:{evidence_hash}"
@@ -742,7 +865,12 @@ pub(crate) async fn diff(
             aos_core::DiffChangeType::Modified => "M",
             aos_core::DiffChangeType::Deleted => "D",
         };
-        println!("{kind} {}", change.relative_path);
+        let suffix = if concurrent.contains(&change.relative_path) {
+            " [3-way merge candidate]"
+        } else {
+            ""
+        };
+        println!("{kind} {}{suffix}", change.relative_path);
     }
     println!("Evidence:   sha256:{evidence_hash}");
     println!(
@@ -805,6 +933,30 @@ pub(crate) async fn commit_with_options(
     expected_diff_hash: Option<&str>,
     keep_shadow: bool,
 ) -> anyhow::Result<()> {
+    commit_with_full_options(
+        runtime_dir,
+        session_id,
+        paths,
+        allow_sensitive,
+        yes,
+        expected_diff_hash,
+        keep_shadow,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_with_full_options(
+    runtime_dir: &Path,
+    session_id: Option<&str>,
+    paths: Option<Vec<String>>,
+    allow_sensitive: bool,
+    yes: bool,
+    expected_diff_hash: Option<&str>,
+    keep_shadow: bool,
+    overwrite_binaries: bool,
+) -> anyhow::Result<()> {
     let is_partial_commit = paths.is_some();
     let Some((dir, value)) = find_session(runtime_dir, session_id)? else {
         bail!("Aegis: no sessions under {}", runtime_dir.display());
@@ -841,7 +993,7 @@ pub(crate) async fn commit_with_options(
         .await
         .with_context(|| format!("opening session workspace {}", dir.display()))?;
     let diffs = CoWWorkspace::diff_dirs(
-        Path::new(workspace),
+        ws.baseline_root(),
         ws.shadow_root(),
         paths.as_deref(),
     )
@@ -862,17 +1014,23 @@ pub(crate) async fn commit_with_options(
         }
     }
 
-    run_verify_for_session(runtime_dir, &value, None).await?;
-    // Verification can generate artifacts or touch caches; recompute the evidence afterwards.
-    let diffs = CoWWorkspace::diff_dirs(
-        Path::new(workspace),
-        ws.shadow_root(),
-        paths.as_deref(),
-    )
-    .await?;
-    if diffs.is_empty() {
-        println!("Nothing to commit in {}", dir.display());
-        return Ok(());
+    if resolved_verify_command(Path::new(workspace), None).is_some() {
+        let verify_stage = dir.join("commit_verify_stage");
+        if verify_stage.exists() {
+            let _ = std::fs::remove_dir_all(&verify_stage);
+        }
+        CoWWorkspace::cow_sync_dir(ws.shadow_root(), &verify_stage).await?;
+        let ws_path_clone = PathBuf::from(workspace);
+        let vs_clone = verify_stage.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            CoWWorkspace::link_host_dependency_dirs(&ws_path_clone, &vs_clone);
+        })
+        .await;
+        let verify_res = run_verify_in_dir(runtime_dir, &value, &verify_stage, None).await;
+        let _ = std::fs::remove_dir_all(&verify_stage);
+        verify_res?;
+    } else {
+        println!("No verify_cmd configured; skipping domain verification gate.");
     }
 
     let changed: Vec<String> = diffs.iter().map(|d| d.relative_path.clone()).collect();
@@ -1089,7 +1247,7 @@ pub(crate) async fn commit_with_options(
     let frozen_stage = dir.join("commit_frozen_stage");
     CoWWorkspace::cow_sync_dir(ws.shadow_root(), &frozen_stage).await?;
     let verify_diffs = CoWWorkspace::diff_dirs(
-        Path::new(workspace),
+        ws.baseline_root(),
         &frozen_stage,
         paths.as_deref(),
     )
@@ -1114,7 +1272,10 @@ pub(crate) async fn commit_with_options(
     }
     // Clones, three-way merges, and deletions are all computed from the frozen snapshot, never
     // from the live shadow that a lingering sandbox process could still mutate.
-    let staged_actions = match ws.stage_commit_frozen(&frozen_stage, paths, false).await {
+    let staged_actions = match ws
+        .stage_commit_frozen(&frozen_stage, paths, overwrite_binaries)
+        .await
+    {
         Ok(actions) => actions,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&frozen_stage);
@@ -1252,10 +1413,34 @@ pub(crate) async fn commit_with_options(
 }
 
 pub(crate) fn discard(runtime_dir: &Path, session_id: Option<&str>) -> anyhow::Result<()> {
-    let Some((dir, _)) = find_session(runtime_dir, session_id)? else {
+    discard_with_options(runtime_dir, session_id, true)
+}
+
+pub(crate) fn discard_with_options(
+    runtime_dir: &Path,
+    session_id: Option<&str>,
+    yes: bool,
+) -> anyhow::Result<()> {
+    let Some((dir, value)) = find_session(runtime_dir, session_id)? else {
         eprintln!("Aegis: no sessions under {}", runtime_dir.display());
         return Ok(());
     };
+    if !yes {
+        let info = inspect_session_disk(runtime_dir, &dir, &value);
+        if info.live_running {
+            bail!(
+                "refusing to discard live running session '{}' (pass `--yes` / `-y` to confirm)",
+                info.session_id
+            );
+        }
+        if info.dirty {
+            bail!(
+                "session '{}' has uncommitted shadow changes (inspect with `aegis-os diff --session {}` or pass `--yes` / `-y` to discard)",
+                info.session_id,
+                info.session_id
+            );
+        }
+    }
     relax_session_readonly_shims(&dir);
     let _ = remove_session_vault_cow(runtime_dir, &dir);
     std::fs::remove_dir_all(&dir)
@@ -1675,11 +1860,25 @@ pub(crate) fn sanitize_terminal_line(line: &str) -> String {
 }
 
 pub(super) fn print_evidence(diffs: &[aos_core::FileDiffEntry]) {
+    let empty = std::collections::BTreeSet::new();
+    print_evidence_with_annotations(diffs, &empty);
+}
+
+pub(super) fn print_evidence_with_annotations(
+    diffs: &[aos_core::FileDiffEntry],
+    concurrent_host_changes: &std::collections::BTreeSet<String>,
+) {
     for diff in diffs.iter().take(20) {
+        let note = if concurrent_host_changes.contains(&diff.relative_path) {
+            " [3-way merge candidate: host also modified]"
+        } else {
+            ""
+        };
         println!(
-            "{} {}",
+            "{} {}{}",
             diff_label(&diff.change_type),
-            sanitize_terminal_line(&diff.relative_path)
+            sanitize_terminal_line(&diff.relative_path),
+            note
         );
         if let Some(preview) = &diff.preview_diff {
             for line in preview.lines().take(40) {

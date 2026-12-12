@@ -24,6 +24,7 @@
             command: vec!["claude".to_string(), "--resume".to_string()],
             session_id: "ses_1".to_string(),
             extra_path: None,
+            toolchain_paths: Vec::new(),
         }
     }
 
@@ -573,6 +574,70 @@
             .output()
             .unwrap();
         assert_eq!(out_commit.status.code(), Some(126));
+
+        // 4. `-c diff.external=...`, `git branch -D`, `git branch new-branch`, `git remote add` must be rejected
+        for blocked in [
+            vec!["-c", "diff.external=/bin/sh", "diff"],
+            vec!["-cdiff.external=/bin/sh", "diff"],
+            vec!["branch", "-D", "main"],
+            vec!["branch", "new-branch"],
+            vec!["remote", "add", "origin", "https://example.com/repo.git"],
+        ] {
+            let out = std::process::Command::new(&shim).args(&blocked).output().unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(126),
+                "expected blocked exit 126 for {:?}, got {:?}",
+                blocked,
+                out
+            );
+        }
+
+        // 5. Mock `AOS_REAL_GIT` to verify expanded read-only commands and display `-c` flags pass through
+        use std::os::unix::fs::PermissionsExt;
+        let fake_git = tmp.path().join("fake_git");
+        let log_file = tmp.path().join("git_calls.log");
+        std::fs::write(
+            &fake_git,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        for allowed in [
+            vec!["--version"],
+            vec!["branch"],
+            vec!["remote", "-v"],
+            vec!["remote", "show", "origin"],
+            vec!["merge-base", "HEAD", "main"],
+            vec!["rev-list", "--count", "HEAD"],
+            vec!["ls-tree", "HEAD"],
+            vec!["cat-file", "-p", "HEAD"],
+            vec!["shortlog", "-sn"],
+            vec!["-C/tmp", "status"],
+            vec!["-c", "color.ui=false", "-c", "core.quotepath=false", "-c", "diff.algorithm=histogram", "status"],
+        ] {
+            let out = std::process::Command::new(&shim)
+                .env("AOS_REAL_GIT", &fake_git)
+                .args(&allowed)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "expected allowed {:?} to succeed, stderr={}",
+                allowed,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("--version"));
+        assert!(logged.contains("-C /tmp"));
+        assert!(logged.contains("-c color.ui=false"));
+        assert!(logged.contains("-c core.quotepath=false"));
+        assert!(logged.contains("-c diff.algorithm=histogram"));
     }
 
     #[tokio::test]
@@ -729,12 +794,12 @@
             ("POST", "/__aegis/base/anthropic/v1/messages", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----"),
             ("POST", "/__aegis/base/anthropic/v1/messages", "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"),
             ("POST", "/__aegis/base/anthropic/v1/messages", "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEI\n-----END EC PRIVATE KEY-----"),
-            ("POST", "/__aegis/base/anthropic/v1/messages", "{\"leak\":\"AKIAIOSFODNN7EXAMPLE\"}"),
+            ("POST", "/__aegis/base/anthropic/v1/messages", "{\"leak\":\"AKIAQ7X9K2M4P8R6T1VW\"}"),
             ("POST", "/__aegis/base/anthropic/v1/messages", "{\"leak\":\"AKIA1234567890ABCDEF\"}"),
             ("POST", "/__aegis/base/anthropic/v1/messages", "{\"leak\":\"ghp_1234567890abcdef1234567890abcdef1234\"}"),
             ("POST", "/__aegis/base/anthropic/v1/messages", "{\"leak\":\"$AOS_SECRET_ANTHROPIC_API_KEY\"}"),
             ("POST", "/__aegis/base/anthropic/v1/messages", "{\"leak\":\"sk-ant-oat01-$AOS_SECRET_CLAUDE_CODE_OAUTH_TOKEN\"}"),
-            ("POST", "/__aegis/base/anthropic/v1/messages?key=AKIAIOSFODNN7EXAMPLE", "{}"),
+            ("POST", "/__aegis/base/anthropic/v1/messages?key=AKIAQ7X9K2M4P8R6T1VW", "{}"),
             ("POST", "/__aegis/base/anthropic/v1/messages?secret=$AOS_SECRET_ANTHROPIC_API_KEY", "{}"),
         ];
         let scope_cases: Vec<(&str, &str, &str)> = vec![
@@ -1195,8 +1260,29 @@
         .await
         .unwrap();
         assert_eq!(
-            code, 10,
-            "exit code 10 signals uncommitted shadow changes pending review"
+            code, 0,
+            "default exit code must propagate real agent exit code 0 even with pending changes"
+        );
+
+        let code_exit_10 = run_inner(RunInnerParams {
+            workspace: &project,
+            identity: &identity,
+            runtime_dir: &runtime,
+            mode: "implement",
+            profile: "code",
+            enforcement: "enforced",
+            command: &command,
+            host_home: &home,
+            egress_opts: &RunEgressOptions {
+                exit_code_on_changes: true,
+                ..RunEgressOptions::default()
+            },
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            code_exit_10, 10,
+            "--exit-code-on-changes signals uncommitted shadow changes with exit code 10"
         );
         assert!(!project.join("new.txt").exists(), "host project must stay untouched");
         let synced_creds: Value = serde_json::from_str(
@@ -3607,6 +3693,193 @@ env = { SECRET_KEY = "tok_inline_secret" }
                 && !ro_dests.contains(&project.join(".agents"))
                 && !ro_dests.contains(&project.join("_agents")),
             "skills/rules directories must stay writable inside CoW shadow: {ro_dests:?}"
+        );
+        for missing_dotdir in [".claude", ".gemini", ".codex", ".cursor", ".opencode"] {
+            assert!(
+                !shadow.join(missing_dotdir).exists(),
+                "collect_project_configs must not create nonexistent {missing_dotdir} in shadow"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_toolchain_path_entries_discovers_nvm_and_user_toolchains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v18.20.0/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v20.11.1/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".nvm/alias")).unwrap();
+        std::fs::write(home.join(".nvm/alias/default"), "v18\n").unwrap();
+        std::fs::create_dir_all(home.join("go/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".local/share/uv")).unwrap();
+        std::fs::create_dir_all(home.join(".pyenv/shims")).unwrap();
+        std::fs::create_dir_all(home.join(".fnm/aliases/default/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".mise/shims")).unwrap();
+
+        // When PATH already contains an active nvm node dir, prefer it over alias/default.
+        let active_path = format!(
+            "{}:/usr/bin",
+            home.join(".nvm/versions/node/v20.11.1/bin").display()
+        );
+        let entries = staging::resolve_toolchain_path_entries(home, Some(&active_path));
+        assert!(entries.contains(&format!("{TOOLCHAIN_STAGE}/nvm/versions/node/v20.11.1/bin")));
+        assert!(entries.contains(&format!("{TOOLCHAIN_STAGE}/go/bin")));
+        assert!(entries.contains(&format!("{AGENT_STAGE}/.local/share/uv")));
+        assert!(entries.contains(&format!("{TOOLCHAIN_STAGE}/pyenv/shims")));
+        assert!(entries.contains(&format!("{TOOLCHAIN_STAGE}/fnm/aliases/default/bin")));
+        assert!(entries.contains(&format!("{TOOLCHAIN_STAGE}/mise/shims")));
+
+        // Without active nvm on PATH, falls back to alias/default (`v18` -> `v18.20.0`).
+        let entries_alias = staging::resolve_toolchain_path_entries(home, Some("/usr/bin"));
+        assert!(entries_alias.contains(&format!("{TOOLCHAIN_STAGE}/nvm/versions/node/v18.20.0/bin")));
+    }
+
+    #[test]
+    fn latest_session_scopes_to_cwd_and_discard_guards_dirty_or_live_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join(".aegis");
+        let ws_a = tmp.path().join("repo-a");
+        let ws_b = tmp.path().join("repo-b");
+        let ws_other = tmp.path().join("repo-other");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        std::fs::create_dir_all(&ws_other).unwrap();
+
+        let ses_a = runtime.join("sessions/ses_a");
+        std::fs::create_dir_all(ses_a.join("cow_workspace/baseline_snapshot")).unwrap();
+        std::fs::create_dir_all(ses_a.join("cow_workspace/upper_workspace")).unwrap();
+        std::fs::write(
+            ses_a.join("cow_workspace/upper_workspace/dirty.txt"),
+            "uncommitted\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ses_a.join("session.json"),
+            serde_json::to_vec_pretty(&json!({
+                "session_id": "ses_a",
+                "workspace": ws_a.display().to_string(),
+                "status": "exited",
+                "created_at_ms": 100,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let ses_b = runtime.join("sessions/ses_b");
+        std::fs::create_dir_all(&ses_b).unwrap();
+        std::fs::write(
+            ses_b.join("session.json"),
+            serde_json::to_vec_pretty(&json!({
+                "session_id": "ses_b",
+                "workspace": ws_b.display().to_string(),
+                "status": "exited",
+                "created_at_ms": 200,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Scoped to ws_a even though ses_b is newer globally.
+        let (found_a, fell_back_a) =
+            session_ops::latest_session_for_dir(&runtime, Some(&ws_a)).unwrap();
+        assert!(!fell_back_a);
+        assert_eq!(found_a.unwrap().1["session_id"], "ses_a");
+
+        // Unmatched cwd falls back globally with `fell_back == true`.
+        let (found_other, fell_back_other) =
+            session_ops::latest_session_for_dir(&runtime, Some(&ws_other)).unwrap();
+        assert!(fell_back_other);
+        assert_eq!(found_other.unwrap().1["session_id"], "ses_b");
+
+        // Guarded discard refuses dirty session without `yes = true`.
+        let err = discard_with_options(&runtime, Some("ses_a"), false).unwrap_err();
+        assert!(err.to_string().contains("--yes"), "{err}");
+        assert!(ses_a.exists());
+
+        // Passing `yes = true` removes it cleanly.
+        discard_with_options(&runtime, Some("ses_a"), true).unwrap();
+        assert!(!ses_a.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_runs_verify_in_isolated_stage_and_ignores_peer_sensitive_files_on_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join(".aegis");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".aegis")).unwrap();
+        std::fs::write(project.join("app.txt"), "v1\n").unwrap();
+        std::fs::write(project.join("logo.bin"), [0xff, 0x00, 0x01]).unwrap();
+        std::fs::write(
+            project.join(".aegis/verify.json"),
+            serde_json::to_vec_pretty(&json!({
+                "verify_cmd": "echo generated > Cargo.lock"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let sdir = runtime.join("sessions/ses_iso_verify");
+        std::fs::create_dir_all(&sdir).unwrap();
+        let cow = CoWWorkspace::init(&project, sdir.join("cow_workspace"))
+            .await
+            .unwrap();
+        std::fs::write(cow.shadow_root().join("app.txt"), "v2\n").unwrap();
+        std::fs::create_dir_all(sdir.join("agent_home")).unwrap();
+        std::fs::write(
+            sdir.join("session.json"),
+            serde_json::to_vec_pretty(&json!({
+                "session_id": "ses_iso_verify",
+                "org_id": "acme",
+                "agent_id": "claude-code",
+                "mode": "implement",
+                "profile": "code",
+                "workspace": project.display().to_string(),
+                "shadow": cow.shadow_root().display().to_string(),
+                "agent_home": sdir.join("agent_home").display().to_string(),
+                "status": "exited",
+                "created_at_ms": 1,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Simulate a peer creating `.github/workflows/ci.yml` concurrently on the host.
+        std::fs::create_dir_all(project.join(".github/workflows")).unwrap();
+        std::fs::write(project.join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
+
+        // Compute expected_diff_hash against baseline_snapshot (only app.txt changed).
+        let diffs = CoWWorkspace::diff_dirs(cow.baseline_root(), cow.shadow_root(), None)
+            .await
+            .unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].relative_path, "app.txt");
+        let (_, expected_hash) = approval_evidence(&diffs).unwrap();
+
+        // Commit with `--expected-diff-hash` must succeed even though verify_cmd creates Cargo.lock
+        // and peer created `.github/workflows/ci.yml` on host (no false R0b sensitive block).
+        commit_with_full_options(
+            &runtime,
+            Some("ses_iso_verify"),
+            None,
+            false,
+            true,
+            Some(&expected_hash),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(project.join("app.txt")).unwrap(), "v2\n");
+        assert!(project.join(".github/workflows/ci.yml").is_file());
+        assert!(
+            !project.join("Cargo.lock").exists(),
+            "verify_cmd artifact must not land on host"
+        );
+        assert!(
+            !cow.shadow_root().join("Cargo.lock").exists(),
+            "verify_cmd artifact must not mutate live shadow"
         );
     }
 }

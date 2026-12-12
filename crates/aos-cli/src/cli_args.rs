@@ -205,6 +205,12 @@ pub(crate) enum Commands {
         /// Suppress detailed per-client installation output
         #[arg(long, short = 'q', default_value_t = false)]
         quiet: bool,
+        /// Configure all supported clients (AGY, Claude Code, Codex, OpenCode) even if not detected
+        #[arg(long, default_value_t = false)]
+        all_clients: bool,
+        /// Configure only specific client(s) (`agy`, `claude`, `codex`, `opencode`); repeatable
+        #[arg(long, value_name = "ID", conflicts_with = "all_clients")]
+        client: Vec<String>,
     },
 
     /// Remove Aegis PATH shims, client MCP/Hook/rule integrations, and optionally runtime/vault data
@@ -297,9 +303,15 @@ pub(crate) enum Commands {
         /// Start the agent in the background and detach immediately (`aegis-os attach <id>` to connect)
         #[arg(long, default_value_t = false)]
         detach: bool,
+        /// Return exit code 10 (instead of 0) when the agent exits cleanly with pending shadow changes
+        #[arg(long, default_value_t = false)]
+        exit_code_on_changes: bool,
         /// Internal flag used by `--detach` child process
         #[arg(long, hide = true, default_value_t = false)]
         internal_detached_host: bool,
+        /// Internal flag used by `--detach` to pass a pre-generated session ID
+        #[arg(long, hide = true)]
+        internal_session_id: Option<String>,
         /// Route Claude Code / Anthropic API traffic via an alternative provider or OpenCode config (`opencode`, `opencode-go`, `codex`, `chatgpt`, `openrouter`, `deepseek`, `openai`, `gemini`, `groq`, `mistral`, `xai`, `ollama`, or `http(s)://...`)
         #[arg(long)]
         via: Option<String>,
@@ -322,13 +334,16 @@ pub(crate) enum Commands {
     /// Print the latest enforced session directory (Phase 1)
     Last,
 
-    /// Diff the latest (or named) session shadow against the host workspace
+    /// Diff the latest (or named) session shadow against its baseline snapshot
     Diff {
         #[arg(long)]
         session: Option<String>,
-        /// Print unified-diff previews instead of only the changed path list
+        /// Print unified-diff previews (enabled by default; kept for compatibility)
         #[arg(long, default_value_t = false)]
         render: bool,
+        /// Show only changed file paths without unified diffs
+        #[arg(long, visible_alias = "stat", default_value_t = false)]
+        names_only: bool,
         /// Output machine-readable JSON with cryptographic diff evidence (`diff_hash`)
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -377,12 +392,18 @@ pub(crate) enum Commands {
         /// Keep the CoW shadow and agent_home after a full commit instead of auto-compacting
         #[arg(long, default_value_t = false)]
         keep_shadow: bool,
+        /// Overwrite binary files concurrently modified on host and in the shadow
+        #[arg(long, default_value_t = false)]
+        overwrite_binaries: bool,
     },
 
     /// Discard the latest (or named) session shadow
     Discard {
         #[arg(long)]
         session: Option<String>,
+        /// Confirm discarding a live or dirty session with uncommitted shadow changes
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
     },
 
     /// Inspect Agent support and Phase 1 enforcement readiness
@@ -1404,6 +1425,98 @@ mod tests {
                         Cli::try_parse_from(["aegis-os", "install", "--enforce", "--no-shim"])
                             .is_err()
                     );
+
+                    let install_all =
+                        Cli::try_parse_from(["aegis-os", "install", "--all-clients"]).unwrap();
+                    assert!(matches!(
+                        install_all.command,
+                        Commands::Install {
+                            all_clients: true,
+                            ..
+                        }
+                    ));
+
+                    let install_clients = Cli::try_parse_from([
+                        "aegis-os",
+                        "install",
+                        "--client",
+                        "claude",
+                        "--client",
+                        "codex",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        install_clients.command,
+                        Commands::Install {
+                            all_clients: false,
+                            ref client,
+                            ..
+                        } if client == &vec!["claude".to_string(), "codex".to_string()]
+                    ));
+
+                    assert!(
+                        Cli::try_parse_from([
+                            "aegis-os",
+                            "install",
+                            "--all-clients",
+                            "--client",
+                            "claude"
+                        ])
+                        .is_err()
+                    );
+
+                    let run_exit_changes = Cli::try_parse_from([
+                        "aegis-os",
+                        "run",
+                        "--exit-code-on-changes",
+                        "--",
+                        "claude",
+                    ])
+                    .unwrap();
+                    assert!(matches!(
+                        run_exit_changes.command,
+                        Commands::Run {
+                            exit_code_on_changes: true,
+                            ..
+                        }
+                    ));
+
+                    let diff_names =
+                        Cli::try_parse_from(["aegis-os", "diff", "--names-only"]).unwrap();
+                    assert!(matches!(
+                        diff_names.command,
+                        Commands::Diff {
+                            names_only: true,
+                            ..
+                        }
+                    ));
+                    let diff_stat =
+                        Cli::try_parse_from(["aegis-os", "diff", "--stat"]).unwrap();
+                    assert!(matches!(
+                        diff_stat.command,
+                        Commands::Diff {
+                            names_only: true,
+                            ..
+                        }
+                    ));
+
+                    let commit_bin =
+                        Cli::try_parse_from(["aegis-os", "commit", "--overwrite-binaries"])
+                            .unwrap();
+                    assert!(matches!(
+                        commit_bin.command,
+                        Commands::Commit {
+                            overwrite_binaries: true,
+                            ..
+                        }
+                    ));
+
+                    let discard_yes =
+                        Cli::try_parse_from(["aegis-os", "discard", "-y"]).unwrap();
+                    assert!(matches!(
+                        discard_yes.command,
+                        Commands::Discard { yes: true, .. }
+                    ));
 
                     let run_unsandboxed =
                         Cli::try_parse_from(["aegis-os", "run", "--unsandboxed", "--", "claude"])

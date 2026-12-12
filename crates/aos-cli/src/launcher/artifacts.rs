@@ -1,18 +1,37 @@
 use super::*;
 
+pub(super) fn resolve_baseline_or_host(shadow: &Path, host_project: &Path) -> PathBuf {
+    if let Some(cow_base) = shadow.parent() {
+        let baseline = cow_base.join("baseline_snapshot");
+        if baseline.is_dir() {
+            return baseline;
+        }
+    }
+    host_project.to_path_buf()
+}
+
 pub(super) async fn run_verify_for_session(
     runtime_dir: &Path,
     value: &Value,
+    override_cmd: Option<&str>,
+) -> anyhow::Result<()> {
+    let shadow = value
+        .get("shadow")
+        .and_then(|v| v.as_str())
+        .context("session is missing shadow")?;
+    run_verify_in_dir(runtime_dir, value, Path::new(shadow), override_cmd).await
+}
+
+pub(super) async fn run_verify_in_dir(
+    runtime_dir: &Path,
+    value: &Value,
+    verify_root: &Path,
     override_cmd: Option<&str>,
 ) -> anyhow::Result<()> {
     let workspace = value
         .get("workspace")
         .and_then(|v| v.as_str())
         .context("session is missing workspace")?;
-    let shadow = value
-        .get("shadow")
-        .and_then(|v| v.as_str())
-        .context("session is missing shadow")?;
     let org_id = value
         .get("org_id")
         .and_then(|v| v.as_str())
@@ -41,7 +60,7 @@ pub(super) async fn run_verify_for_session(
             identity: AgentIdentity::new(org_id, agent_id, "verify"),
             tier: IsolationTier::NativeOsSandbox,
             limits: ResourceLimits::default(),
-            workspace_dir: PathBuf::from(shadow),
+            workspace_dir: verify_root.to_path_buf(),
             agent_home_dir: PathBuf::from(agent_home),
             org_shared_ro_dir: org_shared,
             org_agent_pub_dir: org_pub,
@@ -56,7 +75,7 @@ pub(super) async fn run_verify_for_session(
         .exec(ExecSpec {
             command: "sh".to_string(),
             args: vec!["-c".to_string(), cmd.clone()],
-            cwd: Some(PathBuf::from(shadow)),
+            cwd: Some(verify_root.to_path_buf()),
             env: std::collections::HashMap::new(),
             timeout_ms: Some(timeout_ms),
             background: false,
@@ -162,7 +181,8 @@ pub(crate) async fn publish(
     run_verify_for_session(runtime_dir, &value, None).await?;
 
     let paths = if requested_paths.is_empty() {
-        CoWWorkspace::diff_dirs(Path::new(workspace), Path::new(shadow), None)
+        let base_dir = resolve_baseline_or_host(Path::new(shadow), Path::new(workspace));
+        CoWWorkspace::diff_dirs(&base_dir, Path::new(shadow), None)
             .await?
             .into_iter()
             .map(|d| d.relative_path)
@@ -321,7 +341,8 @@ pub(super) async fn print_exit_summary(
         }
     };
 
-    let pending = match CoWWorkspace::diff_dirs(project, shadow, None).await {
+    let base_dir = resolve_baseline_or_host(shadow, project);
+    let pending = match CoWWorkspace::diff_dirs(&base_dir, shadow, None).await {
         Err(err) => {
             eprintln!("\nAgent exited; could not summarize shadow changes: {err}");
             if let Some(ref snap) = egress_snap {

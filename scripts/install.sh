@@ -161,9 +161,6 @@ fi
 echo "==> Installed verified binary to: $TARGET_BIN"
 "$TARGET_BIN" --version || true
 
-echo "==> Configuring AI coding clients (Antigravity, Claude Code, Codex)..."
-"$TARGET_BIN" install
-
 case "$INSTALL_DIR" in
   /tmp/*|/private/tmp/*)
     # Never persist temporary test directories into user shell profiles
@@ -179,8 +176,8 @@ case "$INSTALL_DIR" in
       *)
         INSTALL_DIR_SQ="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
         for rc in "${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile"; do
-          if [ -f "$rc" ] && ! grep -Fq -- "$INSTALL_DIR" "$rc" 2>/dev/null; then
-            printf "\nexport PATH='%s':\"\$PATH\"\n" "$INSTALL_DIR_SQ" >> "$rc"
+          if [ -f "$rc" ] && ! grep -Fq -- "# >>> aegis-os install PATH >>>" "$rc" 2>/dev/null && ! grep -Fq -- "$INSTALL_DIR" "$rc" 2>/dev/null; then
+            printf "\n# >>> aegis-os install PATH >>>\nexport PATH='%s':\"\$PATH\"\n# <<< aegis-os install PATH <<<\n" "$INSTALL_DIR_SQ" >> "$rc"
           fi
         done
         ;;
@@ -188,12 +185,19 @@ case "$INSTALL_DIR" in
     ;;
 esac
 
+echo "==> Configuring detected AI coding clients (Antigravity, Claude Code, Codex, OpenCode)..."
+PATH="${INSTALL_DIR}:${PATH}" "$TARGET_BIN" install
+
 echo ""
 echo "✅ Aegis OS installation complete!"
-echo "   Export PATH in current shell (if needed): export PATH=\"${INSTALL_DIR}:\$PATH\""
-echo "   Zero-CLI Local Mode (default): simply launch \`agy\`, \`claude\`, or \`codex\` in any project directory."
-echo "   Useful 1-step commands:"
+echo "   Export PATH in current shell (if needed): export PATH=\"\$HOME/.aegis/bin:${INSTALL_DIR}:\$PATH\""
+echo ""
+echo "   Next steps:"
+echo "     1. Verify setup:          aegis-os doctor"
+echo "     2. Run in shadow sandbox: aegis-os run -- claude   (or agy / codex / opencode)"
+echo "     3. Review & land changes: aegis-os diff && aegis-os commit"
+echo ""
+echo "   (New shells with ~/.aegis/bin first in PATH also wrap \`agy\`, \`claude\`, and \`codex\` automatically.)"
+echo "   Optional Cloud & MCP commands:"
 echo "     • Enable Free Cloud Sandbox (\$0/mo):  cd /path/to/your/project && ${TARGET_BIN} cloud up"
-echo "     • Upgrade to Cloud Pro (\$29/mo):      ${TARGET_BIN} cloud subscribe --plan pro --email you@company.com --wait"
-echo "     • Approve latest boundary commit:     ${TARGET_BIN} approve   (or auto-approved in IDE / /approve web UI)"
 echo "     • Connect Heurion MCP Bundle:           ${TARGET_BIN} mcp bundle install heurion --login"

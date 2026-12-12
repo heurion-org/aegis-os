@@ -97,11 +97,19 @@ pub(crate) fn detect_install_method(
                     });
                 }
             }
-            if let Some(repo) = find_aegis_repo_root(workspace) {
-                return Ok(InstallMethod::Source {
-                    repo_dir: std::fs::canonicalize(&repo).unwrap_or(repo),
-                    exe: canon,
-                });
+            let in_cargo_bin = canon_str.contains("/.cargo/bin/")
+                || cargo_bin_aegis_path()
+                    .map(|p| {
+                        std::fs::canonicalize(&p).unwrap_or(p) == canon
+                    })
+                    .unwrap_or(false);
+            if in_cargo_bin {
+                if let Some(repo) = find_aegis_repo_root(workspace) {
+                    return Ok(InstallMethod::Source {
+                        repo_dir: std::fs::canonicalize(&repo).unwrap_or(repo),
+                        exe: canon,
+                    });
+                }
             }
             Ok(InstallMethod::SignedRelease { exe: canon })
         }
@@ -1214,11 +1222,12 @@ pub(crate) async fn run_upgrade(opts: UpgradeOptions<'_>) -> anyhow::Result<()> 
             } else {
                 println!("==> Refreshing client integrations ...");
             }
-            install_global_clients_with_options(
+            install_global_clients_with_selection(
                 opts.home_dir,
                 opts.runtime_dir,
                 opts.dry_run,
                 quiet_refresh,
+                ClientInstallSelection::Detected,
             )
             .await?;
             if had_shims {

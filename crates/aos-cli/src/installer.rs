@@ -248,23 +248,180 @@ fn clean_runtime_skill(skills_root: &Path, dry_run: bool) -> anyhow::Result<Opti
     Ok(Some(skill_path))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InstallClient {
+    Agy,
+    Claude,
+    Codex,
+    Opencode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClientInstallSelection {
+    Detected,
+    All,
+    Only(Vec<InstallClient>),
+}
+
+const ALL_INSTALL_CLIENTS: &[InstallClient] = &[
+    InstallClient::Agy,
+    InstallClient::Claude,
+    InstallClient::Codex,
+    InstallClient::Opencode,
+];
+
+pub(crate) fn parse_install_clients(raw: &[String]) -> anyhow::Result<Vec<InstallClient>> {
+    let mut out = Vec::new();
+    for item in raw {
+        for token in item.split(',') {
+            let norm = token.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            let client = match norm.as_str() {
+                "agy" | "antigravity" => InstallClient::Agy,
+                "claude" | "claude-code" => InstallClient::Claude,
+                "codex" | "codex-cli" => InstallClient::Codex,
+                "opencode" => InstallClient::Opencode,
+                other => anyhow::bail!(
+                    "unknown client '{}' (expected agy, claude, codex, or opencode)",
+                    other
+                ),
+            };
+            if !out.contains(&client) {
+                out.push(client);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn find_non_shim_executable_on_path(
+    bin: &str,
+    home_dir: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let path_env = path_env?;
+    let shim_dir = home_dir.join(".aegis").join("bin");
+    let shim_canon = std::fs::canonicalize(&shim_dir).ok();
+    for dir in std::env::split_paths(path_env) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+            continue;
+        };
+        if dir == shim_dir
+            || canon_dir == shim_dir
+            || shim_canon.as_ref() == Some(&canon_dir)
+            || dir.ends_with(".aegis/bin")
+            || canon_dir.ends_with(".aegis/bin")
+        {
+            continue;
+        }
+        let cand = canon_dir.join(bin);
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub(super) fn is_client_detected(
+    home_dir: &Path,
+    client: InstallClient,
+    path_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    let (bin_name, config_exists) = match client {
+        InstallClient::Agy => ("agy", home_dir.join(".gemini").is_dir()),
+        InstallClient::Claude => (
+            "claude",
+            home_dir.join(".claude").is_dir() || home_dir.join(".claude.json").is_file(),
+        ),
+        InstallClient::Codex => ("codex", home_dir.join(".codex").is_dir()),
+        InstallClient::Opencode => (
+            "opencode",
+            home_dir.join(".config/opencode").is_dir()
+                || home_dir.join(".opencode").is_dir()
+                || home_dir.join(".local/share/opencode").is_dir(),
+        ),
+    };
+    config_exists
+        || home_dir.join(".aegis/bin").join(bin_name).is_file()
+        || find_non_shim_executable_on_path(bin_name, home_dir, path_env).is_some()
+}
+
 pub async fn install_global_clients(
     home_dir: &Path,
     runtime_dir: &Path,
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    install_global_clients_with_options(home_dir, runtime_dir, dry_run, false).await
+    install_global_clients_with_selection(
+        home_dir,
+        runtime_dir,
+        dry_run,
+        false,
+        ClientInstallSelection::All,
+    )
+    .await
 }
 
+#[allow(dead_code)]
 pub async fn install_global_clients_with_options(
     home_dir: &Path,
     runtime_dir: &Path,
     dry_run: bool,
     quiet: bool,
 ) -> anyhow::Result<()> {
-    let bin_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aegis-os"));
+    install_global_clients_with_selection(
+        home_dir,
+        runtime_dir,
+        dry_run,
+        quiet,
+        ClientInstallSelection::All,
+    )
+    .await
+}
+
+pub(crate) async fn install_global_clients_with_selection(
+    home_dir: &Path,
+    runtime_dir: &Path,
+    dry_run: bool,
+    quiet: bool,
+    selection: ClientInstallSelection,
+) -> anyhow::Result<()> {
+    install_global_clients_with_selection_and_path(
+        home_dir,
+        runtime_dir,
+        dry_run,
+        quiet,
+        selection,
+        std::env::var_os("PATH").as_deref(),
+    )
+    .await
+}
+
+pub(super) async fn install_global_clients_with_selection_and_path(
+    home_dir: &Path,
+    runtime_dir: &Path,
+    dry_run: bool,
+    quiet: bool,
+    selection: ClientInstallSelection,
+    path_env: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<()> {
+    let bin_path = stable_aegis_exe_for_shim();
     let bin_str = bin_path.to_string_lossy().to_string();
     let rt_str = runtime_dir.to_string_lossy().to_string();
+
+    let selected: Vec<InstallClient> = match selection {
+        ClientInstallSelection::All => ALL_INSTALL_CLIENTS.to_vec(),
+        ClientInstallSelection::Only(list) => list,
+        ClientInstallSelection::Detected => ALL_INSTALL_CLIENTS
+            .iter()
+            .copied()
+            .filter(|&c| is_client_detected(home_dir, c, path_env))
+            .collect(),
+    };
 
     if !quiet {
         println!("=========================================================================");
@@ -274,9 +431,53 @@ pub async fn install_global_clients_with_options(
         println!("=========================================================================\n");
     }
 
+    if selected.is_empty() {
+        if !quiet {
+            println!("No supported AI coding clients detected (agy, claude, codex, opencode).");
+            println!("Install a supported client first, or pass `--all-clients` / `--client <id>` to pre-configure.");
+        }
+        return Ok(());
+    }
+
+    let total_steps = selected.len();
+    let mut step_idx = 0usize;
+
+    let shared_agent_prompt = r#"
+<!-- AEGIS-OS-RUNTIME-START -->
+## Aegis OS Runtime Integration (Auto-Enabled, MCP-First Enforced)
+You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Copy-on-Write shadow workspace, OS sandbox, and push-based multi-agent IPC bus:
+
+| Intent | REQUIRED Tool (`aegis-os`) | Forbidden / Gated Native Tool |
+|---|---|---|
+| Build / test / lint / git status / scripts | `proc_exec` (`mcp_aegis-os_proc_exec`; `loopback_ports` / `$AOS_DEV_PORT` / `$AOS_LOOPBACK_PORTS` for `127.0.0.1` servers) | `run_command` (denied for in-repo work) |
+| External HTTP/HTTPS requests | `egress_http_request` (host-brokered, DLP-redacted; `url` defaults `execute: true`) | `curl` / `wget` inside `proc_exec` (no outbound internet) |
+| Install npm / Python / Rust / Go packages | `pkg_install` (registry-restricted proxy; `allow_scripts` gated) | `npm install` / `pip install` without registry egress approval |
+| Run unsandboxed host sibling commands (e.g. nested sandbox/container benchmarks, simulators) | `host_exec` (enforced SessionBroker only; SHA-256 frozen bundle, human approval, scrubbed env, control-plane lock) | Nested `sandbox-exec`/`bwrap` or inline `python3 -c` inside `proc_exec` |
+| Read / write / edit / delete repo files | `fs_read`, `fs_write`, `fs_edit`, `fs_delete`, `fs_glob` | `write_file` / `edit_file` (denied for repo files) |
+| Claim / release files when collaborating | `coord_claim`, `coord_release` | Uncoordinated overlapping edits |
+| Multi-agent messaging & task handoff | `ipc_list_peers`, `ipc_send`, `ipc_request`, `ipc_reply`, `ipc_recv`, `ipc_ack`, `ipc_wait`, `ipc_task_get`, `ipc_task_list`, `ipc_task_update` | Manual user relay |
+| Land shadow changes onto host repo | `workspace_diff` -> `workspace_commit` | Direct host mutation |
+| Export binary/PDF artifacts to host | `fs_export_file` (zero-token copy from shadow) | Chunked hex/ASCII `write_file` workarounds |
+| Import external host files safely | `fs_import_file` (SHA-256 pinned import into `<agent_home>/imports/`) | Direct host `$HOME` reads bypassing isolation |
+| Switch active project directory | `workspace_switch` | Cross-directory native `write_file` / `run_command` |
+| Inspect host Git status / branches / logs | `workspace_git_inspect` (zero-prompt, DLP-redacted) | Native `.git` guessing |
+| Land shadow / commit / tag / branch / push | `workspace_git` (supports one-click `auto_commit_shadow: true`) | Native `git commit` / `git push` in `run_command` |
+| Inspect & rerun CI, PRs, Issues | `github_ci_inspect`, `github_ci_rerun`, `github_pr_inspect`, `github_pr_create`, `github_comment_create`, `github_pr_merge`, `github_issue_inspect` | Native `gh run/pr/issue` / unauthenticated curl |
+| Switch Cloud vs. Local execution mode | `runtime_configure_mode` (`mode: "cloud" \| "local"`) | Manual CLI configuration |
+| Discover & hot-bridge external MCPs | `mcp_list_installed`, `mcp_discover`, `mcp_request_install`, `mcp_hot_list_tools`, `mcp_hot_call_tool` (host setup: `aegis-os mcp ui` / `aegis-os mcp install <name>`) | Unsandboxed `npx`/`uvx` or raw credential reads |
+
+## Sandbox Scratch & Search Rules
+- **No external internet in `proc_exec`**: Use `egress_http_request` for HTTP/HTTPS and `pkg_install` for registries.
+- **Scratch files (`$TMPDIR`)**: On macOS Seatbelt, host `/tmp` and `/private/tmp` are denied — always use `$TMPDIR` (pre-created in writable agent home).
+- **Scoped searches**: Never run `find /` (it times out at 30s); use `which <tool>` or search workspace paths only, and pass `background: true` for commands >30s.
+<!-- AEGIS-OS-RUNTIME-END -->
+"#;
+
     // ------------------------------------------------------------------------
     // 1. Configure AGY (Antigravity CLI / IDE) Globally (`~/.gemini/config/`)
     // ------------------------------------------------------------------------
+    if selected.contains(&InstallClient::Agy) {
+    step_idx += 1;
     let agy_config_dir = home_dir.join(".gemini").join("config");
     let agy_mcp_path = agy_config_dir.join("mcp_config.json");
     let agy_hooks_path = agy_config_dir.join("hooks.json");
@@ -523,37 +724,6 @@ pub async fn install_global_clients_with_options(
     )
     .await?;
 
-    let shared_agent_prompt = r#"
-<!-- AEGIS-OS-RUNTIME-START -->
-## Aegis OS Runtime Integration (Auto-Enabled, MCP-First Enforced)
-You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Copy-on-Write shadow workspace, OS sandbox, and push-based multi-agent IPC bus:
-
-| Intent | REQUIRED Tool (`aegis-os` MCP) | Forbidden / Gated Native Tool |
-|---|---|---|
-| Build / test / lint / git status / scripts | `proc_exec` (`mcp_aegis-os_proc_exec`; `loopback_ports` / `$AOS_DEV_PORT` / `$AOS_LOOPBACK_PORTS` for `127.0.0.1` servers) | `run_command` (denied for in-repo work) |
-| External HTTP/HTTPS requests | `egress_http_request` (host-brokered, DLP-redacted; `url` defaults `execute: true`) | `curl` / `wget` inside `proc_exec` (no outbound internet) |
-| Install npm / Python / Rust / Go packages | `pkg_install` (registry-restricted proxy; `allow_scripts` gated) | `npm install` / `pip install` without registry egress approval |
-| Run unsandboxed host sibling commands (e.g. nested sandbox/container benchmarks, simulators) | `host_exec` (enforced SessionBroker only; SHA-256 frozen bundle, human approval, scrubbed env, control-plane lock) | Nested `sandbox-exec`/`bwrap` or inline `python3 -c` inside `proc_exec` |
-| Read / write / edit / delete repo files | `fs_read`, `fs_write`, `fs_edit`, `fs_delete`, `fs_glob` | `write_file` / `edit_file` (denied for repo files) |
-| Claim / release files when collaborating | `coord_claim`, `coord_release` | Uncoordinated overlapping edits |
-| Multi-agent messaging & task handoff | `ipc_list_peers`, `ipc_send`, `ipc_request`, `ipc_reply`, `ipc_recv`, `ipc_ack`, `ipc_wait`, `ipc_task_get`, `ipc_task_list`, `ipc_task_update` | Manual user relay |
-| Land shadow changes onto host repo | `workspace_diff` -> `workspace_commit` | Direct host mutation |
-| Export binary/PDF artifacts to host | `fs_export_file` (zero-token copy from shadow) | Chunked hex/ASCII `write_file` workarounds |
-| Import external host files safely | `fs_import_file` (SHA-256 pinned import into `<agent_home>/imports/`) | Direct host `$HOME` reads bypassing isolation |
-| Switch active project directory | `workspace_switch` | Cross-directory native `write_file` / `run_command` |
-| Inspect host Git status / branches / logs | `workspace_git_inspect` (zero-prompt, DLP-redacted) | Native `.git` guessing |
-| Land shadow / commit / tag / branch / push | `workspace_git` (supports one-click `auto_commit_shadow: true`) | Native `git commit` / `git push` in `run_command` |
-| Inspect & rerun CI, PRs, Issues | `github_ci_inspect`, `github_ci_rerun`, `github_pr_inspect`, `github_pr_create`, `github_comment_create`, `github_pr_merge`, `github_issue_inspect` | Native `gh run/pr/issue` / unauthenticated curl |
-| Switch Cloud vs. Local execution mode | `runtime_configure_mode` (`mode: "cloud" \| "local"`) | Manual CLI configuration |
-| Discover & hot-bridge external MCPs | `mcp_list_installed`, `mcp_discover`, `mcp_request_install`, `mcp_hot_list_tools`, `mcp_hot_call_tool` (host setup: `aegis-os mcp ui` / `aegis-os mcp install <name>`) | Unsandboxed `npx`/`uvx` or raw credential reads |
-
-## Sandbox Scratch & Search Rules
-- **No external internet in `proc_exec`**: Use `egress_http_request` for HTTP/HTTPS and `pkg_install` for registries.
-- **Scratch files (`$TMPDIR`)**: On macOS Seatbelt, host `/tmp` and `/private/tmp` are denied — always use `$TMPDIR` (pre-created in writable agent home).
-- **Scoped searches**: Never run `find /` (it times out at 30s); use `which <tool>` or search workspace paths only, and pass `background: true` for commands >30s.
-<!-- AEGIS-OS-RUNTIME-END -->
-"#;
-
     let agy_skills_root = agy_config_dir.join("skills");
     if !dry_run {
         tokio::fs::create_dir_all(&agy_config_dir).await?;
@@ -566,7 +736,7 @@ You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Co
     let rescued_oauth = !dry_run
         && crate::launcher::backfill_host_agy_credentials_from_sessions(runtime_dir, home_dir);
     if !quiet {
-        println!("[1/4] AGY (Antigravity) configured:");
+        println!("[{step_idx}/{total_steps}] AGY (Antigravity) configured:");
         println!("      - MCP Server:  {}", agy_mcp_path.display());
         println!("      - Auto-Hooks:  {}", agy_hooks_path.display());
         println!(
@@ -584,10 +754,13 @@ You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Co
             );
         }
     }
+    }
 
     // ------------------------------------------------------------------------
     // 2. Configure Claude Code Globally (`~/.claude.json` & `~/.claude/settings.json`)
     // ------------------------------------------------------------------------
+    if selected.contains(&InstallClient::Claude) {
+    step_idx += 1;
     let claude_mcp_path = home_dir.join(".claude.json");
     let claude_dir = home_dir.join(".claude");
     let claude_settings_path = claude_dir.join("settings.json");
@@ -742,7 +915,7 @@ You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Co
     }
     let claude_skill_path = install_runtime_skill(&claude_skills_root, dry_run).await?;
     if !quiet {
-        println!("\n[2/4] Claude Code (`claude`) configured:");
+        println!("\n[{step_idx}/{total_steps}] Claude Code (`claude`) configured:");
         println!("      - MCP Server:  {}", claude_mcp_path.display());
         println!(
             "      - Auto-Allow:  {} ({} `mcp__aegis-os__*` rules)",
@@ -752,10 +925,13 @@ You are running inside the **Aegis OS Runtime (`aegis-os`)** with an isolated Co
         println!("      - Global Rule: {}", claude_md_path.display());
         println!("      - Runtime Skill: {}", claude_skill_path.display());
     }
+    }
 
     // ------------------------------------------------------------------------
     // 3. Configure OpenAI Codex CLI Globally (`~/.codex/config.toml` & `~/.codex/AGENTS.md`)
     // ------------------------------------------------------------------------
+    if selected.contains(&InstallClient::Codex) {
+    step_idx += 1;
     let codex_dir = home_dir.join(".codex");
     let codex_toml_path = codex_dir.join("config.toml");
     let codex_agents_md = codex_dir.join("AGENTS.md");
@@ -789,15 +965,18 @@ startup_timeout_sec = 30
     }
     let codex_skill_path = install_runtime_skill(&codex_skills_root, dry_run).await?;
     if !quiet {
-        println!("\n[3/4] OpenAI Codex (`codex`) configured:");
+        println!("\n[{step_idx}/{total_steps}] OpenAI Codex (`codex`) configured:");
         println!("      - MCP Server:  {}", codex_toml_path.display());
         println!("      - Global Rule: {}", codex_agents_md.display());
         println!("      - Runtime Skill: {}", codex_skill_path.display());
+    }
     }
 
     // ------------------------------------------------------------------------
     // 4. Configure OpenCode (`~/.config/opencode/opencode.json`)
     // ------------------------------------------------------------------------
+    if selected.contains(&InstallClient::Opencode) {
+    step_idx += 1;
     let opencode_dir = home_dir.join(".config").join("opencode");
     let opencode_json = opencode_dir.join("opencode.json");
     let opencode_jsonc = opencode_dir.join("opencode.jsonc");
@@ -816,7 +995,7 @@ startup_timeout_sec = 30
     if opencode_jsonc.exists() && !opencode_json.exists() {
         if !quiet {
             println!(
-                "\n[4/4] OpenCode uses {}; Aegis left it untouched. Add the `aegis-os` MCP server \
+                "\n[{step_idx}/{total_steps}] OpenCode uses {}; Aegis left it untouched. Add the `aegis-os` MCP server \
              manually or rename it to opencode.json.",
                 opencode_jsonc.display()
             );
@@ -876,12 +1055,13 @@ startup_timeout_sec = 30
             .await?;
         }
         if !quiet {
-            println!("\n[4/4] OpenCode (`opencode`) configured:");
+            println!("\n[{step_idx}/{total_steps}] OpenCode (`opencode`) configured:");
             println!("      - MCP Server:  {}", opencode_json.display());
             println!("      - Global Rule: {}", opencode_agents.display());
             println!("      - Aegis Plugin: {}", opencode_plugin.display());
             println!("      - Runtime Skill: {}", opencode_skill_path.display());
         }
+    }
     }
 
     if !quiet {
@@ -897,6 +1077,8 @@ startup_timeout_sec = 30
 
 const PATH_BLOCK_START: &str = "# >>> aegis-os PATH >>>";
 const PATH_BLOCK_END: &str = "# <<< aegis-os PATH <<<";
+const INSTALL_PATH_BLOCK_START: &str = "# >>> aegis-os install PATH >>>";
+const INSTALL_PATH_BLOCK_END: &str = "# <<< aegis-os install PATH <<<";
 
 #[allow(dead_code)]
 fn install_shell_path_block(
@@ -943,7 +1125,11 @@ fn install_shell_path_block_with_options(
     for (path, block) in candidates {
         let existing = std::fs::read_to_string(&path)
             .with_context(|| format!("reading shell RC file {}", path.display()))?;
-        if existing.contains(PATH_BLOCK_START) {
+        let install_after_shim = existing
+            .find(PATH_BLOCK_START)
+            .zip(existing.find(INSTALL_PATH_BLOCK_START))
+            .is_some_and(|(shim_pos, install_pos)| install_pos > shim_pos);
+        if existing.contains(PATH_BLOCK_START) && !install_after_shim {
             updated_any = true;
             continue;
         }
@@ -954,7 +1140,11 @@ fn install_shell_path_block_with_options(
             updated_any = true;
             continue;
         }
-        let mut updated = existing;
+        let mut updated = if install_after_shim {
+            strip_all_marked_blocks(&existing, PATH_BLOCK_START, PATH_BLOCK_END).unwrap_or(existing)
+        } else {
+            existing
+        };
         if !updated.ends_with('\n') && !updated.is_empty() {
             updated.push('\n');
         }
@@ -1603,6 +1793,7 @@ mod install_tests {
             );
         }
 
+        // Non-target / non-cargo-bin binary inside a cloned repo must still use SignedRelease.
         assert_eq!(
             detect_install_method(
                 Path::new("/Users/dev/.local/bin/aegis-os"),
@@ -1611,9 +1802,23 @@ mod install_tests {
                 None
             )
             .unwrap(),
+            InstallMethod::SignedRelease {
+                exe: PathBuf::from("/Users/dev/.local/bin/aegis-os")
+            }
+        );
+
+        // Cargo-installed binary inside `~/.cargo/bin/` while cwd is repo auto-detects Source.
+        assert_eq!(
+            detect_install_method(
+                Path::new("/Users/dev/.cargo/bin/aegis-os"),
+                &fake_repo,
+                "auto",
+                None
+            )
+            .unwrap(),
             InstallMethod::Source {
                 repo_dir: std::fs::canonicalize(&fake_repo).unwrap_or_else(|_| fake_repo.clone()),
-                exe: PathBuf::from("/Users/dev/.local/bin/aegis-os")
+                exe: PathBuf::from("/Users/dev/.cargo/bin/aegis-os")
             }
         );
 
@@ -2305,6 +2510,112 @@ mod install_tests {
             let text = std::fs::read_to_string(home.join(rc)).unwrap();
             assert!(!text.contains(PATH_BLOCK_START), "{rc} still contains PATH block");
         }
+    }
+
+    #[tokio::test]
+    async fn client_detection_installs_only_detected_or_explicit_clients() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_home = tmp.path().join("empty_home");
+        let rt_empty = empty_home.join(".aegis");
+        std::fs::create_dir_all(&empty_home).unwrap();
+
+        // Brand-new empty home with no detected clients creates no client dotdirs.
+        super::install_global_clients_with_selection_and_path(
+            &empty_home,
+            &rt_empty,
+            false,
+            true,
+            super::ClientInstallSelection::Detected,
+            Some(std::ffi::OsStr::new("")),
+        )
+        .await
+        .unwrap();
+        assert!(!empty_home.join(".gemini").exists());
+        assert!(!empty_home.join(".claude").exists());
+        assert!(!empty_home.join(".claude.json").exists());
+        assert!(!empty_home.join(".codex").exists());
+        assert!(!empty_home.join(".config/opencode").exists());
+
+        // Explicit `--client claude` configures only Claude.
+        let parsed = super::parse_install_clients(&["claude".to_string()]).unwrap();
+        super::install_global_clients_with_selection_and_path(
+            &empty_home,
+            &rt_empty,
+            false,
+            true,
+            super::ClientInstallSelection::Only(parsed),
+            Some(std::ffi::OsStr::new("")),
+        )
+        .await
+        .unwrap();
+        assert!(empty_home.join(".claude.json").is_file());
+        assert!(empty_home.join(".claude/settings.json").is_file());
+        assert!(!empty_home.join(".gemini").exists());
+        assert!(!empty_home.join(".codex").exists());
+        assert!(!empty_home.join(".config/opencode").exists());
+
+        // Detected mode configures client present on PATH (codex) or via config dir (agy), skipping others.
+        let det_home = tmp.path().join("det_home");
+        let rt_det = det_home.join(".aegis");
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(det_home.join(".gemini")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_codex = bin_dir.join("codex");
+        std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        super::install_global_clients_with_selection_and_path(
+            &det_home,
+            &rt_det,
+            false,
+            true,
+            super::ClientInstallSelection::Detected,
+            Some(bin_dir.as_os_str()),
+        )
+        .await
+        .unwrap();
+        assert!(det_home.join(".gemini/config/mcp_config.json").is_file());
+        assert!(det_home.join(".codex/config.toml").is_file());
+        assert!(!det_home.join(".claude.json").exists());
+        assert!(!det_home.join(".config/opencode").exists());
+    }
+
+    #[test]
+    fn shell_path_block_reorders_after_install_block_and_uninstall_cleans_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let zshrc = home.join(".zshrc");
+        std::fs::write(
+            &zshrc,
+            format!(
+                "export EDITOR=vim\n{}\nexport PATH='/old/.aegis/bin':$PATH\n{}\n{}\nexport PATH='/home/u/.local/bin':\"$PATH\"\n{}\n",
+                PATH_BLOCK_START,
+                super::PATH_BLOCK_END,
+                super::INSTALL_PATH_BLOCK_START,
+                super::INSTALL_PATH_BLOCK_END
+            ),
+        )
+        .unwrap();
+
+        let shim = home.join(".aegis/bin");
+        assert!(install_shell_path_block(home, &shim, false).unwrap());
+        let after = std::fs::read_to_string(&zshrc).unwrap();
+        let install_pos = after.find(super::INSTALL_PATH_BLOCK_START).unwrap();
+        let shim_pos = after.find(PATH_BLOCK_START).unwrap();
+        assert!(
+            shim_pos > install_pos,
+            "shim PATH block must follow install PATH block so ~/.aegis/bin stays first:\n{after}"
+        );
+
+        let modified = super::remove_shell_path_block(home, false).unwrap();
+        assert_eq!(modified.len(), 1);
+        let cleaned = std::fs::read_to_string(&zshrc).unwrap();
+        assert!(!cleaned.contains(PATH_BLOCK_START));
+        assert!(!cleaned.contains(super::INSTALL_PATH_BLOCK_START));
+        assert!(cleaned.contains("export EDITOR=vim"));
     }
 
     use std::path::{Path, PathBuf};

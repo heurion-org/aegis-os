@@ -77,10 +77,11 @@ use session_ops::*;
 pub(crate) use artifacts::{artifacts_fetch, artifacts_list, publish, verify};
 pub(crate) use session_ops::{
     agent_doctor, agent_list, approval_evidence, cmd_sessions_compact, cmd_sessions_rm,
-    commit_with_expected_hash, commit_with_options, compact_session_dir, detect_profile, diff,
-    discard, find_in_path, inspect_session_disk, last, relax_session_readonly_shims,
-    remove_session_vault_cow, resolved_verify_command, sanitize_terminal_line,
-    session_running_liveness, status, why, workspace_profile_name, SessionDiskInfo,
+    commit_with_expected_hash, commit_with_full_options, compact_session_dir,
+    detect_profile, diff, discard, discard_with_options, find_in_path, inspect_session_disk, last,
+    relax_session_readonly_shims, remove_session_vault_cow, resolved_verify_command,
+    sanitize_terminal_line, session_running_liveness, status, why, workspace_profile_name,
+    SessionDiskInfo,
 };
 #[cfg(feature = "desktop-daemon")]
 pub(crate) use session_ops::{list_sessions_for_workspace, load_session_by_id};
@@ -274,7 +275,9 @@ pub(crate) struct RunEgressOptions {
     pub share: bool,
     pub local_only: bool,
     pub detach: bool,
+    pub exit_code_on_changes: bool,
     pub internal_detached_host: bool,
+    pub internal_session_id: Option<String>,
     pub via: Option<String>,
     pub via_from_env: bool,
     pub model: Option<String>,
@@ -377,6 +380,7 @@ pub(super) struct LauncherPlan {
     command: Vec<String>,
     session_id: String,
     extra_path: Option<String>,
+    toolchain_paths: Vec<String>,
 }
 
 pub(super) fn push_dir_chain(args: &mut Vec<String>, path: &Path) {
@@ -553,7 +557,9 @@ impl LauncherPlan {
             format!("{TOOLCHAIN_STAGE}/cargo/bin"),
             format!("{TOOLCHAIN_STAGE}/bun/bin"),
             format!("{TOOLCHAIN_STAGE}/volta/bin"),
-            format!("{TOOLCHAIN_STAGE}/nvm/versions"),
+        ]);
+        path.extend(self.toolchain_paths.iter().cloned());
+        path.extend([
             "/home/linuxbrew/.linuxbrew/bin".to_string(),
             "/home/linuxbrew/.linuxbrew/sbin".to_string(),
             "/run/current-system/sw/bin".to_string(),
@@ -566,18 +572,19 @@ impl LauncherPlan {
         ]);
         path.dedup();
 
+        let agent_tmp = format!("{AGENT_STAGE}/tmp");
         let mut envs = vec![
             ("HOME".to_string(), AGENT_STAGE.to_string()),
-            ("TMPDIR".to_string(), "/tmp".to_string()),
-            ("TMP".to_string(), "/tmp".to_string()),
-            ("TEMP".to_string(), "/tmp".to_string()),
+            ("TMPDIR".to_string(), agent_tmp.clone()),
+            ("TMP".to_string(), agent_tmp.clone()),
+            ("TEMP".to_string(), agent_tmp.clone()),
             ("PATH".to_string(), path.join(":")),
             ("XDG_CONFIG_HOME".to_string(), format!("{AGENT_STAGE}/.config")),
             ("XDG_DATA_HOME".to_string(), format!("{AGENT_STAGE}/.local/share")),
             ("XDG_STATE_HOME".to_string(), format!("{AGENT_STAGE}/.local/state")),
             ("XDG_CACHE_HOME".to_string(), format!("{AGENT_STAGE}/.cache")),
             ("XDG_RUNTIME_DIR".to_string(), format!("{AGENT_STAGE}/.run")),
-            ("CLAUDE_CODE_TMPDIR".to_string(), "/tmp".to_string()),
+            ("CLAUDE_CODE_TMPDIR".to_string(), agent_tmp),
             ("HERMES_HOME".to_string(), format!("{AGENT_STAGE}/.hermes")),
             ("HERMES_DISABLE_LAZY_INSTALLS".to_string(), "1".to_string()),
             ("CARGO_HOME".to_string(), format!("{AGENT_STAGE}/.cargo")),
@@ -1123,7 +1130,17 @@ impl PreparedSession {
             req.command,
             req.egress_opts,
         )?;
-        let session_id = format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let session_id = match req.egress_opts.internal_session_id.as_deref() {
+            Some(id)
+                if !id.is_empty()
+                    && !id.contains('/')
+                    && !id.contains('\\')
+                    && !id.contains("..") =>
+            {
+                id.to_string()
+            }
+            _ => format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        };
         let session_dir = req.runtime_dir.join("sessions").join(&session_id);
         let agent_home = session_dir.join("agent_home");
         std::fs::create_dir_all(&agent_home)?;
@@ -1167,6 +1184,7 @@ impl PreparedSession {
                 ".cargo/registry",
                 ".cargo/git",
                 ".rustup/toolchains",
+                "tmp",
             ],
             Some(SandboxBackend::MacOsSeatbelt) | None => {
                 &[".run", ".cache", ".local/share", ".local/state", "tmp"]
@@ -1256,6 +1274,7 @@ impl PreparedSession {
                 host_project: req.project,
                 shadow: &self.shadow,
                 telemetry,
+                exit_code_on_changes: req.egress_opts.exit_code_on_changes,
             },
         )
         .await
@@ -1276,6 +1295,16 @@ pub(crate) async fn run_with_options(
     if egress_opts.detach && !egress_opts.internal_detached_host {
         return spawn_detached_run_host(runtime_dir).await;
     }
+    if !egress_opts.internal_detached_host
+        && !egress_opts.isolated
+        && !enforcement.eq_ignore_ascii_case("isolated")
+        && !enforcement.eq_ignore_ascii_case("unsandboxed")
+        && classify_host_lifecycle_subcommand(command).is_none()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        return run_interactive_pty_via_detached_host(runtime_dir).await;
+    }
     let host_home = host_home()?;
     run_inner(RunInnerParams {
         workspace,
@@ -1291,24 +1320,21 @@ pub(crate) async fn run_with_options(
     .await
 }
 
-async fn spawn_detached_run_host(runtime_dir: &Path) -> anyhow::Result<i32> {
-    let exe = std::env::current_exe().context("locating current aegis-os executable")?;
-    let sessions_dir = runtime_dir.join("sessions");
-    let before: std::collections::HashSet<String> = std::fs::read_dir(&sessions_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-
+fn build_detached_host_args(session_id: &str) -> Vec<std::ffi::OsString> {
     let mut child_args: Vec<std::ffi::OsString> = Vec::new();
     let mut inserted_internal = false;
     let mut after_double_dash = false;
+    let mut skip_next_session_id = false;
     for arg in std::env::args_os().skip(1) {
+        if skip_next_session_id {
+            skip_next_session_id = false;
+            continue;
+        }
         if !after_double_dash && arg == "--" {
             if !inserted_internal {
                 child_args.push("--internal-detached-host".into());
+                child_args.push("--internal-session-id".into());
+                child_args.push(session_id.into());
                 inserted_internal = true;
             }
             after_double_dash = true;
@@ -1318,18 +1344,33 @@ async fn spawn_detached_run_host(runtime_dir: &Path) -> anyhow::Result<i32> {
         if !after_double_dash && arg == "--detach" {
             continue;
         }
+        if !after_double_dash && arg == "--internal-session-id" {
+            skip_next_session_id = true;
+            continue;
+        }
         if !after_double_dash && !inserted_internal && arg == "run" {
             child_args.push(arg);
             child_args.push("--internal-detached-host".into());
+            child_args.push("--internal-session-id".into());
+            child_args.push(session_id.into());
             inserted_internal = true;
             continue;
         }
         child_args.push(arg);
     }
+    child_args
+}
+
+fn spawn_detached_host_process(
+    runtime_dir: &Path,
+    session_id: &str,
+) -> anyhow::Result<(std::process::Child, PathBuf)> {
+    let exe = std::env::current_exe().context("locating current aegis-os executable")?;
+    let child_args = build_detached_host_args(session_id);
 
     let logs_dir = runtime_dir.join("logs");
     std::fs::create_dir_all(&logs_dir)?;
-    let log_path = logs_dir.join(format!("detached-{}.log", chrono::Utc::now().timestamp_millis()));
+    let log_path = logs_dir.join(format!("detached-{session_id}.log"));
     let stdout_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1350,41 +1391,98 @@ async fn spawn_detached_run_host(runtime_dir: &Path) -> anyhow::Result<i32> {
             Ok(())
         });
     }
-    let _child = cmd.spawn().context("spawning detached background session")?;
+    let child = cmd.spawn().context("spawning detached background session")?;
+    Ok((child, log_path))
+}
 
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut found_sid: Option<String> = None;
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if before.contains(&name) {
-                    continue;
-                }
-                let sjson = entry.path().join("session.json");
-                let sock = entry.path().join("pty.sock");
-                if sjson.exists() && sock.exists() {
-                    found_sid = Some(name);
-                    break;
-                }
-            }
+async fn spawn_detached_run_host(runtime_dir: &Path) -> anyhow::Result<i32> {
+    let session_id = format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let (mut child, log_path) = spawn_detached_host_process(runtime_dir, &session_id)?;
+
+    if let Ok(Some(status)) = child.try_wait() {
+        let log_tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if !log_tail.trim().is_empty() {
+            eprint!("{log_tail}");
         }
-        if found_sid.is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        return Ok(exit_code(status));
     }
 
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "status": "detached",
-            "session_id": found_sid,
+            "session_id": session_id,
             "log_file": log_path.display().to_string(),
-            "attach_cmd": found_sid.as_deref().map(|s| format!("aegis-os attach {}", s)),
+            "attach_cmd": format!("aegis-os attach {session_id}"),
         }))?
     );
     Ok(0)
+}
+
+fn flush_log_tail_to_stderr(log_path: &Path, offset: &mut u64) {
+    use std::io::{Read, Seek};
+    let Ok(mut file) = std::fs::File::open(log_path) else {
+        return;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return;
+    };
+    if len <= *offset {
+        return;
+    }
+    if file.seek(std::io::SeekFrom::Start(*offset)).is_err() {
+        return;
+    }
+    let mut buf = Vec::with_capacity((len - *offset) as usize);
+    if file.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+        *offset += buf.len() as u64;
+        let mut stderr = std::io::stderr();
+        let _ = stderr.write_all(&buf);
+        let _ = stderr.flush();
+    }
+}
+
+async fn run_interactive_pty_via_detached_host(runtime_dir: &Path) -> anyhow::Result<i32> {
+    let session_id = format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let (mut child, log_path) = spawn_detached_host_process(runtime_dir, &session_id)?;
+    let sock_path = runtime_dir.join("sessions").join(&session_id).join("pty.sock");
+    let mut log_offset = 0u64;
+
+    let startup_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        flush_log_tail_to_stderr(&log_path, &mut log_offset);
+        if sock_path.exists() {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            flush_log_tail_to_stderr(&log_path, &mut log_offset);
+            return Ok(exit_code(status));
+        }
+        if tokio::time::Instant::now() >= startup_deadline {
+            flush_log_tail_to_stderr(&log_path, &mut log_offset);
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "timed out waiting for session '{}' PTY socket at {}",
+                session_id,
+                sock_path.display()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    flush_log_tail_to_stderr(&log_path, &mut log_offset);
+    match run_local_pty_socket_client(&session_id, &sock_path).await? {
+        LocalPtyClientOutcome::Detached => Ok(0),
+        LocalPtyClientOutcome::Exited(maybe_code) => {
+            let status_res = tokio::task::spawn_blocking(move || child.wait()).await?;
+            flush_log_tail_to_stderr(&log_path, &mut log_offset);
+            match status_res {
+                Ok(st) => Ok(exit_code(st)),
+                Err(_) => Ok(maybe_code.unwrap_or(1)),
+            }
+        }
+    }
 }
 
 
@@ -2021,6 +2119,8 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
     fds.extend(resolv_conf_mounts()?);
     fds.extend(nixos_mounts()?);
 
+    let toolchain_paths =
+        resolve_toolchain_path_entries(host_home, std::env::var("PATH").ok().as_deref());
     let plan = LauncherPlan {
         bwrap: bwrap.clone(),
         project: project.to_path_buf(),
@@ -2031,6 +2131,7 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
         command,
         session_id: prepared.session_id.clone(),
         extra_path,
+        toolchain_paths,
     };
 
     let (launcher_pid, launcher_start_time) = current_launcher_process_info();
@@ -2204,6 +2305,7 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
                 host_project: project,
                 shadow: &prepared.shadow,
                 telemetry: exit_telemetry.as_ref(),
+                exit_code_on_changes: egress_opts.exit_code_on_changes,
             },
             &share_opts,
         )
@@ -3148,6 +3250,7 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
         host_project: project,
         shadow: &shadow,
         telemetry: Some(&exit_telemetry),
+        exit_code_on_changes: egress_opts.exit_code_on_changes,
     };
     if egress_opts.internal_detached_host
         || (std::io::stdin().is_terminal() && std::io::stdout().is_terminal())

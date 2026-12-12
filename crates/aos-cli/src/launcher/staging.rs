@@ -1212,8 +1212,11 @@ pub(super) fn collect_project_configs(project: &Path, shadow: &Path) -> anyhow::
     let mut mounts = Vec::new();
     for rel_dir in RO_PROJECT_CONFIG_DIRS {
         let staged_dir = shadow.join(rel_dir);
-        std::fs::create_dir_all(&staged_dir)?;
-        mounts.push(fd_mount(&staged_dir, project.join(rel_dir), true)?);
+        if std::fs::symlink_metadata(&staged_dir)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+        {
+            mounts.push(fd_mount(&staged_dir, project.join(rel_dir), true)?);
+        }
     }
     for rel in PROJECT_PROTECTED_CONFIGS {
         if rel
@@ -1261,6 +1264,9 @@ pub(super) fn collect_toolchains(host_home: &Path) -> anyhow::Result<Vec<FdMount
     // mount ~/.cargo or ~/.local wholesale: credentials.toml, keyrings and app state live there.
     for (rel, dest) in [
         (".local/bin", format!("{TOOLCHAIN_STAGE}/local/bin")),
+        (".local/share/uv", format!("{AGENT_STAGE}/.local/share/uv")),
+        (".local/share/fnm", format!("{AGENT_STAGE}/.local/share/fnm")),
+        (".local/share/mise", format!("{AGENT_STAGE}/.local/share/mise")),
         (".cargo/bin", format!("{TOOLCHAIN_STAGE}/cargo/bin")),
         (".cargo/registry", format!("{AGENT_STAGE}/.cargo/registry")),
         (".cargo/git", format!("{AGENT_STAGE}/.cargo/git")),
@@ -1271,6 +1277,11 @@ pub(super) fn collect_toolchains(host_home: &Path) -> anyhow::Result<Vec<FdMount
         (".volta/tools", format!("{TOOLCHAIN_STAGE}/volta/tools")),
         (".nvm/versions", format!("{TOOLCHAIN_STAGE}/nvm/versions")),
         (".npm/_cacache", format!("{TOOLCHAIN_STAGE}/npm/cache")),
+        ("go/bin", format!("{TOOLCHAIN_STAGE}/go/bin")),
+        (".pyenv/shims", format!("{TOOLCHAIN_STAGE}/pyenv/shims")),
+        (".pyenv/versions", format!("{AGENT_STAGE}/.pyenv/versions")),
+        (".fnm", format!("{TOOLCHAIN_STAGE}/fnm")),
+        (".mise", format!("{TOOLCHAIN_STAGE}/mise")),
     ] {
         let host = host_home.join(rel);
         if host.exists() {
@@ -1301,6 +1312,147 @@ pub(super) fn collect_toolchains(host_home: &Path) -> anyhow::Result<Vec<FdMount
     Ok(mounts)
 }
 
+fn parse_semver_tuple(ver: &str) -> (u64, u64, u64, String) {
+    let trimmed = ver.trim().trim_start_matches('v');
+    let mut parts = trimmed.split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|s| s.split(['-', '+']).next())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (major, minor, patch, ver.to_string())
+}
+
+pub(super) fn resolve_nvm_node_bin(host_home: &Path, host_path: Option<&str>) -> Option<String> {
+    let node_versions_dir = host_home.join(".nvm/versions/node");
+    if !node_versions_dir.is_dir() {
+        return None;
+    }
+    // 1. Prefer the active nvm version already on the host PATH.
+    if let Some(raw_path) = host_path {
+        for entry in std::env::split_paths(raw_path) {
+            let s = entry.to_string_lossy();
+            if let Some(pos) = s.find(".nvm/versions/node/") {
+                let after = &s[pos + ".nvm/versions/node/".len()..];
+                if let Some((ver, rest)) = after.split_once('/') {
+                    if !ver.is_empty()
+                        && (rest == "bin" || rest.starts_with("bin/"))
+                        && node_versions_dir.join(ver).join("bin").is_dir()
+                    {
+                        return Some(format!("{TOOLCHAIN_STAGE}/nvm/versions/node/{ver}/bin"));
+                    }
+                }
+            }
+        }
+    }
+    let mut versions: Vec<String> = std::fs::read_dir(&node_versions_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_dir() && p.join("bin").is_dir() {
+                e.file_name().into_string().ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    if versions.is_empty() {
+        return None;
+    }
+    versions.sort_by_key(|v| parse_semver_tuple(v));
+    // 2. Check `~/.nvm/alias/default` if present.
+    if let Ok(default_alias) = std::fs::read_to_string(host_home.join(".nvm/alias/default")) {
+        let alias = default_alias.trim();
+        if !alias.is_empty() {
+            if let Some(exact) = versions.iter().rev().find(|v| v.as_str() == alias) {
+                return Some(format!("{TOOLCHAIN_STAGE}/nvm/versions/node/{exact}/bin"));
+            }
+            let alias_norm = alias.trim_start_matches('v');
+            if let Some(prefixed) = versions.iter().rev().find(|v| {
+                let vn = v.trim_start_matches('v');
+                vn == alias_norm || vn.starts_with(&format!("{alias_norm}."))
+            }) {
+                return Some(format!("{TOOLCHAIN_STAGE}/nvm/versions/node/{prefixed}/bin"));
+            }
+        }
+    }
+    // 3. Fallback to highest installed node version.
+    versions
+        .last()
+        .map(|ver| format!("{TOOLCHAIN_STAGE}/nvm/versions/node/{ver}/bin"))
+}
+
+pub(super) fn resolve_toolchain_path_entries(
+    host_home: &Path,
+    host_path: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(nvm_bin) = resolve_nvm_node_bin(host_home, host_path) {
+        out.push(nvm_bin);
+    }
+    if host_home.join("go/bin").is_dir() {
+        out.push(format!("{TOOLCHAIN_STAGE}/go/bin"));
+    }
+    if host_home.join(".local/share/uv").is_dir() {
+        if host_home.join(".local/share/uv/bin").is_dir() {
+            out.push(format!("{AGENT_STAGE}/.local/share/uv/bin"));
+        } else {
+            out.push(format!("{AGENT_STAGE}/.local/share/uv"));
+        }
+    }
+    if host_home.join(".pyenv/shims").is_dir() {
+        out.push(format!("{TOOLCHAIN_STAGE}/pyenv/shims"));
+    }
+    if host_home.join(".fnm").is_dir() {
+        if host_home.join(".fnm/aliases/default/bin").is_dir() {
+            out.push(format!("{TOOLCHAIN_STAGE}/fnm/aliases/default/bin"));
+        } else if host_home.join(".fnm/bin").is_dir() {
+            out.push(format!("{TOOLCHAIN_STAGE}/fnm/bin"));
+        } else if let Ok(entries) = std::fs::read_dir(host_home.join(".fnm/node-versions")) {
+            let mut vers: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    if p.join("installation/bin").is_dir() {
+                        e.file_name().into_string().ok()
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            vers.sort_by_key(|v| parse_semver_tuple(v));
+            if let Some(ver) = vers.last() {
+                out.push(format!(
+                    "{TOOLCHAIN_STAGE}/fnm/node-versions/{ver}/installation/bin"
+                ));
+            }
+        }
+    }
+    if host_home.join(".local/share/fnm/aliases/default/bin").is_dir() {
+        out.push(format!("{AGENT_STAGE}/.local/share/fnm/aliases/default/bin"));
+    }
+    if host_home.join(".mise/shims").is_dir() {
+        out.push(format!("{TOOLCHAIN_STAGE}/mise/shims"));
+    } else if host_home.join(".mise/bin").is_dir() {
+        out.push(format!("{TOOLCHAIN_STAGE}/mise/bin"));
+    } else if host_home.join(".mise").is_dir() {
+        out.push(format!("{TOOLCHAIN_STAGE}/mise"));
+    }
+    if host_home.join(".local/share/mise/shims").is_dir() {
+        out.push(format!("{AGENT_STAGE}/.local/share/mise/shims"));
+    }
+    out
+}
+
 pub(crate) fn install_git_shim(agent_home: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let dir = agent_home.join(".aegis-bin");
@@ -1314,22 +1466,73 @@ real="${AOS_REAL_GIT:-/usr/bin/git}"
 if [ ! -x "$real" ]; then
   real="/bin/git"
 fi
-# 2. Reject any `-c`, `--config-env`, `--exec-path`, or `--upload-pack` flag anywhere on the command line.
+is_safe_ro_git_config() {
+  case "$1" in
+    *[[:space:]\*\?\[]*) return 1 ;;
+    diff.external=*|diff.*.command=*|diff.*.textconv=*) return 1 ;;
+    color.*=*) return 0 ;;
+    core.quotepath=*|core.quotePath=*) return 0 ;;
+    diff.algorithm=*|diff.context=*|diff.interHunkContext=*|diff.mnemonicPrefix=*|diff.noPrefix=*|diff.noprefix=*|diff.renames=*|diff.renameLimit=*|diff.statGraphWidth=*|diff.wordRegex=*|diff.colorMoved=*|diff.colorMovedWS=*|diff.submodule=*|diff.wsErrorHighlight=*|diff.indentHeuristic=*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# 2. Reject unsafe `-c`, `--config-env`, `--exec-path`, or `--upload-pack` flags anywhere on the command line.
+expect_c=0
 for arg in "$@"; do
+  if [ "$expect_c" -eq 1 ]; then
+    expect_c=0
+    if ! is_safe_ro_git_config "$arg"; then
+      echo "aos: git config/exec override flag '-c $arg' is forbidden in enforced mode." >&2
+      exit 126
+    fi
+    continue
+  fi
   case "$arg" in
-    -c|-c*|--config-env|--config-env=*|--exec-path|--exec-path=*|--upload-pack|--upload-pack=*)
+    -c)
+      expect_c=1
+      ;;
+    -c*)
+      cfg="${arg#-c}"
+      if ! is_safe_ro_git_config "$cfg"; then
+        echo "aos: git config/exec override flag '$arg' is forbidden in enforced mode." >&2
+        exit 126
+      fi
+      ;;
+    --config-env|--config-env=*|--exec-path|--exec-path=*|--upload-pack|--upload-pack=*)
       echo "aos: git config/exec override flag '$arg' is forbidden in enforced mode." >&2
       exit 126
       ;;
   esac
 done
-# 3. Allow benign global flags (`-C <dir>`, `--no-pager`, `--no-optional-locks`) before the subcommand.
+if [ "$expect_c" -eq 1 ]; then
+  echo "aos: git config/exec override flag '-c' requires an argument." >&2
+  exit 126
+fi
+# 3. Allow benign global flags (`-C <dir>`, `-C<dir>`, `--no-pager`, `--no-optional-locks`, safe `-c`) before the subcommand.
 chdir_arg=""
+safe_c_args=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -C)
+      if [ $# -lt 2 ]; then
+        echo "aos: git '-C' requires a directory argument." >&2
+        exit 126
+      fi
       shift
       chdir_arg="$1"
+      shift
+      ;;
+    -C?*)
+      chdir_arg="${1#-C}"
+      shift
+      ;;
+    -c)
+      shift
+      safe_c_args="$safe_c_args $1"
+      shift
+      ;;
+    -c?*)
+      safe_c_args="$safe_c_args ${1#-c}"
       shift
       ;;
     --no-pager|--no-optional-locks)
@@ -1340,11 +1543,14 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
-cmd="$1"
+cmd="${1:-}"
 if [ $# -gt 0 ]; then
   shift
 fi
 run_ro_git() {
+  for kv in $safe_c_args; do
+    set -- -c "$kv" "$@"
+  done
   if [ -n "$chdir_arg" ]; then
     exec "$real" -C "$chdir_arg" -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.file.allow=never "$@"
   else
@@ -1352,6 +1558,9 @@ run_ro_git() {
   fi
 }
 case "$cmd" in
+  --version)
+    run_ro_git --version "$@"
+    ;;
   status)
     run_ro_git status "$@"
     ;;
@@ -1362,15 +1571,49 @@ case "$cmd" in
     run_ro_git "$cmd" --no-ext-diff "$@"
     ;;
   branch)
-    if [ "$1" = "--show-current" ] || [ "$1" = "-a" ] || [ "$1" = "-r" ]; then
+    allow_branch=1
+    expect_branch_val=0
+    for b_arg in "$@"; do
+      if [ "$expect_branch_val" -eq 1 ]; then
+        expect_branch_val=0
+        continue
+      fi
+      case "$b_arg" in
+        --show-current|-a|--all|-r|--remotes|-l|--list|-v|-vv|--verbose|--no-abbrev|--abbrev=*|--sort=*|--format=*|--color|--color=*|--no-color|--column|--no-column|--contains=*|--no-contains=*|--merged=*|--no-merged=*|--points-at=*)
+          ;;
+        --contains|--no-contains|--merged|--no-merged|--points-at|--sort|--format|--abbrev)
+          expect_branch_val=1
+          ;;
+        *)
+          allow_branch=0
+          break
+          ;;
+      esac
+    done
+    if [ "$allow_branch" -eq 1 ] && [ "$expect_branch_val" -eq 0 ]; then
       run_ro_git branch "$@"
     fi
     ;;
-  rev-parse|ls-files|grep|blame|describe)
+  remote)
+    if [ $# -eq 0 ]; then
+      run_ro_git remote
+    fi
+    case "$1" in
+      -v|--verbose)
+        if [ $# -eq 1 ]; then
+          run_ro_git remote "$@"
+        fi
+        ;;
+      show|get-url)
+        run_ro_git remote "$@"
+        ;;
+    esac
+    ;;
+  rev-parse|ls-files|grep|blame|describe|merge-base|rev-list|ls-tree|cat-file|shortlog)
     run_ro_git "$cmd" "$@"
     ;;
   tag)
-    if [ "$1" = "--list" ] || [ -z "$1" ]; then
+    if [ "${1:-}" = "--list" ] || [ "${1:-}" = "-l" ] || [ -z "${1:-}" ]; then
       run_ro_git tag "$@"
     fi
     ;;

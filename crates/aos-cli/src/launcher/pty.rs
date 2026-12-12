@@ -1,8 +1,14 @@
 use super::*;
-use super::pty_hub::{DetachEscapeFilter, PtyHub};
+use super::pty_hub::{
+    resolve_connectable_pty_socket, DetachEscapeFilter, LocalPtyClientMsg, LocalPtyServerMsg, PtyHub,
+};
 use crate::cloud::client::load_cloud_auth;
 use crate::relay::host::RelayHostHandle;
 use aos_mcp_gateway::relay::SessionMode;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const DETACH_PREFIX_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
 #[derive(Debug, Clone)]
 pub(super) struct PtyShareOptions {
@@ -28,6 +34,7 @@ pub(super) struct CommandLaunchContext<'a> {
     pub host_project: &'a Path,
     pub shadow: &'a Path,
     pub telemetry: Option<&'a ExitTelemetryContext>,
+    pub exit_code_on_changes: bool,
 }
 
 pub(super) struct CommandExitContext<'a> {
@@ -38,12 +45,17 @@ pub(super) struct CommandExitContext<'a> {
     pub host_project: &'a Path,
     pub shadow: &'a Path,
     pub telemetry: Option<&'a ExitTelemetryContext>,
+    pub exit_code_on_changes: bool,
 }
 
 pub(super) async fn finalize_command_exit(code: i32, ctx: &CommandExitContext<'_>) -> i32 {
     sync_credentials(ctx.agent_home, ctx.host_home, ctx.orig_command);
     let pending = print_exit_summary(ctx.session_dir, ctx.host_project, ctx.shadow, ctx.telemetry).await;
-    let effective = if code == 0 && pending > 0 { 10 } else { code };
+    let effective = if code == 0 && pending > 0 && ctx.exit_code_on_changes {
+        10
+    } else {
+        code
+    };
     update_session_state(ctx.session_dir, "exited", Some(effective));
     effective
 }
@@ -102,9 +114,192 @@ pub(super) async fn run_plain_command(ctx: CommandLaunchContext<'_>) -> anyhow::
             host_project: ctx.host_project,
             shadow: ctx.shadow,
             telemetry: ctx.telemetry,
+            exit_code_on_changes: ctx.exit_code_on_changes,
         },
     )
     .await)
+}
+
+fn spawn_stdin_reader(
+    in_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    detach_tx: tokio::sync::oneshot::Sender<()>,
+) {
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut input = std::io::stdin();
+        let mut buf = [0u8; 1024];
+        let mut filter = DetachEscapeFilter::new();
+        loop {
+            if let Some(rem) = filter.remaining_timeout(DETACH_PREFIX_TIMEOUT) {
+                let ms = rem.as_millis().min(i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `&mut pfd` points to a valid `pollfd` struct of length 1.
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if rc == 0 {
+                    if let Some(b) = filter.flush_if_expired(DETACH_PREFIX_TIMEOUT) {
+                        if in_tx.blocking_send(vec![b]).is_err() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        if let Some(b) = filter.flush_if_expired(DETACH_PREFIX_TIMEOUT) {
+                            if in_tx.blocking_send(vec![b]).is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            match input.read(&mut buf) {
+                Ok(0) => {
+                    if let Some(b) = filter.flush_pending() {
+                        let _ = in_tx.blocking_send(vec![b]);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let (forward, detached) = filter.feed(&buf[..n]);
+                    if !forward.is_empty() && in_tx.blocking_send(forward).is_err() {
+                        break;
+                    }
+                    if detached {
+                        let _ = detach_tx.send(());
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+pub(super) enum LocalPtyClientOutcome {
+    Detached,
+    Exited(Option<i32>),
+}
+
+pub(super) async fn run_local_pty_socket_client(
+    session_id: &str,
+    sock_path: &Path,
+) -> anyhow::Result<LocalPtyClientOutcome> {
+    let target = resolve_connectable_pty_socket(sock_path);
+    let stream = tokio::net::UnixStream::connect(&target)
+        .await
+        .with_context(|| format!("connecting to local PTY socket {}", target.display()))?;
+    let (read_half, mut write_half) = stream.into_split();
+
+    let mut raw_guard = Some(RawTerminalGuard::enter(libc::STDIN_FILENO));
+    let ws = terminal_size();
+    let init_resize = serde_json::to_string(&LocalPtyClientMsg::Resize {
+        cols: ws.ws_col,
+        rows: ws.ws_row,
+    })? + "\n";
+    let _ = write_half.write_all(init_resize.as_bytes()).await;
+    let _ = write_half.flush().await;
+
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
+    let (detach_tx, mut detach_rx) = tokio::sync::oneshot::channel::<()>();
+    spawn_stdin_reader(in_tx, detach_tx);
+
+    let mut reader = BufReader::new(read_half);
+    let mut sigwinch =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut stdout = std::io::stdout();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        tokio::select! {
+            read_res = reader.read_line(&mut line) => {
+                match read_res {
+                    Ok(0) => {
+                        drop(raw_guard.take());
+                        return Ok(LocalPtyClientOutcome::Exited(None));
+                    }
+                    Ok(_) => {
+                        let Ok(msg) = serde_json::from_str::<LocalPtyServerMsg>(line.trim()) else {
+                            continue;
+                        };
+                        match msg {
+                            LocalPtyServerMsg::Replay { data_b64, .. }
+                            | LocalPtyServerMsg::Out { data_b64 } => {
+                                if let Ok(bytes) = B64.decode(data_b64.trim()) {
+                                    use std::io::Write;
+                                    let _ = stdout.write_all(&bytes);
+                                    let _ = stdout.flush();
+                                }
+                            }
+                            LocalPtyServerMsg::Exited { code } => {
+                                drop(raw_guard.take());
+                                return Ok(LocalPtyClientOutcome::Exited(Some(code)));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        drop(raw_guard.take());
+                        return Ok(LocalPtyClientOutcome::Exited(None));
+                    }
+                }
+            }
+            _ = &mut detach_rx => {
+                let detach_line = serde_json::to_string(&LocalPtyClientMsg::Detach)? + "\n";
+                let _ = write_half.write_all(detach_line.as_bytes()).await;
+                let _ = write_half.flush().await;
+                drop(raw_guard.take());
+                eprintln!(
+                    "\r\n[Aegis local terminal detached; session '{}' continues running — reattach with `aegis-os attach {}`]",
+                    session_id, session_id
+                );
+                return Ok(LocalPtyClientOutcome::Detached);
+            }
+            Some(bytes) = in_rx.recv() => {
+                let msg_line = serde_json::to_string(&LocalPtyClientMsg::Input {
+                    data_b64: B64.encode(bytes),
+                })? + "\n";
+                if write_half.write_all(msg_line.as_bytes()).await.is_err() {
+                    drop(raw_guard.take());
+                    return Ok(LocalPtyClientOutcome::Exited(None));
+                }
+                let _ = write_half.flush().await;
+            }
+            _ = sigwinch.recv() => {
+                let ws = terminal_size();
+                let msg_line = serde_json::to_string(&LocalPtyClientMsg::Resize {
+                    cols: ws.ws_col,
+                    rows: ws.ws_row,
+                })? + "\n";
+                let _ = write_half.write_all(msg_line.as_bytes()).await;
+                let _ = write_half.flush().await;
+            }
+            _ = tokio::signal::ctrl_c() => {
+                let msg_line = serde_json::to_string(&LocalPtyClientMsg::Signal {
+                    signal: libc::SIGINT,
+                })? + "\n";
+                let _ = write_half.write_all(msg_line.as_bytes()).await;
+                let _ = write_half.flush().await;
+            }
+            _ = sigterm.recv() => {
+                let msg_line = serde_json::to_string(&LocalPtyClientMsg::Signal {
+                    signal: libc::SIGTERM,
+                })? + "\n";
+                let _ = write_half.write_all(msg_line.as_bytes()).await;
+                let _ = write_half.flush().await;
+            }
+        }
+    }
 }
 
 pub(crate) struct RawTerminalGuard {
@@ -228,29 +423,7 @@ pub(super) async fn run_pty_command(
     let (detach_tx, mut detach_rx) = tokio::sync::oneshot::channel::<()>();
 
     if local_attached {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut input = std::io::stdin();
-            let mut buf = [0u8; 1024];
-            let mut filter = DetachEscapeFilter::new();
-            loop {
-                match input.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let (forward, detached) = filter.feed(&buf[..n]);
-                        if !forward.is_empty() && in_tx.blocking_send(forward).is_err() {
-                            break;
-                        }
-                        if detached {
-                            let _ = detach_tx.send(());
-                            break;
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        });
+        spawn_stdin_reader(in_tx, detach_tx);
     } else {
         drop(detach_tx);
     }
@@ -293,7 +466,7 @@ pub(super) async fn run_pty_command(
             Some(bytes) = in_rx.recv(), if local_attached => {
                 let _ = hub.send_input(bytes).await;
             }
-            signal = tokio::signal::ctrl_c() => {
+            signal = tokio::signal::ctrl_c(), if local_attached => {
                 if signal.is_err() {
                     break wait_handle.await??;
                 }
@@ -327,6 +500,7 @@ pub(super) async fn run_pty_command(
             host_project: ctx.host_project,
             shadow: ctx.shadow,
             telemetry: ctx.telemetry,
+            exit_code_on_changes: ctx.exit_code_on_changes,
         },
     )
     .await)

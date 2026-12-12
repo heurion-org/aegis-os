@@ -1536,6 +1536,21 @@ impl NativeOsSandboxInstance {
             self.config.org_agent_pub_dir.to_string_lossy().to_string(),
             self.config.org_agent_pub_dir.to_string_lossy().to_string(),
         ]);
+        let agent_tmp = self.config.agent_home_dir.join("tmp");
+        if agent_tmp.is_dir() {
+            let agent_tmp_str = agent_tmp.to_string_lossy().into_owned();
+            args.extend([
+                "--dir".to_string(),
+                "/run/aegis".to_string(),
+                "--dir".to_string(),
+                "/run/aegis/agent".to_string(),
+                "--dir".to_string(),
+                "/run/aegis/agent/tmp".to_string(),
+                "--bind".to_string(),
+                agent_tmp_str,
+                "/run/aegis/agent/tmp".to_string(),
+            ]);
+        }
         if let Some(shared_cache) = shared_cache_dir {
             let shared_str = shared_cache.to_string_lossy().into_owned();
             args.extend(["--bind".to_string(), shared_str.clone(), shared_str]);
@@ -2311,7 +2326,11 @@ impl SandboxInstance for NativeOsSandboxInstance {
             let mut c = Command::new(bwrap);
             c.env_clear().args(bwrap_args);
             for (k, v) in &base_env {
-                c.arg("--setenv").arg(k).arg(v);
+                if agent_tmp.is_dir() && (k == "TMPDIR" || k == "TMP" || k == "TEMP") {
+                    c.arg("--setenv").arg(k).arg("/run/aegis/agent/tmp");
+                } else {
+                    c.arg("--setenv").arg(k).arg(v);
+                }
             }
             if let Some(ref guard) = egress_bridge {
                 c.arg("--setenv")
@@ -3321,6 +3340,41 @@ mod tests {
             tmp_run_pos < ws_bind_pos,
             "--tmpfs /run must appear before writable binds: {args:?}"
         );
+    }
+
+    #[test]
+    fn bwrap_binds_agent_tmp_to_unified_stage_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        let home_tmp = home.join("tmp");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home_tmp).unwrap();
+        let cfg = SandboxConfig {
+            identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+            tier: IsolationTier::NativeOsSandbox,
+            limits: ResourceLimits::default(),
+            workspace_dir: ws,
+            agent_home_dir: home,
+            org_shared_ro_dir: tmp.path().join("ro"),
+            org_agent_pub_dir: tmp.path().join("pub"),
+            egress_proxy_addr: None,
+            host_source_dir: None,
+            tighten_home_read: true,
+            allowed_loopback_ports: Vec::new(),
+            isolate_loopback_only: true,
+        };
+        let args = NativeOsSandboxInstance::new(cfg).generate_linux_bwrap_args();
+        let tmp_run_pos = args
+            .windows(2)
+            .position(|w| w == ["--tmpfs", "/run"])
+            .expect("expected --tmpfs /run in bwrap args");
+        let home_tmp_str = home_tmp.to_string_lossy().to_string();
+        let bind_pos = args
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[1] == home_tmp_str && w[2] == "/run/aegis/agent/tmp")
+            .expect("expected --bind <agent_home>/tmp /run/aegis/agent/tmp");
+        assert!(tmp_run_pos < bind_pos);
     }
 
     #[cfg(target_os = "macos")]

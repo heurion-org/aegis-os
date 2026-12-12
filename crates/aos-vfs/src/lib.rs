@@ -916,9 +916,14 @@ impl CoWWorkspace {
                         continue;
                     }
                     let name = name_os.to_string_lossy();
+                    let cur_dir = if rel_dir.as_os_str().is_empty() {
+                        shadow_root.to_path_buf()
+                    } else {
+                        shadow_root.join(&rel_dir)
+                    };
                     if depth < 3
                         && kind == AnchoredEntryKind::Dir
-                        && !Self::is_ignored_dir_name(&name)
+                        && !Self::is_ignored_dir_at(shadow_root, &cur_dir, &name)
                     {
                         clean_stack.push((rel_entry, depth + 1));
                     }
@@ -968,8 +973,13 @@ impl CoWWorkspace {
                         continue;
                     }
 
+                    let cur_dir = if rel_dir.as_os_str().is_empty() {
+                        host_root.to_path_buf()
+                    } else {
+                        host_root.join(&rel_dir)
+                    };
                     if depth < 2
-                        && !Self::is_ignored_dir_name(&name)
+                        && !Self::is_ignored_dir_at(host_root, &cur_dir, &name)
                         && kind == AnchoredEntryKind::Dir
                     {
                         if let Ok(meta) = std::fs::symlink_metadata(shadow_root.join(&rel_entry)) {
@@ -1510,12 +1520,19 @@ impl CoWWorkspace {
         }
     }
 
+    pub fn baseline_root(&self) -> &Path {
+        &self.baseline_root
+    }
+
     pub fn is_ignored_dir_name(name: &str) -> bool {
+        Self::is_always_ignored_dir_name(name) || Self::is_scoped_artifact_dir_name(name)
+    }
+
+    fn is_always_ignored_dir_name(name: &str) -> bool {
         matches!(
             name,
             ".aegis_os"
                 | ".git"
-                | "target"
                 | "node_modules"
                 | ".pnpm-store"
                 | ".yarn"
@@ -1523,8 +1540,6 @@ impl CoWWorkspace {
                 | ".bun"
                 | ".gemini"
                 | ".next"
-                | "dist"
-                | "build"
                 | ".venv"
                 | "venv"
                 | "__pycache__"
@@ -1535,7 +1550,6 @@ impl CoWWorkspace {
                 | "htmlcov"
                 | ".parcel-cache"
                 | ".svelte-kit"
-                | "out"
                 | ".dart_tool"
                 | "Pods"
                 | ".gradle"
@@ -1545,8 +1559,62 @@ impl CoWWorkspace {
                 // (`.agents/skills/*/SKILL.md`) are tracked by CoW diff/commit (and guarded by
                 // R0b `workspace_commit_sensitive`, RO sandbox mounts, and Ring-0 hook/MCP/plugin blocks).
                 | ".turbo"
-                | "coverage"
         )
+    }
+
+    fn is_scoped_artifact_dir_name(name: &str) -> bool {
+        matches!(name, "target" | "build" | "dist" | "out" | "coverage")
+    }
+
+    fn is_package_root_dir(dir: &Path) -> bool {
+        const PACKAGE_MARKERS: &[&str] = &[
+            "Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "setup.py",
+            "go.mod",
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "CMakeLists.txt",
+            "pubspec.yaml",
+            "Gemfile",
+            "composer.json",
+            "mix.exs",
+            "Package.swift",
+        ];
+        PACKAGE_MARKERS.iter().any(|m| dir.join(m).is_file())
+    }
+
+    fn gitignore_ignores_subdir(parent_dir: &Path, name: &str) -> bool {
+        let Ok(raw) = std::fs::read_to_string(parent_dir.join(".gitignore")) else {
+            return false;
+        };
+        raw.lines().any(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+                return false;
+            }
+            let normalized = trimmed.trim_start_matches('/').trim_end_matches('/');
+            normalized == name
+        })
+    }
+
+    /// Context-aware directory ignore check: always ignores VCS/dependency/cache dotdirs, while
+    /// scoping build-artifact directory names (`target`, `build`, `dist`, `out`, `coverage`) to
+    /// the workspace root, package roots (directories containing manifests like `Cargo.toml` /
+    /// `package.json`), or `.gitignore`d subdirs so real source directories such as `src/build/`,
+    /// `pkg/out/`, or `src/dist/` are preserved.
+    pub fn is_ignored_dir_at(root: &Path, parent_dir: &Path, name: &str) -> bool {
+        if Self::is_always_ignored_dir_name(name) {
+            return true;
+        }
+        if !Self::is_scoped_artifact_dir_name(name) {
+            return false;
+        }
+        parent_dir == root
+            || Self::is_package_root_dir(parent_dir)
+            || Self::gitignore_ignores_subdir(parent_dir, name)
     }
 
     #[cfg(target_os = "linux")]
@@ -1567,7 +1635,7 @@ impl CoWWorkspace {
             };
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if Self::is_ignored_dir_name(&name) {
+                if Self::is_ignored_dir_at(src, &dir, &name) {
                     continue;
                 }
                 let Ok(ft) = entry.file_type() else {
@@ -1710,7 +1778,7 @@ impl CoWWorkspace {
             };
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if Self::is_ignored_dir_name(&name) {
+                if Self::is_ignored_dir_at(src, &dir, &name) {
                     continue;
                 }
                 let Ok(ft) = entry.file_type() else {
@@ -1748,7 +1816,7 @@ impl CoWWorkspace {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn contains_ignored_subdir(dir: &Path) -> bool {
+    fn contains_ignored_subdir(root: &Path, dir: &Path) -> bool {
         let mut stack = vec![dir.to_path_buf()];
         while let Some(cur) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&cur) else {
@@ -1764,7 +1832,7 @@ impl CoWWorkspace {
                     return true;
                 }
                 if ft.is_dir() {
-                    if Self::is_ignored_dir_name(&name_str) {
+                    if Self::is_ignored_dir_at(root, &cur, &name_str) {
                         return true;
                     }
                     stack.push(entry.path());
@@ -1972,7 +2040,7 @@ impl CoWWorkspace {
         }
 
         #[cfg(target_os = "macos")]
-        if !Self::contains_ignored_subdir(src) {
+        if !Self::contains_ignored_subdir(src, src) {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
             if let (Ok(c_src), Ok(c_dst)) = (
@@ -1994,7 +2062,7 @@ impl CoWWorkspace {
 
         #[cfg(target_os = "linux")]
         if std::env::var_os("AOS_BTRFS_SUBVOL").is_some() {
-            if !Self::contains_ignored_subdir(src) && Self::try_btrfs_subvol_snapshot(src, dst) {
+            if !Self::contains_ignored_subdir(src, src) && Self::try_btrfs_subvol_snapshot(src, dst) {
                 if let Some(p) = progress {
                     if let Ok(files) = Self::collect_files_blocking(dst) {
                         p.fetch_add(files.len(), Ordering::Relaxed);
@@ -2021,7 +2089,7 @@ impl CoWWorkspace {
             for entry in rd.flatten() {
                 Self::check_cancelled(cancel)?;
                 let name = entry.file_name().to_string_lossy().to_string();
-                if Self::is_ignored_dir_name(&name) {
+                if Self::is_ignored_dir_at(src, &cur_src, &name) {
                     continue;
                 }
                 let entry_src = entry.path();
@@ -2034,7 +2102,7 @@ impl CoWWorkspace {
                 }
                 if ft.is_dir() {
                     #[cfg(target_os = "macos")]
-                    if !Self::contains_ignored_subdir(&entry_src) {
+                    if !Self::contains_ignored_subdir(src, &entry_src) {
                         use std::ffi::CString;
                         use std::os::unix::ffi::OsStrExt;
                         if let (Ok(c_src), Ok(c_dst)) = (
@@ -2102,7 +2170,7 @@ impl CoWWorkspace {
         }
 
         #[cfg(target_os = "macos")]
-        if !Self::contains_ignored_subdir(src) {
+        if !Self::contains_ignored_subdir(src, src) {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
             if let (Ok(c_src), Ok(c_dst)) = (
@@ -2134,7 +2202,7 @@ impl CoWWorkspace {
             for entry in rd.flatten() {
                 Self::check_cancelled(cancel)?;
                 let name = entry.file_name().to_string_lossy().to_string();
-                if Self::is_ignored_dir_name(&name) {
+                if Self::is_ignored_dir_at(src, &cur_src, &name) {
                     continue;
                 }
                 let entry_src = entry.path();
@@ -2219,7 +2287,7 @@ impl CoWWorkspace {
             for entry in rd.flatten() {
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
-                if Self::is_ignored_dir_name(&name) {
+                if Self::is_ignored_dir_at(root, &dir, &name) {
                     continue;
                 }
                 let Ok(ft) = entry.file_type() else {
@@ -3408,5 +3476,67 @@ mod frozen_stage_tests {
             "cow_clone_file must refuse symlinked destination parent"
         );
         assert!(!outside2.join("pwn.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn preserves_nested_source_dirs_named_build_dist_out_while_ignoring_root_and_package_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let rt = tmp.path().join("rt");
+
+        // Nested real source directories named `build`, `out`, `dist`, `coverage`
+        std::fs::create_dir_all(host.join("src/build")).unwrap();
+        std::fs::create_dir_all(host.join("pkg/out")).unwrap();
+        std::fs::create_dir_all(host.join("src/dist")).unwrap();
+        std::fs::create_dir_all(host.join("src/coverage")).unwrap();
+        std::fs::write(host.join("src/build/mod.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::write(host.join("pkg/out/mod.go"), "package out\n").unwrap();
+        std::fs::write(host.join("src/dist/helper.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(host.join("src/coverage/report.rs"), "pub fn r() {}\n").unwrap();
+
+        // Root-level artifact directories must still be ignored
+        std::fs::create_dir_all(host.join("target/debug")).unwrap();
+        std::fs::create_dir_all(host.join("dist")).unwrap();
+        std::fs::create_dir_all(host.join("build")).unwrap();
+        std::fs::write(host.join("target/debug/bin"), "bin").unwrap();
+        std::fs::write(host.join("dist/bundle.js"), "js").unwrap();
+        std::fs::write(host.join("build/out.o"), "obj").unwrap();
+
+        // Monorepo package-root artifact directory (has package.json) must also be ignored
+        std::fs::create_dir_all(host.join("apps/web/dist")).unwrap();
+        std::fs::write(host.join("apps/web/package.json"), "{}\n").unwrap();
+        std::fs::write(host.join("apps/web/dist/app.js"), "bundled").unwrap();
+
+        let ws = CoWWorkspace::init(&host, &rt).await.unwrap();
+        assert!(ws.shadow_root().join("src/build/mod.rs").is_file());
+        assert!(ws.shadow_root().join("pkg/out/mod.go").is_file());
+        assert!(ws.shadow_root().join("src/dist/helper.ts").is_file());
+        assert!(ws.shadow_root().join("src/coverage/report.rs").is_file());
+        assert!(!ws.shadow_root().join("target").exists());
+        assert!(!ws.shadow_root().join("dist").exists());
+        assert!(!ws.shadow_root().join("build").exists());
+        assert!(ws.shadow_root().join("apps/web/package.json").is_file());
+        assert!(!ws.shadow_root().join("apps/web/dist").exists());
+
+        std::fs::write(ws.shadow_root().join("src/build/mod.rs"), "pub fn b() { 1 }\n").unwrap();
+        std::fs::write(ws.shadow_root().join("pkg/out/extra.go"), "package out\n").unwrap();
+
+        let diffs = ws.diff(None).await.unwrap();
+        let diff_paths: Vec<String> = diffs.into_iter().map(|d| d.relative_path).collect();
+        assert_eq!(
+            diff_paths,
+            vec!["pkg/out/extra.go".to_string(), "src/build/mod.rs".to_string()]
+        );
+
+        let committed = ws.commit_to_host(None).await.unwrap();
+        assert_eq!(
+            committed,
+            vec!["pkg/out/extra.go".to_string(), "src/build/mod.rs".to_string()]
+        );
+        assert_eq!(
+            std::fs::read_to_string(host.join("src/build/mod.rs")).unwrap(),
+            "pub fn b() { 1 }\n"
+        );
+        assert!(host.join("pkg/out/extra.go").is_file());
     }
 }

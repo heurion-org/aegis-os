@@ -403,7 +403,7 @@ impl CoWWorkspace {
                                         "3-Way Merge Conflict on newly added file '{}': file was also independently created on host{}",
                                         rel,
                                         if is_binary {
-                                            " (pass `overwrite_binaries: true` to overwrite binary artifact, or `paths` to commit source files first)"
+                                            " (pass `--overwrite-binaries` or `overwrite_binaries: true` to overwrite binary artifact, or `paths` to commit source files first)"
                                         } else {
                                             ""
                                         }
@@ -468,7 +468,7 @@ impl CoWWorkspace {
                                         .fail_commit(
                                             staged_actions,
                                             anyhow::anyhow!(
-                                                "Binary file concurrent modification conflict on '{}': modified in both host and shadow workspace (pass `overwrite_binaries: true` to overwrite with shadow binary, or `paths` to commit specific source files first)",
+                                                "Binary file concurrent modification conflict on '{}': modified in both host and shadow workspace (pass `--overwrite-binaries` or `overwrite_binaries: true` to overwrite with shadow binary, or `paths` to commit specific source files first)",
                                                 rel
                                             ),
                                         )
@@ -840,5 +840,32 @@ mod tests {
         let c_theirs = "#include <stdio.h>\n#include <stdlib.h>\n";
         let c_ours = "#include <stdio.h>\n#include <string.h>\n";
         assert!(CoWWorkspace::three_way_merge_lines(c_base, c_theirs, c_ours).is_err());
+    }
+
+    #[tokio::test]
+    async fn stage_commit_frozen_respects_overwrite_binaries_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let rt = tmp.path().join("rt");
+        let frozen = tmp.path().join("frozen");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("asset.bin"), [0xff, 0x00, 0x01]).unwrap();
+
+        let ws = CoWWorkspace::init(&host, &rt).await.unwrap();
+        std::fs::write(host.join("asset.bin"), [0xff, 0x00, 0x02]).unwrap();
+        std::fs::write(ws.shadow_root().join("asset.bin"), [0xff, 0x00, 0x03]).unwrap();
+        CoWWorkspace::cow_sync_dir(ws.shadow_root(), &frozen).await.unwrap();
+
+        let err = ws
+            .stage_commit_frozen(&frozen, None, false)
+            .await
+            .err()
+            .expect("concurrent binary modification without overwrite_binaries must conflict");
+        assert!(err.to_string().contains("--overwrite-binaries"), "{err}");
+
+        let actions = ws.stage_commit_frozen(&frozen, None, true).await.unwrap();
+        let committed = ws.apply_staged_actions(actions).await.unwrap();
+        assert_eq!(committed, vec!["asset.bin".to_string()]);
+        assert_eq!(std::fs::read(host.join("asset.bin")).unwrap(), [0xff, 0x00, 0x03]);
     }
 }

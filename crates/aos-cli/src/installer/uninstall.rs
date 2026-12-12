@@ -181,11 +181,24 @@ pub(super) fn remove_shell_path_block(home_dir: &Path, dry_run: bool) -> anyhow:
         let Ok(existing) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let Some(updated) = strip_all_marked_blocks(&existing, PATH_BLOCK_START, PATH_BLOCK_END) else {
+        let mut current = existing;
+        let mut changed = false;
+        if let Some(stripped) = strip_all_marked_blocks(&current, PATH_BLOCK_START, PATH_BLOCK_END)
+        {
+            current = stripped;
+            changed = true;
+        }
+        if let Some(stripped) =
+            strip_all_marked_blocks(&current, INSTALL_PATH_BLOCK_START, INSTALL_PATH_BLOCK_END)
+        {
+            current = stripped;
+            changed = true;
+        }
+        if !changed {
             continue;
-        };
+        }
         if !dry_run {
-            aos_core::session::write_bytes_atomic_synced(&path, updated.as_bytes())?;
+            aos_core::session::write_bytes_atomic_synced(&path, current.as_bytes())?;
         }
         modified.push(path);
     }

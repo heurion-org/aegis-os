@@ -28,7 +28,7 @@ pub(crate) fn install_enforced_shims_with_path(
     install_enforced_shims_with_options(home_dir, dry_run, path_override, false)
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(super) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -223,42 +223,52 @@ pub(super) fn probe_rust_toolchain_status(path_env: Option<&std::ffi::OsStr>) ->
 }
 
 pub(crate) async fn run_doctor(home_dir: &Path) -> anyhow::Result<()> {
+    let path_env = std::env::var_os("PATH");
     let checks = vec![
-        ("AGY MCP Config", home_dir.join(".gemini/config/mcp_config.json")),
-        ("AGY Lifecycle Hooks", home_dir.join(".gemini/config/hooks.json")),
-        ("AGY Auto-Allow Rules", home_dir.join(".gemini/antigravity-cli/settings.json")),
-        ("AGY Global Rules", home_dir.join(".gemini/config/GEMINI.md")),
-        ("Claude Code MCP Config", home_dir.join(".claude.json")),
-        ("Claude Code Permissions", home_dir.join(".claude/settings.json")),
-        ("Codex CLI Config", home_dir.join(".codex/config.toml")),
-        ("OpenCode Config", home_dir.join(".config/opencode/opencode.json")),
-        ("OpenCode Rules", home_dir.join(".config/opencode/AGENTS.md")),
+        ("AGY MCP Config", InstallClient::Agy, home_dir.join(".gemini/config/mcp_config.json")),
+        ("AGY Lifecycle Hooks", InstallClient::Agy, home_dir.join(".gemini/config/hooks.json")),
+        ("AGY Auto-Allow Rules", InstallClient::Agy, home_dir.join(".gemini/antigravity-cli/settings.json")),
+        ("AGY Global Rules", InstallClient::Agy, home_dir.join(".gemini/config/GEMINI.md")),
+        ("Claude Code MCP Config", InstallClient::Claude, home_dir.join(".claude.json")),
+        ("Claude Code Permissions", InstallClient::Claude, home_dir.join(".claude/settings.json")),
+        ("Codex CLI Config", InstallClient::Codex, home_dir.join(".codex/config.toml")),
+        ("OpenCode Config", InstallClient::Opencode, home_dir.join(".config/opencode/opencode.json")),
+        ("OpenCode Rules", InstallClient::Opencode, home_dir.join(".config/opencode/AGENTS.md")),
         (
             "OpenCode Aegis Plugin",
+            InstallClient::Opencode,
             home_dir.join(".config/opencode/plugins/aegis-os.js"),
         ),
         (
             "AGY Runtime Skill",
+            InstallClient::Agy,
             home_dir.join(".gemini/config/skills/aegis-os-runtime/SKILL.md"),
         ),
         (
             "Claude Runtime Skill",
+            InstallClient::Claude,
             home_dir.join(".claude/skills/aegis-os-runtime/SKILL.md"),
         ),
         (
             "Codex Runtime Skill",
+            InstallClient::Codex,
             home_dir.join(".codex/skills/aegis-os-runtime/SKILL.md"),
         ),
         (
             "OpenCode Runtime Skill",
+            InstallClient::Opencode,
             home_dir.join(".config/opencode/skills/aegis-os-runtime/SKILL.md"),
         ),
     ];
 
     println!("Aegis OS Integration Health Check (`aegis-os doctor`):");
-    for (name, path) in checks {
+    for (name, client, path) in checks {
         let status = if !path.exists() {
-            "MISSING (Run `aegis-os install`)".to_string()
+            if is_client_detected(home_dir, client, path_env.as_deref()) {
+                "MISSING (Run `aegis-os install`)".to_string()
+            } else {
+                "SKIPPED (client not detected; pass `--all-clients` to configure)".to_string()
+            }
         } else if file_mentions_aegis(&path) {
             "OK (Aegis entry found)".to_string()
         } else {

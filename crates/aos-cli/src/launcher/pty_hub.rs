@@ -114,11 +114,42 @@ pub enum LocalPtyClientMsg {
 #[derive(Debug, Default)]
 pub struct DetachEscapeFilter {
     pending_ctrl_bracket: bool,
+    pending_since: Option<std::time::Instant>,
 }
 
 impl DetachEscapeFilter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn has_pending(&self) -> bool {
+        self.pending_ctrl_bracket
+    }
+
+    pub fn remaining_timeout(&self, timeout: std::time::Duration) -> Option<std::time::Duration> {
+        if !self.pending_ctrl_bracket {
+            return None;
+        }
+        let elapsed = self
+            .pending_since
+            .map(|t| t.elapsed())
+            .unwrap_or_default();
+        Some(timeout.saturating_sub(elapsed))
+    }
+
+    pub fn flush_if_expired(&mut self, timeout: std::time::Duration) -> Option<u8> {
+        if self.pending_ctrl_bracket
+            && self
+                .pending_since
+                .is_some_and(|t| t.elapsed() >= timeout)
+        {
+            self.pending_ctrl_bracket = false;
+            self.pending_since = None;
+            Some(0x1d)
+        } else {
+            None
+        }
     }
 
     /// Scans `input`, returning forwarded bytes and whether `Ctrl-] d` was triggered.
@@ -127,17 +158,20 @@ impl DetachEscapeFilter {
         for &b in input {
             if self.pending_ctrl_bracket {
                 self.pending_ctrl_bracket = false;
+                self.pending_since = None;
                 if b == b'd' || b == 0x04 {
                     return (out, true);
                 }
                 out.push(0x1d);
                 if b == 0x1d {
                     self.pending_ctrl_bracket = true;
+                    self.pending_since = Some(std::time::Instant::now());
                 } else {
                     out.push(b);
                 }
             } else if b == 0x1d {
                 self.pending_ctrl_bracket = true;
+                self.pending_since = Some(std::time::Instant::now());
             } else {
                 out.push(b);
             }
@@ -146,15 +180,49 @@ impl DetachEscapeFilter {
     }
 
     /// Flushes any trailing buffered `0x1d` byte (e.g. if a lone `Ctrl-]` was sent before timeout).
-    #[allow(dead_code)]
     pub fn flush_pending(&mut self) -> Option<u8> {
         if self.pending_ctrl_bracket {
             self.pending_ctrl_bracket = false;
+            self.pending_since = None;
             Some(0x1d)
         } else {
             None
         }
     }
+}
+
+pub(super) fn resolve_pty_socket_paths(
+    session_dir: Option<&Path>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Some(dir) = session_dir else {
+        return (None, None);
+    };
+    let link_path = dir.join("pty.sock");
+    if link_path.as_os_str().len() < 103 {
+        return (Some(link_path.clone()), Some(link_path));
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(link_path.to_string_lossy().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let short_path = PathBuf::from(format!("/tmp/aos-pty-{}.sock", &digest[..12]));
+    (Some(link_path), Some(short_path))
+}
+
+pub(super) fn resolve_connectable_pty_socket(sock_path: &Path) -> PathBuf {
+    if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = std::fs::read_link(sock_path) {
+                if target.is_relative() {
+                    if let Some(parent) = sock_path.parent() {
+                        return parent.join(target);
+                    }
+                }
+                return target;
+            }
+        }
+    }
+    sock_path.to_path_buf()
 }
 
 pub struct PtyHub {
@@ -170,6 +238,7 @@ pub struct PtyHub {
     exit_rx: watch::Receiver<Option<i32>>,
     exit_tx: watch::Sender<Option<i32>>,
     sock_path: Option<PathBuf>,
+    bind_sock_path: Option<PathBuf>,
 }
 
 impl PtyHub {
@@ -290,7 +359,7 @@ impl PtyHub {
             initial_winsize.ws_row
         };
         let winsize = Arc::new(Mutex::new((cols, rows)));
-        let sock_path = session_dir.map(|d| d.join("pty.sock"));
+        let (sock_path, bind_sock_path) = resolve_pty_socket_paths(session_dir);
 
         let child_arc = Arc::new(Mutex::new(child_guard.take()));
         let reaped_status = Arc::new(Mutex::new(None));
@@ -307,6 +376,7 @@ impl PtyHub {
             exit_rx,
             exit_tx,
             sock_path: sock_path.clone(),
+            bind_sock_path: bind_sock_path.clone(),
         });
 
         // Reader thread: reads master PTY output -> ring buffer + broadcast channel.
@@ -417,12 +487,10 @@ impl PtyHub {
             }
         });
 
-        if let Some(ref sp) = sock_path {
-            if sp.as_os_str().len() < 103 {
-                if let Err(err) = hub.clone().spawn_unix_socket_server(sp.clone()) {
-                    hub.shutdown();
-                    return Err(err);
-                }
+        if let (Some(link_p), Some(bind_p)) = (sock_path, bind_sock_path) {
+            if let Err(err) = hub.clone().spawn_unix_socket_server(link_p, bind_p) {
+                hub.shutdown();
+                return Err(err);
             }
         }
 
@@ -497,7 +565,7 @@ impl PtyHub {
             initial_winsize.ws_row
         };
         let winsize = Arc::new(Mutex::new((cols, rows)));
-        let sock_path = session_dir.map(|d| d.join("pty.sock"));
+        let (sock_path, bind_sock_path) = resolve_pty_socket_paths(session_dir);
 
         let child_arc = Arc::new(Mutex::new(child_guard.take()));
         let reaped_status = Arc::new(Mutex::new(None));
@@ -514,6 +582,7 @@ impl PtyHub {
             exit_rx,
             exit_tx,
             sock_path: sock_path.clone(),
+            bind_sock_path: bind_sock_path.clone(),
         });
 
         let spawn_pipe_reader = |mut reader: Box<dyn Read + Send>,
@@ -604,12 +673,14 @@ impl PtyHub {
             }
         });
 
-        if let Some(ref sp) = sock_path {
-            if sp.as_os_str().len() < 103 {
-                if let Err(err) = hub.clone().spawn_unix_socket_server(sp.clone()) {
+        if let (Some(link_p), Some(bind_p)) = (sock_path, bind_sock_path) {
+            if link_p == bind_p || !cfg!(target_os = "macos") {
+                if let Err(err) = hub.clone().spawn_unix_socket_server(link_p, bind_p) {
                     hub.shutdown();
                     return Err(err);
                 }
+            } else {
+                let _ = hub.clone().spawn_unix_socket_server(link_p, bind_p);
             }
         }
 
@@ -768,6 +839,9 @@ impl PtyHub {
         if let Some(ref sp) = self.sock_path {
             let _ = std::fs::remove_file(sp);
         }
+        if let Some(ref bp) = self.bind_sock_path {
+            let _ = std::fs::remove_file(bp);
+        }
         let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut child) = guard.take() {
             match child.try_wait() {
@@ -826,18 +900,34 @@ impl PtyHub {
         let _ = tokio::task::spawn_blocking(move || this.shutdown()).await;
     }
 
-    fn spawn_unix_socket_server(self: Arc<Self>, sock_path: PathBuf) -> Result<()> {
-        let _ = std::fs::remove_file(&sock_path);
-        if let Some(parent) = sock_path.parent() {
+    fn spawn_unix_socket_server(
+        self: Arc<Self>,
+        sock_link_path: PathBuf,
+        bind_path: PathBuf,
+    ) -> Result<()> {
+        let _ = std::fs::remove_file(&bind_path);
+        if bind_path != sock_link_path {
+            let _ = std::fs::remove_file(&sock_link_path);
+        }
+        if let Some(parent) = sock_link_path.parent() {
             aos_core::security::create_private_dir_0700(parent)?;
         }
-        let listener = UnixListener::bind(&sock_path).with_context(|| {
-            format!("binding local PTY attach socket at {}", sock_path.display())
+        let listener = UnixListener::bind(&bind_path).with_context(|| {
+            format!("binding local PTY attach socket at {}", bind_path.display())
         })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&bind_path, std::fs::Permissions::from_mode(0o600));
+            if bind_path != sock_link_path {
+                std::os::unix::fs::symlink(&bind_path, &sock_link_path).with_context(|| {
+                    format!(
+                        "symlinking {} -> {}",
+                        sock_link_path.display(),
+                        bind_path.display()
+                    )
+                })?;
+            }
         }
 
         let client_semaphore = Arc::new(Semaphore::new(MAX_PTY_UNIX_CLIENTS));
@@ -872,7 +962,10 @@ impl PtyHub {
                     }
                 }
             }
-            let _ = std::fs::remove_file(&sock_path);
+            let _ = std::fs::remove_file(&bind_path);
+            if bind_path != sock_link_path {
+                let _ = std::fs::remove_file(&sock_link_path);
+            }
         });
         Ok(())
     }
@@ -985,6 +1078,36 @@ mod tests {
         let (out2, det2) = f.feed(b"dz");
         assert!(det2);
         assert!(out2.is_empty());
+
+        // Lone Ctrl-] flushes after timeout
+        let mut f2 = DetachEscapeFilter::new();
+        let (out3, det3) = f2.feed(&[0x1d]);
+        assert!(!det3);
+        assert!(out3.is_empty());
+        assert!(f2.has_pending());
+        assert!(f2.flush_if_expired(std::time::Duration::from_secs(60)).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            f2.flush_if_expired(std::time::Duration::from_millis(10)),
+            Some(0x1d)
+        );
+        assert!(!f2.has_pending());
+    }
+
+    #[test]
+    fn test_resolve_pty_socket_paths_uses_short_tmp_fallback_when_long() {
+        let short_dir = PathBuf::from("/tmp/s");
+        let (link_s, bind_s) = resolve_pty_socket_paths(Some(&short_dir));
+        assert_eq!(link_s, Some(short_dir.join("pty.sock")));
+        assert_eq!(bind_s, Some(short_dir.join("pty.sock")));
+
+        let deep_dir = PathBuf::from("/tmp/".to_string() + &"a".repeat(110));
+        let (link_l, bind_l) = resolve_pty_socket_paths(Some(&deep_dir));
+        assert_eq!(link_l, Some(deep_dir.join("pty.sock")));
+        let bp = bind_l.unwrap();
+        let bp_s = bp.to_string_lossy();
+        assert!(bp_s.starts_with("/tmp/aos-pty-") && bp_s.ends_with(".sock"));
+        assert!(bp_s.len() < 103);
     }
 
     #[tokio::test]

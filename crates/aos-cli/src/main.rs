@@ -458,9 +458,11 @@ async fn main() -> anyhow::Result<()> {
         Commands::Diff {
             session,
             render,
+            names_only,
             json,
         } => {
-            launcher::diff(&runtime_dir, session.as_deref(), render, json).await?;
+            let show_unified = render || !names_only;
+            launcher::diff(&runtime_dir, session.as_deref(), show_unified, json).await?;
         }
 
         Commands::Verify { session, cmd } => {
@@ -485,9 +487,10 @@ async fn main() -> anyhow::Result<()> {
             yes,
             expected_diff_hash,
             keep_shadow,
+            overwrite_binaries,
         } => {
             let filter = if paths.is_empty() { None } else { Some(paths) };
-            launcher::commit_with_options(
+            launcher::commit_with_full_options(
                 &runtime_dir,
                 session.as_deref(),
                 filter,
@@ -495,12 +498,13 @@ async fn main() -> anyhow::Result<()> {
                 yes,
                 expected_diff_hash.as_deref(),
                 keep_shadow,
+                overwrite_binaries,
             )
             .await?;
         }
 
-        Commands::Discard { session } => {
-            launcher::discard(&runtime_dir, session.as_deref())?;
+        Commands::Discard { session, yes } => {
+            launcher::discard_with_options(&runtime_dir, session.as_deref(), yes)?;
         }
 
         Commands::Why { session } => {
@@ -641,7 +645,9 @@ async fn main() -> anyhow::Result<()> {
             share,
             local_only,
             detach,
+            exit_code_on_changes,
             internal_detached_host,
+            internal_session_id,
             via,
             model,
             cmd,
@@ -715,7 +721,9 @@ async fn main() -> anyhow::Result<()> {
                 share,
                 local_only,
                 detach,
+                exit_code_on_changes,
                 internal_detached_host,
+                internal_session_id,
                 via,
                 via_from_env,
                 model,
@@ -740,17 +748,28 @@ async fn main() -> anyhow::Result<()> {
             enforce: _,
             no_shim,
             quiet,
+            all_clients,
+            client,
         } => {
             let target_home = home_dir.unwrap_or_else(|| {
                 std::env::var("HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| PathBuf::from("."))
             });
-            installer::install_global_clients_with_options(
+            let selection = if all_clients {
+                installer::ClientInstallSelection::All
+            } else if !client.is_empty() {
+                let parsed = installer::parse_install_clients(&client)?;
+                installer::ClientInstallSelection::Only(parsed)
+            } else {
+                installer::ClientInstallSelection::Detected
+            };
+            installer::install_global_clients_with_selection(
                 &target_home,
                 &cli.runtime_dir,
                 dry_run,
                 quiet,
+                selection,
             )
             .await?;
             if !no_shim {
