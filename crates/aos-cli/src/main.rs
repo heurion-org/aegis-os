@@ -12,10 +12,10 @@
 //! - Cross-Agent IPC across `agy`, `claude`, and `codex` within the same project!
 
 mod adapter_manifest;
-mod bench;
 mod cli_args;
 mod cloud;
 mod coord;
+#[cfg(feature = "desktop-daemon")]
 mod desktop_daemon;
 mod disk;
 mod explore;
@@ -26,7 +26,65 @@ mod mcp_guard;
 mod memory_cli;
 mod memory_ui;
 mod mission_control;
+#[cfg(feature = "relay")]
 mod relay;
+#[cfg(not(feature = "relay"))]
+mod relay {
+    pub mod host {
+        use crate::cloud::client::CloudAuthConfig;
+        use crate::launcher::pty_hub::PtyHub;
+        use aos_mcp_gateway::relay::SessionMode;
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+
+        pub struct RelayHostHandle;
+
+        impl RelayHostHandle {
+            #[allow(clippy::too_many_arguments)]
+            pub async fn start(
+                _runtime_dir: &Path,
+                _auth: CloudAuthConfig,
+                _hub: Arc<PtyHub>,
+                _session_id: String,
+                _agent_kind: String,
+                _project_name: String,
+                _git_branch: Option<String>,
+                _mode: SessionMode,
+            ) -> anyhow::Result<Self> {
+                anyhow::bail!(
+                    "E2EE relay support is disabled (built without the `relay` feature)"
+                )
+            }
+
+            pub async fn shutdown(self) {}
+        }
+
+        pub fn spawn_mcp_session_registration(
+            _runtime_dir: PathBuf,
+            _session_id: String,
+            _agent_id: String,
+            _workspace: PathBuf,
+        ) {
+        }
+    }
+
+    pub mod device {
+        use std::path::Path;
+
+        pub struct TrustedPeerStub {
+            pub is_root: bool,
+            pub revoked: bool,
+        }
+
+        pub struct LocalDeviceStoreStub {
+            pub trusted_peers: Vec<TrustedPeerStub>,
+        }
+
+        pub fn load_local_device_store(_runtime_dir: &Path) -> Option<LocalDeviceStoreStub> {
+            None
+        }
+    }
+}
 mod routing;
 mod session_broker;
 mod telemetry;
@@ -907,7 +965,15 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Devices { action } => {
+            #[cfg(feature = "relay")]
             relay::handle_devices_command(action, &cli.runtime_dir, &identity).await?;
+            #[cfg(not(feature = "relay"))]
+            {
+                let _ = action;
+                anyhow::bail!(
+                    "E2EE relay support is disabled (built without the `relay` feature)"
+                );
+            }
         }
 
         Commands::Sessions {
@@ -964,26 +1030,36 @@ async fn main() -> anyhow::Result<()> {
                 launcher::cmd_sessions_rm(&runtime_dir, sessions, force, yes && !dry_run, json)?;
             }
             None => {
-                let ws_filter = if let Some(p) = project {
-                    Some(p)
-                } else if here {
-                    Some(workspace.clone())
-                } else {
-                    None
-                };
-                relay::client::cmd_sessions(
-                    &cli.runtime_dir,
-                    relay::client::SessionListOptions {
-                        as_json: json,
-                        sort,
-                        workspace: ws_filter,
-                        status,
-                        dirty_only: dirty,
-                        limit: if all { None } else { Some(limit) },
-                        local_only,
-                    },
-                )
-                .await?;
+                #[cfg(feature = "relay")]
+                {
+                    let ws_filter = if let Some(p) = project {
+                        Some(p)
+                    } else if here {
+                        Some(workspace.clone())
+                    } else {
+                        None
+                    };
+                    relay::client::cmd_sessions(
+                        &cli.runtime_dir,
+                        relay::client::SessionListOptions {
+                            as_json: json,
+                            sort,
+                            workspace: ws_filter,
+                            status,
+                            dirty_only: dirty,
+                            limit: if all { None } else { Some(limit) },
+                            local_only,
+                        },
+                    )
+                    .await?;
+                }
+                #[cfg(not(feature = "relay"))]
+                {
+                    let _ = (json, sort, project, here, status, dirty, limit, all, local_only);
+                    anyhow::bail!(
+                        "E2EE relay session listing is disabled (built without the `relay` feature); pass `sessions show`, `sessions compact`, or `sessions rm`"
+                    );
+                }
             }
         },
 
@@ -991,11 +1067,27 @@ async fn main() -> anyhow::Result<()> {
             session_id,
             observe,
         } => {
+            #[cfg(feature = "relay")]
             relay::client::cmd_attach(&cli.runtime_dir, &session_id, observe).await?;
+            #[cfg(not(feature = "relay"))]
+            {
+                let _ = (session_id, observe);
+                anyhow::bail!(
+                    "E2EE relay support is disabled (built without the `relay` feature)"
+                );
+            }
         }
 
         Commands::Handoff { action } => {
+            #[cfg(feature = "relay")]
             relay::handle_handoff_command(action, &cli.runtime_dir, &workspace, &identity).await?;
+            #[cfg(not(feature = "relay"))]
+            {
+                let _ = action;
+                anyhow::bail!(
+                    "E2EE relay handoff support is disabled (built without the `relay` feature)"
+                );
+            }
         }
 
         Commands::Cloud { action } => {
@@ -1618,18 +1710,28 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::DesktopDaemon { listen } => {
-            let home_dir = std::env::var("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from("."));
-            let initial_workspace =
-                (cli.workspace != Path::new(".")).then_some(workspace.as_path());
-            desktop_daemon::run_desktop_daemon(
-                &listen,
-                &cli.runtime_dir,
-                &home_dir,
-                initial_workspace,
-            )
-            .await?;
+            #[cfg(feature = "desktop-daemon")]
+            {
+                let home_dir = std::env::var("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("."));
+                let initial_workspace =
+                    (cli.workspace != Path::new(".")).then_some(workspace.as_path());
+                desktop_daemon::run_desktop_daemon(
+                    &listen,
+                    &cli.runtime_dir,
+                    &home_dir,
+                    initial_workspace,
+                )
+                .await?;
+            }
+            #[cfg(not(feature = "desktop-daemon"))]
+            {
+                let _ = listen;
+                anyhow::bail!(
+                    "desktop-daemon support is disabled (built without the `desktop-daemon` feature)"
+                );
+            }
         }
 
         Commands::Top => {
@@ -1638,7 +1740,15 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Bench { report_out } => {
-            bench::run_full_benchmark_suite(Some(report_out)).await?;
+            #[cfg(feature = "bench")]
+            aos_bench::run_full_benchmark_suite(Some(report_out)).await?;
+            #[cfg(not(feature = "bench"))]
+            {
+                let _ = report_out;
+                anyhow::bail!(
+                    "benchmark suite is disabled (built without the `bench` feature)"
+                );
+            }
         }
 
         Commands::Vault { action } => match action {

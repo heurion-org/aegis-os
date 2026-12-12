@@ -63,12 +63,9 @@ pub(super) async fn post_workspaces(
             }),
         ),
         Err(e) if e.to_string().contains("LOCAL_SOURCE_FORBIDDEN") => {
-            json_response(StatusCode::FORBIDDEN, json!({ "error": e.to_string() }))
+            GatewayError::Forbidden(e.to_string()).into_response()
         }
-        Err(e) => json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "error": e.to_string() }),
-        ),
+        Err(e) => GatewayError::Internal(e).into_response(),
     }
 }
 
@@ -102,10 +99,7 @@ pub(super) async fn post_gc_idle(
                 "hibernated_workspaces": hibernated
             }),
         ),
-        Err(e) => json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "error": e.to_string() }),
-        ),
+        Err(e) => GatewayError::Internal(e).into_response(),
     }
 }
 
@@ -136,7 +130,7 @@ pub(super) async fn post_hibernate(
                 "workspace": rec
             }),
         ),
-        Err(e) => json_response(StatusCode::NOT_FOUND, json!({ "error": e.to_string() })),
+        Err(e) => GatewayError::NotFound(e.to_string()).into_response(),
     }
 }
 
@@ -160,7 +154,7 @@ pub(super) async fn post_delete(
         .await
     {
         Ok(val) => json_response(StatusCode::OK, val),
-        Err(e) => json_response(StatusCode::NOT_FOUND, json!({ "error": e.to_string() })),
+        Err(e) => GatewayError::NotFound(e.to_string()).into_response(),
     }
 }
 
@@ -191,7 +185,7 @@ pub(super) async fn post_wake(
                 "workspace": rec
             }),
         ),
-        Err(e) => json_response(StatusCode::NOT_FOUND, json!({ "error": e.to_string() })),
+        Err(e) => GatewayError::NotFound(e.to_string()).into_response(),
     }
 }
 
@@ -227,10 +221,7 @@ pub(super) async fn post_sync_up(
                 "code": "QUOTA_EXCEEDED"
             }),
         ),
-        Err(e) => json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "error": e.to_string() }),
-        ),
+        Err(e) => GatewayError::Internal(e).into_response(),
     }
 }
 
@@ -278,10 +269,7 @@ pub(super) async fn workspaces_diff(
         .await
     {
         Ok(val) => json_response(StatusCode::OK, val),
-        Err(e) => json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "error": e.to_string() }),
-        ),
+        Err(e) => GatewayError::Internal(e).into_response(),
     }
 }
 
@@ -327,9 +315,6 @@ pub(super) async fn post_pr(
                 };
             json_response(status, val)
         }
-        Err(e) => json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "error": e.to_string() }),
-        ),
+        Err(e) => GatewayError::Internal(e).into_response(),
     }
 }

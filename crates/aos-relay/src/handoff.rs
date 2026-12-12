@@ -1,4 +1,4 @@
-use crate::paas::PlanTier;
+use crate::RelayPlanTier;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -268,10 +268,11 @@ impl HandoffStore {
     pub async fn put_chunk(
         &self,
         org_id: &str,
-        plan: PlanTier,
+        plan: impl Into<RelayPlanTier>,
         sha256: &str,
         data: &[u8],
     ) -> Result<u64> {
+        let plan = plan.into();
         if plan.max_handoff_total_bytes() == 0 {
             bail!("PAYWALL_RELAY_UPGRADE_REQUIRED: Offline encrypted handoff requires Pro plan or higher");
         }
@@ -316,9 +317,10 @@ impl HandoffStore {
     pub async fn commit_manifest(
         &self,
         org_id: &str,
-        plan: PlanTier,
+        plan: impl Into<RelayPlanTier>,
         req: CommitHandoffRequest,
     ) -> Result<HandoffManifestRecord> {
+        let plan = plan.into();
         if plan.max_handoff_total_bytes() == 0 {
             bail!("PAYWALL_RELAY_UPGRADE_REQUIRED: Offline encrypted handoff requires Pro plan or higher");
         }
@@ -557,10 +559,11 @@ impl HandoffStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relay::crypto::{
+    use crate::crypto::{
         decrypt_handoff_chunk, decrypt_handoff_core, encrypt_handoff_chunk, encrypt_handoff_core,
         generate_sync_key_b64, decode_sync_key_b64,
     };
+    use crate::RelayPlanTier as PlanTier;
 
     #[tokio::test]
     async fn test_handoff_store_dedup_quotas_and_gc() {

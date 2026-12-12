@@ -5,7 +5,7 @@ use super::crypto::{
 use super::protocol::{
     DeviceTrustCert, RelayRole, SessionAccessMode, SessionMode, SessionStatus,
 };
-use crate::paas::PlanTier;
+use crate::RelayPlanTier;
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
@@ -179,7 +179,7 @@ impl RelayStore {
     pub async fn register_root_device(
         &self,
         org_id: &str,
-        plan: PlanTier,
+        plan: impl Into<RelayPlanTier>,
         device_name: &str,
         platform: &str,
         pubkey_sec1_b64: &str,
@@ -202,7 +202,7 @@ impl RelayStore {
     pub async fn register_device_with_pop(
         &self,
         org_id: &str,
-        plan: PlanTier,
+        plan: impl Into<RelayPlanTier>,
         device_name: &str,
         platform: &str,
         pubkey_sec1_b64: &str,
@@ -210,6 +210,7 @@ impl RelayStore {
         pop_sig_b64: Option<&str>,
         requested_is_root: Option<bool>,
     ) -> Result<PairedDeviceRecord> {
+        let plan = plan.into();
         let (pub_bytes, device_id, fingerprint) = Self::decode_and_derive_device(pubkey_sec1_b64)?;
         let clean_name = device_name.trim();
         if clean_name.is_empty() {
@@ -465,10 +466,11 @@ impl RelayStore {
     pub async fn approve_pairing(
         &self,
         org_id: &str,
-        plan: PlanTier,
+        plan: impl Into<RelayPlanTier>,
         pair_id: &str,
         trust_cert: DeviceTrustCert,
     ) -> Result<PairedDeviceRecord> {
+        let plan = plan.into();
         let now = Utc::now().timestamp_millis();
         self.with_state_mut(|state| {
             state.pending_pairings.retain(|p| p.expires_at_ms > now);
@@ -601,9 +603,10 @@ impl RelayStore {
     pub async fn upsert_session(
         &self,
         org_id: &str,
-        plan: PlanTier,
+        plan: impl Into<RelayPlanTier>,
         req: UpsertSessionRequest,
     ) -> Result<SharedSessionRecord> {
+        let plan = plan.into();
         let limit = plan.max_shared_sessions();
         if limit == 0 {
             bail!(
@@ -785,12 +788,13 @@ impl RelayStore {
     pub async fn issue_ws_ticket(
         &self,
         org_id: &str,
-        plan: PlanTier,
+        plan: impl Into<RelayPlanTier>,
         session_id: &str,
         device_id: &str,
         role: RelayRole,
         mode: SessionAccessMode,
     ) -> Result<WsTicketRecord> {
+        let plan = plan.into();
         if plan.max_shared_sessions() == 0 {
             bail!(
                 "PAYWALL_RELAY_UPGRADE_REQUIRED: Cross-device relay requires Pro plan or higher"

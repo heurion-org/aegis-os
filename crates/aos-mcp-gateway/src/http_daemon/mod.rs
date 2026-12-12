@@ -106,7 +106,7 @@ pub(super) fn shell_response(status: StatusCode, body: String) -> Response {
 }
 
 async fn not_found_handler() -> Response {
-    json_response(StatusCode::NOT_FOUND, json!({ "error": "Not found" }))
+    GatewayError::NotFound("Not found".to_string()).into_response()
 }
 
 pub(super) fn build_router(state: DaemonState) -> Router {

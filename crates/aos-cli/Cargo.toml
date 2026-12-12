@@ -23,6 +23,7 @@ axum.workspace = true
 ureq.workspace = true
 uuid.workspace = true
 aos-mcp-gateway.workspace = true
+aos-bench = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -46,5 +47,9 @@ futures-util.workspace = true
 aos-core = { workspace = true, features = ["nested-test-sandbox"] }
 
 [features]
+default = ["bench", "desktop-daemon", "relay"]
+bench = ["dep:aos-bench"]
+desktop-daemon = []
+relay = []
 # Test-only benchmark ablations (see `aos-core`). Never enable in release builds.
 ablation = ["aos-core/ablation"]

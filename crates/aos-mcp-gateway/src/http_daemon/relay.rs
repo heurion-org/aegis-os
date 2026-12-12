@@ -52,12 +52,12 @@ fn relay_error_response(err: anyhow::Error) -> Response {
         || msg.contains("PROOF_OF_POSSESSION_REQUIRED")
         || msg.contains("ROOT_ENDORSEMENT_REQUIRED")
     {
-        return json_response(StatusCode::FORBIDDEN, json!({ "error": msg }));
+        return GatewayError::Forbidden(msg).into_response();
     }
     if msg.contains("not found") || msg.contains("expired") {
-        return json_response(StatusCode::NOT_FOUND, json!({ "error": msg }));
+        return GatewayError::NotFound(msg).into_response();
     }
-    json_response(StatusCode::BAD_REQUEST, json!({ "error": msg }))
+    GatewayError::BadRequest(msg).into_response()
 }
 
 pub(super) async fn post_device_register(

@@ -14,6 +14,8 @@ members = [
     "crates/aos-memory-store",
     "crates/aos-memory-server",
     "crates/aos-mcp-gateway",
+    "crates/aos-relay",
+    "crates/aos-bench",
     "crates/aos-cli",
 ]
 
@@ -67,3 +69,5 @@ aos-memory-gateway = { path = "crates/aos-memory-gateway" }
 aos-memory-store = { path = "crates/aos-memory-store" }
 aos-memory-server = { path = "crates/aos-memory-server" }
 aos-mcp-gateway = { path = "crates/aos-mcp-gateway" }
+aos-relay = { path = "crates/aos-relay" }
+aos-bench = { path = "crates/aos-bench" }

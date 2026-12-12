@@ -210,10 +210,12 @@ pub(super) async fn guard_and_auth_middleware(
 
     // Reject Transfer-Encoding explicitly to eliminate HTTP/1.1 smuggling ambiguity.
     if parts.headers.contains_key(header::TRANSFER_ENCODING) {
-        return attach_security_headers(json_response(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "Transfer-Encoding is not supported; send a fixed Content-Length" }),
-        ));
+        return attach_security_headers(
+            GatewayError::BadRequest(
+                "Transfer-Encoding is not supported; send a fixed Content-Length".to_string(),
+            )
+            .into_response(),
+        );
     }
 
     // Reject duplicate Content-Length headers or invalid Content-Length values before reading
@@ -221,10 +223,9 @@ pub(super) async fn guard_and_auth_middleware(
     // authenticated handoff) and are enforced once headers are authenticated.
     let cl_values: Vec<_> = parts.headers.get_all(header::CONTENT_LENGTH).iter().collect();
     if cl_values.len() > 1 {
-        return attach_security_headers(json_response(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "Invalid Content-Length header" }),
-        ));
+        return attach_security_headers(
+            GatewayError::BadRequest("Invalid Content-Length header".to_string()).into_response(),
+        );
     }
     let mut declared_content_length: Option<usize> = None;
     if let Some(cl_hdr) = cl_values.first() {
@@ -234,10 +235,10 @@ pub(super) async fn guard_and_auth_middleware(
             .and_then(|s| s.trim().parse::<usize>().ok());
         match parsed {
             None => {
-                return attach_security_headers(json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": "Invalid Content-Length header" }),
-                ));
+                return attach_security_headers(
+                    GatewayError::BadRequest("Invalid Content-Length header".to_string())
+                        .into_response(),
+                );
             }
             Some(cl) => declared_content_length = Some(cl),
         }
@@ -475,20 +476,23 @@ pub(super) async fn guard_and_auth_middleware(
     };
     if let Some(cl) = declared_content_length {
         if cl > max_body_bytes {
-            return attach_security_headers(json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                json!({ "error": format!("Request body exceeds {max_body_bytes} byte limit") }),
-            ));
+            return attach_security_headers(
+                GatewayError::PayloadTooLarge(format!(
+                    "Request body exceeds {max_body_bytes} byte limit"
+                ))
+                .into_response(),
+            );
         }
     }
 
     if auth_failed {
-        return attach_security_headers(json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({
-                "error": "Invalid or missing Aegis Cloud API key (expected `Authorization: Bearer ak_live_...`)"
-            }),
-        ));
+        return attach_security_headers(
+            GatewayError::Unauthorized(
+                "Invalid or missing Aegis Cloud API key (expected `Authorization: Bearer ak_live_...`)"
+                    .to_string(),
+            )
+            .into_response(),
+        );
     }
 
     // Per-IP fixed-window rate limiter for unauthenticated mutation / public routes.
@@ -530,10 +534,10 @@ pub(super) async fn guard_and_auth_middleware(
                 peer_ip
             };
             if !state.rate_limiter.check_and_increment(client_ip, bucket) {
-                let mut resp = json_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    json!({ "error": "Rate limit exceeded; please retry shortly" }),
-                );
+                let mut resp = GatewayError::RateLimited(
+                    "Rate limit exceeded; please retry shortly".to_string(),
+                )
+                .into_response();
                 resp.headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
                 return attach_security_headers(resp);
@@ -698,10 +702,7 @@ pub(super) async fn guard_and_auth_middleware(
     };
 
     if let Some(reason) = forbidden {
-        return attach_security_headers(json_response(
-            StatusCode::FORBIDDEN,
-            json!({ "error": reason }),
-        ));
+        return attach_security_headers(GatewayError::Forbidden(reason).into_response());
     }
     if let Some(lock_msg) = host_exec_locked {
         return attach_security_headers(json_response(
