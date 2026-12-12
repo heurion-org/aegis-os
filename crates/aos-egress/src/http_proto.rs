@@ -5,7 +5,7 @@ use crate::claude_bridge;
 use crate::dlp::{gunzip_bounded, read_bounded_http_line};
 use serde_json::json;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -21,6 +21,88 @@ pub(crate) const MAX_INFLIGHT_PROXY_BODY_BYTES: usize = MAX_PROXY_BODY_BYTES * 4
 pub(crate) const PROXY_BODY_READ_CHUNK_BYTES: usize = 64 * 1024;
 pub(crate) const PROXY_REQUEST_READ_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
+pub(crate) const CLIENT_WRITE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+pub(crate) fn collect_connection_header_tokens(headers: &HashMap<String, String>) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("proxy-connection") {
+            for tok in v.split(',') {
+                let norm = tok.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    tokens.insert(norm);
+                }
+            }
+        }
+    }
+    tokens
+}
+
+pub(crate) fn is_hop_by_hop_or_expect_header(
+    lower_name: &str,
+    connection_tokens: &HashSet<String>,
+) -> bool {
+    matches!(
+        lower_name,
+        "expect"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    ) || connection_tokens.contains(lower_name)
+}
+
+pub(crate) async fn write_all_with_timeout(
+    stream: &mut TcpStream,
+    data: &[u8],
+) -> std::io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, stream.write_all(data)).await {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "downstream client write timed out",
+        )),
+    }
+}
+
+pub(crate) async fn flush_with_timeout(stream: &mut TcpStream) -> std::io::Result<()> {
+    match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, stream.flush()).await {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "downstream client flush timed out",
+        )),
+    }
+}
+
+pub(crate) async fn write_and_flush_with_timeout(
+    stream: &mut TcpStream,
+    data: &[u8],
+) -> std::io::Result<()> {
+    match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, async {
+        if !data.is_empty() {
+            stream.write_all(data).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "downstream client write timed out",
+        )),
+    }
+}
 
 pub(crate) fn header_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
     headers
@@ -42,7 +124,7 @@ pub(crate) async fn send_json_response(
         "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
         body_json.len()
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = write_and_flush_with_timeout(stream, resp.as_bytes()).await;
 }
 
 pub(crate) async fn write_proxy_json_error(
@@ -52,7 +134,6 @@ pub(crate) async fn write_proxy_json_error(
 ) {
     let body = body_json.to_string();
     send_json_response(stream, status_line, &body).await;
-    let _ = stream.flush().await;
     let _ = stream.shutdown().await;
 }
 
@@ -287,7 +368,7 @@ pub(crate) struct ParsedProxyRequest {
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
     pub buffered_tail: Vec<u8>,
-    pub _body_permits: Vec<tokio::sync::OwnedSemaphorePermit>,
+    pub body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Parses an incoming HTTP/1.x proxy request line, validates framing headers against request
@@ -513,7 +594,7 @@ pub(crate) async fn read_proxy_http_request(
     }
 
     let mut req_body: Vec<u8> = Vec::new();
-    let mut body_permits: Vec<tokio::sync::OwnedSemaphorePermit> = Vec::new();
+    let mut body_permits: Option<tokio::sync::OwnedSemaphorePermit> = None;
     if has_transfer_encoding {
         req_body = read_chunked_request_body(
             &mut reader,
@@ -542,7 +623,7 @@ pub(crate) async fn read_proxy_http_request(
         headers,
         body: req_body,
         buffered_tail,
-        _body_permits: body_permits,
+        body_permits,
     })
 }
 
@@ -551,7 +632,7 @@ async fn read_body_slice_with_budget(
     buf: &mut [u8],
     read_deadline: tokio::time::Instant,
     body_budget_sem: &Arc<tokio::sync::Semaphore>,
-    body_permits: &mut Vec<tokio::sync::OwnedSemaphorePermit>,
+    body_permits: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     eof_error_json: serde_json::Value,
     timeout_reason: &str,
 ) -> Option<usize> {
@@ -620,7 +701,10 @@ async fn read_body_slice_with_budget(
             return None;
         }
     };
-    body_permits.push(permit);
+    match body_permits {
+        Some(existing) => existing.merge(permit),
+        None => *body_permits = Some(permit),
+    }
     Some(n)
 }
 
@@ -628,7 +712,7 @@ async fn read_chunked_request_body(
     reader: &mut BufReader<&mut TcpStream>,
     read_deadline: tokio::time::Instant,
     body_budget_sem: &Arc<tokio::sync::Semaphore>,
-    body_permits: &mut Vec<tokio::sync::OwnedSemaphorePermit>,
+    body_permits: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Option<Vec<u8>> {
     let mut raw = Vec::new();
     let mut chunk_buf: Vec<u8> = Vec::new();
@@ -819,7 +903,7 @@ async fn read_fixed_request_body(
     read_deadline: tokio::time::Instant,
     content_length: usize,
     body_budget_sem: &Arc<tokio::sync::Semaphore>,
-    body_permits: &mut Vec<tokio::sync::OwnedSemaphorePermit>,
+    body_permits: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Option<Vec<u8>> {
     let mut req_body = Vec::with_capacity(content_length.min(PROXY_BODY_READ_CHUNK_BYTES));
     let mut chunk_buf = vec![0u8; content_length.min(PROXY_BODY_READ_CHUNK_BYTES)];

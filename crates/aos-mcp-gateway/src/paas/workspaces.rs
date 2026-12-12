@@ -278,43 +278,130 @@ impl PaasControlPlane {
         false
     }
 
-    async fn start_git_ssrf_guard_proxy() -> anyhow::Result<(String, tokio::task::JoinHandle<()>)> {
+    pub(super) async fn start_git_ssrf_guard_proxy() -> anyhow::Result<(String, GitSsrfProxyGuard)> {
+        use base64::Engine as _;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        const TUNNEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+        const MAX_HEADER_LINE_BYTES: usize = 8192;
+        const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024;
+        const MAX_HEADER_COUNT: usize = 64;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let proxy_url = format!("http://{addr}");
+        let auth_user = format!("aegis-git-{}", uuid::Uuid::new_v4().simple());
+        let auth_pass = format!("{}", uuid::Uuid::new_v4().simple());
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{auth_user}:{auth_pass}"))
+        );
+        let proxy_url = format!("http://{auth_user}:{auth_pass}@{addr}");
+        let expected_auth_srv = expected_auth.clone();
+
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
+                let expected_auth_conn = expected_auth_srv.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
                     let mut req_line = String::new();
-                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
-                        return;
-                    }
                     let mut header_lines = Vec::new();
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
-                            || line == "\r\n"
-                            || line == "\n"
-                        {
-                            break;
+                    let read_res = tokio::time::timeout(HEADER_READ_TIMEOUT, async {
+                        let mut total_bytes = 0usize;
+                        let n = reader.read_line(&mut req_line).await.unwrap_or(0);
+                        if n == 0 || req_line.len() > MAX_HEADER_LINE_BYTES {
+                            return Err(400u16);
                         }
-                        if header_lines.len() < 64 {
+                        total_bytes += req_line.len();
+                        loop {
+                            let mut line = String::new();
+                            let hn = reader.read_line(&mut line).await.unwrap_or(0);
+                            if hn == 0 || line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            if line.len() > MAX_HEADER_LINE_BYTES
+                                || header_lines.len() >= MAX_HEADER_COUNT
+                                || total_bytes.saturating_add(line.len()) > MAX_TOTAL_HEADER_BYTES
+                            {
+                                return Err(431u16);
+                            }
+                            total_bytes += line.len();
                             header_lines.push(line);
                         }
+                        Ok(())
+                    })
+                    .await;
+                    match read_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(code)) => {
+                            let mut client = reader.into_inner();
+                            let msg = if code == 431 {
+                                b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n".as_slice()
+                            } else {
+                                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".as_slice()
+                            };
+                            let _ = tokio::time::timeout(IO_TIMEOUT, client.write_all(msg)).await;
+                            return;
+                        }
+                        Err(_) => {
+                            let mut client = reader.into_inner();
+                            let _ = tokio::time::timeout(
+                                IO_TIMEOUT,
+                                client.write_all(
+                                    b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n",
+                                ),
+                            )
+                            .await;
+                            return;
+                        }
                     }
+
+                    let provided_auth = header_lines.iter().find_map(|h| {
+                        let (k, v) = h.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("proxy-authorization") {
+                            Some(v.trim())
+                        } else {
+                            None
+                        }
+                    });
+                    if !provided_auth
+                        .is_some_and(|v| Self::secrets_match(v, &expected_auth_conn))
+                    {
+                        let mut client = reader.into_inner();
+                        let _ = tokio::time::timeout(
+                            IO_TIMEOUT,
+                            client.write_all(
+                                b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"aegis-git-ssrf-proxy\"\r\nConnection: close\r\n\r\n",
+                            ),
+                        )
+                        .await;
+                        return;
+                    }
+
                     let mut parts = req_line.split_whitespace();
                     let method = parts.next().unwrap_or("");
                     let target = parts.next().unwrap_or("");
+                    let buffered_tail = reader.buffer().to_vec();
                     let mut client = reader.into_inner();
 
-                    let connect_validated = |authority: String| async move {
+                    let connect_validated = |host: String, port: u16| async move {
+                        if !matches!(port, 443 | 80) {
+                            return Err(());
+                        }
+                        let lower_host = host.to_ascii_lowercase();
+                        if lower_host == "localhost"
+                            || lower_host.ends_with(".localhost")
+                            || lower_host.ends_with(".local")
+                            || lower_host.ends_with(".internal")
+                        {
+                            return Err(());
+                        }
                         let addrs: Vec<std::net::SocketAddr> =
-                            tokio::net::lookup_host(authority.as_str())
+                            tokio::net::lookup_host((lower_host.as_str(), port))
                                 .await
                                 .map_err(|_| ())?
                                 .collect();
@@ -339,60 +426,137 @@ impl PaasControlPlane {
                     };
 
                     if method.eq_ignore_ascii_case("CONNECT") {
-                        let Ok(mut upstream) = connect_validated(target.to_string()).await else {
-                            let _ = client
-                                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-                                .await;
+                        let Some((host, port)) = parse_ssrf_proxy_authority(target, None) else {
+                            let _ = tokio::time::timeout(
+                                IO_TIMEOUT,
+                                client.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n",
+                                ),
+                            )
+                            .await;
                             return;
                         };
-                        if client
-                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                            .await
-                            .is_err()
+                        let Ok(mut upstream) = connect_validated(host, port).await else {
+                            let _ = tokio::time::timeout(
+                                IO_TIMEOUT,
+                                client.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n",
+                                ),
+                            )
+                            .await;
+                            return;
+                        };
+                        if !matches!(
+                            tokio::time::timeout(
+                                IO_TIMEOUT,
+                                client.write_all(
+                                    b"HTTP/1.1 200 Connection Established\r\n\r\n",
+                                ),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            return;
+                        }
+                        if !buffered_tail.is_empty()
+                            && !matches!(
+                                tokio::time::timeout(
+                                    IO_TIMEOUT,
+                                    upstream.write_all(&buffered_tail),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            )
                         {
                             return;
                         }
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                        let _ = tokio::time::timeout(
+                            TUNNEL_TIMEOUT,
+                            tokio::io::copy_bidirectional(&mut client, &mut upstream),
+                        )
+                        .await;
                     } else if let Some(rest) = target
                         .strip_prefix("http://")
                         .or_else(|| target.strip_prefix("HTTP://"))
                     {
-                        let (auth, path) = match rest.find('/') {
-                            Some(idx) => (&rest[..idx], &rest[idx..]),
-                            None => (rest, "/"),
+                        let (auth, path) = match rest.find(['/', '?', '#']) {
+                            Some(idx) => {
+                                if rest.as_bytes()[idx] == b'/' {
+                                    (&rest[..idx], rest[idx..].to_string())
+                                } else {
+                                    (&rest[..idx], format!("/{}", &rest[idx..]))
+                                }
+                            }
+                            None => (rest, "/".to_string()),
                         };
-                        let authority = if auth.contains(':') {
-                            auth.to_string()
-                        } else {
-                            format!("{auth}:80")
+                        let Some((host, port)) = parse_ssrf_proxy_authority(auth, Some(80)) else {
+                            let _ = tokio::time::timeout(
+                                IO_TIMEOUT,
+                                client.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n",
+                                ),
+                            )
+                            .await;
+                            return;
                         };
-                        let Ok(mut upstream) = connect_validated(authority).await else {
-                            let _ = client
-                                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-                                .await;
+                        let Ok(mut upstream) = connect_validated(host, port).await else {
+                            let _ = tokio::time::timeout(
+                                IO_TIMEOUT,
+                                client.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n",
+                                ),
+                            )
+                            .await;
                             return;
                         };
                         let mut head = format!("{method} {path} HTTP/1.1\r\n");
                         for h in &header_lines {
-                            if !h.to_ascii_lowercase().starts_with("proxy-connection:") {
+                            let low = h.to_ascii_lowercase();
+                            if !low.starts_with("proxy-connection:")
+                                && !low.starts_with("proxy-authorization:")
+                            {
                                 head.push_str(h);
                             }
                         }
                         head.push_str("\r\n");
-                        if upstream.write_all(head.as_bytes()).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(IO_TIMEOUT, upstream.write_all(head.as_bytes()))
+                                .await,
+                            Ok(Ok(()))
+                        ) {
                             return;
                         }
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                        if !buffered_tail.is_empty()
+                            && !matches!(
+                                tokio::time::timeout(
+                                    IO_TIMEOUT,
+                                    upstream.write_all(&buffered_tail),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            )
+                        {
+                            return;
+                        }
+                        let _ = tokio::time::timeout(
+                            TUNNEL_TIMEOUT,
+                            tokio::io::copy_bidirectional(&mut client, &mut upstream),
+                        )
+                        .await;
                     } else {
-                        let _ = client
-                            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-                            .await;
+                        let _ = tokio::time::timeout(
+                            IO_TIMEOUT,
+                            client.write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n",
+                            ),
+                        )
+                        .await;
                     }
-                    let _ = client.shutdown().await;
+                    let _ = tokio::time::timeout(IO_TIMEOUT, client.shutdown()).await;
                 });
             }
         });
-        Ok((proxy_url, handle))
+        Ok((proxy_url, GitSsrfProxyGuard { handle, password: auth_pass }))
     }
 
     pub(super) async fn validate_remote_git_url(url: &str) -> anyhow::Result<()> {
@@ -404,12 +568,9 @@ impl PaasControlPlane {
         {
             bail!("Unsupported or unsafe workspace source_url '{}'", url);
         }
-        if !lower.starts_with("https://")
-            && !lower.starts_with("http://")
-            && !lower.starts_with("git@")
-        {
+        if !lower.starts_with("https://") && !lower.starts_with("http://") {
             bail!(
-                "Unsupported remote git scheme in source_url '{}' (expected https:// or git@)",
+                "Unsupported remote git scheme in source_url '{}' (only https:// or http:// permitted for cloud workspaces; ssh/git@ is disallowed)",
                 url
             );
         }
@@ -611,6 +772,12 @@ impl PaasControlPlane {
                 source_url_or_path
             );
         }
+        if lower_source.starts_with("git@") {
+            bail!(
+                "Unsupported remote git scheme in source_url '{}': git@ SSH URLs are disallowed for cloud workspaces",
+                source_url_or_path
+            );
+        }
         if Self::is_ssrf_or_internal_git_url(source_url_or_path) {
             bail!(
                 "Refusing to clone internal or loopback git URL '{}'",
@@ -711,41 +878,69 @@ impl PaasControlPlane {
                 None
             };
             let proxy_url = proxy_guard.as_ref().map(|(u, _)| u.clone());
-            let output_res = tokio::task::spawn_blocking(move || -> anyhow::Result<std::process::Output> {
-                let git_bin = crate::resolve_system_git_binary()?;
-                let args = vec![
-                    "clone".to_string(),
-                    "--depth".to_string(),
-                    "1".to_string(),
-                    "--branch".to_string(),
-                    clone_branch,
-                    "--".to_string(),
-                    clone_url,
-                    clone_dst,
-                ];
-                let mut cfg: Vec<(&str, &str)> = vec![
-                    ("protocol.file.allow", "never"),
-                    ("protocol.ext.allow", "never"),
-                    ("protocol.fd.allow", "never"),
-                    ("http.followRedirects", "false"),
-                ];
-                if let Some(ref p) = proxy_url {
-                    cfg.push(("http.proxy", p.as_str()));
-                    cfg.push(("https.proxy", p.as_str()));
-                }
-                crate::run_sanitized_host_git(&git_bin, &parent_dir, &cfg, &args)
-            })
-            .await;
-            if let Some((_, handle)) = proxy_guard {
-                handle.abort();
+            let git_bin = crate::resolve_system_git_binary()?;
+            let mut cmd = tokio::process::Command::new(&git_bin);
+            cmd.kill_on_drop(true);
+            cmd.current_dir(&parent_dir);
+            cmd.env_clear();
+            if let Ok(path) = std::env::var("PATH") {
+                cmd.env("PATH", path);
             }
-            let output = output_res.context("git clone task failed")??;
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+            cmd.env("GIT_TERMINAL_PROMPT", "0");
+            cmd.env("GCM_INTERACTIVE", "never");
+            cmd.arg("-C")
+                .arg(&parent_dir)
+                .arg("--literal-pathspecs")
+                .arg("-c")
+                .arg("core.hooksPath=/dev/null")
+                .arg("-c")
+                .arg("core.fsmonitor=false")
+                .arg("-c")
+                .arg("core.sshCommand=false")
+                .arg("-c")
+                .arg("protocol.file.allow=never")
+                .arg("-c")
+                .arg("protocol.ext.allow=never")
+                .arg("-c")
+                .arg("protocol.fd.allow=never")
+                .arg("-c")
+                .arg("http.followRedirects=false");
+            if let Some(ref p) = proxy_url {
+                cmd.arg("-c")
+                    .arg(format!("http.proxy={p}"))
+                    .arg("-c")
+                    .arg(format!("https.proxy={p}"));
+            }
+            cmd.arg("clone")
+                .arg("--depth")
+                .arg("1")
+                .arg("--branch")
+                .arg(&clone_branch)
+                .arg("--")
+                .arg(&clone_url)
+                .arg(&clone_dst);
+
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                cmd.output(),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("git clone timed out after 120s for '{}'", source_url_or_path))?
+            .context("git clone task failed")?;
+            let proxy_pass = proxy_guard.as_ref().map(|(_, g)| g.password.clone());
+            drop(proxy_guard);
             if !output.status.success() {
+                let mut err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if let Some(ref pw) = proxy_pass {
+                    err_msg = err_msg.replace(pw, "[REDACTED]");
+                }
                 bail!(
                     "git clone failed for '{}' (branch '{}'): {}",
                     source_url_or_path,
                     branch,
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    err_msg
                 );
             }
         } else if allow_local_source && !is_cloud_sync && src_path.exists() && src_path.is_dir() {
@@ -1816,5 +2011,112 @@ impl PaasControlPlane {
                 )
             }
         }))
+    }
+}
+
+pub(super) struct GitSsrfProxyGuard {
+    handle: tokio::task::JoinHandle<()>,
+    password: String,
+}
+
+impl Drop for GitSsrfProxyGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+pub(super) fn parse_ssrf_proxy_authority(
+    raw: &str,
+    default_port: Option<u16>,
+) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('[')
+        || trimmed.contains(']')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.matches(':').count() > 1
+    {
+        return None;
+    }
+    let (host, port) = if let Some((h, ps)) = trimmed.split_once(':') {
+        let p = ps.parse::<u16>().ok()?;
+        (h, p)
+    } else {
+        (trimmed, default_port?)
+    };
+    if host.is_empty() || !matches!(port, 443 | 80) {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if aos_core::security::is_forbidden_outbound_ip(ip) {
+            return None;
+        }
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+#[cfg(test)]
+mod p1_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn parse_ssrf_proxy_authority_blocks_ipv6_queries_userinfo_and_non_443_80_ports() {
+        assert_eq!(
+            parse_ssrf_proxy_authority("github.com:443", None),
+            Some(("github.com".to_string(), 443))
+        );
+        assert_eq!(
+            parse_ssrf_proxy_authority("example.com", Some(80)),
+            Some(("example.com".to_string(), 80))
+        );
+        assert_eq!(parse_ssrf_proxy_authority("example.com", None), None);
+        assert_eq!(parse_ssrf_proxy_authority("github.com:8443", None), None);
+        assert_eq!(parse_ssrf_proxy_authority("[::1]:443", None), None);
+        assert_eq!(parse_ssrf_proxy_authority("github.com?x=1:443", None), None);
+        assert_eq!(parse_ssrf_proxy_authority("user@github.com:443", None), None);
+        assert_eq!(parse_ssrf_proxy_authority("127.0.0.1:443", None), None);
+    }
+
+    #[tokio::test]
+    async fn git_ssrf_proxy_requires_ephemeral_auth_restricts_ports_and_aborts_on_drop() {
+        let (proxy_url, guard) = PaasControlPlane::start_git_ssrf_guard_proxy().await.unwrap();
+        let at_pos = proxy_url.find('@').expect("ephemeral credentials required in URL");
+        let addr_str = proxy_url[at_pos + 1..].to_string();
+        assert!(!guard.password.is_empty());
+
+        // 1. Unauthenticated CONNECT returns 407 Proxy Authentication Required.
+        let mut s1 = tokio::net::TcpStream::connect(&addr_str).await.unwrap();
+        s1.write_all(b"CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp1 = Vec::new();
+        s1.read_to_end(&mut resp1).await.unwrap();
+        let r1 = String::from_utf8_lossy(&resp1);
+        assert!(r1.contains("407 Proxy Authentication Required"), "got: {r1}");
+
+        // 2. Authenticated CONNECT to disallowed port 8443 returns 403 Forbidden.
+        use base64::Engine as _;
+        let creds = proxy_url.strip_prefix("http://").unwrap()[..at_pos - "http://".len()].to_string();
+        let auth_hdr = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(creds));
+        let mut s2 = tokio::net::TcpStream::connect(&addr_str).await.unwrap();
+        let req2 = format!(
+            "CONNECT github.com:8443 HTTP/1.1\r\nHost: github.com:8443\r\nProxy-Authorization: {auth_hdr}\r\n\r\n"
+        );
+        s2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = Vec::new();
+        s2.read_to_end(&mut resp2).await.unwrap();
+        let r2 = String::from_utf8_lossy(&resp2);
+        assert!(r2.contains("403 Forbidden"), "got: {r2}");
+
+        // 3. Dropping guard aborts the proxy accept loop.
+        drop(guard);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(tokio::net::TcpStream::connect(&addr_str).await.is_err());
     }
 }

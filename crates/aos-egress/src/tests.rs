@@ -143,6 +143,7 @@ async fn reverse_proxy_completes_real_tls_handshake() {
             headers: &headers,
             body: b"",
         },
+        None,
     )
     .await
     .unwrap();
@@ -295,6 +296,7 @@ async fn reverse_proxy_streams_plain_http_upstream() {
             headers: &empty_headers,
             body: b"{}",
         },
+        None,
     )
     .await
     .unwrap();
@@ -365,6 +367,7 @@ async fn reverse_proxy_preserves_binary_request_body_bytes() {
             headers: &empty_headers,
             body: &raw_payload,
         },
+        None,
     )
     .await
     .unwrap();
@@ -3707,4 +3710,461 @@ async fn unsupported_content_encoding_rejected_and_llm_gzip_decompressed_once() 
     );
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn p1_hop_by_hop_expect_1xx_no_midstream_502_and_early_body_permit_release() {
+    use tokio::sync::Notify;
+
+    let captured_req = Arc::new(std::sync::Mutex::new(String::new()));
+    let captured_req_up = captured_req.clone();
+    let release_sse_tail = Arc::new(Notify::new());
+    let release_sse_tail_up = release_sse_tail.clone();
+    let sse_started = Arc::new(Notify::new());
+    let sse_started_up = sse_started.clone();
+
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap().to_string();
+    let up_task = tokio::spawn(async move {
+        let (mut sock, _) = upstream.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        *captured_req_up.lock().unwrap() = String::from_utf8_lossy(&buf).into_owned();
+
+        // Send 2 interim 1xx responses, then 200 OK chunked SSE stream, wait for permit check, then fail mid-stream.
+        sock.write_all(
+            b"HTTP/1.1 100 Continue\r\nX-Interim: 1\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let ev1 = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        let chunk1 = format!("{:x}\r\n", ev1.len());
+        sock.write_all(chunk1.as_bytes()).await.unwrap();
+        sock.write_all(ev1).await.unwrap();
+        sock.write_all(b"\r\n").await.unwrap();
+        sock.flush().await.unwrap();
+        sse_started_up.notify_one();
+
+        release_sse_tail_up.notified().await;
+        // Corrupt chunked frame mid-stream after headers & chunk1 were already flushed to client.
+        let _ = sock.write_all(b"ZZZZ_BAD_CHUNK\r\n").await;
+        let _ = sock.shutdown().await;
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("org_p1", vec!["api.openai.com".to_string()])
+        .await;
+    gw.set_upstream_override("api.openai.com", &upstream_addr, false)
+        .await;
+    let agent = AgentIdentity::new("org_p1", "agent_p1", "coder");
+    gw.set_dlp_config_for_agent(
+        &agent,
+        crate::DlpGatewayConfig {
+            pseudonym_mode: crate::PseudonymMode::Off,
+            custom_patterns: Vec::new(),
+            budget: Some(crate::breaker::BudgetPolicy {
+                max_tokens: Some(100_000),
+                max_cost_micro_usd: Some(1_000_000),
+                max_requests: Some(5),
+                max_identical_loop_streak: 0,
+            }),
+        },
+        None,
+        None,
+    )
+    .await;
+
+    let (proxy_addr, jh) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent.clone()))
+        .await
+        .unwrap();
+
+    let body = br#"{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let req = format!(
+        "POST /__aegis/base/openai/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nConnection: keep-alive, X-Custom-Hop\r\nX-Custom-Hop: leak-me\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nUpgrade: websocket\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+    client.write_all(body).await.unwrap();
+
+    sse_started.notified().await;
+    // Wait briefly for the gateway to drop `body_permits` after writing upstream request.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(
+        gw.body_budget_sem.available_permits(),
+        crate::MAX_INFLIGHT_PROXY_BODY_BYTES,
+        "body buffer permits must be released before long-lived SSE stream ends"
+    );
+    release_sse_tail.notify_one();
+
+    let mut resp = Vec::new();
+    client.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    let final_resp = resp_str
+        .strip_prefix("HTTP/1.1 100 Continue\r\n\r\n")
+        .unwrap_or(&resp_str);
+    assert!(final_resp.starts_with("HTTP/1.1 200 OK"), "got: {resp_str}");
+    assert!(
+        !final_resp.contains("X-Interim: 1") && !final_resp.contains("103 Early Hints"),
+        "upstream 1xx interim headers must be consumed by proxy: {final_resp}"
+    );
+    assert!(final_resp.contains("\"content\":\"hi\""), "got: {resp_str}");
+    assert!(
+        !final_resp.contains("502 Bad Gateway"),
+        "must never append synthetic 502 after headers sent: {resp_str}"
+    );
+
+    // Mid-stream failure after 200 OK headers must NOT refund the request reservation.
+    let snap = gw.usage_snapshot(&agent).await;
+    assert_eq!(snap.requests, 1, "request reservation must not be refunded mid-stream");
+
+    let forwarded_low = captured_req.lock().unwrap().to_ascii_lowercase();
+    for stripped in ["expect:", "x-custom-hop:", "keep-alive:", "te:", "upgrade:"] {
+        assert!(
+            !forwarded_low.contains(stripped),
+            "header {stripped} should be stripped: {forwarded_low}"
+        );
+    }
+
+    up_task.await.unwrap();
+    jh.abort();
+}
+
+#[tokio::test]
+async fn p1_breaker_null_stream_options_query_path_max_output_and_zero_floor() {
+    use crate::breaker::{BudgetPolicy, SessionBreakerState, maybe_inject_openai_include_usage};
+    use crate::pricing::ModelPricingTable;
+
+    let injected = maybe_inject_openai_include_usage(
+        "api.openai.com",
+        "/v1/chat/completions?api-version=2025-01-01",
+        br#"{"model":"gpt-4o","stream":true,"stream_options":null}"#,
+    )
+    .expect("null stream_options with query string must still inject include_usage");
+    let v: serde_json::Value = serde_json::from_slice(&injected).unwrap();
+    assert_eq!(v["stream_options"]["include_usage"], true);
+
+    let breaker = Arc::new(SessionBreakerState::new(
+        "org",
+        "zero_floor",
+        BudgetPolicy {
+            max_requests: Some(10),
+            max_tokens: Some(500),
+            max_cost_micro_usd: Some(100_000_000),
+            max_identical_loop_streak: 0,
+        },
+        None,
+        None,
+    ));
+    let pricing = ModelPricingTable::new();
+    let pad = "a".repeat(400);
+    let zero_floor_body = format!(
+        r#"{{"model":"gpt-4o","max_tokens":0,"max_output_tokens":0,"messages":[{{"role":"user","content":"{pad}"}}]}}"#
+    );
+    let res = breaker
+        .pre_flight_check_and_reserve(zero_floor_body.as_bytes(), &pricing)
+        .unwrap();
+    assert!(
+        res.reserved_tokens > 120,
+        "max_tokens=0 must not bypass output floor, reserved_tokens={}",
+        res.reserved_tokens
+    );
+}
+
+#[test]
+fn p1_pseudonym_skips_signed_thinking_emits_responses_delta_and_scopes_inner_json() {
+    use crate::pseudonym::{PseudonymSessionTable, SseResponseTransformer};
+
+    let table = PseudonymSessionTable::new();
+    let orig_email = "ops@secret.internal";
+    let orig_lit = "val\"quoted";
+    let p_email = table.get_or_insert("email", orig_email);
+    let p_lit = table.get_or_insert("custom", orig_lit);
+
+    // 1. Signed thinking & Gemini thought blocks preserved verbatim; unrelated `arguments` NOT inner-JSON escaped.
+    let resp = serde_json::to_vec(&json!({
+        "content": [
+            { "type": "thinking", "thinking": format!("Signed {p_email}"), "signature": "sig_abc" },
+            { "type": "redacted_thinking", "data": p_email },
+            { "type": "text", "text": format!("Visible {p_email}") }
+        ],
+        "candidates": [{
+            "content": {
+                "parts": [
+                    { "thought": true, "text": format!("Thought {p_email}"), "thoughtSignature": "gsig_1" },
+                    { "text": format!("Answer {p_email}") }
+                ]
+            }
+        }],
+        "custom_meta": { "arguments": format!("plain {p_lit}") },
+        "choices": [{
+            "message": {
+                "tool_calls": [{
+                    "type": "function",
+                    "function": { "name": "fn", "arguments": format!("{{\"k\":\"{p_lit}\"}}") }
+                }]
+            }
+        }]
+    }))
+    .unwrap();
+    let restored = table.restore_json_response_body(&resp).unwrap();
+    let rv: serde_json::Value = serde_json::from_slice(&restored).unwrap();
+    assert_eq!(rv["content"][0]["thinking"], format!("Signed {p_email}"));
+    assert_eq!(rv["content"][1]["data"], p_email);
+    assert_eq!(rv["content"][2]["text"], format!("Visible {orig_email}"));
+    assert_eq!(
+        rv["candidates"][0]["content"]["parts"][0]["text"],
+        format!("Thought {p_email}")
+    );
+    assert_eq!(
+        rv["candidates"][0]["content"]["parts"][1]["text"],
+        format!("Answer {orig_email}")
+    );
+    assert_eq!(rv["custom_meta"]["arguments"], format!("plain {orig_lit}"));
+    let tool_args: serde_json::Value = serde_json::from_str(
+        rv["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tool_args["k"], orig_lit);
+
+    // 2. SSE skips thinking_delta and Gemini thought parts, and emits synthetic *.delta before *.done.
+    let mut sse = SseResponseTransformer::new(&table);
+    let split = p_email.len() / 2;
+    let (p1, p2) = p_email.split_at(split);
+    let stream_in = format!(
+        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{p_email}\"}}}}\n\n\
+         data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"thought\":true,\"text\":\"{p_email}\",\"thoughtSignature\":\"s1\"}}]}}}}]}}\n\n\
+         event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"it1\",\"output_index\":0,\"delta\":\"Hi {p1}\"}}\n\n\
+         event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"it1\",\"output_index\":0,\"delta\":\"{p2}\"}}\n\n\
+         event: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":\"it1\",\"output_index\":0,\"text\":\"Hi {p_email}\"}}\n\n"
+    );
+    let mut out = sse.push_bytes(stream_in.as_bytes());
+    out.extend_from_slice(&sse.finish_bytes());
+    let out_s = String::from_utf8_lossy(&out);
+    assert!(
+        out_s.contains(&format!("\"thinking\":\"{p_email}\"")),
+        "thinking_delta must remain untouched: {out_s}"
+    );
+    assert!(
+        out_s.contains("\"thought\":true") && out_s.contains(&format!("\"text\":\"{p_email}\"")),
+        "Gemini thought part must remain untouched: {out_s}"
+    );
+    // Synthetic delta emitted before .done so streamed deltas reconstruct `Hi ops@secret.internal`!
+    let done_pos = out_s.find("response.output_text.done").unwrap();
+    let deltas_before_done = &out_s[..done_pos];
+    assert!(
+        deltas_before_done.contains(orig_email) || deltas_before_done.contains("secret.internal"),
+        "synthetic delta tail must precede .done: {out_s}"
+    );
+}
+
+#[tokio::test]
+async fn p1_registry_redirect_custom_auth_cache_identity_and_git_ro_full_scan() {
+    use crate::registry::{
+        ProjectCustomRoute, ProjectRegistriesFile, RegistryMode, RegistryProxyConfig,
+        RegistryProxyEngine,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Project custom auth_header validation rejects forbidden headers (`Host`, `Connection`, CTL).
+    let tmp = std::env::temp_dir().join(format!("aos-p1-reg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join(".aegis")).unwrap();
+    std::fs::write(
+        tmp.join(".aegis/registries.json"),
+        r#"{"routes":{"bad_hdr":{"upstream":"https://reg.corp.example","auth_secret":"TOK","auth_header":"Connection"}}}"#,
+    )
+    .unwrap();
+    let mut reg_cfg = RegistryProxyConfig::default();
+    assert!(reg_cfg.merge_project_file(&tmp).is_err());
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 2. Full-body & uncompressed git-ro POST scanning.
+    let mut ro_cfg = RegistryProxyConfig {
+        mode: RegistryMode::OpenRo,
+        ..Default::default()
+    };
+    ro_cfg.explicit_allow_routes.insert("git-ro".to_string());
+    let eng = RegistryProxyEngine::new(ro_cfg);
+    let id = AgentIdentity::new("org_git", "ag_git", "coder");
+    let empty_hdrs = HashMap::new();
+    let late_payload = format!(
+        "{}command=receive-pack\n",
+        "0020want 0000000000000000000000000000000000000000\n".repeat(200)
+    );
+    assert!(late_payload.len() > 8192);
+    let ctx_late = crate::registry::RegistryRequestContext {
+        identity: &id,
+        eco: "git-ro",
+        upstream_subpath: "/github.com/acme/repo.git/git-upload-pack",
+        method: "POST",
+        headers: &empty_hdrs,
+        body: late_payload.as_bytes(),
+    };
+    assert!(eng.authorize_request(&ctx_late, &[]).is_err());
+
+    let mut gz_hdrs = HashMap::new();
+    gz_hdrs.insert("content-encoding".to_string(), "gzip".to_string());
+    let ctx_gz = crate::registry::RegistryRequestContext {
+        identity: &id,
+        eco: "git-ro",
+        upstream_subpath: "/github.com/acme/repo.git/git-upload-pack",
+        method: "POST",
+        headers: &gz_hdrs,
+        body: b"0000",
+    };
+    assert_eq!(eng.authorize_request(&ctx_gz, &[]).unwrap_err().status, 415);
+
+    // 3. Redirect Location validation + cross-host custom_auth strip + Accept-Encoding: identity on cacheable fetches.
+    let saw_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let saw_headers_up = saw_headers.clone();
+    let req_seq = Arc::new(AtomicUsize::new(0));
+    let req_seq_up = req_seq.clone();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = upstream.local_addr().unwrap().to_string();
+    let up_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = upstream.accept().await else { break };
+            let saw = saw_headers_up.clone();
+            let seq = req_seq_up.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                }
+                let raw = String::from_utf8_lossy(&buf).into_owned();
+                saw.lock().unwrap().push(raw.clone());
+                let idx = seq.fetch_add(1, Ordering::SeqCst);
+                let resp = if raw.contains("bad-slash") {
+                    "HTTP/1.1 302 Found\r\nLocation: //evil.com/p\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else if raw.contains("bad-ws") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://static.crates.io/bad path\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else if raw.contains("bad-zipball") {
+                    "HTTP/1.1 302 Found\r\nLocation: /repos/acme/repo/issues\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else if raw.contains("GET /pkg.tgz") {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\nDATA".to_string()
+                } else if idx == 0 || raw.contains("/step1") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://static.crates.io/cdn/obj.whl\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+
+    let cache_dir = std::env::temp_dir().join(format!("aos-p1-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let mut cfg = RegistryProxyConfig {
+        mode: RegistryMode::OpenRo,
+        cache_dir: Some(cache_dir.clone()),
+        allow_project_custom_upstreams: true,
+        ..Default::default()
+    };
+    let mut prj = ProjectRegistriesFile::default();
+    prj.routes.insert(
+        "priv".to_string(),
+        ProjectCustomRoute {
+            upstream: "https://priv.corp.example".to_string(),
+            lockfile_eco: None,
+            rewrite: crate::registry::MetadataRewriteMode::None,
+            cache_artifacts: true,
+            auth_secret: Some("$AOS_SECRET_PRIV_TOK".to_string()),
+            auth_header: Some("X-Priv-Token".to_string()),
+        },
+    );
+    let _ = std::fs::create_dir_all(&cache_dir);
+    std::fs::create_dir_all(cache_dir.join(".aegis")).unwrap();
+    std::fs::write(
+        cache_dir.join(".aegis/registries.json"),
+        serde_json::to_vec(&prj).unwrap(),
+    )
+    .unwrap();
+    cfg.merge_project_file(&cache_dir).unwrap();
+
+    let engine = Arc::new(RegistryProxyEngine::new(cfg));
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.set_registry_engine(Some(engine)).await;
+    gw.set_upstream_override("api.github.com", &up_addr, false).await;
+    gw.set_upstream_override("priv.corp.example", &up_addr, false).await;
+    gw.set_upstream_override("static.crates.io", &up_addr, false).await;
+    gw.set_upstream_override("registry.npmjs.org", &up_addr, false).await;
+    gw.register_secret(crate::SecretVaultEntry {
+        org_id: "org_reg".to_string(),
+        placeholder: "$AOS_SECRET_PRIV_TOK".to_string(),
+        real_secret_value: "super_priv_secret".to_string(),
+        allowed_domains: vec!["priv.corp.example".to_string()],
+    })
+    .await;
+
+    let (proxy_addr, jh) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(AgentIdentity::new("org_reg", "ag_reg", "coder")))
+        .await
+        .unwrap();
+
+    // A. Cacheable .tgz fetch forces Accept-Encoding: identity even when client sent Accept-Encoding: gzip, br.
+    let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+    let r1 = "GET /__aegis/reg/npm/pkg.tgz HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, br\r\nConnection: close\r\n\r\n";
+    c1.write_all(r1.as_bytes()).await.unwrap();
+    let mut out1 = String::new();
+    c1.read_to_string(&mut out1).await.unwrap();
+    assert!(out1.contains("200 OK"), "{out1}");
+    assert!(saw_headers.lock().unwrap()[0].to_ascii_lowercase().contains("accept-encoding: identity"));
+
+    // B. github-zipball same-host redirect outside /repos/<owner>/<repo>/{zipball,tarball}/ is blocked (403).
+    let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+    let r2 = "GET /__aegis/reg/github-zipball/repos/acme/repo/zipball/v1?x=bad-zipball HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    c2.write_all(r2.as_bytes()).await.unwrap();
+    let mut out2 = String::new();
+    c2.read_to_string(&mut out2).await.unwrap();
+    assert!(out2.contains("403 Forbidden"), "{out2}");
+
+    // B2. Protocol-relative // and whitespace in redirect Location are blocked (403).
+    for q in ["bad-slash", "bad-ws"] {
+        let mut cb = TcpStream::connect(proxy_addr).await.unwrap();
+        let rb = format!("GET /__aegis/reg/github-zipball/repos/acme/repo/zipball/v1?x={q} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        cb.write_all(rb.as_bytes()).await.unwrap();
+        let mut outb = String::new();
+        cb.read_to_string(&mut outb).await.unwrap();
+        assert!(outb.contains("403 Forbidden"), "{q}: {outb}");
+    }
+
+    // C. Custom auth header is stripped from spoofed client headers AND not leaked cross-host!
+    saw_headers.lock().unwrap().clear();
+    let mut c3 = TcpStream::connect(proxy_addr).await.unwrap();
+    let r3 = "GET /__aegis/reg/priv/step1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Priv-Token: spoofed\r\nConnection: close\r\n\r\n";
+    c3.write_all(r3.as_bytes()).await.unwrap();
+    let mut out3 = String::new();
+    c3.read_to_string(&mut out3).await.unwrap();
+    assert!(out3.contains("200 OK"), "{out3}");
+    let captured = saw_headers.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert!(captured[0].contains("X-Priv-Token: super_priv_secret"));
+    assert!(!captured[0].contains("spoofed"));
+    assert!(!captured[1].contains("super_priv_secret"));
+    assert!(!captured[1].contains("spoofed"));
+
+    jh.abort();
+    up_task.abort();
+    let _ = std::fs::remove_dir_all(&cache_dir);
 }

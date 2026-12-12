@@ -16,6 +16,8 @@ mod workspaces;
 
 pub use auth::DaemonAuth;
 pub(crate) use auth::{requested_org, requested_orgs, route_path, AuthContext};
+#[cfg(test)]
+pub(crate) use auth::extract_client_ip_from_xff;
 
 pub(crate) const MAX_TOOL_LEASE_TTL_SECS: i64 = 24 * 3600;
 
@@ -27,33 +29,108 @@ pub(crate) const HTTP_REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Dur
 pub(crate) const PUBLIC_RATE_LIMIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 pub(crate) const PUBLIC_RATE_LIMIT_MAX_REQUESTS: u32 = 30;
 
-type RateLimitBuckets =
-    std::collections::HashMap<(std::net::IpAddr, &'static str), (std::time::Instant, u32)>;
+const DEFAULT_RATE_LIMIT_MAX_ENTRIES: usize = 10_000;
+
+struct RateLimitEntry {
+    window_start: std::time::Instant,
+    count: u32,
+    seq: u64,
+}
+
+struct RateLimitState {
+    map: std::collections::HashMap<(std::net::IpAddr, &'static str), RateLimitEntry>,
+    lru: std::collections::VecDeque<((std::net::IpAddr, &'static str), u64)>,
+    seq: u64,
+    max_entries: usize,
+}
+
+impl Default for RateLimitState {
+    fn default() -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            lru: std::collections::VecDeque::new(),
+            seq: 0,
+            max_entries: DEFAULT_RATE_LIMIT_MAX_ENTRIES,
+        }
+    }
+}
 
 #[derive(Default)]
-pub(super) struct PublicRateLimiter {
-    buckets: std::sync::Mutex<RateLimitBuckets>,
+pub(crate) struct PublicRateLimiter {
+    state: std::sync::Mutex<RateLimitState>,
 }
 
 impl PublicRateLimiter {
-    pub(super) fn check_and_increment(&self, ip: std::net::IpAddr, bucket: &'static str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(RateLimitState {
+                max_entries: max_entries.max(1),
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub(crate) fn check_and_increment(&self, ip: std::net::IpAddr, bucket: &'static str) -> bool {
         let now = std::time::Instant::now();
-        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 10_000 {
-            guard.retain(|_, (start, _)| now.duration_since(*start) < PUBLIC_RATE_LIMIT_WINDOW);
-            if guard.len() >= 10_000 {
-                guard.clear();
+        let key = (ip, bucket);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next_seq = guard.seq.wrapping_add(1);
+        guard.seq = next_seq;
+
+        let max_entries = guard.max_entries;
+        if let Some(entry) = guard.map.get_mut(&key) {
+            entry.seq = next_seq;
+            let active = now.duration_since(entry.window_start) < PUBLIC_RATE_LIMIT_WINDOW;
+            let allowed = if !active {
+                entry.window_start = now;
+                entry.count = 1;
+                true
+            } else if entry.count >= PUBLIC_RATE_LIMIT_MAX_REQUESTS {
+                false
+            } else {
+                entry.count += 1;
+                true
+            };
+            guard.lru.push_back((key, next_seq));
+            if guard.lru.len() > max_entries.saturating_mul(4) {
+                let mut compacted: Vec<((std::net::IpAddr, &'static str), u64)> = guard
+                    .map
+                    .iter()
+                    .map(|(k, v)| (*k, v.seq))
+                    .collect();
+                compacted.sort_by_key(|(_, seq)| *seq);
+                guard.lru = std::collections::VecDeque::from(compacted);
+            }
+            return allowed;
+        }
+
+        if guard.map.len() >= max_entries {
+            guard
+                .map
+                .retain(|_, entry| now.duration_since(entry.window_start) < PUBLIC_RATE_LIMIT_WINDOW);
+            while guard.map.len() >= max_entries {
+                if let Some((old_key, old_seq)) = guard.lru.pop_front() {
+                    if guard.map.get(&old_key).is_some_and(|e| e.seq == old_seq) {
+                        guard.map.remove(&old_key);
+                    }
+                } else if let Some(any_key) = guard.map.keys().next().copied() {
+                    guard.map.remove(&any_key);
+                } else {
+                    break;
+                }
             }
         }
-        let entry = guard.entry((ip, bucket)).or_insert((now, 0));
-        if now.duration_since(entry.0) >= PUBLIC_RATE_LIMIT_WINDOW {
-            *entry = (now, 1);
-            return true;
-        }
-        if entry.1 >= PUBLIC_RATE_LIMIT_MAX_REQUESTS {
-            return false;
-        }
-        entry.1 += 1;
+
+        guard.map.insert(
+            key,
+            RateLimitEntry {
+                window_start: now,
+                count: 1,
+                seq: next_seq,
+            },
+        );
+        guard.lru.push_back((key, next_seq));
         true
     }
 }

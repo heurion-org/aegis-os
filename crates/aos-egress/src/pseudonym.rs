@@ -408,7 +408,7 @@ impl PseudonymSessionTable {
         }
         let mut val: Value = serde_json::from_slice(body).ok()?;
         let mut changed = false;
-        self.walk_json_restore(&mut val, false, &mut changed);
+        self.walk_json_restore(&mut val, false, false, false, &mut changed);
         if changed {
             serde_json::to_vec(&val).ok()
         } else {
@@ -416,7 +416,14 @@ impl PseudonymSessionTable {
         }
     }
 
-    fn walk_json_restore(&self, val: &mut Value, inner_json: bool, changed: &mut bool) {
+    fn walk_json_restore(
+        &self,
+        val: &mut Value,
+        inner_json: bool,
+        in_tool_calls: bool,
+        in_openai_fn_obj: bool,
+        changed: &mut bool,
+    ) {
         match val {
             Value::String(s) => {
                 let restored = self.restore_all_in_str(s, inner_json);
@@ -427,13 +434,56 @@ impl PseudonymSessionTable {
             }
             Value::Array(arr) => {
                 for item in arr {
-                    self.walk_json_restore(item, inner_json, changed);
+                    self.walk_json_restore(item, false, in_tool_calls, false, changed);
                 }
             }
             Value::Object(map) => {
+                if map
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| matches!(t, "thinking" | "redacted_thinking"))
+                    || map.get("thought").and_then(|v| v.as_bool()) == Some(true)
+                    || map.contains_key("thoughtSignature")
+                    || (map.contains_key("signature") && map.contains_key("thinking"))
+                {
+                    return;
+                }
+                let is_responses_fn_call = map
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t == "function_call");
+                let is_chat_tool_obj = map
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t == "function");
+                let has_signature_key = map.contains_key("signature");
                 for (k, v) in map.iter_mut() {
-                    let is_inner = k == "arguments";
-                    self.walk_json_restore(v, is_inner, changed);
+                    if matches!(
+                        k.as_str(),
+                        "thinking"
+                            | "redacted_thinking"
+                            | "signature"
+                            | "thought"
+                            | "thoughtSignature"
+                            | "encrypted_content"
+                    ) || (has_signature_key && k == "text")
+                    {
+                        continue;
+                    }
+                    let child_in_tool_calls = k == "tool_calls";
+                    let child_in_openai_fn =
+                        (k == "function" && (in_tool_calls || is_chat_tool_obj))
+                            || k == "function_call";
+                    let is_inner = k == "arguments"
+                        && matches!(v, Value::String(_))
+                        && (in_openai_fn_obj || is_responses_fn_call);
+                    self.walk_json_restore(
+                        v,
+                        is_inner,
+                        child_in_tool_calls,
+                        child_in_openai_fn,
+                        changed,
+                    );
                 }
             }
             _ => {}
@@ -731,8 +781,10 @@ impl<'a> SseResponseTransformer<'a> {
                 if !prefix_bytes.is_empty() {
                     out.extend_from_slice(&prefix_bytes);
                 }
-                let is_message_stop =
-                    val.get("type").and_then(|v| v.as_str()) == Some("message_stop");
+                let is_message_stop = matches!(
+                    val.get("type").and_then(|v| v.as_str()),
+                    Some("message_stop" | "response.completed" | "response.done")
+                );
                 if is_message_stop {
                     self.flush_all_remaining_slots(eol, out);
                 }
@@ -808,15 +860,8 @@ impl<'a> SseResponseTransformer<'a> {
                         }
                     }
                     Some("thinking_delta") => {
-                        if let Some(th) = val.pointer("/delta/thinking").and_then(|v| v.as_str()) {
-                            let th_owned = th.to_string();
-                            let table = self.table;
-                            let slot_key = format!("anthropic:thinking:{idx}");
-                            let emitted = self.slot_mut(&slot_key, false).push_chunk(&th_owned, table);
-                            if let Some(target) = val.pointer_mut("/delta/thinking") {
-                                *target = Value::String(emitted);
-                            }
-                        }
+                        // Signed thinking blocks must remain byte-exact so upstream cryptographic
+                        // signatures are preserved verbatim.
                     }
                     _ => {}
                 }
@@ -826,7 +871,6 @@ impl<'a> SseResponseTransformer<'a> {
                 let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
                 let flushed_text = self.flush_slot(&format!("anthropic:text:{idx}"));
                 let flushed_json = self.flush_slot(&format!("anthropic:json:{idx}"));
-                let flushed_thinking = self.flush_slot(&format!("anthropic:thinking:{idx}"));
 
                 let has_pending_ev = self.pending_event_line.is_some();
                 let emit_anthropic_delta = |buf: &mut Vec<u8>, body: Value| {
@@ -862,16 +906,6 @@ impl<'a> SseResponseTransformer<'a> {
                         }),
                     );
                 }
-                if !flushed_thinking.is_empty() {
-                    emit_anthropic_delta(
-                        &mut synthetic_prefix,
-                        json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": { "type": "thinking_delta", "thinking": flushed_thinking }
-                        }),
-                    );
-                }
                 return synthetic_prefix;
             }
             Some("response.output_text.delta") => {
@@ -900,7 +934,30 @@ impl<'a> SseResponseTransformer<'a> {
                     .unwrap_or("0")
                     .to_string();
                 let out_idx = val.get("output_index").and_then(|v| v.as_u64()).unwrap_or(0);
-                let _ = self.flush_slot(&format!("responses:text:{item_id}:{out_idx}"));
+                let tail = self.flush_slot(&format!("responses:text:{item_id}:{out_idx}"));
+                if !tail.is_empty() {
+                    if self.pending_event_line.is_some() {
+                        synthetic_prefix.extend_from_slice(b"event: response.output_text.delta");
+                        synthetic_prefix.extend_from_slice(eol.as_bytes());
+                    }
+                    let mut delta_body = json!({
+                        "type": "response.output_text.delta",
+                        "item_id": item_id,
+                        "output_index": out_idx,
+                        "delta": tail,
+                    });
+                    if let Some(ci) = val.get("content_index").cloned() {
+                        if let Some(obj) = delta_body.as_object_mut() {
+                            obj.insert("content_index".to_string(), ci);
+                        }
+                    }
+                    if let Ok(s) = serde_json::to_string(&delta_body) {
+                        synthetic_prefix.extend_from_slice(b"data: ");
+                        synthetic_prefix.extend_from_slice(s.as_bytes());
+                        synthetic_prefix.extend_from_slice(eol.as_bytes());
+                        synthetic_prefix.extend_from_slice(eol.as_bytes());
+                    }
+                }
                 if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
                     let restored = self.table.restore_all_in_str(text, false);
                     if let Some(t) = val.get_mut("text") {
@@ -935,7 +992,26 @@ impl<'a> SseResponseTransformer<'a> {
                     .unwrap_or("0")
                     .to_string();
                 let out_idx = val.get("output_index").and_then(|v| v.as_u64()).unwrap_or(0);
-                let _ = self.flush_slot(&format!("responses:args:{item_id}:{out_idx}"));
+                let tail = self.flush_slot(&format!("responses:args:{item_id}:{out_idx}"));
+                if !tail.is_empty() {
+                    if self.pending_event_line.is_some() {
+                        synthetic_prefix
+                            .extend_from_slice(b"event: response.function_call_arguments.delta");
+                        synthetic_prefix.extend_from_slice(eol.as_bytes());
+                    }
+                    let delta_body = json!({
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": item_id,
+                        "output_index": out_idx,
+                        "delta": tail,
+                    });
+                    if let Ok(s) = serde_json::to_string(&delta_body) {
+                        synthetic_prefix.extend_from_slice(b"data: ");
+                        synthetic_prefix.extend_from_slice(s.as_bytes());
+                        synthetic_prefix.extend_from_slice(eol.as_bytes());
+                        synthetic_prefix.extend_from_slice(eol.as_bytes());
+                    }
+                }
                 if let Some(args) = val.get("arguments").and_then(|v| v.as_str()) {
                     let restored = self.table.restore_all_in_str(args, true);
                     if let Some(a) = val.get_mut("arguments") {
@@ -1064,6 +1140,11 @@ impl<'a> SseResponseTransformer<'a> {
                     .and_then(|v| v.as_array_mut())
                 {
                     for (pi, part) in parts.iter_mut().enumerate() {
+                        if part.get("thought").and_then(|v| v.as_bool()) == Some(true)
+                            || part.get("thoughtSignature").is_some()
+                        {
+                            continue;
+                        }
                         if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
                             let txt_owned = txt.to_string();
                             let table = self.table;
@@ -1142,10 +1223,10 @@ impl<'a> SseResponseTransformer<'a> {
             if tail.is_empty() {
                 continue;
             }
-            let (is_anthropic_delta, payload) = if let Some(idx_str) = key.strip_prefix("anthropic:text:") {
+            let (event_name, payload) = if let Some(idx_str) = key.strip_prefix("anthropic:text:") {
                 let idx: u64 = idx_str.parse().unwrap_or(0);
                 (
-                    true,
+                    Some("content_block_delta"),
                     Some(json!({
                         "type": "content_block_delta",
                         "index": idx,
@@ -1155,27 +1236,17 @@ impl<'a> SseResponseTransformer<'a> {
             } else if let Some(idx_str) = key.strip_prefix("anthropic:json:") {
                 let idx: u64 = idx_str.parse().unwrap_or(0);
                 (
-                    true,
+                    Some("content_block_delta"),
                     Some(json!({
                         "type": "content_block_delta",
                         "index": idx,
                         "delta": { "type": "input_json_delta", "partial_json": tail }
                     })),
                 )
-            } else if let Some(idx_str) = key.strip_prefix("anthropic:thinking:") {
-                let idx: u64 = idx_str.parse().unwrap_or(0);
-                (
-                    true,
-                    Some(json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": { "type": "thinking_delta", "thinking": tail }
-                    })),
-                )
             } else if let Some(ci_str) = key.strip_prefix("openai:content:") {
                 let ci: u64 = ci_str.parse().unwrap_or(0);
                 (
-                    false,
+                    None,
                     Some(json!({
                         "choices": [{
                             "index": ci,
@@ -1189,7 +1260,7 @@ impl<'a> SseResponseTransformer<'a> {
                     .map(|(c, t)| (c.parse().unwrap_or(0), t.parse().unwrap_or(0)))
                     .unwrap_or((0, 0));
                 (
-                    false,
+                    None,
                     Some(json!({
                         "choices": [{
                             "index": ci,
@@ -1203,7 +1274,7 @@ impl<'a> SseResponseTransformer<'a> {
                     .map(|(id, oi)| (id, oi.parse::<u64>().unwrap_or(0)))
                     .unwrap_or(("0", 0));
                 (
-                    false,
+                    Some("response.output_text.delta"),
                     Some(json!({
                         "type": "response.output_text.delta",
                         "item_id": item_id,
@@ -1217,7 +1288,7 @@ impl<'a> SseResponseTransformer<'a> {
                     .map(|(id, oi)| (id, oi.parse::<u64>().unwrap_or(0)))
                     .unwrap_or(("0", 0));
                 (
-                    false,
+                    Some("response.function_call_arguments.delta"),
                     Some(json!({
                         "type": "response.function_call_arguments.delta",
                         "item_id": item_id,
@@ -1227,7 +1298,7 @@ impl<'a> SseResponseTransformer<'a> {
                 )
             } else if key.starts_with("gemini:text:") {
                 (
-                    false,
+                    None,
                     Some(json!({
                         "candidates": [{
                             "content": { "parts": [{ "text": tail }] }
@@ -1235,13 +1306,16 @@ impl<'a> SseResponseTransformer<'a> {
                     })),
                 )
             } else {
-                (false, None)
+                (None, None)
             };
             if let Some(body) = payload {
                 if let Ok(s) = serde_json::to_string(&body) {
-                    if is_anthropic_delta && has_pending_ev {
-                        out.extend_from_slice(b"event: content_block_delta");
-                        out.extend_from_slice(eol.as_bytes());
+                    if has_pending_ev {
+                        if let Some(ev) = event_name {
+                            out.extend_from_slice(b"event: ");
+                            out.extend_from_slice(ev.as_bytes());
+                            out.extend_from_slice(eol.as_bytes());
+                        }
                     }
                     out.extend_from_slice(b"data: ");
                     out.extend_from_slice(s.as_bytes());

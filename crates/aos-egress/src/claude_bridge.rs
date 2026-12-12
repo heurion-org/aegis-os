@@ -253,6 +253,7 @@ pub fn build_anthropic_upstream_headers(
     incoming: &HashMap<String, String>,
     cfg: &ClaudeBridgeConfig,
 ) -> HashMap<String, String> {
+    let conn_tokens = crate::http_proto::collect_connection_header_tokens(incoming);
     let mut out = HashMap::new();
     let mut has_anthropic_version = false;
     for (k, v) in incoming {
@@ -264,14 +265,12 @@ pub fn build_anthropic_upstream_headers(
         if matches!(
             low.as_str(),
             "host"
-                | "connection"
-                | "proxy-connection"
                 | "content-length"
-                | "transfer-encoding"
                 | "accept-encoding"
                 | "authorization"
                 | "x-api-key"
-        ) || low.starts_with("x-aegis-")
+        ) || crate::http_proto::is_hop_by_hop_or_expect_header(&low, &conn_tokens)
+            || low.starts_with("x-aegis-")
         {
             continue;
         }
@@ -1049,7 +1048,7 @@ pub fn translate_openai_response_to_anthropic(
         content_blocks.push(json!({ "type": "text", "text": "" }));
     }
 
-    let input_tokens = parsed
+    let raw_input_tokens = parsed
         .pointer("/usage/prompt_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
@@ -1061,6 +1060,9 @@ pub fn translate_openai_response_to_anthropic(
         .pointer("/usage/prompt_tokens_details/cached_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // OpenAI `prompt_tokens` is inclusive of `cached_tokens`; subtract so uncached
+    // input tokens are not double-counted against `cache_read_input_tokens`.
+    let input_tokens = raw_input_tokens.saturating_sub(cached_input_tokens);
 
     let stop_reason = map_openai_finish_reason(finish_reason);
     let anthropic_resp = json!({
@@ -1144,6 +1146,7 @@ struct AnthropicSseEmitter<'a> {
     active_block: Option<(usize, AnthropicActiveBlock)>,
     active_restorer: Option<StreamingTextRestorer>,
     saw_tool_calls: bool,
+    raw_input_tokens: u64,
     input_tokens: u64,
     output_tokens: u64,
     cached_input_tokens: u64,
@@ -1165,10 +1168,24 @@ impl<'a> AnthropicSseEmitter<'a> {
             active_block: None,
             active_restorer: None,
             saw_tool_calls: false,
+            raw_input_tokens: 0,
             input_tokens: 0,
             output_tokens: 0,
             cached_input_tokens: 0,
         }
+    }
+
+    fn set_inclusive_usage(&mut self, raw_input: Option<u64>, output: Option<u64>, cached: Option<u64>) {
+        if let Some(inp) = raw_input {
+            self.raw_input_tokens = inp;
+        }
+        if let Some(out_tok) = output {
+            self.output_tokens = out_tok;
+        }
+        if let Some(c) = cached {
+            self.cached_input_tokens = c;
+        }
+        self.input_tokens = self.raw_input_tokens.saturating_sub(self.cached_input_tokens);
     }
 
     fn usage_report(&self) -> UsageReport {
@@ -1503,6 +1520,10 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         self.emitter.usage_report()
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.emitter.stopped
+    }
+
     fn close_active_block(&mut self, out: &mut Vec<u8>) {
         if let Some((_, AnthropicActiveBlock::ToolUse, _)) = self.emitter.close_active_block(out) {
             if let Some(oa_index) = self.active_tool_oa_index.take() {
@@ -1593,6 +1614,43 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
         let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
             return;
         };
+        if let Some(err_val) = chunk.get("error").filter(|v| !v.is_null()) {
+            let raw_type = err_val
+                .get("type")
+                .or_else(|| err_val.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let err_type = if raw_type.contains("rate_limit") {
+                "rate_limit_error"
+            } else if raw_type.contains("auth") || raw_type.contains("invalid_api_key") {
+                "authentication_error"
+            } else if raw_type.contains("invalid_request") {
+                "invalid_request_error"
+            } else if raw_type.contains("overloaded") {
+                "overloaded_error"
+            } else {
+                "api_error"
+            };
+            let msg = err_val
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| chunk.get("message").and_then(Value::as_str))
+                .unwrap_or("OpenAI upstream stream error");
+            AnthropicSseEmitter::emit_sse(
+                out,
+                "error",
+                &json!({
+                    "type": "error",
+                    "error": {
+                        "type": err_type,
+                        "message": msg,
+                    }
+                }),
+            );
+            self.emitter.stopped = true;
+            return;
+        }
         if let Some(id) = chunk.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             if !self.emitter.started {
                 self.emitter.message_id = id.to_string();
@@ -1608,18 +1666,13 @@ impl<'a> OpenAiToAnthropicSseTranslator<'a> {
             }
         }
         if let Some(usage) = chunk.get("usage") {
-            if let Some(inp) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-                self.emitter.input_tokens = inp;
-            }
-            if let Some(out_tok) = usage.get("completion_tokens").and_then(Value::as_u64) {
-                self.emitter.output_tokens = out_tok;
-            }
-            if let Some(cached) = usage
-                .pointer("/prompt_tokens_details/cached_tokens")
-                .and_then(Value::as_u64)
-            {
-                self.emitter.cached_input_tokens = cached;
-            }
+            self.emitter.set_inclusive_usage(
+                usage.get("prompt_tokens").and_then(Value::as_u64),
+                usage.get("completion_tokens").and_then(Value::as_u64),
+                usage
+                    .pointer("/prompt_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64),
+            );
         }
 
         self.emitter.ensure_started(out);
@@ -2132,6 +2185,10 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
         self.emitter.usage_report()
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.emitter.stopped
+    }
+
     fn push_thinking_delta(&mut self, out: &mut Vec<u8>, idx: usize, delta: &str) {
         let restored = self.emitter.restore_active_delta(delta);
         if restored.is_empty() {
@@ -2321,18 +2378,13 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
 
     fn extract_usage_from_response(&mut self, resp_val: &Value) {
         if let Some(usage) = resp_val.get("usage") {
-            if let Some(inp) = usage.get("input_tokens").and_then(Value::as_u64) {
-                self.emitter.input_tokens = inp;
-            }
-            if let Some(out_tok) = usage.get("output_tokens").and_then(Value::as_u64) {
-                self.emitter.output_tokens = out_tok;
-            }
-            if let Some(cached) = usage
-                .pointer("/input_tokens_details/cached_tokens")
-                .and_then(Value::as_u64)
-            {
-                self.emitter.cached_input_tokens = cached;
-            }
+            self.emitter.set_inclusive_usage(
+                usage.get("input_tokens").and_then(Value::as_u64),
+                usage.get("output_tokens").and_then(Value::as_u64),
+                usage
+                    .pointer("/input_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64),
+            );
         }
     }
 
@@ -2592,6 +2644,7 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or("Codex upstream error");
                 self.upstream_error = Some(msg.to_string());
+                self.emitter.stopped = true;
                 AnthropicSseEmitter::emit_sse(
                     out,
                     "error",
@@ -2881,9 +2934,11 @@ mod tests {
         assert_eq!(ant["content"][1]["type"], "text");
         assert_eq!(ant["content"][2]["type"], "tool_use");
         assert_eq!(ant["content"][2]["input"]["path"], "Cargo.toml");
-        assert_eq!(usage.input_tokens, 120);
+        assert_eq!(usage.input_tokens, 90);
         assert_eq!(usage.output_tokens, 45);
         assert_eq!(usage.cached_input_tokens, 30);
+        assert_eq!(ant["usage"]["input_tokens"], 90);
+        assert_eq!(ant["usage"]["cache_read_input_tokens"], 30);
     }
 
     #[test]
@@ -3135,7 +3190,7 @@ mod tests {
         assert_eq!(ant["content"][2]["type"], "tool_use");
         assert_eq!(ant["content"][2]["id"], "call_abc");
         assert_eq!(ant["content"][2]["input"]["dir"], ".");
-        assert_eq!(report.input_tokens, 90);
+        assert_eq!(report.input_tokens, 50);
         assert_eq!(report.output_tokens, 25);
         assert_eq!(report.cached_input_tokens, 40);
     }
@@ -3372,9 +3427,38 @@ mod tests {
         let mut err_tx =
             CodexResponsesToAnthropicSseTranslator::new("gpt-5.1-codex".to_string(), None);
         let err_sse = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"upstream boom\"}}}\n\n";
-        err_tx.push_bytes(err_sse.as_bytes());
+        let sse_out = err_tx.push_bytes(err_sse.as_bytes());
+        assert!(err_tx.is_stopped(), "response.failed must set stopped=true");
+        let tail = err_tx.finish();
+        let combined = String::from_utf8_lossy(&[sse_out, tail].concat()).to_string();
+        assert!(combined.contains("event: error\n"), "{combined}");
+        assert!(!combined.contains("message_stop"), "must not emit message_stop after response.failed: {combined}");
         let err = err_tx.into_anthropic_json_response().unwrap_err();
         assert!(err.to_string().contains("upstream boom"), "{err}");
+
+        // OpenAI SSE error frame translates cleanly to Anthropic error and sets stopped=true
+        let mut oa_err_tx = OpenAiToAnthropicSseTranslator::new("gpt-4.1".to_string(), None);
+        let oa_err_sse = "data: {\"error\":{\"message\":\"Rate limited\",\"type\":\"rate_limit_error\"}}\n\n";
+        let oa_out = oa_err_tx.push_bytes(oa_err_sse.as_bytes());
+        assert!(oa_err_tx.is_stopped());
+        let oa_tail = oa_err_tx.finish();
+        let oa_str = String::from_utf8_lossy(&[oa_out, oa_tail].concat()).to_string();
+        assert!(oa_str.contains("event: error\n"), "{oa_str}");
+        assert!(oa_str.contains("rate_limit_error"), "{oa_str}");
+        assert!(!oa_str.contains("message_stop"), "{oa_str}");
+        assert!(!oa_str.contains("message_start"), "{oa_str}");
+
+        // OpenAI SSE subtracts cached_tokens from inclusive prompt_tokens
+        let mut oa_usage_tx = OpenAiToAnthropicSseTranslator::new("gpt-4.1".to_string(), None);
+        let oa_usage_sse = concat!(
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":35}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        oa_usage_tx.push_bytes(oa_usage_sse.as_bytes());
+        let r = oa_usage_tx.usage_report();
+        assert_eq!(r.input_tokens, 65);
+        assert_eq!(r.cached_input_tokens, 35);
+        assert_eq!(r.output_tokens, 20);
     }
 
     #[test]

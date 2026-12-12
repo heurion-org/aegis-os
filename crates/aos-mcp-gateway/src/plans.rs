@@ -1284,6 +1284,7 @@ impl AegisRuntimeKernel {
             items,
             import_to,
             is_batch,
+            overwrite,
             evidence_hash,
         };
         Ok((plan, target_resource, diffs, meta))
@@ -1742,7 +1743,7 @@ impl AegisRuntimeKernel {
             .unwrap_or(180_000)
             .clamp(1_000, 600_000);
 
-        let pre_manifest_hashes = hash_pkg_manifests(&target_dir)?;
+        let pre_manifest_hashes = hash_pkg_manifests_in_scope(&target_dir, Some(&shadow_root))?;
         let canonical = serde_json::to_vec(&json!({
             "manager": manager,
             "cwd_rel": cwd_rel,

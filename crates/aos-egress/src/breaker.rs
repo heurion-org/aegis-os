@@ -583,9 +583,11 @@ impl SessionBreakerState {
         let est_in = ((req_body.len() / 4) as u64).max(1);
         let requested_max_output = parsed.as_ref().and_then(|v| {
             v.get("max_completion_tokens")
+                .or_else(|| v.get("max_output_tokens"))
                 .or_else(|| v.get("max_tokens"))
                 .or_else(|| v.pointer("/generationConfig/maxOutputTokens"))
                 .and_then(|n| n.as_u64())
+                .filter(|&n| n > 0)
         });
         let est_out_for_cost = requested_max_output.unwrap_or(512);
         let est_out_for_tokens = requested_max_output.unwrap_or_else(|| est_in.clamp(64, 512));
@@ -878,9 +880,10 @@ impl SessionBreakerState {
 /// Automatically injects `stream_options.include_usage = true` for streaming OpenAI Chat
 /// Completions calls when budget accounting is enabled so upstream reports final token usage.
 pub fn maybe_inject_openai_include_usage(domain: &str, path: &str, body: &[u8]) -> Option<Vec<u8>> {
-    let is_openai_chat = domain.eq_ignore_ascii_case("api.openai.com")
-        && path.contains("/chat/completions")
-        || path.ends_with("/v1/chat/completions");
+    let clean_path = path.split(['?', '#']).next().unwrap_or(path).trim_end_matches('/');
+    let is_openai_chat = (domain.eq_ignore_ascii_case("api.openai.com")
+        && clean_path.contains("/chat/completions"))
+        || clean_path.ends_with("/v1/chat/completions");
     if !is_openai_chat || body.is_empty() {
         return None;
     }
@@ -896,10 +899,10 @@ pub fn maybe_inject_openai_include_usage(domain: &str, path: &str, body: &[u8]) 
             }
             so.insert("include_usage".to_string(), Value::Bool(true));
         }
-        Some(_) => return None,
-        None => {
+        Some(Value::Null) | None => {
             obj.insert("stream_options".to_string(), json!({ "include_usage": true }));
         }
+        Some(_) => return None,
     }
     serde_json::to_vec(&val).ok()
 }

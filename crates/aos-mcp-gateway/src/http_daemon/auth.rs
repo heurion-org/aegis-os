@@ -555,11 +555,7 @@ pub(super) async fn guard_and_auth_middleware(
                 .map(|ci| ci.0.ip())
                 .unwrap_or_else(|| std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
             let client_ip = if state.trust_proxy_headers {
-                headers
-                    .get("x-forwarded-for")
-                    .and_then(|v| v.split(',').next())
-                    .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-                    .unwrap_or(peer_ip)
+                extract_client_ip_from_xff(&parts.headers, peer_ip)
             } else {
                 peer_ip
             };
@@ -774,4 +770,32 @@ pub(super) async fn guard_and_auth_middleware(
     let rebuilt = Request::from_parts(parts, Body::empty());
     let resp = next.run(rebuilt).await;
     attach_security_headers(resp)
+}
+
+pub(crate) fn extract_client_ip_from_xff(
+    headers: &axum::http::HeaderMap,
+    peer_ip: std::net::IpAddr,
+) -> std::net::IpAddr {
+    let mut fallback: Option<std::net::IpAddr> = None;
+    for header_val in headers.get_all("x-forwarded-for").iter().rev() {
+        let Ok(raw) = header_val.to_str() else {
+            return peer_ip;
+        };
+        for hop in raw.split(',').rev() {
+            let trimmed = hop.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(ip) = trimmed.parse::<std::net::IpAddr>() else {
+                return peer_ip;
+            };
+            if fallback.is_none() {
+                fallback = Some(ip);
+            }
+            if ip != peer_ip && !ip.is_loopback() {
+                return ip;
+            }
+        }
+    }
+    fallback.unwrap_or(peer_ip)
 }

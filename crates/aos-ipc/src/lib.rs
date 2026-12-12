@@ -108,15 +108,27 @@ impl AegisIpcBus {
         // starve the async runtime.
         tokio::task::spawn_blocking(move || {
             let lock_path = path.with_extension("lock");
-            if let Some(parent) = lock_path.parent() {
+            if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                }
             }
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&lock_path)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).truncate(false).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts.open(&lock_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::io::AsRawFd;
@@ -193,8 +205,14 @@ impl AegisIpcBus {
             anyhow::bail!("refusing to overwrite corrupt IPC state: {error}");
         }
         if let Some(ref path) = self.state_file {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 tokio::fs::create_dir_all(parent).await?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                        .await?;
+                }
             }
             let state = PersistedIpcState {
                 peers: self.peers.read().await.clone(),
@@ -551,6 +569,7 @@ impl AegisIpcBus {
             Self::prune_single_mailbox(inbox, now_ms, &mut evicted_ids);
         }
 
+        let had_evictions = !evicted_ids.is_empty();
         {
             let mut idx = self.msg_index.write().await;
             for old_id in evicted_ids {
@@ -558,11 +577,52 @@ impl AegisIpcBus {
             }
             idx.insert(env.msg_id.clone(), env.clone());
         }
+        if had_evictions {
+            self.prune_unreferenced_topic_broadcasts_unlocked().await;
+        }
 
         if let Some(tx) = self.wakeup_channels.read().await.get(&key) {
             let _ = tx.send(env);
         }
         Ok(())
+    }
+
+    async fn prune_unreferenced_topic_broadcasts_unlocked(&self) -> bool {
+        let mailboxes = self.mailboxes.read().await;
+        let active_broadcasts: Vec<(String, i64, String, String)> = mailboxes
+            .values()
+            .flat_map(|inbox| inbox.iter())
+            .filter(|m| matches!(m.kind, IpcKind::TopicBroadcast { .. }))
+            .map(|m| {
+                (
+                    m.org_id.clone(),
+                    m.created_at_ms,
+                    m.from_agent.clone(),
+                    m.msg_id.clone(),
+                )
+            })
+            .collect();
+        drop(mailboxes);
+
+        let mut idx = self.msg_index.write().await;
+        let before = idx.len();
+        idx.retain(|id, env| {
+            if !matches!(env.kind, IpcKind::TopicBroadcast { .. }) {
+                return true;
+            }
+            active_broadcasts
+                .iter()
+                .any(|(org, ts, from, active_id)| {
+                    org == &env.org_id
+                        && *ts == env.created_at_ms
+                        && from == &env.from_agent
+                        && (active_id == id
+                            || (active_id.len() > id.len()
+                                && active_id.starts_with(id.as_str())
+                                && active_id.as_bytes()[id.len()] == b'-'))
+                })
+        });
+        idx.len() != before
     }
 
     fn prune_single_mailbox(
@@ -617,6 +677,9 @@ impl AegisIpcBus {
             for id in evicted_ids {
                 idx.remove(&id);
             }
+        }
+        if self.prune_unreferenced_topic_broadcasts_unlocked().await {
+            dirty = true;
         }
         {
             let mut tasks = self.tasks.write().await;
@@ -1414,16 +1477,7 @@ impl IpcBus for AegisIpcBus {
                     env
                 }
                 None => {
-                    let exists = self.msg_index.read().await.contains_key(original_msg_id);
-                    if !exists {
-                        anyhow::bail!("Original message '{}' not found", original_msg_id);
-                    }
-                    bail!(
-                        "IPC reply forbidden: message '{}' was not delivered to '{}/{}'; only its recipient can reply",
-                        original_msg_id,
-                        responder.org_id,
-                        responder.agent_id
-                    );
+                    anyhow::bail!("Original message '{}' not found", original_msg_id);
                 }
             }
         } else {
@@ -1800,12 +1854,32 @@ mod tests {
             .await
             .unwrap();
 
+        let nonexistent_err = bus
+            .reply(
+                &intruder,
+                "nonexistent-msg-id",
+                true,
+                json!({"tests_passed": 999}),
+                vec![],
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(nonexistent_err.contains("not found"), "{nonexistent_err}");
+
         for forger in [&intruder, &outsider] {
             let err = bus
                 .reply(forger, &req.msg_id, true, json!({"tests_passed": 999}), vec![])
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("only its recipient can reply"), "{err}");
+            assert!(
+                err.to_string().contains("not found"),
+                "expected uniform not-found error without existence oracle, got: {err}"
+            );
+            assert_eq!(
+                err.to_string().replace(&req.msg_id, "X"),
+                nonexistent_err.replace("nonexistent-msg-id", "X")
+            );
         }
         assert!(bus.recv_inbox("acme", "planner-1", true, 10).await.unwrap().is_empty());
 
@@ -3016,5 +3090,77 @@ mod tests {
             })
             .await;
         assert!(fanout_collide.is_err());
+    }
+
+    #[tokio::test]
+    async fn unreferenced_topic_broadcasts_are_pruned_from_msg_index_and_lock_perms_are_restricted() {
+        let temp = tempfile::tempdir().unwrap();
+        let ipc_dir = temp.path().join("ipc_restricted");
+        let state = ipc_dir.join("ipc_state.json");
+        let bus = AegisIpcBus::with_state_file(Some(state.clone()));
+
+        let alice = AgentIdentity::new("acme", "alice", "Sender");
+        let bob = AgentIdentity::new("acme", "bob", "Receiver");
+        bus.register_peer(&alice, vec![]).await.unwrap();
+        bus.register_peer(&bob, vec!["coord".to_string()]).await.unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&ipc_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "IPC parent dir must be 0700, got {dir_mode:o}");
+            let lock_mode = std::fs::metadata(state.with_extension("lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(lock_mode, 0o600, "IPC .lock file must be 0600, got {lock_mode:o}");
+        }
+
+        // Send a TopicBroadcast, then overflow bob's mailbox (> MAX_MAILBOX_MESSAGES) so the
+        // fanout copy is evicted and the root TopicBroadcast must also be pruned from msg_index.
+        bus.send(IpcEnvelope {
+            msg_id: "bcast-prune-me".to_string(),
+            org_id: "acme".to_string(),
+            from_agent: "alice".to_string(),
+            to_target: "topic:coord".to_string(),
+            kind: IpcKind::TopicBroadcast {
+                topic: "coord".to_string(),
+            },
+            subject: "old broadcast".to_string(),
+            payload: json!({}),
+            attachments: vec![],
+            status: MessageDeliveryStatus::Unread,
+            created_at_ms: 0,
+        })
+        .await
+        .unwrap();
+        assert!(bus.msg_index.read().await.contains_key("bcast-prune-me"));
+
+        for i in 0..=MAX_MAILBOX_MESSAGES {
+            bus.send(IpcEnvelope {
+                msg_id: format!("fill-{i}"),
+                org_id: "acme".to_string(),
+                from_agent: "alice".to_string(),
+                to_target: "bob".to_string(),
+                kind: IpcKind::DirectMessage,
+                subject: format!("fill-{i}"),
+                payload: json!({}),
+                attachments: vec![],
+                status: MessageDeliveryStatus::Unread,
+                created_at_ms: 0,
+            })
+            .await
+            .unwrap();
+        }
+
+        assert!(
+            !bus.msg_index.read().await.contains_key("bcast-prune-me"),
+            "unreferenced TopicBroadcast root must be pruned from msg_index on mailbox compaction"
+        );
+        assert!(
+            !bus.msg_index.read().await.contains_key("bcast-prune-me-bob"),
+            "evicted fanout entry must be pruned from msg_index"
+        );
     }
 }

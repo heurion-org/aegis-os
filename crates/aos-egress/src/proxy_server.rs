@@ -6,10 +6,11 @@ use crate::claude_bridge::{
 };
 use crate::dlp::{gunzip_bounded, parse_http_response_head};
 use crate::http_proto::{
-    ContentEncodingKind, DlpBodyDecodeError, MAX_PROXY_BODY_BYTES, decode_dlp_body_text,
-    extract_origin_path_and_query, has_header_ci, header_ci, normalize_request_path,
+    ContentEncodingKind, DlpBodyDecodeError, MAX_PROXY_BODY_BYTES,
+    collect_connection_header_tokens, decode_dlp_body_text, extract_origin_path_and_query,
+    has_header_ci, header_ci, is_hop_by_hop_or_expect_header, normalize_request_path,
     parse_supported_content_encoding, read_proxy_http_request, send_json_response,
-    split_host_and_port, write_proxy_json_error,
+    split_host_and_port, write_and_flush_with_timeout, write_proxy_json_error,
 };
 use crate::pseudonym::{PseudonymMode, PseudonymSessionTable};
 use crate::registry::{RegistryGatewayDeps, RegistryProxyEngine, RegistryRequestContext};
@@ -122,6 +123,7 @@ fn resolve_upstream_addr(raw_target: &str, headers: &HashMap<String, String>) ->
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_to_local_broker_stream<B>(
     broker_stream: &mut B,
     client_stream: &mut TcpStream,
@@ -130,6 +132,7 @@ async fn relay_to_local_broker_stream<B>(
     host_header: &str,
     headers: &HashMap<String, String>,
     req_body: &[u8],
+    body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> anyhow::Result<()>
 where
     B: AsyncRead + AsyncWrite + Unpin,
@@ -146,15 +149,15 @@ where
     {
         bail!("invalid host header for local MCP broker");
     }
+    let conn_tokens = collect_connection_header_tokens(headers);
     let mut head = format!(
         "{method} {broker_path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
     );
     for (k, v) in headers {
         let low = k.to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            "host" | "connection" | "content-length" | "transfer-encoding" | "proxy-connection"
-        ) {
+        if matches!(low.as_str(), "host" | "content-length")
+            || is_hop_by_hop_or_expect_header(&low, &conn_tokens)
+        {
             continue;
         }
         if k.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
@@ -174,13 +177,28 @@ where
     })
     .await
     .map_err(|_| anyhow::anyhow!("local MCP broker write timed out"))??;
-    let _ = tokio::time::timeout(
-        crate::upstream_client::UPSTREAM_IDLE_READ_TIMEOUT,
-        tokio::io::copy(broker_stream, client_stream),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("local MCP broker response timed out"))??;
-    let _ = client_stream.flush().await;
+    drop(body_permits);
+    let mut buf = [0u8; 8192];
+    loop {
+        match tokio::time::timeout(
+            crate::upstream_client::UPSTREAM_IDLE_READ_TIMEOUT,
+            broker_stream.read(&mut buf),
+        )
+        .await
+        {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                if write_and_flush_with_timeout(client_stream, &buf[..n])
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => bail!("local MCP broker response timed out"),
+        }
+    }
     Ok(())
 }
 
@@ -342,6 +360,7 @@ pub(crate) async fn maybe_refresh_claude_bridge_oauth(
         &[],
         &tok_domain,
         UPSTREAM_CONNECT_TIMEOUT,
+        None,
     )
     .await
     .ok()?;
@@ -460,6 +479,7 @@ fn build_bridge_http_head(
     upstream_headers: &HashMap<String, String>,
     body_len: usize,
 ) -> String {
+    let conn_tokens = collect_connection_header_tokens(upstream_headers);
     let mut request = format!("POST {path} HTTP/1.1\r\n");
     for (key, value) in upstream_headers {
         if !claude_bridge::is_valid_http_header_name(key)
@@ -470,13 +490,9 @@ fn build_bridge_http_head(
         let lower = key.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "host"
-                | "connection"
-                | "proxy-connection"
-                | "content-length"
-                | "transfer-encoding"
-                | "accept-encoding"
-        ) {
+            "host" | "content-length" | "accept-encoding"
+        ) || is_hop_by_hop_or_expect_header(&lower, &conn_tokens)
+        {
             continue;
         }
         request.push_str(&format!("{key}: {value}\r\n"));
@@ -496,12 +512,13 @@ struct OpenAiBridgeForwardParams<'a> {
     openai_body: &'a [u8],
     fallback_model: &'a str,
     pseudonym_table: Option<&'a PseudonymSessionTable>,
+    body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 async fn forward_claude_bridge_openai(
     gw: &AegisEgressGateway,
     client: &mut TcpStream,
-    params: OpenAiBridgeForwardParams<'_>,
+    mut params: OpenAiBridgeForwardParams<'_>,
 ) -> anyhow::Result<(UsageReport, bool)> {
     let chat_path = claude_bridge::join_openai_chat_path(&params.bridge.base_path);
     if !claude_bridge::is_safe_http_path(&chat_path) {
@@ -539,6 +556,7 @@ async fn forward_claude_bridge_openai(
         params.openai_body,
         &params.bridge.upstream_domain,
         idle_read_timeout,
+        params.body_permits.take(),
     )
     .await?;
 
@@ -567,19 +585,24 @@ async fn forward_claude_bridge_openai(
             parsed_head.status_line,
             translated.len()
         );
-        let _ = client.write_all(out_head.as_bytes()).await;
-        let _ = client.write_all(&translated).await;
-        let _ = client.flush().await;
+        if write_and_flush_with_timeout(client, out_head.as_bytes())
+            .await
+            .is_ok()
+        {
+            let _ = write_and_flush_with_timeout(client, &translated).await;
+        }
         return Ok((UsageReport::default(), false));
     }
 
     let mut tmp = [0u8; 8192];
     if parsed_head.is_sse && !parsed_head.is_compressed {
         let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-        if client.write_all(sse_head.as_bytes()).await.is_err() {
+        if write_and_flush_with_timeout(client, sse_head.as_bytes())
+            .await
+            .is_err()
+        {
             return Ok((UsageReport::default(), status_code == 200));
         }
-        let _ = client.flush().await;
 
         let mut sse_tx = claude_bridge::OpenAiToAnthropicSseTranslator::new(
             params.fallback_model.to_string(),
@@ -590,63 +613,76 @@ async fn forward_claude_bridge_openai(
         } else {
             None
         };
+        let mut client_disconnected = false;
+        let mut stream_io_err = false;
 
         if !initial_body.is_empty() {
-            let plain = if let Some(ref mut dec) = chunk_dec {
+            match if let Some(ref mut dec) = chunk_dec {
                 dec.push(initial_body)
-                    .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?
             } else {
-                initial_body.to_vec()
-            };
-            if !plain.is_empty() {
-                let out = sse_tx.push_bytes(&plain);
-                if !out.is_empty() {
-                    if client.write_all(&out).await.is_err() {
-                        return Ok((sse_tx.usage_report(), status_code == 200));
-                    }
-                    let _ = client.flush().await;
-                }
-            }
-        }
-
-        let mut client_disconnected = false;
-        loop {
-            if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
-                break;
-            }
-            match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => {
-                    let plain = if let Some(ref mut dec) = chunk_dec {
-                        dec.push(&tmp[..n])
-                            .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?
-                    } else {
-                        tmp[..n].to_vec()
-                    };
+                Ok(initial_body.to_vec())
+            } {
+                Ok(plain) => {
                     if !plain.is_empty() {
                         let out = sse_tx.push_bytes(&plain);
-                        if !out.is_empty() {
-                            if client.write_all(&out).await.is_err() {
-                                client_disconnected = true;
-                                break;
-                            }
-                            let _ = client.flush().await;
+                        if !out.is_empty()
+                            && write_and_flush_with_timeout(client, &out).await.is_err()
+                        {
+                            return Ok((sse_tx.usage_report(), status_code == 200));
                         }
                     }
                 }
-                Ok(Err(_)) | Err(_) => break,
+                Err(_) => {
+                    stream_io_err = true;
+                }
             }
         }
-        if client_disconnected {
+
+        if !stream_io_err {
+            loop {
+                if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
+                    break;
+                }
+                match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        let plain = match if let Some(ref mut dec) = chunk_dec {
+                            dec.push(&tmp[..n])
+                        } else {
+                            Ok(tmp[..n].to_vec())
+                        } {
+                            Ok(p) => p,
+                            Err(_) => {
+                                stream_io_err = true;
+                                break;
+                            }
+                        };
+                        if !plain.is_empty() {
+                            let out = sse_tx.push_bytes(&plain);
+                            if !out.is_empty()
+                                && write_and_flush_with_timeout(client, &out).await.is_err()
+                            {
+                                client_disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        if !sse_tx.is_stopped() {
+                            stream_io_err = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if client_disconnected || stream_io_err {
             return Ok((sse_tx.usage_report(), status_code == 200));
         }
 
         let tail = sse_tx.finish();
-        if !tail.is_empty() {
-            if client.write_all(&tail).await.is_err() {
-                return Ok((sse_tx.usage_report(), status_code == 200));
-            }
-            let _ = client.flush().await;
+        if !tail.is_empty() && write_and_flush_with_timeout(client, &tail).await.is_err() {
+            return Ok((sse_tx.usage_report(), status_code == 200));
         }
         return Ok((sse_tx.usage_report(), false));
     }
@@ -674,9 +710,12 @@ async fn forward_claude_bridge_openai(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         anthropic_body.len()
     );
-    let _ = client.write_all(out_head.as_bytes()).await;
-    let _ = client.write_all(&anthropic_body).await;
-    let _ = client.flush().await;
+    if write_and_flush_with_timeout(client, out_head.as_bytes())
+        .await
+        .is_ok()
+    {
+        let _ = write_and_flush_with_timeout(client, &anthropic_body).await;
+    }
     Ok((report, false))
 }
 
@@ -689,12 +728,13 @@ struct CodexBridgeForwardParams<'a> {
     fallback_model: &'a str,
     client_wanted_stream: bool,
     pseudonym_table: Option<&'a PseudonymSessionTable>,
+    body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 async fn forward_claude_bridge_codex_responses(
     gw: &AegisEgressGateway,
     client: &mut TcpStream,
-    params: CodexBridgeForwardParams<'_>,
+    mut params: CodexBridgeForwardParams<'_>,
 ) -> anyhow::Result<(UsageReport, bool)> {
     let mut active_bridge = maybe_refresh_claude_bridge_oauth(gw, false, None)
         .await
@@ -743,6 +783,7 @@ async fn forward_claude_bridge_codex_responses(
             params.codex_body,
             &active_bridge.upstream_domain,
             idle_read_timeout,
+            params.body_permits.take(),
         )
         .await?;
 
@@ -782,9 +823,12 @@ async fn forward_claude_bridge_codex_responses(
                 parsed_head.status_line,
                 translated.len()
             );
-            let _ = client.write_all(out_head.as_bytes()).await;
-            let _ = client.write_all(&translated).await;
-            let _ = client.flush().await;
+            if write_and_flush_with_timeout(client, out_head.as_bytes())
+                .await
+                .is_ok()
+            {
+                let _ = write_and_flush_with_timeout(client, &translated).await;
+            }
             return Ok((UsageReport::default(), false));
         }
 
@@ -794,10 +838,12 @@ async fn forward_claude_bridge_codex_responses(
 
         if params.client_wanted_stream {
             let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-            if client.write_all(sse_head.as_bytes()).await.is_err() {
+            if write_and_flush_with_timeout(client, sse_head.as_bytes())
+                .await
+                .is_err()
+            {
                 return Ok((UsageReport::default(), status_code == 200));
             }
-            let _ = client.flush().await;
         }
 
         let mut sse_tx = claude_bridge::CodexResponsesToAnthropicSseTranslator::new(
@@ -810,49 +856,17 @@ async fn forward_claude_bridge_codex_responses(
             None
         };
         let mut buffered_upstream_bytes: usize = 0;
+        let mut client_disconnected = false;
+        let mut stream_io_err = false;
 
         if !initial_body.is_empty() {
-            let plain = if let Some(ref mut dec) = chunk_dec {
+            let plain_res = if let Some(ref mut dec) = chunk_dec {
                 dec.push(initial_body)
-                    .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?
             } else {
-                initial_body.to_vec()
+                Ok(initial_body.to_vec())
             };
-            if !plain.is_empty() {
-                if !params.client_wanted_stream {
-                    buffered_upstream_bytes = buffered_upstream_bytes.saturating_add(plain.len());
-                    if buffered_upstream_bytes > MAX_PROXY_BODY_BYTES {
-                        bail!(
-                            "Codex upstream response exceeded {} bytes limit",
-                            MAX_PROXY_BODY_BYTES
-                        );
-                    }
-                }
-                let out = sse_tx.push_bytes(&plain);
-                if params.client_wanted_stream && !out.is_empty() {
-                    if client.write_all(&out).await.is_err() {
-                        return Ok((sse_tx.usage_report(), status_code == 200));
-                    }
-                    let _ = client.flush().await;
-                }
-            }
-        }
-
-        let mut tmp = [0u8; 8192];
-        let mut client_disconnected = false;
-        loop {
-            if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
-                break;
-            }
-            match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => {
-                    let plain = if let Some(ref mut dec) = chunk_dec {
-                        dec.push(&tmp[..n])
-                            .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?
-                    } else {
-                        tmp[..n].to_vec()
-                    };
+            match plain_res {
+                Ok(plain) => {
                     if !plain.is_empty() {
                         if !params.client_wanted_stream {
                             buffered_upstream_bytes =
@@ -865,31 +879,90 @@ async fn forward_claude_bridge_codex_responses(
                             }
                         }
                         let out = sse_tx.push_bytes(&plain);
-                        if params.client_wanted_stream && !out.is_empty() {
-                            if client.write_all(&out).await.is_err() {
-                                client_disconnected = true;
-                                break;
-                            }
-                            let _ = client.flush().await;
+                        if params.client_wanted_stream
+                            && !out.is_empty()
+                            && write_and_flush_with_timeout(client, &out).await.is_err()
+                        {
+                            return Ok((sse_tx.usage_report(), status_code == 200));
                         }
                     }
                 }
-                Ok(Err(_)) | Err(_) => break,
+                Err(e) => {
+                    if !params.client_wanted_stream {
+                        bail!("malformed upstream chunked body: {e}");
+                    }
+                    stream_io_err = true;
+                }
             }
         }
-        if client_disconnected {
+
+        let mut tmp = [0u8; 8192];
+        if !stream_io_err {
+            loop {
+                if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
+                    break;
+                }
+                match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        let plain = match if let Some(ref mut dec) = chunk_dec {
+                            dec.push(&tmp[..n])
+                        } else {
+                            Ok(tmp[..n].to_vec())
+                        } {
+                            Ok(p) => p,
+                            Err(e) => {
+                                if !params.client_wanted_stream {
+                                    bail!("malformed upstream chunked body: {e}");
+                                }
+                                stream_io_err = true;
+                                break;
+                            }
+                        };
+                        if !plain.is_empty() {
+                            if !params.client_wanted_stream {
+                                buffered_upstream_bytes =
+                                    buffered_upstream_bytes.saturating_add(plain.len());
+                                if buffered_upstream_bytes > MAX_PROXY_BODY_BYTES {
+                                    bail!(
+                                        "Codex upstream response exceeded {} bytes limit",
+                                        MAX_PROXY_BODY_BYTES
+                                    );
+                                }
+                            }
+                            let out = sse_tx.push_bytes(&plain);
+                            if params.client_wanted_stream
+                                && !out.is_empty()
+                                && write_and_flush_with_timeout(client, &out).await.is_err()
+                            {
+                                client_disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        if !sse_tx.is_stopped() {
+                            stream_io_err = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if client_disconnected || (params.client_wanted_stream && stream_io_err) {
             return Ok((sse_tx.usage_report(), status_code == 200));
         }
 
         if params.client_wanted_stream {
             let tail = sse_tx.finish();
-            if !tail.is_empty() {
-                if client.write_all(&tail).await.is_err() {
-                    return Ok((sse_tx.usage_report(), status_code == 200));
-                }
-                let _ = client.flush().await;
+            if !tail.is_empty() && write_and_flush_with_timeout(client, &tail).await.is_err() {
+                return Ok((sse_tx.usage_report(), status_code == 200));
             }
             return Ok((sse_tx.usage_report(), false));
+        }
+
+        if stream_io_err {
+            bail!("Codex upstream SSE stream failed before completion");
         }
 
         match sse_tx.into_anthropic_json_response() {
@@ -898,9 +971,12 @@ async fn forward_claude_bridge_codex_responses(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     anthropic_body.len()
                 );
-                let _ = client.write_all(out_head.as_bytes()).await;
-                let _ = client.write_all(&anthropic_body).await;
-                let _ = client.flush().await;
+                if write_and_flush_with_timeout(client, out_head.as_bytes())
+                    .await
+                    .is_ok()
+                {
+                    let _ = write_and_flush_with_timeout(client, &anthropic_body).await;
+                }
                 return Ok((report, false));
             }
             Err(err) => {
@@ -919,9 +995,12 @@ async fn forward_claude_bridge_codex_responses(
                     "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     err_payload.len()
                 );
-                let _ = client.write_all(out_head.as_bytes()).await;
-                let _ = client.write_all(&err_payload).await;
-                let _ = client.flush().await;
+                if write_and_flush_with_timeout(client, out_head.as_bytes())
+                    .await
+                    .is_ok()
+                {
+                    let _ = write_and_flush_with_timeout(client, &err_payload).await;
+                }
                 return Ok((UsageReport::default(), false));
             }
         }
@@ -1004,7 +1083,7 @@ async fn handle_proxy_connection(
     bound_id: Option<AgentIdentity>,
     mut stream: TcpStream,
 ) {
-    let Some(parsed) = read_proxy_http_request(&mut stream, &gw_conn.body_budget_sem).await else {
+    let Some(mut parsed) = read_proxy_http_request(&mut stream, &gw_conn.body_budget_sem).await else {
         return;
     };
 
@@ -1024,7 +1103,7 @@ async fn handle_proxy_connection(
     let reg_origin = extract_origin_path_and_query(&parsed.raw_target);
     let reg_origin_path = reg_origin.split('?').next().unwrap_or(reg_origin.as_str());
     if reg_origin_path == "/__aegis/reg" || reg_origin_path.starts_with("/__aegis/reg/") {
-        handle_registry_proxy_request(&gw_conn, &mut stream, local_addr, &identity, &parsed).await;
+        handle_registry_proxy_request(&gw_conn, &mut stream, local_addr, &identity, &mut parsed).await;
         return;
     }
 
@@ -1032,13 +1111,13 @@ async fn handle_proxy_connection(
     let mcp_origin = extract_origin_path_and_query(&parsed.raw_target);
     let mcp_origin_path = mcp_origin.split('?').next().unwrap_or(mcp_origin.as_str());
     if mcp_origin_path == "/__aegis/mcp" || mcp_origin_path.starts_with("/__aegis/mcp/") {
-        handle_mcp_broker_relay(&gw_conn, &mut stream, &parsed).await;
+        handle_mcp_broker_relay(&gw_conn, &mut stream, &mut parsed).await;
         return;
     }
 
     // Claude Harness model bridge (`/__aegis/base/claude-bridge/...`).
     if let Some(sub_path) = claude_bridge::claude_bridge_route(&parsed.raw_target) {
-        handle_claude_bridge_request(&gw_conn, &mut stream, &identity, &sub_path, &parsed).await;
+        handle_claude_bridge_request(&gw_conn, &mut stream, &identity, &sub_path, &mut parsed).await;
         return;
     }
 
@@ -1050,7 +1129,7 @@ async fn handle_proxy_connection(
             &identity,
             domain,
             &upstream_path,
-            &parsed,
+            &mut parsed,
         )
         .await;
         return;
@@ -1058,6 +1137,7 @@ async fn handle_proxy_connection(
 
     // HTTPS CONNECT Tunneling support.
     if parsed.method.eq_ignore_ascii_case("CONNECT") {
+        let _ = parsed.body_permits.take();
         handle_connect_tunnel(&gw_conn, &mut stream, &identity, &parsed).await;
         return;
     }
@@ -1080,7 +1160,7 @@ async fn handle_proxy_connection(
         return;
     }
 
-    handle_forward_http_proxy(&gw_conn, &mut stream, &identity, &parsed).await;
+    handle_forward_http_proxy(&gw_conn, &mut stream, &identity, &mut parsed).await;
 }
 
 async fn handle_registry_proxy_request(
@@ -1088,7 +1168,7 @@ async fn handle_registry_proxy_request(
     stream: &mut TcpStream,
     local_addr: SocketAddr,
     identity: &AgentIdentity,
-    parsed: &ParsedProxyRequest,
+    parsed: &mut ParsedProxyRequest,
 ) {
     let Some(reg_engine) = gw_conn.registry_engine().await else {
         write_proxy_json_error(
@@ -1131,13 +1211,16 @@ async fn handle_registry_proxy_request(
         scopes: &gw_conn.scopes,
         event_sink: &gw_conn.event_sink,
     };
-    reg_engine.handle_http_request(stream, &req_ctx, &deps).await;
+    let body_permits = parsed.body_permits.take();
+    reg_engine
+        .handle_http_request_with_permits(stream, &req_ctx, &deps, body_permits)
+        .await;
 }
 
 async fn handle_mcp_broker_relay(
     gw_conn: &AegisEgressGateway,
     stream: &mut TcpStream,
-    parsed: &ParsedProxyRequest,
+    parsed: &mut ParsedProxyRequest,
 ) {
     if !matches!(
         parsed.method.as_str(),
@@ -1167,6 +1250,7 @@ async fn handle_mcp_broker_relay(
         send_json_response(stream, "HTTP/1.1 503 Service Unavailable", &b).await;
         return;
     };
+    let body_permits = parsed.body_permits.take();
     let relay_res = if let Some(tcp_addr) = endpoint.strip_prefix("tcp://") {
         match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(tcp_addr)).await {
             Ok(Ok(mut bs)) => {
@@ -1178,6 +1262,7 @@ async fn handle_mcp_broker_relay(
                     tcp_addr,
                     &parsed.headers,
                     &parsed.body,
+                    body_permits,
                 )
                 .await
             }
@@ -1202,6 +1287,7 @@ async fn handle_mcp_broker_relay(
                         "aegis-session-broker",
                         &parsed.headers,
                         &parsed.body,
+                        body_permits,
                     )
                     .await
                 }
@@ -1211,6 +1297,7 @@ async fn handle_mcp_broker_relay(
         }
         #[cfg(not(unix))]
         {
+            let _ = body_permits;
             Err(anyhow::anyhow!(
                 "Unix socket broker not supported on this platform"
             ))
@@ -1490,8 +1577,9 @@ async fn handle_claude_bridge_request(
     stream: &mut TcpStream,
     identity: &AgentIdentity,
     sub_path: &str,
-    parsed: &ParsedProxyRequest,
+    parsed: &mut ParsedProxyRequest,
 ) {
+    let body_permits = parsed.body_permits.take();
     let Some(bridge_cfg) = gw_conn.claude_bridge().await else {
         let body = json!({
             "error": "claude-bridge is not configured for this session"
@@ -1512,6 +1600,7 @@ async fn handle_claude_bridge_request(
             &parsed.body,
             &bridge_cfg,
         ) {
+            drop(body_permits);
             let reason_phrase = if status == 200 { "OK" } else { "Error" };
             let status_line = format!("HTTP/1.1 {status} {reason_phrase}");
             send_json_response(stream, &status_line, &aux_body).await;
@@ -1600,6 +1689,7 @@ async fn handle_claude_bridge_request(
                     &gw_conn.tls_config,
                     gw_conn.upstream_idle_read_timeout(),
                     fwd_req,
+                    body_permits,
                 )
                 .await
                 {
@@ -1618,6 +1708,7 @@ async fn handle_claude_bridge_request(
                     gw_conn.upstream_idle_read_timeout(),
                     fwd_req,
                     prep.pseudo_table.as_deref(),
+                    body_permits,
                 )
                 .await;
                 settle_or_cancel_llm_result(
@@ -1666,6 +1757,7 @@ async fn handle_claude_bridge_request(
                     openai_body: &oa_body,
                     fallback_model: &eff_model,
                     pseudonym_table: prep.pseudo_table.as_deref(),
+                    body_permits,
                 },
             )
             .await;
@@ -1715,6 +1807,7 @@ async fn handle_claude_bridge_request(
                     fallback_model: &eff_model,
                     client_wanted_stream,
                     pseudonym_table: prep.pseudo_table.as_deref(),
+                    body_permits,
                 },
             )
             .await;
@@ -1738,8 +1831,9 @@ async fn handle_base_url_reverse_proxy(
     identity: &AgentIdentity,
     domain: &str,
     upstream_path: &str,
-    parsed: &ParsedProxyRequest,
+    parsed: &mut ParsedProxyRequest,
 ) {
+    let body_permits = parsed.body_permits.take();
     let mut route_headers = parsed.headers.clone();
     route_headers.retain(|k, _| !k.eq_ignore_ascii_case("host"));
     let spec = OutboundRequestSpec {
@@ -1806,6 +1900,7 @@ async fn handle_base_url_reverse_proxy(
             &gw_conn.tls_config,
             gw_conn.upstream_idle_read_timeout(),
             fwd_req,
+            body_permits,
         )
         .await
         {
@@ -1824,6 +1919,7 @@ async fn handle_base_url_reverse_proxy(
             gw_conn.upstream_idle_read_timeout(),
             fwd_req,
             prep.pseudo_table.as_deref(),
+            body_permits,
         )
         .await;
         settle_or_cancel_llm_result(
@@ -2000,8 +2096,9 @@ async fn handle_forward_http_proxy(
     gw_conn: &AegisEgressGateway,
     stream: &mut TcpStream,
     identity: &AgentIdentity,
-    parsed: &ParsedProxyRequest,
+    parsed: &mut ParsedProxyRequest,
 ) {
+    let body_permits = parsed.body_permits.take();
     let encoding = match parse_supported_content_encoding(&parsed.headers) {
         Ok(enc) => enc,
         Err(msg) => {
@@ -2097,18 +2194,18 @@ async fn handle_forward_http_proxy(
                 match connect_upstream_tcp(&upstream_addr, allow_override_local).await {
                     Ok(mut upstream) => {
                         let origin_path = extract_origin_path_and_query(&injected_path);
+                        let conn_tokens = collect_connection_header_tokens(&injected_headers);
                         let mut out_req = format!("{} {} HTTP/1.1\r\n", spec.method, origin_path);
                         let mut has_host = false;
                         for (k, v) in &injected_headers {
-                            if k.to_ascii_lowercase().starts_with("x-aegis-")
-                                || k.eq_ignore_ascii_case("connection")
-                                || k.eq_ignore_ascii_case("proxy-connection")
-                                || k.eq_ignore_ascii_case("transfer-encoding")
-                                || k.eq_ignore_ascii_case("content-length")
+                            let low = k.to_ascii_lowercase();
+                            if low.starts_with("x-aegis-")
+                                || low == "content-length"
+                                || is_hop_by_hop_or_expect_header(&low, &conn_tokens)
                             {
                                 continue;
                             }
-                            if k.eq_ignore_ascii_case("host") {
+                            if low == "host" {
                                 has_host = true;
                             }
                             out_req.push_str(&format!("{k}: {v}\r\n"));
@@ -2131,6 +2228,7 @@ async fn handle_forward_http_proxy(
                         })
                         .await
                         .is_ok_and(|r| r.is_ok());
+                        drop(body_permits);
                         if write_ok {
                             // Stream the upstream response directly instead of buffering it in
                             // memory. This keeps large/model responses (and SSE token streams)
@@ -2146,7 +2244,10 @@ async fn handle_forward_http_proxy(
                                 {
                                     Ok(Ok(0)) => break,
                                     Ok(Ok(n)) => {
-                                        if stream.write_all(&buf[..n]).await.is_err() {
+                                        if write_and_flush_with_timeout(stream, &buf[..n])
+                                            .await
+                                            .is_err()
+                                        {
                                             return;
                                         }
                                         copied += n;

@@ -3,7 +3,8 @@ use crate::dlp::{
     detect_dlp_patterns, gunzip_bounded, has_bound_secret_placeholder, percent_decode_lossy,
 };
 use crate::http_proto::{
-    ContentEncodingKind, has_unsafe_scoped_path, parse_supported_content_encoding,
+    ContentEncodingKind, collect_connection_header_tokens, has_unsafe_scoped_path,
+    is_hop_by_hop_or_expect_header, parse_supported_content_encoding, write_and_flush_with_timeout,
 };
 use crate::lockfile::{LockfileAllowlist, normalize_git_repo_url};
 use crate::upstream_client::{UpstreamDialTarget, connect_upstream_stream};
@@ -340,6 +341,11 @@ impl RegistryProxyConfig {
                 );
             }
             let (host, port, base_path) = parse_https_upstream_url(&spec.upstream)?;
+            if let Some(ref hdr) = spec.auth_header {
+                if !is_valid_custom_auth_header_name(hdr) {
+                    bail!("Custom registry route '{route_key}' has invalid/forbidden auth_header '{hdr}'");
+                }
+            }
             if !self.is_project_host_allowed(&host) {
                 continue;
             }
@@ -725,16 +731,41 @@ impl RegistryProxyEngine {
                         format!("POST '{repo_tail}' rejected; only git-upload-pack is permitted"),
                     ));
                 }
-                // Inspect payload head so push / git-receive-pack smuggling cannot disguise as upload-pack
-                let sample = &body[..body.len().min(4096)];
-                if sample.starts_with(b"PACK")
-                    || contains_ascii_ci(sample, b"git-receive-pack")
-                {
-                    return Err(RegistryDenyReason::denied(
-                        403,
-                        "git_push_payload_blocked",
-                        "Push/receive-pack payload rejected on git-upload-pack",
-                    ));
+                if !body.is_empty() {
+                    let has_explicit_non_identity_encoding = headers.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("content-encoding")
+                            && !v.trim().is_empty()
+                            && !v.trim().eq_ignore_ascii_case("identity")
+                    });
+                    let encoding_err = parse_supported_content_encoding(headers)
+                        .map(|enc| enc != ContentEncodingKind::Identity)
+                        .unwrap_or(true);
+                    let looks_compressed_magic = body.starts_with(&[0x1f, 0x8b])
+                        || body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+                        || body.starts_with(b"\x78\x9c")
+                        || body.starts_with(b"\x78\xda")
+                        || body.starts_with(b"\x78\x01");
+                    if has_explicit_non_identity_encoding || encoding_err || looks_compressed_magic {
+                        return Err(RegistryDenyReason::denied(
+                            415,
+                            "git_ro_compressed_body_blocked",
+                            "Compressed request bodies are rejected on git-ro POST",
+                        ));
+                    }
+                    if body.starts_with(b"PACK")
+                        || contains_ascii_ci(body, b"PACK\0")
+                        || contains_ascii_ci(body, b"git-receive-pack")
+                        || contains_ascii_ci(body, b"receive-pack")
+                        || contains_ascii_ci(body, b"git-upload-archive")
+                        || contains_ascii_ci(body, b"upload-archive")
+                        || has_disallowed_git_post_command(body)
+                    {
+                        return Err(RegistryDenyReason::denied(
+                            403,
+                            "git_push_payload_blocked",
+                            "Push/write/unsafe command payload rejected on git-upload-pack",
+                        ));
+                    }
                 }
             }
             _ => {
@@ -979,6 +1010,19 @@ impl RegistryProxyEngine {
         req: &RegistryRequestContext<'_>,
         deps: &RegistryGatewayDeps<'_>,
     ) {
+        self.handle_http_request_with_permits(stream, req, deps, None)
+            .await;
+    }
+
+    /// Variant of [`Self::handle_http_request`] accepting global body buffer permits that are
+    /// dropped as soon as the outbound request head/body finishes sending.
+    pub async fn handle_http_request_with_permits(
+        &self,
+        stream: &mut TcpStream,
+        req: &RegistryRequestContext<'_>,
+        deps: &RegistryGatewayDeps<'_>,
+        mut body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
         let identity = req.identity;
         let eco = req.eco;
         let upstream_subpath = req.upstream_subpath;
@@ -1041,6 +1085,7 @@ impl RegistryProxyEngine {
 
         // Resolve optional boundary secret for private custom routes BEFORE dropping vault_guard.
         let mut custom_auth: Option<(String, String)> = None;
+        let mut allowed_scope_prefixes: Vec<String> = Vec::new();
         if let Some(ref placeholder) = authorized.route.auth_secret_placeholder {
             let key = format!("{}::{}", identity.org_id, placeholder);
             let Some(entry) = vault_guard.get(&key) else {
@@ -1132,6 +1177,7 @@ impl RegistryProxyEngine {
                     .await;
                     return;
                 }
+                allowed_scope_prefixes = scope.allowed_path_prefixes;
             }
 
             let hdr_name = authorized
@@ -1139,6 +1185,20 @@ impl RegistryProxyEngine {
                 .auth_header
                 .clone()
                 .unwrap_or_else(|| "Authorization".to_string());
+            if !is_valid_custom_auth_header_name(&hdr_name) {
+                self.record_blocked();
+                write_json_error(
+                    stream,
+                    403,
+                    json!({
+                        "egress": "invalid_custom_auth_header",
+                        "route": eco,
+                        "header": hdr_name,
+                    }),
+                )
+                .await;
+                return;
+            }
             custom_auth = Some((hdr_name, secret_val));
         } else {
             drop(vault_guard);
@@ -1180,9 +1240,20 @@ impl RegistryProxyEngine {
                 if let Ok(Some((ctype, cached_bytes))) =
                     tokio::task::spawn_blocking(move || read_cached_artifact(&dir, &key)).await
                 {
-                    let n = cached_bytes.len() as u64;
+                    let served_bytes = if authorized.route.rewrite != MetadataRewriteMode::None {
+                        rewrite_metadata_body(
+                            authorized.route.rewrite,
+                            &authorized.route.eco,
+                            &authorized.upstream_path,
+                            &local_proxy_base,
+                            cached_bytes,
+                        )
+                    } else {
+                        cached_bytes
+                    };
+                    let n = served_bytes.len() as u64;
                     self.record_success(eco, &authorized.upstream_path, 200, true, n);
-                    let _ = write_ok_binary_response(stream, 200, "OK", &ctype, &cached_bytes).await;
+                    let _ = write_ok_binary_response(stream, 200, "OK", &ctype, &served_bytes).await;
                     return;
                 }
             }
@@ -1205,6 +1276,9 @@ impl RegistryProxyEngine {
                 client_headers: headers,
                 body,
                 custom_auth: custom_auth.as_ref(),
+                is_cacheable,
+                allowed_scope_prefixes: &allowed_scope_prefixes,
+                body_permits: body_permits.take(),
             },
             tls_config,
             upstream_overrides,
@@ -1232,6 +1306,24 @@ impl RegistryProxyEngine {
                     .await;
                 }
 
+                // Persist raw pre-rewrite artifact on 200 OK GET only when uncompressed
+                // and NEVER after `local_proxy_base` rewriting.
+                let resp_is_compressed = fetched.extra_headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("content-encoding")
+                        && !v.trim().is_empty()
+                        && !v.trim().eq_ignore_ascii_case("identity")
+                });
+                let cache_bytes_snapshot = if is_cacheable
+                    && fetched.status == 200
+                    && !resp_is_compressed
+                    && !fetched.body.is_empty()
+                    && fetched.body.len() <= MAX_BUFFERED_RESPONSE_BYTES
+                {
+                    Some(fetched.body.clone())
+                } else {
+                    None
+                };
+
                 // Perform metadata rewriting if needed on HTTP 200 text/JSON/HTML payloads
                 if fetched.status == 200 && authorized.route.rewrite != MetadataRewriteMode::None {
                     fetched.body = rewrite_metadata_body(
@@ -1243,12 +1335,7 @@ impl RegistryProxyEngine {
                     );
                 }
 
-                // Persist immutable cache artifact on 200 OK GET
-                if is_cacheable
-                    && fetched.status == 200
-                    && !fetched.body.is_empty()
-                    && fetched.body.len() <= MAX_BUFFERED_RESPONSE_BYTES
-                {
+                if let Some(body_bytes) = cache_bytes_snapshot {
                     if let Some(ref cache_dir) = self.config.cache_dir {
                         let dir = cache_dir.clone();
                         let key = cache_key.clone();
@@ -1257,7 +1344,6 @@ impl RegistryProxyEngine {
                             .as_deref()
                             .unwrap_or("application/octet-stream")
                             .to_string();
-                        let body_bytes = fetched.body.clone();
                         let max_bytes = self.config.max_cache_bytes;
                         let _ = tokio::task::spawn_blocking(move || {
                             write_cached_artifact(&dir, &key, &ctype, &body_bytes, max_bytes)
@@ -1667,10 +1753,13 @@ struct RedirectFetchRequest<'a> {
     client_headers: &'a HashMap<String, String>,
     body: &'a [u8],
     custom_auth: Option<&'a (String, String)>,
+    is_cacheable: bool,
+    allowed_scope_prefixes: &'a [String],
+    body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 async fn fetch_upstream_with_redirects(
-    req: RedirectFetchRequest<'_>,
+    mut req: RedirectFetchRequest<'_>,
     tls_config: &Arc<ClientConfig>,
     upstream_overrides: &Arc<RwLock<HashMap<String, (String, bool)>>>,
     mut client_stream: Option<&mut TcpStream>,
@@ -1678,6 +1767,7 @@ async fn fetch_upstream_with_redirects(
     let initial_route = req.initial_route;
     let client_headers = req.client_headers;
     let custom_auth = req.custom_auth;
+    let conn_tokens = collect_connection_header_tokens(client_headers);
     let mut cur_host = initial_route.upstream_host.clone();
     let mut cur_port = initial_route.upstream_port;
     let mut cur_tls = initial_route.upstream_tls;
@@ -1699,28 +1789,30 @@ async fn fetch_upstream_with_redirects(
         };
 
         let mut req_headers: Vec<(String, String)> = Vec::new();
-        // Force uncompressed upstream payloads when gateway may rewrite metadata text.
-        let force_identity = initial_route.rewrite != MetadataRewriteMode::None && !is_cross_host;
+        // Force uncompressed upstream payloads when gateway may rewrite metadata text or cache bytes.
+        let force_identity =
+            (initial_route.rewrite != MetadataRewriteMode::None && !is_cross_host) || req.is_cacheable;
 
         for (k, v) in client_headers {
             let low = k.to_ascii_lowercase();
-            // Strip sensitive, hop-by-hop, encoding, or injection headers at the proxy boundary.
-            if matches!(
-                low.as_str(),
-                "host"
-                    | "connection"
-                    | "proxy-connection"
-                    | "proxy-authorization"
-                    | "content-length"
-                    | "transfer-encoding"
-                    | "cookie"
-                    | "set-cookie"
-                    | "authorization"
-                    | "x-forwarded-for"
-                    | "x-forwarded-host"
-                    | "x-forwarded-proto"
-                    | "x-real-ip"
-            ) || low.starts_with("x-aegis-")
+            // Strip sensitive, hop-by-hop, expect, encoding, or injection headers at the proxy boundary.
+            if is_hop_by_hop_or_expect_header(&low, &conn_tokens)
+                || matches!(
+                    low.as_str(),
+                    "host"
+                        | "proxy-connection"
+                        | "content-length"
+                        | "cookie"
+                        | "set-cookie"
+                        | "authorization"
+                        | "x-forwarded-for"
+                        | "x-forwarded-host"
+                        | "x-forwarded-proto"
+                        | "x-real-ip"
+                )
+                || low.starts_with("x-aegis-")
+                || custom_auth
+                    .is_some_and(|(auth_hdr, _)| k.eq_ignore_ascii_case(auth_hdr))
             {
                 continue;
             }
@@ -1734,7 +1826,9 @@ async fn fetch_upstream_with_redirects(
         }
         if !is_cross_host {
             if let Some((hdr_name, secret_val)) = custom_auth {
-                req_headers.push((hdr_name.clone(), secret_val.clone()));
+                if is_valid_custom_auth_header_name(hdr_name) {
+                    req_headers.push((hdr_name.clone(), secret_val.clone()));
+                }
             }
         }
         if let Some(ref tok) = bearer_token_override {
@@ -1754,6 +1848,7 @@ async fn fetch_upstream_with_redirects(
             },
             tls_config,
             client_stream.as_deref_mut(),
+            req.body_permits.take(),
         )
         .await
         .map_err(FetchError::Upstream)?;
@@ -1821,9 +1916,48 @@ async fn fetch_upstream_with_redirects(
                     initial_route.eco
                 )));
             }
-            if !next_host.eq_ignore_ascii_case(&initial_route.upstream_host)
-                || next_port != initial_route.upstream_port
+            if has_path_traversal(&next_path) {
+                return Err(FetchError::BlockedRedirect(format!(
+                    "Redirect path traversal in '{location}' blocked"
+                )));
+            }
+            if has_bound_secret_placeholder(&next_path).is_some()
+                || !detect_dlp_patterns(&next_path).is_empty()
             {
+                return Err(FetchError::BlockedRedirect(format!(
+                    "Redirect target path '{next_path}' failed DLP validation"
+                )));
+            }
+            let stays_on_initial_host = next_host.eq_ignore_ascii_case(&initial_route.upstream_host)
+                && next_port == initial_route.upstream_port;
+            if stays_on_initial_host {
+                if let Some(ref prefix) = initial_route.required_path_prefix {
+                    if !next_path.starts_with(prefix) {
+                        return Err(FetchError::BlockedRedirect(format!(
+                            "Redirect path '{next_path}' outside allowed prefix '{prefix}' for '{}'",
+                            initial_route.eco
+                        )));
+                    }
+                }
+                if initial_route.eco == "github-zipball" && !is_safe_github_archive_path(&next_path) {
+                    return Err(FetchError::BlockedRedirect(format!(
+                        "Redirect path '{next_path}' outside allowed archive routes for github-zipball"
+                    )));
+                }
+                if !req.allowed_scope_prefixes.is_empty() {
+                    let norm_next = AegisEgressGateway::normalize_request_path(&next_path);
+                    if has_unsafe_scoped_path(&next_path)
+                        || !req
+                            .allowed_scope_prefixes
+                            .iter()
+                            .any(|p| AegisEgressGateway::path_matches_prefix(&norm_next, p))
+                    {
+                        return Err(FetchError::BlockedRedirect(format!(
+                            "Redirect path '{next_path}' outside secret scope prefix"
+                        )));
+                    }
+                }
+            } else {
                 is_cross_host = true;
                 bearer_token_override = None;
             }
@@ -1902,6 +2036,7 @@ async fn try_fetch_oci_anonymous_token(
         },
         tls_config,
         None,
+        None,
     )
     .await
     .ok()?;
@@ -1933,6 +2068,7 @@ async fn send_single_http_request(
     req: SingleUpstreamRequest<'_>,
     tls_config: &Arc<ClientConfig>,
     client_stream: Option<&mut TcpStream>,
+    body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> anyhow::Result<FetchOutcome> {
     let target = UpstreamDialTarget {
         upstream_addr: req.dial_addr,
@@ -1949,7 +2085,7 @@ async fn send_single_http_request(
         if k.eq_ignore_ascii_case("user-agent") {
             has_ua = true;
         }
-        if k.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+        if !is_valid_http_header_name(k)
             || v.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
         {
             continue;
@@ -1972,6 +2108,7 @@ async fn send_single_http_request(
         req.body,
         req.method,
         client_stream,
+        body_permits,
     )
     .await
 }
@@ -1982,6 +2119,7 @@ async fn execute_http_exchange<S>(
     req_body: &[u8],
     method: &str,
     client_stream: Option<&mut TcpStream>,
+    body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> anyhow::Result<FetchOutcome>
 where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -1995,34 +2133,50 @@ where
     })
     .await
     .map_err(|_| anyhow::anyhow!("upstream HTTP write timed out"))??;
+    drop(body_permits);
 
-    // Read response headers up to `\r\n\r\n` (cap 128 KiB).
-    let mut raw = Vec::with_capacity(8192);
+    // Read response headers up to `\r\n\r\n` (cap 128 KiB), looping past up to 4 `1xx`
+    // interim responses before reading the final response.
+    let mut pending_raw = Vec::with_capacity(8192);
     let mut buf = [0u8; 8192];
-    let header_end;
-    loop {
-        if raw.len() > 128 * 1024 {
-            bail!("upstream HTTP response headers exceed 128 KiB");
-        }
-        let n = tokio::time::timeout(UPSTREAM_IO_TIMEOUT, stream.read(&mut buf))
-            .await
-            .map_err(|_| anyhow::anyhow!("upstream HTTP response read timed out"))??;
-        if n == 0 {
-            bail!("upstream closed connection before completing HTTP headers");
-        }
-        raw.extend_from_slice(&buf[..n]);
-        if let Some(pos) = find_double_crlf(&raw) {
-            header_end = pos;
-            break;
-        }
-    }
+    let mut interim_count = 0usize;
+    let (status, reason_phrase, header_bytes, remainder) = loop {
+        let header_end = loop {
+            if let Some(pos) = find_double_crlf(&pending_raw) {
+                break pos;
+            }
+            if pending_raw.len() > 128 * 1024 {
+                bail!("upstream HTTP response headers exceed 128 KiB");
+            }
+            let n = tokio::time::timeout(UPSTREAM_IO_TIMEOUT, stream.read(&mut buf))
+                .await
+                .map_err(|_| anyhow::anyhow!("upstream HTTP response read timed out"))??;
+            if n == 0 {
+                bail!("upstream closed connection before completing HTTP headers");
+            }
+            pending_raw.extend_from_slice(&buf[..n]);
+        };
 
-    let header_bytes = &raw[..header_end];
-    let remainder = raw[header_end + 4..].to_vec();
-    let header_text = String::from_utf8_lossy(header_bytes);
+        let header_bytes = pending_raw[..header_end].to_vec();
+        let remainder = pending_raw[header_end + 4..].to_vec();
+        let header_text = String::from_utf8_lossy(&header_bytes);
+        let mut lines = header_text.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let (status, reason_phrase) = parse_status_line(status_line)?;
+        if (100..200).contains(&status) && status != 101 {
+            if interim_count >= 4 {
+                bail!("upstream sent too many 1xx interim HTTP responses");
+            }
+            interim_count += 1;
+            pending_raw = remainder;
+            continue;
+        }
+        break (status, reason_phrase, header_bytes, remainder);
+    };
+
+    let header_text = String::from_utf8_lossy(&header_bytes);
     let mut lines = header_text.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let (status, reason_phrase) = parse_status_line(status_line)?;
+    let _status_line = lines.next();
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
@@ -2073,10 +2227,10 @@ where
             head.push_str(&format!(
                 "Content-Length: {cl}\r\nX-Aegis-Registry-Proxy: read-only\r\nConnection: close\r\n\r\n"
             ));
-            client.write_all(head.as_bytes()).await?;
+            crate::http_proto::write_all_with_timeout(client, head.as_bytes()).await?;
             let initial_len = remainder.len().min(cl);
             if initial_len > 0 {
-                client.write_all(&remainder[..initial_len]).await?;
+                crate::http_proto::write_all_with_timeout(client, &remainder[..initial_len]).await?;
             }
             let remaining = (cl - initial_len) as u64;
             if remaining > 0 {
@@ -2095,7 +2249,7 @@ where
                     );
                 }
             }
-            client.flush().await?;
+            crate::http_proto::flush_with_timeout(client).await?;
             return Ok(FetchOutcome::Streamed {
                 status,
                 bytes_sent: cl as u64,
@@ -2190,11 +2344,11 @@ async fn write_upstream_response(
         head.push_str("Content-Length: 0\r\n");
     }
     head.push_str("X-Aegis-Registry-Proxy: read-only\r\nConnection: close\r\n\r\n");
-    stream.write_all(head.as_bytes()).await?;
+    crate::http_proto::write_all_with_timeout(stream, head.as_bytes()).await?;
     if method != "HEAD" && !resp.body.is_empty() {
-        stream.write_all(&resp.body).await?;
+        crate::http_proto::write_all_with_timeout(stream, &resp.body).await?;
     }
-    stream.flush().await
+    crate::http_proto::flush_with_timeout(stream).await
 }
 
 async fn write_ok_binary_response(
@@ -2208,9 +2362,9 @@ async fn write_ok_binary_response(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Aegis-Registry-Proxy: read-only\r\nX-Aegis-Registry-Cache: HIT\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await
+    crate::http_proto::write_all_with_timeout(stream, head.as_bytes()).await?;
+    crate::http_proto::write_all_with_timeout(stream, body).await?;
+    crate::http_proto::flush_with_timeout(stream).await
 }
 
 async fn write_json_error(stream: &mut TcpStream, status: u16, payload: serde_json::Value) {
@@ -2219,6 +2373,7 @@ async fn write_json_error(stream: &mut TcpStream, status: u16, payload: serde_js
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        415 => "Unsupported Media Type",
         429 => "Too Many Requests",
         502 => "Bad Gateway",
         _ => "Error",
@@ -2227,9 +2382,8 @@ async fn write_json_error(stream: &mut TcpStream, status: u16, payload: serde_js
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(head.as_bytes()).await;
-    let _ = stream.write_all(body.as_bytes()).await;
-    let _ = stream.flush().await;
+    let _ = crate::http_proto::write_all_with_timeout(stream, head.as_bytes()).await;
+    let _ = write_and_flush_with_timeout(stream, body.as_bytes()).await;
 }
 
 async fn emit_event(sink: &Arc<RwLock<Option<EgressEventSink>>>, ev: EgressGuardEvent) {
@@ -2486,13 +2640,104 @@ fn parse_https_upstream_url(raw: &str) -> anyhow::Result<(String, u16, Option<St
     Ok((host.to_ascii_lowercase(), port, base_path))
 }
 
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_valid_custom_auth_header_name(name: &str) -> bool {
+    if !is_valid_http_header_name(name) {
+        return false;
+    }
+    let low = name.to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "expect"
+            | "content-length"
+            | "cookie"
+            | "set-cookie"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-forwarded-proto"
+            | "x-real-ip"
+    ) && !low.starts_with("x-aegis-")
+}
+
+fn has_disallowed_git_post_command(body: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < body.len() {
+        if body[i..].starts_with(b"command=") {
+            let val_start = i + b"command=".len();
+            let mut val_end = val_start;
+            while val_end < body.len()
+                && !matches!(body[val_end], b'\n' | b'\r' | 0 | b' ' | b'&' | b'\t')
+            {
+                val_end += 1;
+            }
+            let cmd = &body[val_start..val_end];
+            if cmd != b"ls-refs" && cmd != b"fetch" && cmd != b"object-info" {
+                return true;
+            }
+            i = val_end;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn resolve_redirect_location(
     cur_host: &str,
     cur_port: u16,
     cur_tls: bool,
     location: &str,
 ) -> Result<(String, u16, bool, String), String> {
+    if location.is_empty()
+        || location.contains('\r')
+        || location.contains('\n')
+        || location.contains('\0')
+        || location.chars().any(char::is_whitespace)
+    {
+        return Err(format!("Malformed or whitespace-bearing redirect Location '{location}'"));
+    }
+    if location.starts_with("//") {
+        return Err(format!("Protocol-relative redirect '{location}' blocked"));
+    }
     if location.starts_with('/') {
+        let path_part = location.split(['?', '#']).next().unwrap_or(location);
+        if path_part.contains("//") {
+            return Err(format!("Ambiguous '//' path in redirect '{location}'"));
+        }
         return Ok((cur_host.to_string(), cur_port, cur_tls, location.to_string()));
     }
     let (tls, default_port, rest) = if let Some(r) = location.strip_prefix("https://") {
@@ -2502,11 +2747,30 @@ fn resolve_redirect_location(
     } else {
         return Err(format!("Unsupported redirect URL '{location}'"));
     };
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            if rest.as_bytes()[idx] == b'/' {
+                (&rest[..idx], rest[idx..].to_string())
+            } else {
+                (&rest[..idx], format!("/{}", &rest[idx..]))
+            }
+        }
+        None => (rest, "/".to_string()),
     };
-    let (host, port) = if let Some((h, ps)) = authority.rsplit_once(':') {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+        || authority.contains('\\')
+        || authority.matches(':').count() > 1
+    {
+        return Err(format!("Invalid authority in redirect '{location}'"));
+    }
+    let path_part = path.split(['?', '#']).next().unwrap_or(&path);
+    if path_part.contains("//") {
+        return Err(format!("Ambiguous '//' path in redirect '{location}'"));
+    }
+    let (host, port) = if let Some((h, ps)) = authority.split_once(':') {
         let p = ps
             .parse::<u16>()
             .map_err(|_| format!("Invalid port in redirect '{location}'"))?;
@@ -2517,7 +2781,7 @@ fn resolve_redirect_location(
     if !is_safe_hostname(&host) {
         return Err(format!("Unsafe hostname in redirect '{location}'"));
     }
-    Ok((host, port, tls, path.to_string()))
+    Ok((host, port, tls, path))
 }
 
 fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {

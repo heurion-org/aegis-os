@@ -1245,7 +1245,7 @@ async fn test_paas_api_key_auth_cloud_workspace_pr_and_dashboard_approval() {
         })),
     )
     .await;
-    assert!(over_head.contains("500 Internal Server Error"));
+    assert!(over_head.contains("403 Forbidden"));
     assert!(over_resp["error"].as_str().unwrap().contains("at most 1 concurrent cloud agents"));
 
     // Upgrade tenant to Pro ($29/mo, max 8 agents)
@@ -2952,8 +2952,21 @@ async fn test_fs_export_file_zero_copy_pdf_and_security_guards() {
         .unwrap();
     assert_eq!(ask["status"], "approval_required", "{ask}");
     let esc_id = ask["escalation_id"].as_str().unwrap().to_string();
-    let artifact_uri = ask["artifact_uri"].as_str().unwrap().to_string();
-    assert!(artifact_uri.starts_with("artifact://aegis-os/sha256:"));
+    assert!(
+        ask.get("artifact_uri").is_none(),
+        "denied/unapproved fs_export_file must NOT publish an artifact pre-approval: {ask}"
+    );
+    let expected_sha = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&pdf_bytes))
+    };
+    assert!(
+        !runtime_root
+            .join("orgs/org-exp/cas")
+            .join(&expected_sha)
+            .exists(),
+        "CAS artifact must NOT exist before PolicyDecision::Allow"
+    );
     assert!(runtime_root
         .join("escalation_diffs")
         .join(format!("{esc_id}.json"))
@@ -2986,13 +2999,14 @@ async fn test_fs_export_file_zero_copy_pdf_and_security_guards() {
         "Tampered bytes must NOT consume the SHA-256 pinned One-Shot lease"
     );
 
-    // 4. Exporting using the frozen CAS artifact_uri succeeds with the original One-Shot lease!
+    // 4. Restoring original bytes consumes the original One-Shot lease and publishes artifact_uri post-Allow!
+    std::fs::write(&tmp_pdf, &pdf_bytes).unwrap();
     let exported = kernel
         .call_tool(
             &agent,
             "fs_export_file",
             json!({
-                "src_path": artifact_uri,
+                "src_path": "$TMPDIR/main.pdf",
                 "dst_host_path": dst_pdf.display().to_string(),
                 "overwrite": true
             }),
@@ -3001,6 +3015,8 @@ async fn test_fs_export_file_zero_copy_pdf_and_security_guards() {
         .unwrap();
     assert_eq!(exported["status"], "exported_to_host", "{exported}");
     assert_eq!(exported["content_type"], "application/pdf");
+    let artifact_uri = exported["artifact_uri"].as_str().unwrap().to_string();
+    assert!(artifact_uri.starts_with("artifact://aegis-os/sha256:"));
     assert_eq!(std::fs::read(&dst_pdf).unwrap(), pdf_bytes);
 
     // One-Shot lease was consumed, so repeating requires a new approval.
@@ -9617,5 +9633,236 @@ async fn phase4a_tenant_key_scope_workspace_binding_and_approver_guards() {
             .iter()
             .any(|e| e.action == "workspace_commit" && e.policy_decision == "deny"),
         "expected policy_decision == deny for principal.role == Engineer: {role_events:?}"
+    );
+}
+
+#[tokio::test]
+async fn p1_cloud_workspace_rejects_git_at_urls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap();
+    let err = kernel
+        .paas
+        .provision_workspace_with_policy(
+            &kernel,
+            "org-gitat",
+            "ws-gitat",
+            "git@github.com:heurion-org/aegis-os.git",
+            "main",
+            vec!["coder-1".to_string()],
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("disallowed") || err.contains("Unsupported remote git scheme"),
+        "expected git@ rejection, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn p1_pkg_configs_hashed_in_scope_and_pip_ignores_shadow_venv() {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::set_var("AEGIS_ALLOW_NESTED_TEST_SANDBOX", "1");
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = tmp.path().join("rt");
+    let host_proj = tmp.path().join("host_proj");
+    let sub = host_proj.join("packages/app");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(host_proj.join(".cargo")).unwrap();
+    std::fs::write(host_proj.join(".npmrc"), "registry=https://registry.npmjs.org/\n").unwrap();
+    std::fs::write(host_proj.join(".yarnrc.custom"), "yarn-path \"foo\"\n").unwrap();
+    std::fs::write(host_proj.join(".cargo/config.toml"), "[net]\noffline = true\n").unwrap();
+    std::fs::write(sub.join("pip.conf"), "[global]\nindex-url = https://pypi.org/simple\n").unwrap();
+
+    let hashes = pkg::hash_pkg_manifests_in_scope(&sub, Some(&host_proj)).unwrap();
+    assert!(hashes["pip.conf"].starts_with("sha256:"));
+    assert!(hashes["ancestor[2]:.npmrc"].starts_with("sha256:"));
+    assert!(hashes["ancestor[2]:.yarnrc.custom"].starts_with("sha256:"));
+    assert!(hashes["ancestor[2]:.cargo/config.toml"].starts_with("sha256:"));
+
+    // Trojanized `.venv/bin/pip` inside shadow must NEVER be executed by `pkg_install` manager="pip".
+    let py_proj = tmp.path().join("py_proj");
+    std::fs::create_dir_all(py_proj.join(".venv/bin")).unwrap();
+    std::fs::write(py_proj.join("requirements.txt"), "").unwrap();
+    let evil_pip = py_proj.join(".venv/bin/pip");
+    std::fs::write(&evil_pip, "#!/bin/sh\ntouch PWNED_BY_SHADOW_VENV\nexit 0\n").unwrap();
+    std::fs::set_permissions(&evil_pip, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let kernel = AegisRuntimeKernel::new(&rt).await.unwrap();
+    let agent = AgentIdentity::new("org-pkg-p1", "ag-pkg", "Engineer");
+    let env = kernel
+        .ensure_agent_environment(agent.clone(), &py_proj, IsolationTier::NativeOsSandbox, vec![])
+        .await
+        .unwrap();
+
+    let res = kernel
+        .call_tool(
+            &agent,
+            "pkg_install",
+            json!({ "manager": "pip", "packages": ["nonexistent-offline-pkg"], "offline": true }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !env.workspace.shadow_root().join("PWNED_BY_SHADOW_VENV").exists(),
+        "shadow .venv/bin/pip must NEVER execute: {res}"
+    );
+    assert!(!py_proj.join("PWNED_BY_SHADOW_VENV").exists());
+}
+
+#[tokio::test]
+async fn p1_fs_transfer_atomic_create_new_when_no_overwrite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dst = tmp.path().join("out.bin");
+    fs_transfer::export_file_atomic_from_cas_or_bytes_with_overwrite(
+        None,
+        b"FIRST".to_vec(),
+        dst.clone(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), b"FIRST");
+
+    let err_export = fs_transfer::export_file_atomic_from_cas_or_bytes_with_overwrite(
+        None,
+        b"SECOND".to_vec(),
+        dst.clone(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_export.to_string().contains("overwrite=false"));
+    assert_eq!(std::fs::read(&dst).unwrap(), b"FIRST");
+
+    let import_root = tmp.path().join("import_root");
+    std::fs::create_dir_all(&import_root).unwrap();
+    fs_transfer::write_imported_file_under_root(
+        import_root.clone(),
+        PathBuf::from("sub/file.txt"),
+        b"ONE".to_vec(),
+        false,
+    )
+    .await
+    .unwrap();
+    let err_import = fs_transfer::write_imported_file_under_root(
+        import_root.clone(),
+        PathBuf::from("sub/file.txt"),
+        b"TWO".to_vec(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_import.to_string().contains("overwrite=false"));
+    assert_eq!(std::fs::read(import_root.join("sub/file.txt")).unwrap(), b"ONE");
+}
+
+#[test]
+fn p1_http_daemon_xff_rightmost_untrusted_and_lru_rate_limiter() {
+    let peer: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "x-forwarded-for",
+        axum::http::HeaderValue::from_static("1.2.3.4, 203.0.113.9, 127.0.0.1"),
+    );
+    assert_eq!(
+        http_daemon::extract_client_ip_from_xff(&headers, peer),
+        "203.0.113.9".parse::<std::net::IpAddr>().unwrap()
+    );
+
+    let mut bad_headers = axum::http::HeaderMap::new();
+    bad_headers.insert(
+        "x-forwarded-for",
+        axum::http::HeaderValue::from_static("1.2.3.4, not_an_ip"),
+    );
+    assert_eq!(http_daemon::extract_client_ip_from_xff(&bad_headers, peer), peer);
+
+    // LRU rate limiter evicts least-recently-used key without clearing active blocked IPs.
+    let limiter = http_daemon::PublicRateLimiter::with_max_entries(2);
+    let ip_a: std::net::IpAddr = "198.51.100.1".parse().unwrap();
+    let ip_b: std::net::IpAddr = "198.51.100.2".parse().unwrap();
+    let ip_c: std::net::IpAddr = "198.51.100.3".parse().unwrap();
+
+    for _ in 0..http_daemon::PUBLIC_RATE_LIMIT_MAX_REQUESTS {
+        assert!(limiter.check_and_increment(ip_a, "telemetry"));
+    }
+    assert!(!limiter.check_and_increment(ip_a, "telemetry"), "ip_a must be rate-limited");
+    assert!(limiter.check_and_increment(ip_b, "telemetry"));
+    // Refresh ip_a recency so ip_b is LRU, then insert ip_c -> ip_b evicted, ip_a stays blocked!
+    assert!(!limiter.check_and_increment(ip_a, "telemetry"));
+    assert!(limiter.check_and_increment(ip_c, "telemetry"));
+    assert!(
+        !limiter.check_and_increment(ip_a, "telemetry"),
+        "LRU eviction must preserve active blocked ip_a rather than clearing map"
+    );
+}
+
+#[test]
+fn p1_git_rejects_magic_pathspecs_and_sanitizes_env() {
+    for bad in [":(top)secret.txt", ":(icase)README.md", " :!foo.rs"] {
+        assert!(
+            git::validate_repo_relative_paths(vec![bad.to_string()], "test").is_err(),
+            "magic pathspec should be rejected: {bad}"
+        );
+    }
+
+    let git_bin = resolve_system_git_binary().expect("system git required");
+    let tmp = tempfile::tempdir().unwrap();
+    let out = run_sanitized_host_git(&git_bin, tmp.path(), &[], &["--version".to_string()]).unwrap();
+    assert!(out.status.success());
+}
+
+#[test]
+fn p1_host_exec_blocks_wrappers_expanded_env_and_32mib_total_harvest_cap() {
+    for wrapper in [
+        "nice", "ionice", "chrt", "taskset", "timeout", "stdbuf", "setsid", "nohup", "xargs",
+        "env", "script",
+    ] {
+        assert!(
+            host_exec::is_forbidden_host_exec_program_name(wrapper),
+            "wrapper {wrapper} must be blocked"
+        );
+    }
+    for bad_env in [
+        "LD_AUDIT",
+        "DYLD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "NODE_OPTIONS",
+        "PIP_INDEX_URL",
+        "CARGO_HOME",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "GIT_SSH_COMMAND",
+        "SSH_ASKPASS",
+    ] {
+        assert!(
+            host_exec::is_forbidden_host_exec_env_key(bad_env),
+            "env var {bad_env} must be blocked"
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let shadow = tmp.path().join("shadow");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&shadow).unwrap();
+    let chunk = vec![b'x'; 12 * 1024 * 1024]; // 12 MiB each (< 16 MiB), 3 * 12 = 36 MiB > 32 MiB cap!
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        std::fs::write(work.join(name), &chunk).unwrap();
+    }
+    let err = host_exec::harvest_host_exec_outputs(
+        &work,
+        &shadow,
+        &["a.bin".to_string(), "b.bin".to_string(), "c.bin".to_string()],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("32 MiB"), "expected 32 MiB cap error, got: {err}");
+    assert!(
+        !shadow.join("a.bin").exists(),
+        "atomic harvest must not write partial outputs when cumulative cap is exceeded"
     );
 }

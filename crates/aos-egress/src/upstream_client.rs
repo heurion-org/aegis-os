@@ -8,7 +8,11 @@ use crate::dlp::{
     find_http_header_end, is_forbidden_outbound_ip, parse_http_response_head,
     write_downstream_body_slice,
 };
-use crate::http_proto::MAX_PROXY_BODY_BYTES;
+use crate::http_proto::{
+    CLIENT_WRITE_TIMEOUT, MAX_PROXY_BODY_BYTES, collect_connection_header_tokens,
+    flush_with_timeout, is_hop_by_hop_or_expect_header, write_all_with_timeout,
+    write_and_flush_with_timeout,
+};
 use crate::pseudonym::{PseudonymSessionTable, SseResponseTransformer};
 use anyhow::bail;
 use std::collections::HashMap;
@@ -300,14 +304,16 @@ pub(crate) async fn write_http_request(
     }
 }
 
-/// Writes `request_head` + `body` on `upstream` and reads until the HTTP response header boundary
-/// (`\r\n\r\n` or `\n\n`), up to 64 KiB.
+/// Writes `request_head` + `body` on `upstream`, immediately releases `body_permits`, and
+/// reads until the final HTTP response header boundary (`\r\n\r\n` or `\n\n`), skipping up to 4
+/// interim `1xx` responses (up to 64 KiB per response head).
 pub(crate) async fn send_and_read_response_head(
     mut upstream: Box<dyn ProxyStream>,
     request_head: &str,
     body: &[u8],
     domain: &str,
     idle_read_timeout: std::time::Duration,
+    body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> anyhow::Result<ConnectedUpstreamResponse> {
     // If upstream rejects the request headers early (e.g., 401/400/429) and closes its
     // receive side while a large POST body is still being written, `write_all` or `flush`
@@ -315,56 +321,85 @@ pub(crate) async fn send_and_read_response_head(
     // already buffered and readable on `upstream`. Always attempt to read the response
     // before treating a write error as fatal.
     let write_res = write_http_request(&mut *upstream, request_head, body).await;
+    drop(body_permits);
 
     let mut resp_buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 8192];
-    let mut hdr_bounds: Option<(usize, usize)> = None;
-    let mut header_read_err: Option<std::io::Error> = None;
+    let mut interim_1xx_count: usize = 0;
+    const MAX_1XX_INTERIM_RESPONSES: usize = 4;
+
     loop {
-        match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                resp_buf.extend_from_slice(&tmp[..n]);
-                if let Some(bounds) = find_http_header_end(&resp_buf) {
-                    hdr_bounds = Some(bounds);
-                    break;
-                }
-                if resp_buf.len() > 64 * 1024 {
-                    break;
+        let mut hdr_bounds: Option<(usize, usize)> = None;
+        let mut header_read_err: Option<std::io::Error> = None;
+
+        if let Some(bounds) = find_http_header_end(&resp_buf) {
+            hdr_bounds = Some(bounds);
+        } else {
+            loop {
+                match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        resp_buf.extend_from_slice(&tmp[..n]);
+                        if let Some(bounds) = find_http_header_end(&resp_buf) {
+                            hdr_bounds = Some(bounds);
+                            break;
+                        }
+                        if resp_buf.len() > 64 * 1024 {
+                            break;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        header_read_err = Some(err);
+                        break;
+                    }
+                    Err(_) => {
+                        header_read_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream header read timed out",
+                        ));
+                        break;
+                    }
                 }
             }
-            Ok(Err(err)) => {
-                header_read_err = Some(err);
-                break;
+        }
+
+        let Some((hdrs_only_end, body_start)) = hdr_bounds else {
+            if resp_buf.len() > 64 * 1024 {
+                return Err(anyhow::anyhow!("upstream response headers exceeded 64 KiB"));
             }
-            Err(_) => {
-                header_read_err = Some(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "upstream header read timed out",
+            if let Some(err) = write_res.err().or(header_read_err) {
+                return Err(err.into());
+            }
+            return Err(anyhow::anyhow!(
+                "upstream {domain} closed connection before sending HTTP headers"
+            ));
+        };
+
+        let status_code = String::from_utf8_lossy(&resp_buf[..hdrs_only_end])
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok());
+        let is_interim_1xx =
+            status_code.is_some_and(|code| (100..200).contains(&code) && code != 101);
+        if is_interim_1xx {
+            if interim_1xx_count >= MAX_1XX_INTERIM_RESPONSES {
+                return Err(anyhow::anyhow!(
+                    "upstream {domain} exceeded maximum {MAX_1XX_INTERIM_RESPONSES} interim 1xx responses"
                 ));
-                break;
             }
+            interim_1xx_count += 1;
+            resp_buf.drain(..body_start);
+            continue;
         }
+
+        return Ok(ConnectedUpstreamResponse {
+            stream: upstream,
+            resp_buf,
+            hdrs_only_end,
+            body_start,
+        });
     }
-
-    let Some((hdrs_only_end, body_start)) = hdr_bounds else {
-        if resp_buf.len() > 64 * 1024 {
-            return Err(anyhow::anyhow!("upstream response headers exceeded 64 KiB"));
-        }
-        if let Some(err) = write_res.err().or(header_read_err) {
-            return Err(err.into());
-        }
-        return Err(anyhow::anyhow!(
-            "upstream {domain} closed connection before sending HTTP headers"
-        ));
-    };
-
-    Ok(ConnectedUpstreamResponse {
-        stream: upstream,
-        resp_buf,
-        hdrs_only_end,
-        body_start,
-    })
 }
 
 pub(crate) async fn read_decoded_upstream_body(
@@ -429,14 +464,13 @@ pub(crate) async fn read_decoded_upstream_body(
 }
 
 fn build_forwarded_http_head(req: &ForwardHttpRequest<'_>, force_identity: bool) -> String {
+    let conn_tokens = collect_connection_header_tokens(req.headers);
     let mut head = format!("{} {} HTTP/1.1\r\n", req.method, req.path);
     for (key, value) in req.headers {
         let lower = key.to_ascii_lowercase();
         if lower == "host"
-            || lower == "connection"
-            || lower == "proxy-connection"
             || lower == "content-length"
-            || lower == "transfer-encoding"
+            || is_hop_by_hop_or_expect_header(&lower, &conn_tokens)
             || (force_identity && lower == "accept-encoding")
             || lower.starts_with("x-aegis-")
         {
@@ -464,10 +498,12 @@ pub(crate) async fn forward_reverse_proxy(
     tls_config: &Arc<ClientConfig>,
     idle_read_timeout: std::time::Duration,
     req: ForwardHttpRequest<'_>,
+    body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> anyhow::Result<()> {
     let request = build_forwarded_http_head(&req, false);
     let mut upstream = connect_upstream_stream(&req.target, tls_config, 2).await?;
     let write_res = write_http_request(&mut *upstream, &request, req.body).await;
+    drop(body_permits);
 
     let mut buf = [0u8; 8192];
     let mut wrote_any = false;
@@ -477,10 +513,12 @@ pub(crate) async fn forward_reverse_proxy(
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
                 wrote_any = true;
-                if client.write_all(&buf[..n]).await.is_err() {
+                if write_and_flush_with_timeout(client, &buf[..n])
+                    .await
+                    .is_err()
+                {
                     break;
                 }
-                let _ = client.flush().await;
             }
             Ok(Err(err)) => {
                 // HTTPS upstreams (e.g., Cloudflare / api.anthropic.com) frequently close
@@ -522,6 +560,7 @@ pub(crate) async fn forward_l7_model_proxy(
     idle_read_timeout: std::time::Duration,
     req: ForwardHttpRequest<'_>,
     pseudonym_table: Option<&PseudonymSessionTable>,
+    body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> anyhow::Result<(UsageReport, bool)> {
     let request = build_forwarded_http_head(&req, true);
     let upstream = connect_upstream_stream(&req.target, tls_config, 2).await?;
@@ -536,6 +575,7 @@ pub(crate) async fn forward_l7_model_proxy(
         req.body,
         req.target.domain,
         idle_read_timeout,
+        body_permits,
     )
     .await?;
 
@@ -570,10 +610,12 @@ pub(crate) async fn forward_l7_model_proxy(
             sse_head.push_str(&format!("{k}: {v}\r\n"));
         }
         sse_head.push_str("Connection: close\r\n\r\n");
-        if client.write_all(sse_head.as_bytes()).await.is_err() {
+        if write_and_flush_with_timeout(client, sse_head.as_bytes())
+            .await
+            .is_err()
+        {
             return Ok((UsageReport::default(), status_code == 200));
         }
-        let _ = client.flush().await;
 
         let mut sse_tx = SseResponseTransformer::new(table);
         let mut acc = UsageAccumulator::new();
@@ -582,73 +624,116 @@ pub(crate) async fn forward_l7_model_proxy(
         } else {
             None
         };
+        let mut stream_err = false;
+        let mut client_disconnected = false;
 
         if !initial_body.is_empty() {
-            let plain = if let Some(ref mut dec) = chunk_dec {
+            match if let Some(ref mut dec) = chunk_dec {
                 dec.push(initial_body)
-                    .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?
             } else {
-                initial_body.to_vec()
-            };
-            if !plain.is_empty() {
-                let out = sse_tx.push_bytes(&plain);
-                if !out.is_empty() {
-                    acc.observe_body_bytes(&out);
-                    if write_downstream_body_slice(client, parsed_head.is_chunked, &out)
-                        .await
-                        .is_err()
-                    {
-                        return Ok((acc.into_report(), status_code == 200));
-                    }
-                }
-            }
-        }
-
-        loop {
-            if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
-                break;
-            }
-            match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => {
-                    let plain = if let Some(ref mut dec) = chunk_dec {
-                        dec.push(&tmp[..n])
-                            .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?
-                    } else {
-                        tmp[..n].to_vec()
-                    };
+                Ok(initial_body.to_vec())
+            } {
+                Ok(plain) => {
                     if !plain.is_empty() {
                         let out = sse_tx.push_bytes(&plain);
                         if !out.is_empty() {
                             acc.observe_body_bytes(&out);
-                            if write_downstream_body_slice(client, parsed_head.is_chunked, &out)
-                                .await
-                                .is_err()
-                            {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    CLIENT_WRITE_TIMEOUT,
+                                    write_downstream_body_slice(
+                                        client,
+                                        parsed_head.is_chunked,
+                                        &out,
+                                    ),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
                                 return Ok((acc.into_report(), status_code == 200));
                             }
                         }
                     }
                 }
-                Ok(Err(_)) | Err(_) => break,
+                Err(_) => {
+                    stream_err = true;
+                }
             }
         }
 
-        let tail = sse_tx.finish_bytes();
-        if !tail.is_empty() {
-            acc.observe_body_bytes(&tail);
-            if write_downstream_body_slice(client, parsed_head.is_chunked, &tail)
-                .await
-                .is_err()
-            {
-                return Ok((acc.into_report(), status_code == 200));
+        if !stream_err {
+            loop {
+                if chunk_dec.as_ref().is_some_and(|d| d.is_done()) {
+                    break;
+                }
+                match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        let plain = match if let Some(ref mut dec) = chunk_dec {
+                            dec.push(&tmp[..n])
+                        } else {
+                            Ok(tmp[..n].to_vec())
+                        } {
+                            Ok(p) => p,
+                            Err(_) => {
+                                stream_err = true;
+                                break;
+                            }
+                        };
+                        if !plain.is_empty() {
+                            let out = sse_tx.push_bytes(&plain);
+                            if !out.is_empty() {
+                                acc.observe_body_bytes(&out);
+                                if !matches!(
+                                    tokio::time::timeout(
+                                        CLIENT_WRITE_TIMEOUT,
+                                        write_downstream_body_slice(
+                                            client,
+                                            parsed_head.is_chunked,
+                                            &out,
+                                        ),
+                                    )
+                                    .await,
+                                    Ok(Ok(()))
+                                ) {
+                                    client_disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        stream_err = true;
+                        break;
+                    }
+                }
             }
         }
-        if parsed_head.is_chunked {
-            let _ = client.write_all(b"0\r\n\r\n").await;
-            let _ = client.flush().await;
+
+        if client_disconnected {
+            return Ok((acc.into_report(), status_code == 200));
         }
-        return Ok((acc.into_report(), false));
+
+        if !stream_err {
+            let tail = sse_tx.finish_bytes();
+            if !tail.is_empty() {
+                acc.observe_body_bytes(&tail);
+                if !matches!(
+                    tokio::time::timeout(
+                        CLIENT_WRITE_TIMEOUT,
+                        write_downstream_body_slice(client, parsed_head.is_chunked, &tail),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    return Ok((acc.into_report(), status_code == 200));
+                }
+            }
+            if parsed_head.is_chunked {
+                let _ = write_and_flush_with_timeout(client, b"0\r\n\r\n").await;
+            }
+        }
+        return Ok((acc.into_report(), status_code == 200 && stream_err));
     }
 
     if need_json_restore {
@@ -684,42 +769,48 @@ pub(crate) async fn forward_l7_model_proxy(
             "Content-Length: {}\r\nConnection: close\r\n\r\n",
             final_body.len()
         ));
-        let _ = client.write_all(out_head.as_bytes()).await;
-        if !final_body.is_empty() {
-            let _ = client.write_all(&final_body).await;
+        if write_all_with_timeout(client, out_head.as_bytes()).await.is_ok() {
+            let _ = write_and_flush_with_timeout(client, &final_body).await;
         }
-        let _ = client.flush().await;
         return Ok((acc.into_report(), false));
     }
 
     // Passthrough with zero-latency `StreamingUsageTap` (used for Block+Budget or compressed responses).
     let is_200_sse = status_code == 200 && parsed_head.is_sse;
     let mut tap = StreamingUsageTap::new(parsed_head.is_chunked, parsed_head.is_sse);
-    if client.write_all(head_bytes).await.is_err() {
+    if write_all_with_timeout(client, head_bytes).await.is_err() {
         return Ok((tap.finish(), is_200_sse));
     }
     if !initial_body.is_empty() {
         tap.push_wire_bytes(initial_body);
-        if client.write_all(initial_body).await.is_err() {
+        if write_all_with_timeout(client, initial_body).await.is_err() {
             return Ok((tap.finish(), is_200_sse));
         }
     }
-    let _ = client.flush().await;
+    if flush_with_timeout(client).await.is_err() {
+        return Ok((tap.finish(), is_200_sse));
+    }
 
     let mut client_disconnected = false;
+    let mut stream_err = false;
     loop {
         match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
                 tap.push_wire_bytes(&tmp[..n]);
-                if client.write_all(&tmp[..n]).await.is_err() {
+                if write_and_flush_with_timeout(client, &tmp[..n])
+                    .await
+                    .is_err()
+                {
                     client_disconnected = true;
                     break;
                 }
-                let _ = client.flush().await;
             }
-            Ok(Err(_)) | Err(_) => break,
+            Ok(Err(_)) | Err(_) => {
+                stream_err = true;
+                break;
+            }
         }
     }
-    Ok((tap.finish(), is_200_sse && client_disconnected))
+    Ok((tap.finish(), is_200_sse && (client_disconnected || stream_err)))
 }

@@ -128,7 +128,10 @@ pub(super) async fn post_workspaces(
                 "dashboard_url": format!("http://{}/dashboard", state.local_addr)
             }),
         ),
-        Err(e) if e.to_string().contains("LOCAL_SOURCE_FORBIDDEN") => {
+        Err(e)
+            if e.to_string().contains("LOCAL_SOURCE_FORBIDDEN")
+                || e.to_string().contains("allows at most") =>
+        {
             GatewayError::Forbidden(e.to_string()).into_response()
         }
         Err(e) => GatewayError::Internal(e).into_response(),

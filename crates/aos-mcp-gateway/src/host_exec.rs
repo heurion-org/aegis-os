@@ -85,10 +85,54 @@ impl Drop for RunDirCleanupGuard {
 pub(crate) const MAX_HOST_EXEC_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_HOST_EXEC_TOTAL_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_HOST_EXEC_OUTPUT_HARVEST_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_HOST_EXEC_TOTAL_OUTPUT_HARVEST_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_HOST_EXEC_PIPE_BYTES: usize = 65_536;
 
 pub(crate) fn is_forbidden_host_exec_program_name(bin: &str) -> bool {
-    matches!(bin, "sudo" | "su" | "doas" | "pkexec" | "env")
+    let low = bin.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "sudo"
+            | "su"
+            | "doas"
+            | "pkexec"
+            | "runuser"
+            | "dzdo"
+            | "env"
+            | "nice"
+            | "renice"
+            | "ionice"
+            | "chrt"
+            | "taskset"
+            | "timeout"
+            | "gtimeout"
+            | "stdbuf"
+            | "gstdbuf"
+            | "setsid"
+            | "nohup"
+            | "xargs"
+            | "gxargs"
+            | "script"
+            | "time"
+            | "watch"
+            | "flock"
+            | "prlimit"
+            | "unshare"
+            | "nsenter"
+            | "chroot"
+            | "eatmydata"
+            | "faketime"
+            | "strace"
+            | "ltrace"
+            | "truss"
+            | "dtruss"
+            | "caffeinate"
+            | "arch"
+            | "setarch"
+            | "linux32"
+            | "linux64"
+            | "exec"
+    )
 }
 
 pub(crate) fn is_interpreter_program(resolved: &Path) -> bool {
@@ -173,8 +217,12 @@ pub(crate) fn is_forbidden_host_exec_env_key(key: &str) -> bool {
             | "PYTHONSTARTUP"
             | "PYTHONHOME"
             | "PYTHONUSERBASE"
+            | "VIRTUAL_ENV"
             | "NODE_OPTIONS"
             | "NODE_PATH"
+            | "NODE_EXTRA_CA_CERTS"
+            | "DENO_DIR"
+            | "BUN_INSTALL"
             | "RUBYOPT"
             | "RUBYLIB"
             | "PERL5OPT"
@@ -183,25 +231,70 @@ pub(crate) fn is_forbidden_host_exec_env_key(key: &str) -> bool {
             | "JAVA_TOOL_OPTIONS"
             | "_JAVA_OPTIONS"
             | "JDK_JAVA_OPTIONS"
+            | "CLASSPATH"
+            | "GRADLE_OPTS"
+            | "MAVEN_OPTS"
+            | "SBT_OPTS"
             | "LUA_INIT"
             | "LUA_PATH"
             | "LUA_CPATH"
             | "PHPRC"
             | "PHP_INI_SCAN_DIR"
-            | "DENO_DIR"
-            | "BUN_INSTALL"
+            | "RUSTFLAGS"
+            | "RUSTDOCFLAGS"
+            | "GOFLAGS"
+            | "GOPROXY"
+            | "GONOSUMDB"
+            | "GOSUMDB"
+            | "GOPATH"
+            | "GOBIN"
+            | "GOCACHE"
+            | "GOMODCACHE"
+            | "CC"
+            | "CXX"
+            | "CFLAGS"
+            | "CXXFLAGS"
+            | "LDFLAGS"
             | "BASH_ENV"
             | "ENV"
             | "ZDOTDIR"
             | "HOME"
             | "PATH"
             | "TMPDIR"
+            | "TMP"
+            | "TEMP"
+            | "TEMPDIR"
             | "SHELL"
             | "USER"
             | "LOGNAME"
             | "IFS"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "PROMPT_COMMAND"
+            | "CDPATH"
+            | "GLOBIGNORE"
+            | "PS4"
+            | "FPATH"
+            | "MAIL"
+            | "MAILPATH"
             | "LD_PRELOAD"
             | "LD_LIBRARY_PATH"
+            | "GCONV_PATH"
+            | "LOCPATH"
+            | "NLSPATH"
+            | "HOSTALIASES"
+            | "GETCONF_DIR"
+            | "RESOLV_HOST_CONF"
+            | "LOCALDOMAIN"
+            | "CURL_CA_BUNDLE"
+            | "REQUESTS_CA_BUNDLE"
+            | "KUBECONFIG"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "BROWSER"
+            | "DISPLAY"
+            | "WAYLAND_DISPLAY"
     ) {
         return true;
     }
@@ -219,6 +312,42 @@ pub(crate) fn is_forbidden_host_exec_env_key(key: &str) -> bool {
         "GOOGLE_",
         "LD_",
         "DYLD_",
+        "PYTHON",
+        "PIP_",
+        "UV_",
+        "CONDA_",
+        "NODE_",
+        "NPM_",
+        "YARN_",
+        "PNPM_",
+        "BUN_",
+        "DENO_",
+        "RUSTC_",
+        "CARGO_",
+        "CGO_",
+        "JAVA_",
+        "JDK_",
+        "CORECLR_",
+        "DOTNET_",
+        "LUA_",
+        "PERL",
+        "RUBY",
+        "GEM_",
+        "BUNDLE_",
+        "GLIBC_",
+        "MALLOC_",
+        "SSL_CERT_",
+        "DOCKER_",
+        "VAULT_",
+        "AZURE_",
+        "GCP_",
+        "GCLOUD_",
+        "CLOUDSDK_",
+        "HF_",
+        "TF_",
+        "XDG_",
+        "DBUS_",
+        "KRB5",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -520,7 +649,8 @@ pub(crate) fn harvest_host_exec_outputs(
 ) -> anyhow::Result<Vec<Value>> {
     let canon_work = std::fs::canonicalize(work_dir)?;
     let canon_shadow = std::fs::canonicalize(shadow_root)?;
-    let mut harvested = Vec::new();
+    let mut staged: Vec<(&String, PathBuf, Vec<u8>)> = Vec::new();
+    let mut total_bytes: u64 = 0;
     for rel in output_files {
         let rel_path = shadow_relative(rel)?;
         let mut src_cur = canon_work.clone();
@@ -564,6 +694,12 @@ pub(crate) fn harvest_host_exec_outputs(
                 meta.len()
             );
         }
+        if total_bytes.saturating_add(meta.len()) > MAX_HOST_EXEC_TOTAL_OUTPUT_HARVEST_BYTES {
+            bail!(
+                "cumulative host_exec output_files size exceeds 32 MiB harvest limit at '{}'",
+                rel
+            );
+        }
         let bytes = match aos_core::security::read_file_no_symlink_under_root(&canon_work, &rel_path)
         {
             Ok(b) => b,
@@ -573,10 +709,22 @@ pub(crate) fn harvest_host_exec_outputs(
             }
             Err(e) => return Err(e.into()),
         };
-        if (bytes.len() as u64) > MAX_HOST_EXEC_OUTPUT_HARVEST_BYTES {
+        let len_u64 = bytes.len() as u64;
+        if len_u64 > MAX_HOST_EXEC_OUTPUT_HARVEST_BYTES {
             bail!("host_exec output '{}' exceeded 16 MiB while reading", rel);
         }
+        total_bytes = total_bytes.saturating_add(len_u64);
+        if total_bytes > MAX_HOST_EXEC_TOTAL_OUTPUT_HARVEST_BYTES {
+            bail!(
+                "cumulative host_exec output_files size ({} bytes) exceeds 32 MiB harvest limit",
+                total_bytes
+            );
+        }
+        staged.push((rel, rel_path, bytes));
+    }
 
+    let mut harvested = Vec::with_capacity(staged.len());
+    for (rel, rel_path, bytes) in staged {
         aos_core::security::write_file_no_symlink_under_root(&canon_shadow, &rel_path, &bytes)?;
         harvested.push(json!({
             "path": rel,

@@ -112,11 +112,14 @@ pub(crate) fn resolve_workspace_verify_config(
 pub(crate) fn validate_repo_relative_paths(raw_paths: Vec<String>, context_name: &str) -> anyhow::Result<Vec<String>> {
     let mut paths = Vec::new();
     for p in raw_paths {
-        let norm = p.trim().trim_start_matches("./").to_string();
+        let trimmed = p.trim();
+        let norm = trimmed.trim_start_matches("./").to_string();
         if norm.is_empty() {
             continue;
         }
-        if norm.starts_with('/')
+        if trimmed.starts_with(':')
+            || norm.starts_with(':')
+            || norm.starts_with('/')
             || norm.starts_with('-')
             || norm.contains('\\')
             || norm.contains('\0')
@@ -153,29 +156,32 @@ pub(crate) fn run_sanitized_host_git(
     git_args: &[String],
 ) -> anyhow::Result<std::process::Output> {
     let mut cmd = std::process::Command::new(git_bin);
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_EXTERNAL_DIFF",
-        "GIT_EXEC_PATH",
-        "GIT_TEMPLATE_DIR",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_NOSYSTEM",
-        "LD_PRELOAD",
-        "DYLD_INSERT_LIBRARIES",
-    ] {
-        cmd.env_remove(var);
+    for (k, _) in std::env::vars_os() {
+        let key = k.to_string_lossy();
+        if key.starts_with("GIT_")
+            || key.starts_with("LD_")
+            || key.starts_with("DYLD_")
+            || matches!(
+                key.as_ref(),
+                "SSH_ASKPASS" | "DISPLAY" | "EDITOR" | "VISUAL" | "PAGER"
+            )
+        {
+            cmd.env_remove(&k);
+        }
     }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GCM_INTERACTIVE", "never");
-    cmd.arg("-C").arg(repo_root);
-    cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]);
+    cmd.arg("-C").arg(repo_root).arg("--literal-pathspecs");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+    ]);
     for (k, v) in extra_cfg {
         cmd.arg("-c").arg(format!("{k}={v}"));
     }

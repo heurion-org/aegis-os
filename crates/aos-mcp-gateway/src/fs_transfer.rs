@@ -580,14 +580,6 @@ pub(crate) fn validate_export_payload_and_dest(
     Ok((canon_dst, mime))
 }
 
-pub(crate) async fn export_file_atomic_from_cas_or_bytes(
-    cas_blob: Option<PathBuf>,
-    bytes: Vec<u8>,
-    dst: PathBuf,
-) -> anyhow::Result<()> {
-    export_file_atomic_from_cas_or_bytes_with_overwrite(cas_blob, bytes, dst, true).await
-}
-
 pub(crate) fn verify_no_symlink_ancestors(dir: &Path) -> anyhow::Result<()> {
     let mut cur = PathBuf::new();
     for comp in dir.components() {
@@ -627,6 +619,7 @@ pub(crate) async fn export_file_atomic_from_cas_or_bytes_with_overwrite(
             .with_context(|| format!("Destination '{}' has no parent", dst.display()))?;
         verify_no_symlink_ancestors(parent)?;
         std::fs::create_dir_all(parent)?;
+        verify_no_symlink_ancestors(parent)?;
         if let Ok(meta) = std::fs::symlink_metadata(&dst) {
             if meta.file_type().is_symlink() || meta.file_type().is_dir() {
                 bail!("Refusing to export onto symlink or directory '{}'", dst.display());
@@ -635,6 +628,40 @@ pub(crate) async fn export_file_atomic_from_cas_or_bytes_with_overwrite(
                 bail!("Destination '{}' already exists and overwrite=false", dst.display());
             }
         }
+
+        if !overwrite {
+            // Atomic exclusive create (`O_CREAT | O_EXCL | O_NOFOLLOW`) prevents clobber races.
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f = opts.open(&dst).with_context(|| {
+                format!(
+                    "Destination '{}' could not be exclusively created (overwrite=false)",
+                    dst.display()
+                )
+            })?;
+            let write_res = (|| -> anyhow::Result<()> {
+                if !bytes.is_empty() {
+                    f.write_all(&bytes)?;
+                } else if let Some(ref blob) = cas_blob {
+                    let mut src = std::fs::File::open(blob)?;
+                    std::io::copy(&mut src, &mut f)?;
+                }
+                let _ = f.set_modified(std::time::SystemTime::now());
+                f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = std::fs::remove_file(&dst);
+                return Err(err);
+            }
+            return Ok(());
+        }
+
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
@@ -700,25 +727,76 @@ pub(crate) async fn export_file_atomic_from_cas_or_bytes_with_overwrite(
                 let _ = std::fs::remove_file(&tmp);
                 bail!("Refusing to export onto symlink or directory '{}'", dst.display());
             }
-            if !overwrite {
-                let _ = std::fs::remove_file(&tmp);
-                bail!("Destination '{}' already exists and overwrite=false", dst.display());
-            }
         }
-        if overwrite {
-            if let Err(err) = std::fs::rename(&tmp, &dst) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err.into());
-            }
-        } else {
-            // Atomic non-clobbering link avoids TOCTOU overwrite race when `overwrite=false`.
-            let link_res = std::fs::hard_link(&tmp, &dst);
+        if let Err(err) = std::fs::rename(&tmp, &dst) {
             let _ = std::fs::remove_file(&tmp);
-            link_res?;
+            return Err(err.into());
         }
         Ok(())
     })
     .await?
+}
+
+pub(crate) async fn write_imported_file_under_root(
+    dst_root: PathBuf,
+    dst_rel: PathBuf,
+    bytes: Vec<u8>,
+    overwrite: bool,
+) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        if overwrite {
+            aos_core::security::write_file_no_symlink_under_root(&dst_root, &dst_rel, &bytes)?;
+            return Ok(());
+        }
+        let mut cur = dst_root.clone();
+        let mut comps = dst_rel.components().peekable();
+        while let Some(comp) = comps.next() {
+            let std::path::Component::Normal(seg) = comp else {
+                bail!("Invalid relative import path '{}'", dst_rel.display());
+            };
+            cur.push(seg);
+            if comps.peek().is_some() {
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        bail!("Refusing import through symlink or non-dir '{}'", cur.display());
+                    }
+                } else {
+                    std::fs::create_dir(&cur)?;
+                }
+            }
+        }
+        let parent = cur.parent().context("Invalid import destination parent")?;
+        verify_no_symlink_ancestors(parent)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+                bail!("Refusing import onto symlink or directory '{}'", cur.display());
+            }
+            bail!("Destination '{}' already exists and overwrite=false", cur.display());
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&cur).with_context(|| {
+            format!("Destination '{}' already exists and overwrite=false", cur.display())
+        })?;
+        let res = (|| -> anyhow::Result<()> {
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            let _ = std::fs::remove_file(&cur);
+            return Err(err);
+        }
+        Ok(())
+    })
+    .await
+    .context("fs_import_file write task failed")?
 }
 
 pub(crate) struct ImportFileItem {
@@ -733,6 +811,7 @@ pub(crate) struct ImportFilePlan {
     pub(crate) items: Vec<ImportFileItem>,
     pub(crate) import_to: String,
     pub(crate) is_batch: bool,
+    pub(crate) overwrite: bool,
     pub(crate) evidence_hash: String,
 }
 

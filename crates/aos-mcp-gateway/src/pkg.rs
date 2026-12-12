@@ -14,6 +14,23 @@ pub(crate) const PKG_MANIFEST_FILES: &[&str] = &[
     "Cargo.lock",
     "go.mod",
     "go.sum",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".cargo/config.toml",
+    ".cargo/config",
+    "pip.conf",
+    ".pip/pip.conf",
+];
+
+pub(crate) const PKG_CONFIG_FILES: &[&str] = &[
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".cargo/config.toml",
+    ".cargo/config",
+    "pip.conf",
+    ".pip/pip.conf",
 ];
 
 pub(crate) struct PkgInstallPlan {
@@ -74,37 +91,140 @@ pub(crate) fn is_safe_package_spec(spec: &str) -> bool {
     })
 }
 
-pub(crate) fn hash_pkg_manifests(target_dir: &Path) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
-    let mut hashes = std::collections::BTreeMap::new();
-    for name in PKG_MANIFEST_FILES {
-        let p = target_dir.join(name);
-        match std::fs::symlink_metadata(&p) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+fn hash_single_pkg_file(
+    dir: &Path,
+    rel_name: &str,
+    key_prefix: &str,
+    hashes: &mut std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    // Reject symlink parent directories like `.cargo` or `.pip`.
+    if let Some((parent_seg, _)) = rel_name.split_once('/') {
+        let parent_dir = dir.join(parent_seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&parent_dir) {
+            if meta.file_type().is_symlink() {
                 bail!(
-                    "Refusing package operation: manifest '{}' is a symlink",
-                    p.display()
+                    "Refusing package operation: config parent '{}' is a symlink",
+                    parent_dir.display()
                 );
-            }
-            Ok(meta) if meta.is_file() => {
-                let bytes = std::fs::read(&p)?;
-                hashes.insert((*name).to_string(), format!("sha256:{}", hex::encode(Sha256::digest(&bytes))));
-            }
-            Ok(_) => {
-                hashes.insert((*name).to_string(), "NON_FILE".to_string());
-            }
-            Err(_) => {
-                hashes.insert((*name).to_string(), "ABSENT".to_string());
             }
         }
     }
+    let key = format!("{key_prefix}{rel_name}");
+    let p = dir.join(rel_name);
+    match std::fs::symlink_metadata(&p) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "Refusing package operation: manifest/config '{}' is a symlink",
+                p.display()
+            );
+        }
+        Ok(meta) if meta.is_file() => {
+            let bytes = std::fs::read(&p)?;
+            hashes.insert(key, format!("sha256:{}", hex::encode(Sha256::digest(&bytes))));
+        }
+        Ok(_) => {
+            hashes.insert(key, "NON_FILE".to_string());
+        }
+        Err(_) => {
+            hashes.insert(key, "ABSENT".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn hash_yarnrc_variants(
+    dir: &Path,
+    key_prefix: &str,
+    hashes: &mut std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|name| name.starts_with(".yarnrc"))
+        .collect();
+    names.sort();
+    for name in names {
+        hash_single_pkg_file(dir, &name, key_prefix, hashes)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn hash_pkg_manifests_in_scope(
+    target_dir: &Path,
+    shadow_root: Option<&Path>,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    let mut hashes = std::collections::BTreeMap::new();
+    for name in PKG_MANIFEST_FILES {
+        hash_single_pkg_file(target_dir, name, "", &mut hashes)?;
+    }
+    hash_yarnrc_variants(target_dir, "", &mut hashes)?;
+
+    if let Some(root) = shadow_root {
+        let mut cur = target_dir.parent();
+        let mut depth = 1usize;
+        while let Some(dir) = cur {
+            if !dir.starts_with(root) {
+                break;
+            }
+            let prefix = format!("ancestor[{depth}]:");
+            for name in PKG_CONFIG_FILES {
+                hash_single_pkg_file(dir, name, &prefix, &mut hashes)?;
+            }
+            hash_yarnrc_variants(dir, &prefix, &mut hashes)?;
+            if dir == root {
+                break;
+            }
+            cur = dir.parent();
+            depth += 1;
+        }
+    }
     Ok(hashes)
+}
+
+fn resolve_clean_system_python3(shadow_root: &Path, agent_home_dir: &Path) -> anyhow::Result<PathBuf> {
+    let is_safe_sys_py = |p: &Path| -> bool {
+        if !p.is_absolute()
+            || p.starts_with(shadow_root)
+            || p.starts_with(agent_home_dir)
+        {
+            return false;
+        }
+        let s = p.to_string_lossy();
+        if s.contains("/.venv/") || s.contains("/.aegis-bin/") || s.contains("/node_modules/") {
+            return false;
+        }
+        std::fs::metadata(p).is_ok_and(|m| m.is_file())
+    };
+    for fixed in [
+        "/usr/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/bin/python3",
+    ] {
+        let p = Path::new(fixed);
+        if is_safe_sys_py(p) {
+            return Ok(p.to_path_buf());
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("python3");
+            if is_safe_sys_py(&cand) {
+                return Ok(cand);
+            }
+        }
+    }
+    bail!("No clean system python3 binary found outside shadow workspace")
 }
 
 pub(crate) async fn execute_pkg_install(
     identity: &AgentIdentity,
     plan: PkgInstallPlan,
 ) -> anyhow::Result<Value> {
-    let current_hashes = hash_pkg_manifests(&plan.target_dir)?;
+    let current_hashes = hash_pkg_manifests_in_scope(&plan.target_dir, Some(&plan.shadow_root))?;
     if current_hashes != plan.pre_manifest_hashes {
         bail!(
             "TOCTOU integrity error: package manifest/lockfile state in '{}' changed after approval",
@@ -225,7 +345,28 @@ pub(crate) async fn execute_pkg_install(
             )?;
             let mgr_cache = cache_root.join(&plan.manager);
             tokio::fs::create_dir_all(&mgr_cache).await?;
+            let deps_dir = plan.agent_home_dir.join("deps");
+            if let Ok(meta) = std::fs::symlink_metadata(&deps_dir) {
+                if meta.file_type().is_symlink() {
+                    bail!("Refusing symlinked gateway deps directory '{}'", deps_dir.display());
+                }
+            }
+            let managed_venv = deps_dir.join("venv");
+            if let Ok(meta) = std::fs::symlink_metadata(&managed_venv) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing symlinked gateway venv directory '{}'",
+                        managed_venv.display()
+                    );
+                }
+            }
+            let sys_py = resolve_clean_system_python3(&plan.shadow_root, &plan.agent_home_dir)?;
             let cache_str = mgr_cache.display().to_string();
+            let managed_venv_str = managed_venv.display().to_string();
+            env.insert("AEGIS_SYS_PY".to_string(), sys_py.display().to_string());
+            env.insert("AEGIS_MANAGED_VENV".to_string(), managed_venv_str.clone());
+            env.insert("VIRTUAL_ENV".to_string(), managed_venv_str.clone());
+            env.insert("UV_PROJECT_ENVIRONMENT".to_string(), managed_venv_str.clone());
             env.insert("PIP_CONFIG_FILE".to_string(), "/dev/null".to_string());
             env.insert("PIP_CACHE_DIR".to_string(), cache_str.clone());
             env.insert("UV_CACHE_DIR".to_string(), cache_str);
@@ -239,6 +380,7 @@ pub(crate) async fn execute_pkg_install(
                 "https://pypi.org/simple".to_string(),
             );
 
+            let managed_venv_py = format!("{managed_venv_str}/bin/python");
             let mut py_args = Vec::new();
             let script = if plan.manager == "pip" {
                 if plan.offline {
@@ -256,7 +398,7 @@ pub(crate) async fn execute_pkg_install(
                 } else {
                     py_args.extend(plan.packages.iter().cloned());
                 }
-                "if [ ! -x .venv/bin/python ]; then python3 -m venv .venv; fi; exec .venv/bin/pip install \"$@\""
+                "if [ ! -x \"$AEGIS_MANAGED_VENV/bin/python\" ]; then \"$AEGIS_SYS_PY\" -m venv \"$AEGIS_MANAGED_VENV\"; fi; if \"$AEGIS_SYS_PY\" -m pip install --help 2>/dev/null | grep -q -- '--python'; then exec \"$AEGIS_SYS_PY\" -m pip install --python \"$AEGIS_MANAGED_VENV/bin/python\" \"$@\"; fi; exec \"$AEGIS_MANAGED_VENV/bin/python\" -m pip install \"$@\""
             } else {
                 if plan.offline {
                     py_args.push("--offline".to_string());
@@ -268,18 +410,18 @@ pub(crate) async fn execute_pkg_install(
                     if plan.target_dir.join("requirements.txt").is_file() {
                         py_args.extend([
                             "--python".to_string(),
-                            ".venv/bin/python".to_string(),
+                            managed_venv_py,
                             "-r".to_string(),
                             "requirements.txt".to_string(),
                         ]);
-                        "if [ ! -x .venv/bin/python ]; then uv venv .venv; fi; exec uv pip install \"$@\""
+                        "if [ ! -x \"$AEGIS_MANAGED_VENV/bin/python\" ]; then uv venv \"$AEGIS_MANAGED_VENV\"; fi; exec uv pip install \"$@\""
                     } else {
-                        "if [ ! -x .venv/bin/python ]; then uv venv .venv; fi; exec uv sync \"$@\""
+                        "if [ ! -x \"$AEGIS_MANAGED_VENV/bin/python\" ]; then uv venv \"$AEGIS_MANAGED_VENV\"; fi; exec uv sync \"$@\""
                     }
                 } else {
-                    py_args.extend(["--python".to_string(), ".venv/bin/python".to_string()]);
+                    py_args.extend(["--python".to_string(), managed_venv_py]);
                     py_args.extend(plan.packages.iter().cloned());
-                    "if [ ! -x .venv/bin/python ]; then uv venv .venv; fi; exec uv pip install \"$@\""
+                    "if [ ! -x \"$AEGIS_MANAGED_VENV/bin/python\" ]; then uv venv \"$AEGIS_MANAGED_VENV\"; fi; exec uv pip install \"$@\""
                 }
             };
             let mut sh_args = vec!["-c".to_string(), script.to_string(), "aegis-pkg".to_string()];
@@ -448,7 +590,8 @@ pub(crate) async fn execute_pkg_install(
         })
         .await?;
 
-    let post_hashes = hash_pkg_manifests(&plan.target_dir).unwrap_or_default();
+    let post_hashes =
+        hash_pkg_manifests_in_scope(&plan.target_dir, Some(&plan.shadow_root)).unwrap_or_default();
     let changed_manifests: Vec<String> = post_hashes
         .iter()
         .filter_map(|(k, v)| {

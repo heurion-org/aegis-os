@@ -63,8 +63,8 @@ impl AegisRuntimeKernel {
             &'static str,
             String,
             String,
+            bool,
             String,
-            Option<PathBuf>,
         );
         const RESERVED_KERNEL_METADATA_KEYS: &[&str] = &[
             "workstation_peer_verified",
@@ -218,38 +218,23 @@ impl AegisRuntimeKernel {
                 }
             }
 
-            self.ensure_org_vault(&identity.org_id).await?;
-            let file_name = canon_dst
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("export.bin");
-            let artifact_meta = self
-                .org_storage
-                .publish_artifact(
-                    identity,
-                    file_name,
-                    &bytes,
-                    mime_type,
-                    json!({
-                        "export_src": src_path,
-                        "export_dst": canon_dst.display().to_string(),
-                    }),
-                )
-                .await?;
+            let mut h = Sha256::new();
+            h.update(&bytes);
+            let sha256 = hex::encode(h.finalize());
 
             let (change_type, old_size, old_sha256) = if canon_dst.is_file() {
                 let old_bytes = tokio::fs::read(&canon_dst).await.unwrap_or_default();
-                let mut h = Sha256::new();
-                h.update(&old_bytes);
+                let mut oh = Sha256::new();
+                oh.update(&old_bytes);
                 (
                     DiffChangeType::Modified,
                     Some(old_bytes.len() as u64),
-                    Some(format!("sha256:{}", hex::encode(h.finalize()))),
+                    Some(format!("sha256:{}", hex::encode(oh.finalize()))),
                 )
             } else {
                 (DiffChangeType::Added, None, None)
             };
-            let short_sha = &artifact_meta.sha256[..artifact_meta.sha256.len().min(16)];
+            let short_sha = &sha256[..sha256.len().min(16)];
             let diff_entry = aos_core::FileDiffEntry {
                 relative_path: canon_dst.display().to_string(),
                 change_type,
@@ -263,7 +248,7 @@ impl AegisRuntimeKernel {
                     short_sha
                 )),
                 old_sha256,
-                new_sha256: Some(format!("sha256:{}", artifact_meta.sha256)),
+                new_sha256: Some(format!("sha256:{}", sha256)),
             };
             let (_payload, evidence_hash) =
                 aos_core::compute_diff_evidence(std::slice::from_ref(&diff_entry), overwrite, false);
@@ -274,8 +259,7 @@ impl AegisRuntimeKernel {
                 obj.insert("overwrite".to_string(), json!(overwrite));
                 obj.insert("size_bytes".to_string(), json!(bytes.len()));
                 obj.insert("content_type".to_string(), json!(mime_type));
-                obj.insert("sha256".to_string(), json!(artifact_meta.sha256.clone()));
-                obj.insert("artifact_uri".to_string(), json!(artifact_meta.uri.clone()));
+                obj.insert("sha256".to_string(), json!(sha256.clone()));
                 obj.insert("evidence_hash".to_string(), json!(evidence_hash.clone()));
                 obj.insert(
                     "evidence".to_string(),
@@ -283,29 +267,22 @@ impl AegisRuntimeKernel {
                         "changed_files_count": 1,
                         "paths": [target_resource.clone()],
                         "evidence_hash": evidence_hash.clone(),
-                        "artifact_uri": artifact_meta.uri.clone(),
-                        "sha256": artifact_meta.sha256.clone(),
+                        "sha256": sha256.clone(),
                         "size_bytes": bytes.len(),
                         "content_type": mime_type,
                     }),
                 );
             }
-            let cas_blob_path = self
-                .runtime_data_root
-                .join("orgs")
-                .join(&identity.org_id)
-                .join("cas")
-                .join(&artifact_meta.sha256);
             pre_commit_diffs = Some(vec![diff_entry]);
             pre_commit_evidence_hash = Some(evidence_hash.clone());
             pre_export_plan = Some((
                 canon_dst,
                 bytes,
                 mime_type,
-                artifact_meta.sha256,
-                artifact_meta.uri,
+                sha256,
                 evidence_hash,
-                cas_blob_path.is_file().then_some(cas_blob_path),
+                overwrite,
+                src_path.to_string(),
             ));
         } else if tool_name == "workspace_switch" {
             if std::env::var_os("AOS_SESSION_ID").is_some() {
@@ -702,7 +679,7 @@ impl AegisRuntimeKernel {
                             .await;
                         }
                     }
-                    let mut ask_payload = json!({
+                    let ask_payload = json!({
                         "status": "approval_required",
                         "escalation_id": escalation_id,
                         "approval_ticket": self.paas.issue_escalation_ticket(&identity.org_id, &escalation_id, 1_800_000).await,
@@ -715,11 +692,6 @@ impl AegisRuntimeKernel {
                             identity.org_id
                         )
                     });
-                    if let Some((_, _, _, _, ref uri, _, _)) = pre_export_plan {
-                        if let Some(obj) = ask_payload.as_object_mut() {
-                            obj.insert("artifact_uri".to_string(), json!(uri));
-                        }
-                    }
                     return Ok(ask_payload);
                 }
                 PolicyDecision::Deny { reason } => {
@@ -1019,17 +991,48 @@ impl AegisRuntimeKernel {
             }
 
             "fs_export_file" => {
-                let (canon_dst, bytes, mime_type, sha256, artifact_uri, evidence_hash, cas_blob) =
+                let (canon_dst, bytes, mime_type, sha256, evidence_hash, overwrite, src_path) =
                     pre_export_plan.context("Missing pre-staged fs_export_file plan")?;
+                self.ensure_org_vault(&identity.org_id).await?;
+                let file_name = canon_dst
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("export.bin");
+                let artifact_meta = self
+                    .org_storage
+                    .publish_artifact(
+                        identity,
+                        file_name,
+                        &bytes,
+                        mime_type,
+                        json!({
+                            "export_src": src_path,
+                            "export_dst": canon_dst.display().to_string(),
+                        }),
+                    )
+                    .await?;
+                let cas_blob_path = self
+                    .runtime_data_root
+                    .join("orgs")
+                    .join(&identity.org_id)
+                    .join("cas")
+                    .join(&artifact_meta.sha256);
+                let cas_blob = cas_blob_path.is_file().then_some(cas_blob_path);
                 let size_bytes = bytes.len();
-                export_file_atomic_from_cas_or_bytes(cas_blob, bytes, canon_dst.clone()).await?;
+                export_file_atomic_from_cas_or_bytes_with_overwrite(
+                    cas_blob,
+                    bytes,
+                    canon_dst.clone(),
+                    overwrite,
+                )
+                .await?;
                 Ok(json!({
                     "status": "exported_to_host",
                     "dst_host_path": canon_dst,
                     "size_bytes": size_bytes,
                     "content_type": mime_type,
                     "sha256": sha256,
-                    "artifact_uri": artifact_uri,
+                    "artifact_uri": artifact_meta.uri,
                     "evidence_hash": evidence_hash,
                 }))
             }
@@ -1113,15 +1116,13 @@ impl AegisRuntimeKernel {
                     let dst_rel = PathBuf::from(&item.clean_dst_rel);
                     let byte_len = bytes.len();
                     total_size_bytes = total_size_bytes.saturating_add(byte_len as u64);
-                    tokio::task::spawn_blocking(move || {
-                        aos_core::security::write_file_no_symlink_under_root(
-                            &dst_root_clone,
-                            &dst_rel,
-                            &bytes,
-                        )
-                    })
-                    .await
-                    .context("fs_import_file write task failed")??;
+                    write_imported_file_under_root(
+                        dst_root_clone,
+                        dst_rel,
+                        bytes,
+                        plan.overwrite,
+                    )
+                    .await?;
                     imported_records.push(json!({
                         "src_host_path": item.canon_src,
                         "dst_path": item.clean_dst_rel,
