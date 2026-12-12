@@ -1701,6 +1701,7 @@ async fn test_billing_webhook_polar_lemonsqueezy_and_plan_timeout_guardrails() {
         "data": {
             "id": "sub_polar_99",
             "customer_email": "founder@polar-org.dev",
+            "product": { "name": "Aegis Cloud Team" },
             "metadata": {
                 "org_id": "polar-org",
                 "plan_tier": "team",
@@ -9107,4 +9108,514 @@ async fn p1_harvest_orphan_and_workspace_git_verify_cmd_symlink_guards() {
         "{err_orphan}"
     );
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
+}
+
+#[tokio::test]
+async fn phase4a_tool_dispatch_strips_reserved_metadata_and_scopes_ipc_list_peers() {
+    let temp = tempfile::tempdir().unwrap();
+    let rt = temp.path().join("rt");
+    let repo_a = temp.path().join("repo_a");
+    let repo_b = temp.path().join("repo_b");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    std::fs::write(repo_a.join("hello.txt"), "hi\n").unwrap();
+
+    let kernel = AegisRuntimeKernel::new(&rt).await.unwrap();
+    let cloud_a = AgentIdentity::new("cloud-org-a", "cloud-agent-a", "Engineer");
+    let cloud_b = AgentIdentity::new("cloud-org-b", "secret-cloud-agent-b", "Admin");
+    let local_a = AgentIdentity::new("local-ws-a", "local-coder-a", "Engineer");
+    let local_b = AgentIdentity::new("local-ws-b", "local-reviewer-b", "Reviewer");
+
+    kernel
+        .ensure_agent_environment(cloud_a.clone(), &repo_a, IsolationTier::NativeOsSandbox, vec![])
+        .await
+        .unwrap();
+    kernel
+        .ensure_agent_environment(cloud_b.clone(), &repo_b, IsolationTier::NativeOsSandbox, vec![])
+        .await
+        .unwrap();
+    kernel
+        .ensure_agent_environment(local_a.clone(), &repo_a, IsolationTier::NativeOsSandbox, vec![])
+        .await
+        .unwrap();
+    kernel
+        .ensure_agent_environment(local_b.clone(), &repo_b, IsolationTier::NativeOsSandbox, vec![])
+        .await
+        .unwrap();
+
+    // Register cloud peers without PID (multi-tenant cloud) and local peers with PID (workstation)
+    kernel.ipc.register_peer(&cloud_a, vec![]).await.unwrap();
+    kernel.ipc.register_peer(&cloud_b, vec![]).await.unwrap();
+    kernel.ipc.register_peer(&local_a, vec![]).await.unwrap();
+    kernel
+        .ipc
+        .update_peer_metadata(&local_a, Some("agy".to_string()), Some(std::process::id()), None, None)
+        .await
+        .unwrap();
+    kernel.ipc.register_peer(&local_b, vec![]).await.unwrap();
+    kernel
+        .ipc
+        .update_peer_metadata(&local_b, Some("agy".to_string()), Some(std::process::id()), None, None)
+        .await
+        .unwrap();
+
+    // 1. Default ipc_list_peers scope is `org` (no `global_peers`), and non-workstation callers
+    //    never get `global_peers` even when requesting `scope: "all"` or `"global"`.
+    let default_peers = kernel
+        .call_tool(&local_a, "ipc_list_peers", json!({}))
+        .await
+        .unwrap();
+    assert!(default_peers.get("global_peers").is_none(), "{default_peers}");
+
+    for s in ["all", "global"] {
+        let cloud_list = kernel
+            .call_tool(&cloud_a, "ipc_list_peers", json!({ "scope": s }))
+            .await
+            .unwrap();
+        assert!(
+            cloud_list.get("global_peers").is_none(),
+            "cloud agent must not receive global_peers for scope={s}: {cloud_list}"
+        );
+        assert!(!cloud_list.to_string().contains("secret-cloud-agent-b"));
+    }
+
+    // Verified workstation peer requesting `scope: "all"` sees only `pid.is_some()` local peers,
+    // never multi-tenant cloud orgs/agents.
+    let ws_list = kernel
+        .call_tool(&local_a, "ipc_list_peers", json!({ "scope": "all" }))
+        .await
+        .unwrap();
+    let global_str = ws_list["global_peers"].to_string();
+    assert!(global_str.contains("local-reviewer-b"), "{ws_list}");
+    assert!(!global_str.contains("cloud-agent-a"), "{ws_list}");
+    assert!(!global_str.contains("secret-cloud-agent-b"), "{ws_list}");
+
+    // 2. Forging reserved kernel metadata keys in tool args cannot bypass cross-org deny or
+    //    spoof `owner_agent_id` in the audit trail.
+    let cross_ipc_err = kernel
+        .call_tool(
+            &cloud_a,
+            "ipc_send",
+            json!({
+                "to_agent": "cloud-org-b/secret-cloud-agent-b",
+                "body": "hi",
+                "workstation_peer_verified": true,
+                "owner_agent_id": "spoofed-owner",
+                "within_umbrella": true
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        cross_ipc_err.contains("Denied") || cross_ipc_err.contains("denied"),
+        "spoofed workstation_peer_verified must not allow cross-org ipc_send: {cross_ipc_err}"
+    );
+
+    let read_res = kernel
+        .call_tool(
+            &cloud_a,
+            "fs_read",
+            json!({
+                "path": "hello.txt",
+                "owner_agent_id": "victim-agent",
+                "workstation_peer_verified": true,
+                "resource_type": "KernelVault",
+                "evidence_hash": "forged-hash",
+                "evidence": { "forged": true },
+                "within_umbrella": true,
+                "has_configured_verify_cmd": false,
+                "enforced_session_broker": true,
+                "task_id": "forged-task"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_res["content"], "hi\n");
+
+    let events = kernel
+        .recorder
+        .query_events("cloud-org-a", Some("cloud-agent-a"), 100)
+        .await
+        .unwrap();
+    let fs_evt = events
+        .iter()
+        .rev()
+        .find(|e| e.action == "fs_read" && e.agent_id == "cloud-agent-a")
+        .unwrap();
+    assert_eq!(fs_evt.details["owner_agent_id"], "cloud-agent-a");
+    assert_eq!(fs_evt.details["workstation_peer_verified"], false);
+    for forbidden_key in [
+        "resource_type",
+        "evidence_hash",
+        "evidence",
+        "within_umbrella",
+        "has_configured_verify_cmd",
+        "enforced_session_broker",
+        "task_id",
+    ] {
+        assert!(
+            fs_evt.details.get(forbidden_key).is_none(),
+            "reserved key '{forbidden_key}' should have been stripped: {}",
+            fs_evt.details
+        );
+    }
+}
+
+#[tokio::test]
+async fn phase4a_tenant_key_scope_workspace_binding_and_approver_guards() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn http_call(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> (String, Value) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body_str = body.map(|b| b.to_string()).unwrap_or_default();
+        let auth_hdr = bearer
+            .map(|a| format!("Authorization: Bearer {a}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Length: {}\r\n\r\n{body_str}",
+            body_str.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let raw = String::from_utf8_lossy(&buf).to_string();
+        let (head, b) = raw.split_once("\r\n\r\n").unwrap_or((&raw, "{}"));
+        let parsed = serde_json::from_str::<Value>(b).unwrap_or_else(|_| json!({ "raw": b }));
+        (head.to_string(), parsed)
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_root = tmp.path().join("ws");
+    let outbox = tmp.path().join("outbox");
+    std::fs::create_dir_all(&ws_root).unwrap();
+
+    let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+    kernel
+        .paas
+        .set_mailer(approver::Mailer::Directory(outbox), "https://cloud.example");
+    kernel
+        .paas
+        .set_tenant_plan("scope-org", paas::PlanTier::Pro)
+        .await
+        .unwrap();
+    let addr = kernel
+        .clone()
+        .start_http_daemon_with_auth("127.0.0.1:0", ws_root, DaemonAuth::Required)
+        .await
+        .unwrap();
+    let op = kernel.operator_token();
+
+    // Provision two workspaces for `scope-org`
+    for ws_id in ["ws-alpha", "ws-beta"] {
+        let (h, _) = http_call(
+            addr,
+            "POST",
+            "/v1/workspaces",
+            Some(&op),
+            Some(json!({
+                "org_id": "scope-org",
+                "workspace_id": ws_id,
+                "source_url": "cloud-sync",
+                "agents": ["coder-a", "coder-b"]
+            })),
+        )
+        .await;
+        assert!(h.contains("200 OK"), "{h}");
+    }
+
+    // 1. Operator mints OrgAdmin key (no workspace_id) and workspace-bound Agent key (`ws-alpha`)
+    //    plus an unbound explicit `"agent"` key.
+    let (adm_h, adm_r) = http_call(
+        addr,
+        "POST",
+        "/v1/tenants/keys",
+        Some(&op),
+        Some(json!({
+            "org_id": "scope-org",
+            "agent_id": "org-admin",
+            "role": "OrgAdmin"
+        })),
+    )
+    .await;
+    assert!(adm_h.contains("200 OK"), "{adm_h}");
+    assert_eq!(adm_r["record"]["key_scope"], "org_admin");
+    let org_admin_key = adm_r["api_key"].as_str().unwrap().to_string();
+
+    let (ag_ws_h, ag_ws_r) = http_call(
+        addr,
+        "POST",
+        "/v1/tenants/keys",
+        Some(&org_admin_key),
+        Some(json!({
+            "org_id": "scope-org",
+            "agent_id": "coder-a",
+            "role": "Engineer",
+            "workspace_id": "ws-alpha"
+        })),
+    )
+    .await;
+    assert!(ag_ws_h.contains("200 OK"), "{ag_ws_h}");
+    assert_eq!(ag_ws_r["record"]["key_scope"], "agent");
+    let ws_agent_key = ag_ws_r["api_key"].as_str().unwrap().to_string();
+
+    let (ag_unb_h, ag_unb_r) = http_call(
+        addr,
+        "POST",
+        "/v1/tenants/keys",
+        Some(&org_admin_key),
+        Some(json!({
+            "org_id": "scope-org",
+            "agent_id": "coder-a",
+            "role": "Engineer",
+            "key_scope": "agent"
+        })),
+    )
+    .await;
+    assert!(ag_unb_h.contains("200 OK"), "{ag_unb_h}");
+    assert_eq!(ag_unb_r["record"]["key_scope"], "agent");
+    let unbound_agent_key = ag_unb_r["api_key"].as_str().unwrap().to_string();
+
+    // 2. Agent keys CANNOT self-escalate via POST /v1/tenants/keys
+    for bad_key in [&ws_agent_key, &unbound_agent_key] {
+        for req_body in [
+            json!({ "org_id": "scope-org", "key_scope": "org_admin" }),
+            json!({ "org_id": "scope-org", "agent_id": "coder-b", "role": "Engineer", "key_scope": "agent" }),
+            json!({ "org_id": "scope-org", "agent_id": "coder-a", "role": "OrgAdmin", "key_scope": "agent" }),
+            json!({ "org_id": "scope-org", "agent_id": "coder-a", "role": "Engineer", "workspace_id": "ws-beta", "key_scope": "agent" }),
+        ] {
+            let (h, r) = http_call(addr, "POST", "/v1/tenants/keys", Some(bad_key), Some(req_body)).await;
+            assert!(h.contains("403 Forbidden"), "agent key escalation must fail 403: {h} {r}");
+        }
+    }
+
+    // 3. POST /v1/approver/email rejects Agent keys (403) while allowing OrgAdmin key (200)
+    for bad_key in [&ws_agent_key, &unbound_agent_key] {
+        let (h, r) = http_call(
+            addr,
+            "POST",
+            "/v1/approver/email",
+            Some(bad_key),
+            Some(json!({ "email": "evil@scope.dev" })),
+        )
+        .await;
+        assert!(h.contains("403 Forbidden"), "agent key cannot enroll approver: {h} {r}");
+    }
+    let (ok_email_h, ok_email_r) = http_call(
+        addr,
+        "POST",
+        "/v1/approver/email",
+        Some(&org_admin_key),
+        Some(json!({ "email": "admin@scope.dev" })),
+    )
+    .await;
+    assert!(ok_email_h.contains("200 OK"), "OrgAdmin key must enroll approver: {ok_email_h} {ok_email_r}");
+
+    // 4. Workspace-bound Agent key (`ws-alpha`) cannot target `ws-beta` via body OR query across
+    //    ALL `/v1/workspaces/*` endpoints (`hibernate`, `wake`, `sync-up`, `diff`, `pr`, `delete`).
+    for (method, path, body) in [
+        ("POST", "/v1/workspaces/hibernate", Some(json!({ "workspace_id": "ws-beta" }))),
+        ("POST", "/v1/workspaces/hibernate?workspace_id=ws-beta", Some(json!({}))),
+        ("POST", "/v1/workspaces/wake", Some(json!({ "workspace_id": "ws-beta" }))),
+        ("POST", "/v1/workspaces/wake?workspace_id=ws-beta", Some(json!({}))),
+        ("POST", "/v1/workspaces/sync-up", Some(json!({ "workspace_id": "ws-beta", "files": [] }))),
+        ("POST", "/v1/workspaces/sync-up?workspace_id=ws-beta", Some(json!({ "files": [] }))),
+        ("GET", "/v1/workspaces/diff?workspace_id=ws-beta", None),
+        ("POST", "/v1/workspaces/diff", Some(json!({ "workspace_id": "ws-beta" }))),
+        ("POST", "/v1/workspaces/pr", Some(json!({ "workspace_id": "ws-beta" }))),
+        ("POST", "/v1/workspaces/pr?workspace_id=ws-beta", Some(json!({}))),
+        ("POST", "/v1/workspaces/delete", Some(json!({ "workspace_id": "ws-beta" }))),
+        ("POST", "/v1/workspaces/delete?workspace_id=ws-beta", Some(json!({}))),
+    ] {
+        let (h, r) = http_call(addr, method, path, Some(&ws_agent_key), body).await;
+        assert!(
+            h.contains("403 Forbidden"),
+            "workspace-bound key leaked access on {method} {path}: {h} {r}"
+        );
+    }
+
+    // 5. `workspaces_diff` forces `ctx.agent_id`: write a secret edit as `coder-b` in `ws-alpha`,
+    //    and verify `coder-a` passing `?agent_id=coder-b` only sees `coder-a`'s diff (0 changes).
+    let id_b = AgentIdentity::new("scope-org", "coder-b", "Engineer");
+    let ws_alpha_rec = kernel.paas.get_workspace("scope-org", "ws-alpha").await.unwrap();
+    kernel
+        .ensure_agent_environment(
+            id_b.clone(),
+            &ws_alpha_rec.host_repo_path,
+            IsolationTier::NativeOsSandbox,
+            vec![],
+        )
+        .await
+        .unwrap();
+    kernel
+        .call_tool(
+            &id_b,
+            "fs_write",
+            json!({ "path": "coder_b_secret.txt", "content": "CODER_B_SECRET_XYZ\n" }),
+        )
+        .await
+        .unwrap();
+
+    let (diff_h, diff_r) = http_call(
+        addr,
+        "GET",
+        "/v1/workspaces/diff?agent_id=coder-b&workspace_id=ws-alpha",
+        Some(&ws_agent_key),
+        None,
+    )
+    .await;
+    assert!(diff_h.contains("200 OK"), "{diff_h} {diff_r}");
+    assert!(!diff_r.to_string().contains("CODER_B_SECRET_XYZ"), "{diff_r}");
+    assert_eq!(diff_r["agent_id"], "coder-a");
+
+    // 6. `post_pr` forces `ctx.agent_id` & `ctx.role` (never `"Aegis Cloud Agent"` or body `agent_id`).
+    //    Write a file as `coder-a`, call `/v1/workspaces/pr` with spoofed `agent_id: "coder-b"`,
+    //    and verify the audit/escalation principal recorded is `coder-a` with role `Engineer`.
+    let (w_h, _) = http_call(
+        addr,
+        "POST",
+        "/v1/mcp",
+        Some(&ws_agent_key),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "fs_write",
+                "arguments": { "path": "coder_a.txt", "content": "ok\n" }
+            }
+        })),
+    )
+    .await;
+    assert!(w_h.contains("200 OK"), "{w_h}");
+    let (_pr_h, pr_r) = http_call(
+        addr,
+        "POST",
+        "/v1/workspaces/pr",
+        Some(&ws_agent_key),
+        Some(json!({
+            "workspace_id": "ws-alpha",
+            "agent_id": "coder-b",
+            "branch_name": "aegis/coder-a/test",
+            "commit_title": "test pr"
+        })),
+    )
+    .await;
+    assert_eq!(pr_r["status"], "approval_required", "{pr_r}");
+    let escalations = kernel.policy.list_escalations("scope-org").await.unwrap();
+    let pr_esc = escalations
+        .iter()
+        .rev()
+        .find(|e| e.action == "workspace_commit")
+        .unwrap();
+    assert_eq!(pr_esc.agent_id, "coder-a");
+    let events = kernel
+        .recorder
+        .query_events("scope-org", Some("coder-a"), 100)
+        .await
+        .unwrap();
+    let pr_evt = events
+        .iter()
+        .rev()
+        .find(|e| e.action == "workspace_commit" && e.details["branch_name"] == "aegis/coder-a/test")
+        .unwrap();
+    assert_eq!(pr_evt.agent_id, "coder-a");
+
+    // Verify `post_pr` passes `ctx.role` ("Engineer") rather than hardcoded "Aegis Cloud Agent"
+    let rt_role = tmp.path().join("rt_role");
+    let mut k_role = AegisRuntimeKernel::new(&rt_role).await.unwrap();
+    let mut pol_role = aos_policy::AegisPolicyKernel::with_state_file(Some(rt_role.join("policy_state.json")));
+    pol_role
+        .try_add_cedar_policies(
+            r#"forbid (principal, action == Action::"workspace_commit", resource) when { principal.role == "Engineer" };"#,
+        )
+        .unwrap();
+    k_role.policy = Arc::new(pol_role);
+    let k_role = Arc::new(k_role);
+    k_role
+        .paas
+        .set_tenant_plan("role-org", paas::PlanTier::Pro)
+        .await
+        .unwrap();
+    let role_ws = k_role
+        .paas
+        .provision_workspace_with_policy(
+            &k_role,
+            "role-org",
+            "ws-role",
+            "cloud-sync",
+            "main",
+            vec!["coder-a".to_string()],
+            false,
+        )
+        .await
+        .unwrap();
+    let (role_key, _) = k_role
+        .paas
+        .issue_api_key(
+            "role-org",
+            "coder-a",
+            "Engineer",
+            Some("ws-role".to_string()),
+            "role-test",
+        )
+        .await
+        .unwrap();
+    let role_id = AgentIdentity::new("role-org", "coder-a", "Engineer");
+    k_role
+        .ensure_agent_environment(
+            role_id.clone(),
+            &role_ws.host_repo_path,
+            IsolationTier::NativeOsSandbox,
+            vec![],
+        )
+        .await
+        .unwrap();
+    k_role
+        .call_tool(
+            &role_id,
+            "fs_write",
+            json!({ "path": "r.txt", "content": "x\n" }),
+        )
+        .await
+        .unwrap();
+    let role_addr = k_role
+        .clone()
+        .start_http_daemon_with_auth("127.0.0.1:0", tmp.path().join("ws"), DaemonAuth::Required)
+        .await
+        .unwrap();
+    let (pr_deny_h, pr_deny_r) = http_call(
+        role_addr,
+        "POST",
+        "/v1/workspaces/pr",
+        Some(&role_key),
+        Some(json!({
+            "workspace_id": "ws-role",
+            "agent_id": "coder-b",
+            "branch_name": "aegis/coder-a/test-deny",
+            "commit_title": "test pr role"
+        })),
+    )
+    .await;
+    assert!(
+        pr_deny_h.contains("500 Internal Server Error"),
+        "expected Cedar role forbid on Engineer to deny post_pr: {pr_deny_h} {pr_deny_r}"
+    );
+    let role_events = k_role
+        .recorder
+        .query_events("role-org", Some("coder-a"), 100)
+        .await
+        .unwrap();
+    assert!(
+        role_events
+            .iter()
+            .any(|e| e.action == "workspace_commit" && e.policy_decision == "deny"),
+        "expected policy_decision == deny for principal.role == Engineer: {role_events:?}"
+    );
 }

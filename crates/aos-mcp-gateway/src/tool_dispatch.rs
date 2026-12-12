@@ -66,7 +66,28 @@ impl AegisRuntimeKernel {
             String,
             Option<PathBuf>,
         );
-        let mut audit_metadata = args.clone();
+        const RESERVED_KERNEL_METADATA_KEYS: &[&str] = &[
+            "workstation_peer_verified",
+            "owner_agent_id",
+            "resource_type",
+            "evidence_hash",
+            "evidence",
+            "within_umbrella",
+            "has_configured_verify_cmd",
+            "enforced_session_broker",
+            "task_id",
+        ];
+        let mut audit_metadata = if args.is_object() {
+            args.clone()
+        } else {
+            json!({})
+        };
+        if let Some(obj) = audit_metadata.as_object_mut() {
+            for &reserved in RESERVED_KERNEL_METADATA_KEYS {
+                obj.remove(reserved);
+            }
+            obj.insert("workstation_peer_verified".to_string(), json!(false));
+        }
         let mut pre_commit_diffs: Option<Vec<aos_core::FileDiffEntry>> = None;
         let mut pre_commit_evidence_hash: Option<String> = None;
         let mut pre_export_plan: Option<PreExportPlan> = None;
@@ -634,8 +655,7 @@ impl AegisRuntimeKernel {
                 | "proc_manage"
         ) {
             if let Some(obj) = audit_metadata.as_object_mut() {
-                obj.entry("owner_agent_id".to_string())
-                    .or_insert_with(|| json!(identity.agent_id));
+                obj.insert("owner_agent_id".to_string(), json!(identity.agent_id));
             }
         }
         if !matches!(
@@ -2249,64 +2269,72 @@ impl AegisRuntimeKernel {
                 let scope = args
                     .get("scope")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("all");
+                    .unwrap_or("org");
                 let skill_tag = args
                     .get("skill_tag")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_lowercase());
                 let peers = self.ipc.list_peers(&identity.org_id).await?;
-                let all_peers = self.ipc.list_all_peers().await?;
-                let global_peers: Vec<Value> = all_peers
-                    .into_iter()
-                    .filter(|p| p.online)
-                    .filter(|p| {
-                        skill_tag.as_ref().is_none_or(|tag| {
-                            p.capabilities.iter().any(|c| c.to_lowercase().contains(tag))
-                                || p.skills.iter().any(|s| {
-                                    s.id.to_lowercase().contains(tag)
-                                        || s.name.to_lowercase().contains(tag)
-                                        || s.tags.iter().any(|t| t.to_lowercase().contains(tag))
+                if matches!(scope, "all" | "global") {
+                    let all_peers = self.ipc.list_all_peers().await?;
+                    let caller_is_workstation_peer = all_peers.iter().any(|p| {
+                        p.org_id == identity.org_id
+                            && p.agent_id == identity.agent_id
+                            && p.pid.is_some()
+                    });
+                    if caller_is_workstation_peer {
+                        let global_peers: Vec<Value> = all_peers
+                            .into_iter()
+                            .filter(|p| p.online && p.pid.is_some())
+                            .filter(|p| {
+                                skill_tag.as_ref().is_none_or(|tag| {
+                                    p.capabilities.iter().any(|c| c.to_lowercase().contains(tag))
+                                        || p.skills.iter().any(|s| {
+                                            s.id.to_lowercase().contains(tag)
+                                                || s.name.to_lowercase().contains(tag)
+                                                || s.tags
+                                                    .iter()
+                                                    .any(|t| t.to_lowercase().contains(tag))
+                                        })
+                                        || p.summary
+                                            .as_ref()
+                                            .is_some_and(|sum| sum.to_lowercase().contains(tag))
                                 })
-                                || p.summary
-                                    .as_ref()
-                                    .is_some_and(|sum| sum.to_lowercase().contains(tag))
-                        })
-                    })
-                    .map(|p| {
-                        let card = p.to_agent_card("http://127.0.0.1:7080");
-                        json!({
-                            "address": p.address(),
-                            "org_id": p.org_id,
-                            "agent_id": p.agent_id,
-                            "role": p.role,
-                            "client": p.client,
-                            "pid": p.pid,
-                            "liveness": p.liveness,
-                            "online": p.online,
-                            "workspace_root": p.workspace_root,
-                            "summary": p.summary,
-                            "skills": card.skills,
-                            "agent_card": card,
-                            "last_seen_ms": p.last_seen_ms,
-                            "is_self": p.org_id == identity.org_id && p.agent_id == identity.agent_id,
-                        })
-                    })
-                    .collect();
-                if scope == "org" {
-                    Ok(json!({
-                        "self_address": format!("{}/{}", identity.org_id, identity.agent_id),
-                        "org_id": identity.org_id,
-                        "peers": peers
-                    }))
-                } else {
-                    Ok(json!({
-                        "self_address": format!("{}/{}", identity.org_id, identity.agent_id),
-                        "org_id": identity.org_id,
-                        "peers": peers,
-                        "global_peers_count": global_peers.len(),
-                        "global_peers": global_peers
-                    }))
+                            })
+                            .map(|p| {
+                                let card = p.to_agent_card("http://127.0.0.1:7080");
+                                json!({
+                                    "address": p.address(),
+                                    "org_id": p.org_id,
+                                    "agent_id": p.agent_id,
+                                    "role": p.role,
+                                    "client": p.client,
+                                    "pid": p.pid,
+                                    "liveness": p.liveness,
+                                    "online": p.online,
+                                    "workspace_root": p.workspace_root,
+                                    "summary": p.summary,
+                                    "skills": card.skills,
+                                    "agent_card": card,
+                                    "last_seen_ms": p.last_seen_ms,
+                                    "is_self": p.org_id == identity.org_id && p.agent_id == identity.agent_id,
+                                })
+                            })
+                            .collect();
+                        return Ok(json!({
+                            "self_address": format!("{}/{}", identity.org_id, identity.agent_id),
+                            "org_id": identity.org_id,
+                            "peers": peers,
+                            "global_peers_count": global_peers.len(),
+                            "global_peers": global_peers
+                        }));
+                    }
                 }
+                Ok(json!({
+                    "self_address": format!("{}/{}", identity.org_id, identity.agent_id),
+                    "org_id": identity.org_id,
+                    "peers": peers
+                }))
             }
 
             "ipc_update_card" => {

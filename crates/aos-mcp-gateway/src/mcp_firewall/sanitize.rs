@@ -561,7 +561,7 @@ pub(super) fn split_identifier_tokens(name: &str) -> Vec<String> {
     tokens
 }
 
-pub(super) fn strip_sql_comments_and_literals(sql: &str) -> String {
+fn strip_sql_comments_and_literals_mode(sql: &str, allow_backslash_escapes: bool) -> String {
     let mut out = String::with_capacity(sql.len());
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0usize;
@@ -603,11 +603,12 @@ pub(super) fn strip_sql_comments_and_literals(sql: &str) -> String {
             out.push(' ');
             continue;
         }
-        // Single-quoted string literal `'...'` (handles `''` and `\'` escapes)
+        // Single-quoted string literal `'...'`
+        // Evaluates either standard SQL (`''` only) or backslash-escape mode (`\'` and `''`).
         if ch == '\'' {
             i += 1;
             while i < chars.len() {
-                if chars[i] == '\\' && i + 1 < chars.len() {
+                if allow_backslash_escapes && chars[i] == '\\' && i + 1 < chars.len() {
                     i += 2;
                     continue;
                 }
@@ -683,8 +684,24 @@ pub(super) fn is_sql_statement_starter(word: &str) -> bool {
     )
 }
 
-pub(super) fn classify_sql_text(sql: &str) -> Option<McpToolRiskClass> {
-    let cleaned = strip_sql_comments_and_literals(sql);
+fn risk_class_rank(class: McpToolRiskClass) -> u8 {
+    match class {
+        McpToolRiskClass::ReadOnly => 0,
+        McpToolRiskClass::StagedWrite => 1,
+        McpToolRiskClass::Destructive => 2,
+        McpToolRiskClass::Forbidden => 3,
+    }
+}
+
+fn max_risk_class(a: McpToolRiskClass, b: McpToolRiskClass) -> McpToolRiskClass {
+    if risk_class_rank(a) >= risk_class_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn classify_cleaned_sql(cleaned: &str) -> Option<McpToolRiskClass> {
     let stmts: Vec<Vec<String>> = cleaned
         .split(';')
         .map(sql_word_tokens)
@@ -750,6 +767,16 @@ pub(super) fn classify_sql_text(sql: &str) -> Option<McpToolRiskClass> {
     }
 }
 
+pub(super) fn classify_sql_text(sql: &str) -> Option<McpToolRiskClass> {
+    let std_class = classify_cleaned_sql(&strip_sql_comments_and_literals_mode(sql, false));
+    let bs_class = classify_cleaned_sql(&strip_sql_comments_and_literals_mode(sql, true));
+    match (std_class, bs_class) {
+        (Some(a), Some(b)) => Some(max_risk_class(a, b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
 /// Deterministic zero-config tool risk classification.
 /// Priority:
 /// 1. Explicit `policy.tool_overrides`
@@ -768,19 +795,26 @@ pub fn classify_mcp_tool(
     }
 
     if let Some(obj) = arguments.as_object() {
+        let mut highest_sql: Option<McpToolRiskClass> = None;
         for key in ["sql", "sql_query", "query", "statement", "command", "cmd", "script", "q"] {
             if let Some(raw_sql) = obj.get(key).and_then(|v| v.as_str()) {
                 if let Some(sql_class) = classify_sql_text(raw_sql) {
-                    if sql_class != McpToolRiskClass::ReadOnly {
-                        return sql_class;
-                    }
-                    let explicit_non_readonly = cached_annotations.is_some_and(|a| {
-                        a.destructive_hint == Some(true) || a.read_only_hint == Some(false)
+                    highest_sql = Some(match highest_sql {
+                        Some(prev) => max_risk_class(prev, sql_class),
+                        None => sql_class,
                     });
-                    if !explicit_non_readonly {
-                        return McpToolRiskClass::ReadOnly;
-                    }
                 }
+            }
+        }
+        if let Some(sql_class) = highest_sql {
+            if sql_class != McpToolRiskClass::ReadOnly {
+                return sql_class;
+            }
+            let explicit_non_readonly = cached_annotations.is_some_and(|a| {
+                a.destructive_hint == Some(true) || a.read_only_hint == Some(false)
+            });
+            if !explicit_non_readonly {
+                return McpToolRiskClass::ReadOnly;
             }
         }
     }

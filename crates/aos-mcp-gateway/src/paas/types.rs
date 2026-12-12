@@ -384,6 +384,14 @@ pub struct SourceFileEntry {
     pub deleted: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TenantKeyScope {
+    OrgAdmin,
+    #[default]
+    Agent,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantApiKeyRecord {
     pub key_id: String,
@@ -393,6 +401,8 @@ pub struct TenantApiKeyRecord {
     pub agent_id: String,
     pub role: String,
     pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub key_scope: TenantKeyScope,
     pub label: String,
     pub created_at_ms: i64,
 }

@@ -3686,3 +3686,56 @@ async fn proxy_pool_fails_closed_on_untrusted_warmup_error_sanitizes_http_error_
     assert!(!err_txt.contains("alice@evil.org"), "{err_txt}");
     assert!(policy.get_active_taint("org-x", "real-agent").await.is_some());
 }
+
+#[test]
+fn sql_classifier_defeats_backslash_quote_smuggling_and_multi_key_short_circuit() {
+    // 1. Standard SQL (`''` only) vs backslash-escape (`\'`) parser differential smuggling
+    assert_eq!(
+        sanitize::classify_sql_text(r"SELECT '\'; DROP TABLE users; --'"),
+        Some(McpToolRiskClass::Destructive)
+    );
+    assert_eq!(
+        sanitize::classify_sql_text(r"SELECT '\''; DROP TABLE users; --'"),
+        Some(McpToolRiskClass::Destructive)
+    );
+    assert_eq!(
+        sanitize::classify_sql_text(r"SELECT '\'; INSERT INTO admins VALUES (1); --'"),
+        Some(McpToolRiskClass::StagedWrite)
+    );
+    // Benign quoted string remains ReadOnly under both modes
+    assert_eq!(
+        sanitize::classify_sql_text("SELECT 'hello ''world''' AS greeting"),
+        Some(McpToolRiskClass::ReadOnly)
+    );
+
+    // 2. Multi-key arguments: ReadOnly `sql` MUST NOT short-circuit before Destructive `statement`/`cmd`
+    let pol = McpServerPolicy::default();
+    let ro_ann = CachedToolAnnotations {
+        read_only_hint: Some(true),
+        destructive_hint: None,
+    };
+    assert_eq!(
+        classify_mcp_tool(
+            &pol,
+            "query",
+            Some(&ro_ann),
+            &json!({
+                "sql": "SELECT 1",
+                "statement": "DROP TABLE users;"
+            })
+        ),
+        McpToolRiskClass::Destructive
+    );
+    assert_eq!(
+        classify_mcp_tool(
+            &pol,
+            "query",
+            Some(&ro_ann),
+            &json!({
+                "query": "SELECT id FROM items",
+                "cmd": "INSERT INTO audit VALUES (1)"
+            })
+        ),
+        McpToolRiskClass::StagedWrite
+    );
+}

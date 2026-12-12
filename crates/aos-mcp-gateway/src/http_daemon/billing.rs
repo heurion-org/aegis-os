@@ -252,18 +252,41 @@ pub(super) async fn post_tenants_keys(
             }),
         );
     }
-    let k_agent = payload
+    let explicit_agent = payload
         .get("agent_id")
         .and_then(|v| v.as_str())
-        .unwrap_or("cloud-coder-1");
-    let k_role = payload
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_role = payload
         .get("role")
         .and_then(|v| v.as_str())
-        .unwrap_or("Aegis Cloud Agent");
-    let k_ws = payload
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_ws = payload
         .get("workspace_id")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let requested_scope = match payload
+        .get("key_scope")
+        .or_else(|| payload.get("scope"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+    {
+        None => None,
+        Some(s) if s == "org_admin" => Some(paas::TenantKeyScope::OrgAdmin),
+        Some(s) if s == "agent" => Some(paas::TenantKeyScope::Agent),
+        Some(other) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": format!("Invalid key_scope '{}': expected 'org_admin' or 'agent'", other),
+                    "code": "INVALID_KEY_SCOPE"
+                }),
+            );
+        }
+    };
     let k_label = payload
         .get("label")
         .and_then(|v| v.as_str())
@@ -313,16 +336,86 @@ pub(super) async fn post_tenants_keys(
         );
     }
 
+    let caller_is_org_admin = ctx.key_scope == Some(paas::TenantKeyScope::OrgAdmin)
+        && ctx.key_workspace_id.is_none();
+    let is_restricted_non_operator =
+        ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator && ctx.key_org.is_some();
+
+    let (k_agent, k_role, k_ws, minted_scope) = if is_restricted_non_operator && !caller_is_org_admin {
+        let agent = explicit_agent.unwrap_or(&ctx.agent_id);
+        let role = explicit_role.unwrap_or(&ctx.role);
+        let ws = explicit_ws.or_else(|| ctx.key_workspace_id.clone());
+        let scope = match requested_scope {
+            Some(paas::TenantKeyScope::OrgAdmin) => {
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({
+                        "error": "Agent API keys cannot mint OrgAdmin keys",
+                        "code": "KEY_MINT_FORBIDDEN"
+                    }),
+                );
+            }
+            Some(paas::TenantKeyScope::Agent) => paas::TenantKeyScope::Agent,
+            None => {
+                if ws.is_none() {
+                    return json_response(
+                        StatusCode::FORBIDDEN,
+                        json!({
+                            "error": "Non-OrgAdmin API keys cannot mint unrestricted org-level keys",
+                            "code": "KEY_MINT_FORBIDDEN"
+                        }),
+                    );
+                }
+                paas::TenantKeyScope::Agent
+            }
+        };
+        if agent != ctx.agent_id || role != ctx.role || ws != ctx.key_workspace_id {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({
+                    "error": "Non-operator callers require an OrgAdmin key without workspace_id restriction to mint keys for a different agent_id, role, or workspace_id",
+                    "code": "KEY_MINT_FORBIDDEN"
+                }),
+            );
+        }
+        (agent, role, ws, scope)
+    } else {
+        let agent = explicit_agent.unwrap_or("cloud-coder-1");
+        let role = explicit_role.unwrap_or("Aegis Cloud Agent");
+        let ws = explicit_ws;
+        let scope = match requested_scope {
+            Some(s) if ws.is_some() && s == paas::TenantKeyScope::OrgAdmin => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": "Workspace-bound keys cannot have OrgAdmin scope",
+                        "code": "INVALID_KEY_SCOPE"
+                    }),
+                );
+            }
+            Some(s) => s,
+            None => {
+                if ws.is_some() {
+                    paas::TenantKeyScope::Agent
+                } else {
+                    paas::TenantKeyScope::OrgAdmin
+                }
+            }
+        };
+        (agent, role, ws, scope)
+    };
+
     let fail_if_org_exists =
         ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator && !has_same_org_auth;
 
     match k
         .paas
-        .issue_api_key_with_new_org_guard(
+        .issue_api_key_with_scope_and_new_org_guard(
             k_org,
             k_agent,
             k_role,
             k_ws,
+            minted_scope,
             k_label,
             fail_if_org_exists,
         )

@@ -158,9 +158,11 @@ fn trust_cert_transcript(
     device_name: &str,
     pubkey_sec1: &[u8],
     issuer_device_id: &str,
+    is_root: bool,
     issued_at_ms: i64,
 ) -> Vec<u8> {
     let ts = issued_at_ms.to_be_bytes();
+    let root_flag: &[u8] = if is_root { b"1" } else { b"0" };
     encode_transcript(&[
         b"aegis-device-cert-v1",
         org_id.as_bytes(),
@@ -168,6 +170,7 @@ fn trust_cert_transcript(
         device_name.as_bytes(),
         pubkey_sec1,
         issuer_device_id.as_bytes(),
+        root_flag,
         &ts,
     ])
 }
@@ -178,6 +181,16 @@ impl DeviceTrustCert {
         org_id: &str,
         device_name: &str,
         subject_pubkey_sec1: &[u8],
+    ) -> Result<Self> {
+        Self::issue_with_root(issuer, org_id, device_name, subject_pubkey_sec1, false)
+    }
+
+    pub fn issue_with_root(
+        issuer: &DeviceIdentityKey,
+        org_id: &str,
+        device_name: &str,
+        subject_pubkey_sec1: &[u8],
+        is_root: bool,
     ) -> Result<Self> {
         if org_id.trim().is_empty() {
             bail!("org_id must not be empty when issuing DeviceTrustCert");
@@ -191,6 +204,7 @@ impl DeviceTrustCert {
             device_name,
             subject_pubkey_sec1,
             &issuer_device_id,
+            is_root,
             issued_at_ms,
         );
         let sig = issuer.sign(&transcript)?;
@@ -200,6 +214,7 @@ impl DeviceTrustCert {
             device_name: device_name.to_string(),
             pubkey_sec1_b64: B64.encode(subject_pubkey_sec1),
             issuer_device_id,
+            is_root,
             issued_at_ms,
             sig_b64: B64.encode(sig),
         })
@@ -247,6 +262,7 @@ impl DeviceTrustCert {
             &self.device_name,
             &subject_pub,
             &self.issuer_device_id,
+            self.is_root,
             self.issued_at_ms,
         );
         verify_p256_signature(issuer_pubkey_sec1, &transcript, &sig)

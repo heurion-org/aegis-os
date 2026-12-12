@@ -834,3 +834,175 @@ async fn hibernate_workspace_prunes_caches_keeps_sources_and_updates_disk_usage(
     let tenants = kernel.paas.list_tenants(Some("hib-org")).await;
     assert_eq!(tenants[0].total_disk_usage_bytes, hibernated.disk_usage_bytes);
 }
+
+#[tokio::test]
+async fn billing_webhook_rejects_cross_org_tampering_and_enterprise_tier_spoofing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap();
+
+    // Seed existing victim org with an active key
+    let (_victim_key, _) = kernel
+        .paas
+        .issue_api_key("victim-org", "coder-1", "Engineer", None, "victim")
+        .await
+        .unwrap();
+
+    // 1. Cross-org checkout tampering: checkout created for `buyer-org`, webhook tampers `metadata.org_id = victim-org`
+    let chk = kernel
+        .paas
+        .create_checkout("buyer-org", PlanTier::Pro, Some("buyer@example.com"), None, false)
+        .await
+        .unwrap();
+    let claim_id = chk["claim_id"].as_str().unwrap().to_string();
+
+    let tampered_err = kernel
+        .paas
+        .handle_billing_webhook(
+            &kernel,
+            &json!({
+                "type": "subscription.created",
+                "data": {
+                    "id": "sub_tamper_1",
+                    "metadata": {
+                        "org_id": "victim-org",
+                        "claim_id": claim_id,
+                        "plan_tier": "pro"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(tampered_err.contains("BILLING_ORG_MISMATCH"), "{tampered_err}");
+    assert_eq!(kernel.paas.list_api_keys(Some("victim-org")).await.len(), 1);
+    assert_eq!(kernel.paas.get_tenant_plan("victim-org").await, PlanTier::Community);
+
+    // 2. Existing org WITHOUT a matching pending_claim must NEVER get a new live API key from metadata alone
+    let no_claim_err = kernel
+        .paas
+        .handle_billing_webhook(
+            &kernel,
+            &json!({
+                "type": "subscription.created",
+                "data": {
+                    "id": "sub_no_claim_1",
+                    "metadata": { "org_id": "victim-org", "plan_tier": "pro" }
+                }
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(no_claim_err.contains("BILLING_CLAIM_REQUIRED"), "{no_claim_err}");
+    assert_eq!(kernel.paas.list_api_keys(Some("victim-org")).await.len(), 1);
+
+    // 3. Enterprise tier spoofing: Pro product_id / product.name / bare metadata cannot escalate to Enterprise
+    kernel
+        .paas
+        .register_billing_product_tier("prod_polar_pro_29", PlanTier::Pro);
+    let spoof_id_resp = kernel
+        .paas
+        .handle_billing_webhook(
+            &kernel,
+            &json!({
+                "type": "subscription.created",
+                "data": {
+                    "id": "sub_spoof_id",
+                    "product_id": "prod_polar_pro_29",
+                    "metadata": { "org_id": "spoof-id-org", "plan_tier": "enterprise" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoof_id_resp["plan_tier"], "pro");
+    assert_eq!(kernel.paas.get_tenant_plan("spoof-id-org").await, PlanTier::Pro);
+
+    let spoof_name_resp = kernel
+        .paas
+        .handle_billing_webhook(
+            &kernel,
+            &json!({
+                "type": "subscription.created",
+                "data": {
+                    "id": "sub_spoof_name",
+                    "product": { "name": "Aegis Cloud Pro ($29/mo)" },
+                    "metadata": { "org_id": "spoof-name-org", "plan_tier": "enterprise" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoof_name_resp["plan_tier"], "pro");
+    assert_eq!(kernel.paas.get_tenant_plan("spoof-name-org").await, PlanTier::Pro);
+
+    let spoof_meta_only_resp = kernel
+        .paas
+        .handle_billing_webhook(
+            &kernel,
+            &json!({
+                "type": "subscription.created",
+                "data": {
+                    "id": "sub_spoof_meta",
+                    "metadata": { "org_id": "spoof-meta-org", "plan_tier": "enterprise" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoof_meta_only_resp["plan_tier"], "pro");
+    assert_eq!(kernel.paas.get_tenant_plan("spoof-meta-org").await, PlanTier::Pro);
+
+    // 4. Configured Team/Enterprise product ID resolves authoritatively even without metadata.plan_tier
+    kernel
+        .paas
+        .register_billing_product_tier("price_stripe_ent_499", PlanTier::Enterprise);
+    let ent_resp = kernel
+        .paas
+        .handle_billing_webhook(
+            &kernel,
+            &json!({
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "id": "sub_ent_real",
+                        "items": { "data": [{ "price": { "id": "price_stripe_ent_499" } }] },
+                        "metadata": { "org_id": "ent-real-org" }
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ent_resp["plan_tier"], "enterprise");
+
+    // 5. claim_subscription_key enforces sub.org_id == pending.org_id in addition to claim_id
+    let chk2 = kernel
+        .paas
+        .create_checkout("claim-org-a", PlanTier::Pro, None, None, false)
+        .await
+        .unwrap();
+    let claim_id2 = chk2["claim_id"].as_str().unwrap().to_string();
+    let claim_tok2 = chk2["claim_token"].as_str().unwrap().to_string();
+    kernel
+        .paas
+        .with_state_mut(|state| {
+            state.subscriptions.push(BillingSubscriptionRecord {
+                subscription_id: "sub_mismatch_org".to_string(),
+                provider: "polar".to_string(),
+                org_id: "claim-org-b".to_string(),
+                customer_email: None,
+                plan_tier: PlanTier::Pro,
+                status: "active".to_string(),
+                issued_key_id: None,
+                claimable_api_key: Some("ak_live_should_never_be_claimed".to_string()),
+                claim_id: Some(claim_id2),
+                updated_at_ms: Utc::now().timestamp_millis(),
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(kernel.paas.claim_subscription_key(&claim_tok2).await.is_err());
+}

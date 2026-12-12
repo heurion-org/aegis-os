@@ -1263,6 +1263,20 @@ process.stdout.write(JSON.stringify({
 }) + "\n");
 
 const certMsg = await nextMsg();
+const certValid = await E.verifyTrustCert({
+  cert: certMsg.trust_cert,
+  issuerRawPub: E.b64Decode(certMsg.host_raw_pub_b64),
+  expectedOrgId: certMsg.org_id,
+});
+if (!certValid) throw new Error("expected verifyTrustCert to succeed");
+const tamperedCert = { ...certMsg.trust_cert, is_root: !certMsg.trust_cert.is_root };
+const tamperedRejected = await E.verifyTrustCert({
+  cert: tamperedCert,
+  issuerRawPub: E.b64Decode(certMsg.host_raw_pub_b64),
+  expectedOrgId: certMsg.org_id,
+}).then(() => false, () => true);
+if (!tamperedRejected) throw new Error("expected tampered is_root trust_cert to fail verification");
+
 const hs = await E.initiateHandshake({
   clientKeyPair: kp,
   trustCert: certMsg.trust_cert,
@@ -1281,7 +1295,14 @@ const cipher = await E.completeHandshake({
   orgId: certMsg.org_id,
 });
 
-const ptFrame = await cipher.decryptFrame(hostMsg.rust_frame);
+const [firstRes, replayRes] = await Promise.allSettled([
+  cipher.decryptFrame(hostMsg.rust_frame),
+  cipher.decryptFrame(hostMsg.rust_frame),
+]);
+if (firstRes.status !== "fulfilled" || replayRes.status !== "rejected") {
+  throw new Error("expected concurrent duplicate decryptFrame to fulfill once and reject replay");
+}
+const ptFrame = firstRes.value;
 const decryptedText = E.decoder.decode(ptFrame);
 
 const ptHandoff = await E.decryptHandoffCore(hostMsg.handoff);
@@ -1362,6 +1383,7 @@ process.exit(0);
         "{}",
         json!({
             "trust_cert": trust_cert,
+            "host_raw_pub_b64": host_key.public_key_b64(),
             "org_id": org_id,
             "session_id": session_id,
             "host_device_id": host_key.device_id(),
@@ -1447,4 +1469,154 @@ process.exit(0);
 
     let status = child.wait().unwrap();
     assert!(status.success(), "node interop script failed cleanly");
+}
+
+#[tokio::test]
+async fn test_leaf_device_cannot_self_promote_to_root_and_trust_cert_binds_is_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = Arc::new(AegisRuntimeKernel::new(dir.path()).await.unwrap());
+    let addr = start_test_daemon(kernel.clone(), dir.path().to_path_buf()).await;
+    let op_tok = kernel.operator_token();
+
+    kernel.paas.set_tenant_plan("root_guard_org", PlanTier::Pro).await.unwrap();
+    let (_, key_resp) = http_req(
+        "POST",
+        addr,
+        "/v1/tenants/keys",
+        Some(&op_tok),
+        Some(json!({ "org_id": "root_guard_org", "agent_id": "host", "role": "Host" })),
+    )
+    .await;
+    let org_key = key_resp["api_key"].as_str().unwrap().to_string();
+
+    // 1. Register bootstrap root
+    let host_key = DeviceIdentityKey::generate().unwrap();
+    let (st, reg_host) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&org_key),
+        Some(json!({
+            "name": "root-host",
+            "platform": "macos",
+            "pubkey_sec1_b64": host_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&host_key, "root_guard_org"),
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(reg_host["device"]["is_root"], true);
+
+    // 2. Issue a standard leaf DeviceTrustCert (`is_root: false`)
+    let leaf_key = DeviceIdentityKey::generate().unwrap();
+    let mut leaf_cert = DeviceTrustCert::issue(
+        &host_key,
+        "root_guard_org",
+        "laptop-leaf",
+        &leaf_key.public_key_sec1(),
+    )
+    .unwrap();
+    assert!(!leaf_cert.is_root);
+
+    // Registering leaf with `is_root: true` in request body MUST be rejected!
+    let (st, _) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&org_key),
+        Some(json!({
+            "name": "laptop-leaf",
+            "platform": "macos",
+            "pubkey_sec1_b64": leaf_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&leaf_key, "root_guard_org"),
+            "trust_cert": leaf_cert,
+            "is_root": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // Tampering `leaf_cert.is_root = true` breaks transcript signature and MUST be rejected!
+    leaf_cert.is_root = true;
+    assert!(leaf_cert.verify(&host_key.public_key_sec1(), "root_guard_org").is_err());
+    let (st, _) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&org_key),
+        Some(json!({
+            "name": "laptop-leaf",
+            "platform": "macos",
+            "pubkey_sec1_b64": leaf_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&leaf_key, "root_guard_org"),
+            "trust_cert": leaf_cert,
+            "is_root": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // Restore `is_root: false` -> registers cleanly as non-root leaf
+    leaf_cert.is_root = false;
+    let (st, ok_leaf) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&org_key),
+        Some(json!({
+            "name": "laptop-leaf",
+            "platform": "macos",
+            "pubkey_sec1_b64": leaf_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&leaf_key, "root_guard_org"),
+            "trust_cert": leaf_cert,
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(ok_leaf["device"]["is_root"], false);
+
+    // Re-registering existing leaf with `is_root: true` MUST ALSO be rejected!
+    let (st, _) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&org_key),
+        Some(json!({
+            "name": "laptop-leaf",
+            "platform": "macos",
+            "pubkey_sec1_b64": leaf_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&leaf_key, "root_guard_org"),
+            "trust_cert": leaf_cert,
+            "is_root": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // 3. Explicit root-signed cert via `issue_with_root(..., true)` CAN promote/register a secondary root
+    let second_root_cert = DeviceTrustCert::issue_with_root(
+        &host_key,
+        "root_guard_org",
+        "laptop-leaf",
+        &leaf_key.public_key_sec1(),
+        true,
+    )
+    .unwrap();
+    let (st, promoted) = http_req(
+        "POST",
+        addr,
+        "/v1/devices/register",
+        Some(&org_key),
+        Some(json!({
+            "name": "laptop-leaf",
+            "platform": "macos",
+            "pubkey_sec1_b64": leaf_key.public_key_b64(),
+            "pop_sig_b64": register_pop_sig(&leaf_key, "root_guard_org"),
+            "trust_cert": second_root_cert,
+            "is_root": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(promoted["device"]["is_root"], true);
 }

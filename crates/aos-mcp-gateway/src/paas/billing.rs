@@ -889,14 +889,23 @@ impl PaasControlPlane {
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_lowercase());
 
-        let org_id = metadata_node
+        let claim_id_opt = metadata_node
+            .and_then(|m| m.get("claim_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let explicit_org_opt = metadata_node
             .and_then(|m| m.get("org_id"))
             .and_then(|v| v.as_str())
             .or_else(|| data_node.get("reference_id").and_then(|v| v.as_str()))
             .or_else(|| data_node.get("client_reference_id").and_then(|v| v.as_str()))
             .or_else(|| payload.get("org_id").and_then(|v| v.as_str()))
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+
+        let candidate_org_id = explicit_org_opt
+            .clone()
             .unwrap_or_else(|| {
                 customer_email
                     .as_deref()
@@ -910,37 +919,9 @@ impl PaasControlPlane {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "aegis-os".to_string())
             });
-        Self::validate_tenant_org_id(&org_id)?;
+        Self::validate_tenant_org_id(&candidate_org_id)?;
 
-        let raw_plan = metadata_node
-            .and_then(|m| m.get("plan_tier").or_else(|| m.get("plan")))
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                data_node
-                    .get("product")
-                    .and_then(|p| p.get("name"))
-                    .and_then(|v| v.as_str())
-            })
-            .or_else(|| {
-                data_node
-                    .get("attributes")
-                    .and_then(|a| a.get("variant_name").or_else(|| a.get("product_name")))
-                    .and_then(|v| v.as_str())
-            })
-            .or_else(|| payload.get("plan_tier").and_then(|v| v.as_str()))
-            .unwrap_or("pro");
-
-        let plan_tier = if raw_plan.to_ascii_lowercase().contains("team") {
-            PlanTier::Team
-        } else if raw_plan.to_ascii_lowercase().contains("enterprise") {
-            PlanTier::Enterprise
-        } else if raw_plan.to_ascii_lowercase().contains("community")
-            || raw_plan.to_ascii_lowercase().contains("free")
-        {
-            PlanTier::Community
-        } else {
-            PlanTier::Pro
-        };
+        let plan_tier = self.resolve_webhook_plan_tier(data_node, payload);
 
         let explicit_sub_id = data_node.get("id").and_then(|v| {
             v.as_str()
@@ -1035,30 +1016,87 @@ impl PaasControlPlane {
                 "provider": provider,
                 "event_type": event_type,
                 "subscription_id": req_sub_id,
-                "org_id": target_orgs.first().cloned().unwrap_or(org_id),
+                "org_id": target_orgs.first().cloned().unwrap_or(candidate_org_id),
                 "downgraded_plan": primary_plan,
                 "revoked_key_ids": revoked_keys,
                 "hibernated_workspaces": hibernated
             }));
         }
 
-        // Subscription activated / renewed -> Upgrade tenant plan & mint scoped `ak_live_*` key
+        // Authoritatively bind `org_id` from `pending_claims` when `claim_id` is present, and
+        // never mint a live API key for an existing org from unverified checkout metadata alone.
+        let (org_id, mint_new_key, preserved_key_id) = {
+            let state = self.state.read().await;
+            if let Some(ref cid) = claim_id_opt {
+                let Some(pending) = state
+                    .pending_claims
+                    .iter()
+                    .find(|c| c.claim_id == *cid)
+                    .cloned()
+                else {
+                    bail!(
+                        "BILLING_CLAIM_NOT_FOUND: no pending checkout claim matches claim_id '{}'",
+                        cid
+                    );
+                };
+                if let Some(ref meta_org) = explicit_org_opt {
+                    if meta_org != &pending.org_id {
+                        bail!(
+                            "BILLING_ORG_MISMATCH: webhook metadata.org_id '{}' does not match checkout claim org_id '{}'",
+                            meta_org,
+                            pending.org_id
+                        );
+                    }
+                }
+                Self::validate_tenant_org_id(&pending.org_id)?;
+                (pending.org_id, true, None)
+            } else {
+                let org_exists = Self::state_has_org(&state, &candidate_org_id);
+                let existing_sub = state
+                    .subscriptions
+                    .iter()
+                    .rev()
+                    .find(|s| s.org_id == candidate_org_id && s.subscription_id == sub_id)
+                    .cloned();
+                if org_exists {
+                    if let Some(sub) = existing_sub {
+                        (candidate_org_id, false, sub.issued_key_id)
+                    } else {
+                        bail!(
+                            "BILLING_CLAIM_REQUIRED: cannot mint API key for existing org '{}' without a matching pending checkout claim",
+                            candidate_org_id
+                        );
+                    }
+                } else {
+                    (candidate_org_id, true, None)
+                }
+            }
+        };
+
+        // Subscription activated / renewed -> Upgrade tenant plan & mint OrgAdmin `ak_live_*` key when authorized
         let tenant = self.set_tenant_plan(&org_id, plan_tier).await?;
-        let label = format!(
-            "{} {} Subscription ({})",
-            provider.to_uppercase(),
-            plan_tier.as_str().to_uppercase(),
-            sub_id
-        );
-        let (raw_key, key_rec) = self
-            .issue_api_key(
-                &org_id,
-                "agy-agent",
-                "Aegis Cloud Subscriber",
-                None,
-                &label,
-            )
-            .await?;
+        let (issued_key_id, claimable_api_key) = if mint_new_key {
+            let label = format!(
+                "{} {} Subscription ({})",
+                provider.to_uppercase(),
+                plan_tier.as_str().to_uppercase(),
+                sub_id
+            );
+            let (raw_key, key_rec) = self
+                .issue_api_key_with_scope_and_new_org_guard(
+                    &org_id,
+                    "agy-agent",
+                    "Aegis Cloud Subscriber",
+                    None,
+                    TenantKeyScope::OrgAdmin,
+                    &label,
+                    false,
+                )
+                .await?;
+            (Some(key_rec.key_id), Some(raw_key))
+        } else {
+            (preserved_key_id, None)
+        };
 
         let sub_record = BillingSubscriptionRecord {
             subscription_id: sub_id.clone(),
@@ -1067,13 +1105,9 @@ impl PaasControlPlane {
             customer_email: customer_email.clone(),
             plan_tier,
             status: "active".to_string(),
-            issued_key_id: Some(key_rec.key_id.clone()),
-            claimable_api_key: Some(raw_key),
-            claim_id: metadata_node
-                .and_then(|m| m.get("claim_id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            issued_key_id: issued_key_id.clone(),
+            claimable_api_key,
+            claim_id: claim_id_opt,
             updated_at_ms: now,
         };
 
@@ -1100,8 +1134,122 @@ impl PaasControlPlane {
             "max_exec_timeout_ms": plan_tier.max_exec_timeout_ms(),
             // The raw key is never echoed to the billing provider; the buyer collects it with
             // their claim token.
-            "key_id": key_rec.key_id
+            "key_id": issued_key_id
         }))
+    }
+
+    pub(super) fn load_billing_product_tiers_from_env() -> std::collections::HashMap<String, PlanTier> {
+        let mut map = std::collections::HashMap::new();
+        let insert_csv = |map: &mut std::collections::HashMap<String, PlanTier>, env_key: &str, tier: PlanTier| {
+            if let Ok(raw) = std::env::var(env_key) {
+                for id in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    map.insert(id.to_string(), tier);
+                }
+            }
+        };
+        for (env_key, tier) in [
+            ("AOS_BILLING_COMMUNITY_IDS", PlanTier::Community),
+            ("AOS_BILLING_PRO_IDS", PlanTier::Pro),
+            ("AOS_BILLING_TEAM_IDS", PlanTier::Team),
+            ("AOS_BILLING_ENTERPRISE_IDS", PlanTier::Enterprise),
+            ("AOS_POLAR_PRODUCT_ID_PRO", PlanTier::Pro),
+            ("AOS_POLAR_PRODUCT_ID_TEAM", PlanTier::Team),
+            ("AOS_POLAR_PRODUCT_ID_ENTERPRISE", PlanTier::Enterprise),
+            ("AOS_STRIPE_PRICE_ID_PRO", PlanTier::Pro),
+            ("AOS_STRIPE_PRICE_ID_TEAM", PlanTier::Team),
+            ("AOS_STRIPE_PRICE_ID_ENTERPRISE", PlanTier::Enterprise),
+            ("AOS_LEMONSQUEEZY_VARIANT_ID_PRO", PlanTier::Pro),
+            ("AOS_LEMONSQUEEZY_VARIANT_ID_TEAM", PlanTier::Team),
+            ("AOS_LEMONSQUEEZY_VARIANT_ID_ENTERPRISE", PlanTier::Enterprise),
+        ] {
+            insert_csv(&mut map, env_key, tier);
+        }
+        if let Ok(raw) = std::env::var("AOS_BILLING_PRODUCT_TIERS") {
+            for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((id, tier_str)) = entry.split_once('=') {
+                    let clean_id = id.trim();
+                    if !clean_id.is_empty() {
+                        map.insert(clean_id.to_string(), PlanTier::from_str_lossy(tier_str));
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    fn extract_provider_id(val: Option<&Value>) -> Option<String> {
+        val.and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+    }
+
+    fn resolve_webhook_plan_tier(&self, data_node: &Value, payload: &Value) -> PlanTier {
+        let mut id_map = Self::load_billing_product_tiers_from_env();
+        if let Ok(guard) = self.billing_product_tiers.read() {
+            for (k, v) in guard.iter() {
+                id_map.insert(k.clone(), *v);
+            }
+        }
+
+        let candidate_ids = [
+            Self::extract_provider_id(data_node.get("price_id")),
+            Self::extract_provider_id(data_node.pointer("/price/id")),
+            Self::extract_provider_id(data_node.get("product_price_id")),
+            Self::extract_provider_id(data_node.pointer("/prices/0/id")),
+            Self::extract_provider_id(data_node.get("variant_id")),
+            Self::extract_provider_id(data_node.pointer("/attributes/variant_id")),
+            Self::extract_provider_id(data_node.pointer("/attributes/first_subscription_item/price_id")),
+            Self::extract_provider_id(data_node.pointer("/attributes/first_subscription_item/variant_id")),
+            Self::extract_provider_id(data_node.pointer("/items/data/0/price/id")),
+            Self::extract_provider_id(data_node.pointer("/items/data/0/plan/id")),
+            Self::extract_provider_id(data_node.pointer("/plan/id")),
+            Self::extract_provider_id(data_node.pointer("/lines/data/0/price/id")),
+            Self::extract_provider_id(data_node.get("product_id")),
+            Self::extract_provider_id(data_node.pointer("/product/id")),
+            Self::extract_provider_id(data_node.pointer("/attributes/product_id")),
+            Self::extract_provider_id(data_node.pointer("/items/data/0/price/product")),
+            Self::extract_provider_id(data_node.pointer("/items/data/0/plan/product")),
+            Self::extract_provider_id(data_node.pointer("/plan/product")),
+            Self::extract_provider_id(data_node.pointer("/lines/data/0/price/product")),
+            Self::extract_provider_id(payload.get("price_id")),
+            Self::extract_provider_id(payload.get("variant_id")),
+            Self::extract_provider_id(payload.get("product_id")),
+        ];
+        for id in candidate_ids.into_iter().flatten() {
+            if let Some(&tier) = id_map.get(&id) {
+                return tier;
+            }
+        }
+
+        // Only fall back to provider-controlled product/variant name when no ID map applies;
+        // never trust client-editable `metadata.plan_tier`.
+        let product_name = data_node
+            .pointer("/product/name")
+            .and_then(|v| v.as_str())
+            .or_else(|| data_node.pointer("/attributes/variant_name").and_then(|v| v.as_str()))
+            .or_else(|| data_node.pointer("/attributes/product_name").and_then(|v| v.as_str()))
+            .or_else(|| data_node.pointer("/price/nickname").and_then(|v| v.as_str()))
+            .or_else(|| data_node.pointer("/plan/nickname").and_then(|v| v.as_str()))
+            .or_else(|| data_node.pointer("/items/data/0/price/nickname").and_then(|v| v.as_str()))
+            .or_else(|| data_node.pointer("/items/data/0/plan/nickname").and_then(|v| v.as_str()))
+            .or_else(|| data_node.get("product_name").and_then(|v| v.as_str()))
+            .or_else(|| data_node.get("variant_name").and_then(|v| v.as_str()))
+            .unwrap_or("");
+
+        let lower = product_name.to_ascii_lowercase();
+        if lower.contains("team") {
+            PlanTier::Team
+        } else if lower.contains("enterprise") {
+            PlanTier::Enterprise
+        } else if lower.contains("community") || lower.contains("free") {
+            PlanTier::Community
+        } else {
+            PlanTier::Pro
+        }
     }
 
     /// Collects the `ak_live_*` key minted for a paid checkout. Requires the one-time claim token
@@ -1127,6 +1275,7 @@ impl PaasControlPlane {
                     .find(|s| {
                         s.status == "active"
                             && s.claim_id.as_deref() == Some(pending.claim_id.as_str())
+                            && s.org_id == pending.org_id
                     })
                     .context("Checkout not paid yet: no active subscription for this claim token (retry after the payment webhook arrives)")?;
                 let claimed_key = sub

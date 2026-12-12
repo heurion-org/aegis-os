@@ -36,7 +36,7 @@ pub use types::{
     DesktopEntitlementClaims, DesktopEntitlements, FrictionAggregateState,
     FrictionReportPayload, PendingClaimRecord, PlanTier, ScopedEscalationTicket,
     SourceFileEntry, TelemetryDeviceRecord, TelemetryPingPayload, TenantApiKeyRecord,
-    TenantUsageRecord, WorkspaceLifecycleState, issue_desktop_entitlement_token,
+    TenantKeyScope, TenantUsageRecord, WorkspaceLifecycleState, issue_desktop_entitlement_token,
     verify_desktop_entitlement_token,
 };
 pub use workspaces::{compute_dir_size_bytes, prune_hibernated_workspace_caches};
@@ -51,6 +51,8 @@ pub struct PaasControlPlane {
     pub(super) io_gate: tokio::sync::Mutex<()>,
     /// Server-side secrets: `(admin, billing_webhook, is_static_admin)`. Never derived from request data.
     pub(super) secrets: std::sync::RwLock<(String, String, bool)>,
+    /// Configured provider `product_id`/`price_id`/`variant_id` -> authoritative `PlanTier` map.
+    pub(super) billing_product_tiers: std::sync::RwLock<std::collections::HashMap<String, PlanTier>>,
     pub(super) mailer: std::sync::RwLock<crate::approver::Mailer>,
     /// Public base URL used in mailed links (`AOS_PUBLIC_URL`).
     pub(super) public_url: std::sync::RwLock<String>,
@@ -82,11 +84,23 @@ impl PaasControlPlane {
                 env_secret("AOS_BILLING_WEBHOOK_SECRET"),
                 has_static_admin,
             )),
+            billing_product_tiers: std::sync::RwLock::new(Self::load_billing_product_tiers_from_env()),
             mailer: std::sync::RwLock::new(crate::approver::Mailer::from_env()),
             public_url: std::sync::RwLock::new(match env_secret("AOS_PUBLIC_URL") {
                 u if u.is_empty() => "https://heurion.org/aegis-cloud".to_string(),
                 u => u.trim_end_matches('/').to_string(),
             }),
+        }
+    }
+
+    /// Register a provider `product_id`, `price_id`, or `variant_id` mapping to an authoritative `PlanTier`.
+    pub fn register_billing_product_tier(&self, provider_item_id: &str, tier: PlanTier) {
+        let id = provider_item_id.trim();
+        if !id.is_empty() {
+            self.billing_product_tiers
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_string(), tier);
         }
     }
 
@@ -773,8 +787,21 @@ impl PaasControlPlane {
         workspace_id: Option<String>,
         label: &str,
     ) -> anyhow::Result<(String, TenantApiKeyRecord)> {
-        self.issue_api_key_with_new_org_guard(org_id, agent_id, role, workspace_id, label, false)
-            .await
+        let default_scope = if workspace_id.is_some() {
+            TenantKeyScope::Agent
+        } else {
+            TenantKeyScope::OrgAdmin
+        };
+        self.issue_api_key_with_scope_and_new_org_guard(
+            org_id,
+            agent_id,
+            role,
+            workspace_id,
+            default_scope,
+            label,
+            false,
+        )
+        .await
     }
 
     /// Issue a new scoped `ak_live_*` API key, optionally failing atomically inside `with_state_mut`
@@ -788,8 +815,42 @@ impl PaasControlPlane {
         label: &str,
         fail_if_org_exists: bool,
     ) -> anyhow::Result<(String, TenantApiKeyRecord)> {
+        let default_scope = if workspace_id.is_some() {
+            TenantKeyScope::Agent
+        } else {
+            TenantKeyScope::OrgAdmin
+        };
+        self.issue_api_key_with_scope_and_new_org_guard(
+            org_id,
+            agent_id,
+            role,
+            workspace_id,
+            default_scope,
+            label,
+            fail_if_org_exists,
+        )
+        .await
+    }
+
+    /// Issue a new `ak_live_*` API key with an explicit `TenantKeyScope` (`OrgAdmin` or `Agent`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn issue_api_key_with_scope_and_new_org_guard(
+        &self,
+        org_id: &str,
+        agent_id: &str,
+        role: &str,
+        workspace_id: Option<String>,
+        key_scope: TenantKeyScope,
+        label: &str,
+        fail_if_org_exists: bool,
+    ) -> anyhow::Result<(String, TenantApiKeyRecord)> {
         let clean_org = org_id.trim();
         Self::validate_identifier("org_id", clean_org)?;
+        let effective_scope = if workspace_id.is_some() {
+            TenantKeyScope::Agent
+        } else {
+            key_scope
+        };
         let raw_secret = format!(
             "ak_live_{}{}",
             Uuid::new_v4().simple(),
@@ -805,6 +866,7 @@ impl PaasControlPlane {
             agent_id: agent_id.to_string(),
             role: role.to_string(),
             workspace_id,
+            key_scope: effective_scope,
             label: label.to_string(),
             created_at_ms: Utc::now().timestamp_millis(),
         };
@@ -858,6 +920,7 @@ impl PaasControlPlane {
                     "agent_id": k.agent_id,
                     "role": k.role,
                     "workspace_id": k.workspace_id,
+                    "key_scope": k.key_scope,
                     "label": k.label,
                     "created_at_ms": k.created_at_ms
                 })

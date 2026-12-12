@@ -1,15 +1,80 @@
 use super::*;
 
+fn query_param(full_target: &str, key: &str) -> Option<String> {
+    let (_, qs) = full_target.split_once('?')?;
+    for pair in qs.split('&') {
+        if let Some((qk, qv)) = pair.split_once('=') {
+            let trimmed = qv.trim();
+            if qk == key && !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_workspace_id(
+    ctx: &AuthContext,
+    payload: &Value,
+    default_ws: Option<&str>,
+) -> Result<Option<String>, Box<Response>> {
+    let query_ws = query_param(&ctx.full_target, "workspace_id");
+    let body_ws = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator {
+        if let Some(ref key_ws) = ctx.key_workspace_id {
+            let key_ws_trimmed = key_ws.trim();
+            if let Some(ref qw) = query_ws {
+                if qw != key_ws_trimmed {
+                    return Err(Box::new(
+                        GatewayError::Forbidden(format!(
+                            "API key is bound to workspace '{}' and cannot access workspace '{}'",
+                            key_ws_trimmed, qw
+                        ))
+                        .into_response(),
+                    ));
+                }
+            }
+            if let Some(ref bw) = body_ws {
+                if bw != key_ws_trimmed {
+                    return Err(Box::new(
+                        GatewayError::Forbidden(format!(
+                            "API key is bound to workspace '{}' and cannot access workspace '{}'",
+                            key_ws_trimmed, bw
+                        ))
+                        .into_response(),
+                    ));
+                }
+            }
+            return Ok(Some(key_ws_trimmed.to_string()));
+        }
+    }
+
+    Ok(query_ws
+        .or(body_ws)
+        .or_else(|| ctx.bound_ws_id.clone())
+        .or_else(|| default_ws.map(str::to_string)))
+}
+
 pub(super) async fn post_workspaces(
     State(state): State<DaemonState>,
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
     let k = &state.kernel;
     let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
-    let w_org = payload
-        .get("org_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&ctx.org_id);
+    let w_org = if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator {
+        ctx.org_id.as_str()
+    } else {
+        payload
+            .get("org_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&ctx.org_id)
+    };
     let auth_tier = k.paas.get_tenant_plan(&ctx.org_id).await;
     if auth_tier != paas::PlanTier::Community
         && k.paas.get_tenant_plan(w_org).await == paas::PlanTier::Community
@@ -17,10 +82,11 @@ pub(super) async fn post_workspaces(
         let _ = k.paas.set_tenant_plan(w_org, auth_tier).await;
     }
     let allow_local_source = ctx.is_operator || ctx.auth_mode == DaemonAuth::Disabled;
-    let w_id = payload
-        .get("workspace_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let w_id = match resolve_workspace_id(&ctx, &payload, Some("")) {
+        Ok(Some(ws)) => ws,
+        Ok(None) => String::new(),
+        Err(resp) => return *resp,
+    };
     let default_src = if allow_local_source {
         state.default_workspace.to_str().unwrap_or("cloud-sync")
     } else {
@@ -44,7 +110,7 @@ pub(super) async fn post_workspaces(
         .provision_workspace_with_policy(
             k,
             w_org,
-            w_id,
+            &w_id,
             w_src,
             w_branch,
             w_agents,
@@ -108,18 +174,23 @@ pub(super) async fn post_hibernate(
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
     let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
-    let w_org = payload
-        .get("org_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&ctx.org_id);
-    let w_id = payload
-        .get("workspace_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("ws-core");
+    let w_org = if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator {
+        ctx.org_id.as_str()
+    } else {
+        payload
+            .get("org_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&ctx.org_id)
+    };
+    let w_id = match resolve_workspace_id(&ctx, &payload, Some("ws-core")) {
+        Ok(Some(ws)) => ws,
+        Ok(None) => "ws-core".to_string(),
+        Err(resp) => return *resp,
+    };
     match state
         .kernel
         .paas
-        .hibernate_workspace(&state.kernel, w_org, w_id)
+        .hibernate_workspace(&state.kernel, w_org, &w_id)
         .await
     {
         Ok(rec) => json_response(
@@ -139,18 +210,23 @@ pub(super) async fn post_delete(
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
     let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
-    let w_org = payload
-        .get("org_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&ctx.org_id);
-    let w_id = payload
-        .get("workspace_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("ws-core");
+    let w_org = if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator {
+        ctx.org_id.as_str()
+    } else {
+        payload
+            .get("org_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&ctx.org_id)
+    };
+    let w_id = match resolve_workspace_id(&ctx, &payload, Some("ws-core")) {
+        Ok(Some(ws)) => ws,
+        Ok(None) => "ws-core".to_string(),
+        Err(resp) => return *resp,
+    };
     match state
         .kernel
         .paas
-        .delete_workspace(&state.kernel, w_org, w_id)
+        .delete_workspace(&state.kernel, w_org, &w_id)
         .await
     {
         Ok(val) => json_response(StatusCode::OK, val),
@@ -163,18 +239,23 @@ pub(super) async fn post_wake(
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
     let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
-    let w_org = payload
-        .get("org_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&ctx.org_id);
-    let w_id = payload
-        .get("workspace_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("ws-core");
+    let w_org = if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator {
+        ctx.org_id.as_str()
+    } else {
+        payload
+            .get("org_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&ctx.org_id)
+    };
+    let w_id = match resolve_workspace_id(&ctx, &payload, Some("ws-core")) {
+        Ok(Some(ws)) => ws,
+        Ok(None) => "ws-core".to_string(),
+        Err(resp) => return *resp,
+    };
     match state
         .kernel
         .paas
-        .wake_workspace_if_needed(&state.kernel, w_org, w_id)
+        .wake_workspace_if_needed(&state.kernel, w_org, &w_id)
         .await
     {
         Ok((rec, wake_ms)) => json_response(
@@ -194,15 +275,19 @@ pub(super) async fn post_sync_up(
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
     let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
-    let w_org = payload
-        .get("org_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&ctx.org_id);
-    let w_id = payload
-        .get("workspace_id")
-        .and_then(|v| v.as_str())
-        .or(ctx.bound_ws_id.as_deref())
-        .unwrap_or("ws-core");
+    let w_org = if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator {
+        ctx.org_id.as_str()
+    } else {
+        payload
+            .get("org_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&ctx.org_id)
+    };
+    let w_id = match resolve_workspace_id(&ctx, &payload, Some("ws-core")) {
+        Ok(Some(ws)) => ws,
+        Ok(None) => "ws-core".to_string(),
+        Err(resp) => return *resp,
+    };
     let files: Vec<paas::SourceFileEntry> = payload
         .get("files")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -210,7 +295,7 @@ pub(super) async fn post_sync_up(
     match state
         .kernel
         .paas
-        .sync_up_source_bundle(&state.kernel, w_org, w_id, files)
+        .sync_up_source_bundle(&state.kernel, w_org, &w_id, files)
         .await
     {
         Ok(val) => json_response(StatusCode::OK, val),
@@ -230,33 +315,31 @@ pub(super) async fn workspaces_diff(
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
     let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
-    let mut query_org = payload
-        .get("org_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&ctx.org_id)
-        .to_string();
-    let mut query_agent = payload
-        .get("agent_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&ctx.agent_id)
-        .to_string();
-    let mut query_ws = payload
-        .get("workspace_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| ctx.bound_ws_id.clone());
-    if let Some((_, qs)) = ctx.full_target.split_once('?') {
-        for pair in qs.split('&') {
-            if let Some((qk, qv)) = pair.split_once('=') {
-                match qk {
-                    "org_id" if !qv.is_empty() => query_org = qv.to_string(),
-                    "agent_id" if !qv.is_empty() => query_agent = qv.to_string(),
-                    "workspace_id" if !qv.is_empty() => query_ws = Some(qv.to_string()),
-                    _ => {}
-                }
-            }
+    let query_ws = match resolve_workspace_id(&ctx, &payload, None) {
+        Ok(ws) => ws,
+        Err(resp) => return *resp,
+    };
+    let (query_org, query_agent) = if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator {
+        (ctx.org_id.clone(), ctx.agent_id.clone())
+    } else {
+        let mut org = payload
+            .get("org_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&ctx.org_id)
+            .to_string();
+        let mut agent = payload
+            .get("agent_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&ctx.agent_id)
+            .to_string();
+        if let Some(qo) = query_param(&ctx.full_target, "org_id") {
+            org = qo;
         }
-    }
+        if let Some(qa) = query_param(&ctx.full_target, "agent_id") {
+            agent = qa;
+        }
+        (org, agent)
+    };
     match state
         .kernel
         .paas
@@ -278,15 +361,37 @@ pub(super) async fn post_pr(
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
     let payload: Value = serde_json::from_str(ctx.body_str.trim()).unwrap_or_else(|_| json!({}));
-    let p_org = payload
-        .get("org_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&ctx.org_id);
-    let p_agent = payload
-        .get("agent_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&ctx.agent_id);
-    let p_ws = payload.get("workspace_id").and_then(|v| v.as_str());
+    let p_ws = match resolve_workspace_id(&ctx, &payload, None) {
+        Ok(ws) => ws,
+        Err(resp) => return *resp,
+    };
+    let (p_org, p_agent, p_role) = if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator {
+        (
+            ctx.org_id.clone(),
+            ctx.agent_id.clone(),
+            ctx.role.clone(),
+        )
+    } else {
+        (
+            query_param(&ctx.full_target, "org_id")
+                .or_else(|| {
+                    payload
+                        .get("org_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| ctx.org_id.clone()),
+            query_param(&ctx.full_target, "agent_id")
+                .or_else(|| {
+                    payload
+                        .get("agent_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| ctx.agent_id.clone()),
+            ctx.role.clone(),
+        )
+    };
     let p_branch = payload
         .get("branch_name")
         .and_then(|v| v.as_str())
@@ -299,11 +404,18 @@ pub(super) async fn post_pr(
         .get("overwrite_binaries")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let id = AgentIdentity::new(p_org, p_agent, "Aegis Cloud Agent");
+    let id = AgentIdentity::new(&p_org, &p_agent, &p_role);
     match state
         .kernel
         .paas
-        .export_workspace_pr(&state.kernel, &id, p_ws, p_branch, p_title, overwrite_bin)
+        .export_workspace_pr(
+            &state.kernel,
+            &id,
+            p_ws.as_deref(),
+            p_branch,
+            p_title,
+            overwrite_bin,
+        )
         .await
     {
         Ok(val) => {

@@ -44,6 +44,17 @@ pub(super) async fn approver_dispatch(
             json_response(StatusCode::OK, k.paas.approver_status(&target_org).await)
         }
         ("POST", "/v1/approver/email", Some(target_org)) => {
+            let is_org_admin = ctx.key_scope == Some(paas::TenantKeyScope::OrgAdmin)
+                && ctx.key_workspace_id.is_none();
+            if ctx.auth_mode == DaemonAuth::Required && !ctx.is_operator && !is_org_admin {
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({
+                        "error": "Enrolling an approver email requires operator auth or an OrgAdmin API key; Agent runtime keys cannot enroll approvers",
+                        "code": "APPROVER_ORG_ADMIN_REQUIRED"
+                    }),
+                );
+            }
             let org_exists = !k.paas.list_api_keys(Some(&target_org)).await.is_empty()
                 || !k.paas.list_tenants(Some(&target_org)).await.is_empty()
                 || !k

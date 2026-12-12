@@ -240,7 +240,7 @@ impl RelayStore {
                 .devices
                 .iter()
                 .any(|d| d.org_id == org_id && d.is_root && d.revoked_at_ms.is_none());
-            let endorsed_by_existing_root = if let Some(ref cert) = trust_cert {
+            let (endorsed_by_existing_root, endorsed_as_root) = if let Some(ref cert) = trust_cert {
                 if cert.device_id != device_id {
                     bail!("trust_cert device_id does not match registered pubkey");
                 }
@@ -257,9 +257,9 @@ impl RelayStore {
                 if !ok_existing && !ok_self {
                     bail!("trust_cert signature is invalid for org '{}'", org_id);
                 }
-                ok_existing
+                (ok_existing, ok_existing && cert.is_root)
             } else {
-                false
+                (false, false)
             };
             if let Some(existing) = state
                 .devices
@@ -269,17 +269,16 @@ impl RelayStore {
                 if existing.revoked_at_ms.is_some() {
                     bail!("DEVICE_REVOKED: device '{}' has been revoked", device_id);
                 }
-                if requested_is_root == Some(true) && !existing.is_root && !endorsed_by_existing_root
-                {
+                if requested_is_root == Some(true) && !existing.is_root && !endorsed_as_root {
                     bail!(
-                        "ROOT_ENDORSEMENT_REQUIRED: non-root device '{}' cannot escalate to root without endorsement from an active root",
+                        "ROOT_ENDORSEMENT_REQUIRED: non-root device '{}' cannot escalate to root without an active-root-signed trust_cert with is_root=true",
                         device_id
                     );
                 }
                 existing.name = clean_name.to_string();
                 existing.platform = platform.trim().to_string();
                 existing.last_seen_ms = now;
-                if requested_is_root == Some(true) && endorsed_by_existing_root {
+                if endorsed_as_root && requested_is_root != Some(false) {
                     existing.is_root = true;
                 }
                 if let Some(cert) = trust_cert {
@@ -294,6 +293,11 @@ impl RelayStore {
                 bail!(
                     "ROOT_ENDORSEMENT_REQUIRED: org '{}' already has an active root device; new devices must be paired or endorsed by an active root trust_cert",
                     org_id
+                );
+            }
+            if has_active_root && requested_is_root == Some(true) && !endorsed_as_root {
+                bail!(
+                    "ROOT_ENDORSEMENT_REQUIRED: cannot grant root status without an active-root-signed trust_cert with is_root=true"
                 );
             }
 
@@ -313,7 +317,7 @@ impl RelayStore {
             let is_root = if !has_active_root {
                 true
             } else {
-                requested_is_root.unwrap_or(false) && endorsed_by_existing_root
+                endorsed_as_root && requested_is_root != Some(false)
             };
 
             let record = PairedDeviceRecord {

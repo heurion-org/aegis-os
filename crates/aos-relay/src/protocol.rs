@@ -74,6 +74,8 @@ pub struct DeviceTrustCert {
     pub device_name: String,
     pub pubkey_sec1_b64: String,
     pub issuer_device_id: String,
+    #[serde(default)]
+    pub is_root: bool,
     pub issued_at_ms: i64,
     pub sig_b64: String,
 }

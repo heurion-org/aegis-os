@@ -128,6 +128,62 @@ pub const WEBCRYPTO_E2EE_JS: &str = r#"
     return nonce;
   }
 
+  function i64BeBytes(val) {
+    const big = BigInt(val);
+    const buf = new Uint8Array(8);
+    new DataView(buf.buffer).setBigInt64(0, big, false);
+    return buf;
+  }
+
+  function trustCertTranscript(cert, subjectPub) {
+    return encodeTranscript([
+      utf8("aegis-device-cert-v1"),
+      utf8(cert.org_id),
+      utf8(cert.device_id),
+      utf8(cert.device_name),
+      subjectPub,
+      utf8(cert.issuer_device_id),
+      utf8(cert.is_root ? "1" : "0"),
+      i64BeBytes(cert.issued_at_ms),
+    ]);
+  }
+
+  async function verifyTrustCert({ cert, issuerRawPub, expectedOrgId }) {
+    if (!cert || cert.org_id !== expectedOrgId) {
+      throw new Error("DeviceTrustCert org_id mismatch");
+    }
+    validateRawP256(issuerRawPub);
+    const expectedIssuerId = await deviceIdFromRawPub(issuerRawPub);
+    if (cert.issuer_device_id !== expectedIssuerId) {
+      throw new Error("DeviceTrustCert issuer_device_id mismatch");
+    }
+    const subjectPub = b64Decode(cert.pubkey_sec1_b64);
+    validateRawP256(subjectPub);
+    const expectedSubjectId = await deviceIdFromRawPub(subjectPub);
+    if (cert.device_id !== expectedSubjectId) {
+      throw new Error("DeviceTrustCert device_id mismatch");
+    }
+    const issuerEcdsaPub = await subtle.importKey(
+      "raw",
+      issuerRawPub,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    );
+    const sig = b64Decode(cert.sig_b64);
+    const transcript = trustCertTranscript(cert, subjectPub);
+    const ok = await subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      issuerEcdsaPub,
+      sig,
+      transcript
+    );
+    if (!ok) {
+      throw new Error("DeviceTrustCert signature verification failed");
+    }
+    return true;
+  }
+
   function buildAad(orgId, sessionId, from, to, epoch, dirStr, seq, kind) {
     return utf8(
       `aegis-frame-v1|${orgId}|${sessionId}|${from}|${to}|${epoch}|${dirStr}|${seq}|${kind}`
@@ -310,6 +366,7 @@ pub const WEBCRYPTO_E2EE_JS: &str = r#"
 
     let txSeq = 0;
     let lastRxSeq = 0;
+    let rxQueue = Promise.resolve();
     const epoch = accept.epoch;
     const sessionId = state.sessionId;
     const localDeviceId = state.clientDeviceId;
@@ -351,45 +408,50 @@ pub const WEBCRYPTO_E2EE_JS: &str = r#"
           ct: b64Encode(ct),
         };
       },
-      async decryptFrame(frame) {
-        if (frame.v !== 1) throw new Error("Unsupported protocol version");
-        if (frame.session_id !== sessionId) throw new Error("Session mismatch");
-        if (frame.epoch !== epoch) throw new Error("Epoch mismatch");
-        if (frame.dir !== "h2c") throw new Error("Unexpected frame direction");
-        if (frame.from !== peerDeviceId || frame.to !== localDeviceId) {
-          throw new Error("Peer routing mismatch");
-        }
-        if (!Number.isSafeInteger(frame.seq) || frame.seq <= 0) {
-          throw new Error("Invalid frame sequence number");
-        }
-        if (frame.seq <= lastRxSeq) {
-          throw new Error("REPLAY_DETECTED");
-        }
-        const nonce = buildNonce(0x01, frame.epoch, frame.seq);
-        const aad = buildAad(
-          orgId,
-          sessionId,
-          frame.from,
-          frame.to,
-          frame.epoch,
-          frame.dir,
-          frame.seq,
-          frame.kind
-        );
-        const pt = new Uint8Array(
-          await subtle.decrypt(
-            {
-              name: "AES-GCM",
-              iv: nonce,
-              additionalData: aad,
-              tagLength: 128,
-            },
-            rxKey,
-            b64Decode(frame.ct)
-          )
-        );
-        lastRxSeq = frame.seq;
-        return pt;
+      decryptFrame(frame) {
+        const run = async () => {
+          if (frame.v !== 1) throw new Error("Unsupported protocol version");
+          if (frame.session_id !== sessionId) throw new Error("Session mismatch");
+          if (frame.epoch !== epoch) throw new Error("Epoch mismatch");
+          if (frame.dir !== "h2c") throw new Error("Unexpected frame direction");
+          if (frame.from !== peerDeviceId || frame.to !== localDeviceId) {
+            throw new Error("Peer routing mismatch");
+          }
+          if (!Number.isSafeInteger(frame.seq) || frame.seq <= 0) {
+            throw new Error("Invalid frame sequence number");
+          }
+          if (!(frame.seq > lastRxSeq)) {
+            throw new Error("REPLAY_DETECTED");
+          }
+          const nonce = buildNonce(0x01, frame.epoch, frame.seq);
+          const aad = buildAad(
+            orgId,
+            sessionId,
+            frame.from,
+            frame.to,
+            frame.epoch,
+            frame.dir,
+            frame.seq,
+            frame.kind
+          );
+          const pt = new Uint8Array(
+            await subtle.decrypt(
+              {
+                name: "AES-GCM",
+                iv: nonce,
+                additionalData: aad,
+                tagLength: 128,
+              },
+              rxKey,
+              b64Decode(frame.ct)
+            )
+          );
+          lastRxSeq = Math.max(lastRxSeq, frame.seq);
+          return pt;
+        };
+        const p = rxQueue.then(run, run);
+        rxQueue = p.then(() => {}, () => {});
+        return p;
       },
     };
   }
@@ -458,6 +520,7 @@ pub const WEBCRYPTO_E2EE_JS: &str = r#"
     exportRawPublicKey,
     initiateHandshake,
     completeHandshake,
+    verifyTrustCert,
     decryptHandoffCore,
     signPairClaim,
   };
@@ -1201,41 +1264,58 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
     ws.onopen = sendClientHello;
 
-    ws.onmessage = async (ev) => {
-      const env = JSON.parse(ev.data);
+    let rxQueue = Promise.resolve();
+    ws.onmessage = (ev) => {
+      let env;
+      try {
+        env = JSON.parse(ev.data);
+      } catch (_err) {
+        return;
+      }
       if (env.envelope === "handshake" && env.handshake === "server_hello") {
-        if (activeCipher || handshakeInFlight || !hs || !hs.state) {
-          return;
-        }
-        handshakeInFlight = true;
-        try {
-          const cipher = await AegisE2ee.completeHandshake({
-            state: hs.state,
-            accept: env,
-            hostRawPub: AegisE2ee.b64Decode(hostPubB64),
-            orgId,
-          });
-          hs.state = null;
-          hs = null;
-          activeCipher = cipher;
-          setConnBadge("E2EE Active", "ok");
-          document.getElementById("prompt-bar").style.display =
-            activeCipher.grantedMode === "interact" ? "flex" : "none";
-        } finally {
-          handshakeInFlight = false;
-        }
-      } else if (env.envelope === "encrypted" && activeCipher) {
-        const pt = await activeCipher.decryptFrame(env);
-        const payload = JSON.parse(AegisE2ee.decoder.decode(pt));
-        if (payload.type === "pty_replay" || payload.type === "pty_out") {
-          const text = stripAnsi(AegisE2ee.decoder.decode(AegisE2ee.b64Decode(payload.data_b64)));
-          appendLog("terminal-log", text);
-          appendLog("timeline-log", text);
-        } else if (payload.type === "sideband_diff") {
-          document.getElementById("diff-log").textContent = payload.unified_diff || "(no diff)";
-        } else if (payload.type === "sideband_event") {
-          appendLog("timeline-log", `[${payload.kind}] ${payload.summary}\n`);
-        }
+        rxQueue = rxQueue.then(async () => {
+          if (activeCipher || handshakeInFlight || !hs || !hs.state) {
+            return;
+          }
+          handshakeInFlight = true;
+          try {
+            const cipher = await AegisE2ee.completeHandshake({
+              state: hs.state,
+              accept: env,
+              hostRawPub: AegisE2ee.b64Decode(hostPubB64),
+              orgId,
+            });
+            hs.state = null;
+            hs = null;
+            activeCipher = cipher;
+            setConnBadge("E2EE Active", "ok");
+            document.getElementById("prompt-bar").style.display =
+              activeCipher.grantedMode === "interact" ? "flex" : "none";
+          } catch (err) {
+            appendLog("timeline-log", `[e2ee:handshake_error] ${err && err.message ? err.message : err}\n`);
+          } finally {
+            handshakeInFlight = false;
+          }
+        });
+      } else if (env.envelope === "encrypted") {
+        rxQueue = rxQueue.then(async () => {
+          if (!activeCipher) return;
+          try {
+            const pt = await activeCipher.decryptFrame(env);
+            const payload = JSON.parse(AegisE2ee.decoder.decode(pt));
+            if (payload.type === "pty_replay" || payload.type === "pty_out") {
+              const text = stripAnsi(AegisE2ee.decoder.decode(AegisE2ee.b64Decode(payload.data_b64)));
+              appendLog("terminal-log", text);
+              appendLog("timeline-log", text);
+            } else if (payload.type === "sideband_diff") {
+              document.getElementById("diff-log").textContent = payload.unified_diff || "(no diff)";
+            } else if (payload.type === "sideband_event") {
+              appendLog("timeline-log", `[${payload.kind}] ${payload.summary}\n`);
+            }
+          } catch (err) {
+            appendLog("timeline-log", `[e2ee:rx_error] ${err && err.message ? err.message : err}\n`);
+          }
+        });
       } else if (env.envelope === "control") {
         appendLog("timeline-log", `[relay:${env.control}]\n`);
         if (env.control === "peer_joined" && env.role === "host" && !activeCipher) {

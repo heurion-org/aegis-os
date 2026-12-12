@@ -110,6 +110,30 @@ pub(crate) fn requested_org(target: &str, body: &str) -> Option<String> {
     requested_orgs(target, body).into_iter().next()
 }
 
+/// Every `workspace_id` a request asks to act on, from all `workspace_id` query parameters and
+/// the JSON body `workspace_id` field.
+pub(crate) fn requested_workspaces(target: &str, body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some((_, qs)) = target.split_once('?') {
+        for pair in qs.split('&') {
+            if let Some(("workspace_id", v)) = pair.split_once('=') {
+                let decoded = v.trim();
+                if !decoded.is_empty() {
+                    out.push(decoded.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
+        if let Some(w) = v.get("workspace_id").and_then(|w| w.as_str()).map(str::trim) {
+            if !w.is_empty() {
+                out.push(w.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone)]
 pub(crate) struct AuthContext {
     pub full_target: String,
@@ -122,6 +146,8 @@ pub(crate) struct AuthContext {
     pub bound_ws_path: Option<PathBuf>,
     pub is_operator: bool,
     pub key_org: Option<String>,
+    pub key_scope: Option<paas::TenantKeyScope>,
+    pub key_workspace_id: Option<String>,
     pub scoped_ticket: Option<paas::ScopedEscalationTicket>,
     pub auth_mode: DaemonAuth,
 }
@@ -359,6 +385,8 @@ pub(super) async fn guard_and_auth_middleware(
     .any(|cred| paas::PaasControlPlane::secrets_match(cred, &operator_secret));
 
     let mut key_org: Option<String> = None;
+    let mut key_scope: Option<paas::TenantKeyScope> = None;
+    let mut key_workspace_id: Option<String> = None;
     let mut scoped_ticket: Option<paas::ScopedEscalationTicket> = None;
     let mut identity_mismatch: Option<String> = None;
     let mut workspace_mismatch: Option<String> = None;
@@ -381,6 +409,8 @@ pub(super) async fn guard_and_auth_middleware(
             }
         } else if let Some(key_rec) = k.paas.authenticate_token(token_hdr).await {
             key_org = Some(key_rec.org_id.clone());
+            key_scope = Some(key_rec.key_scope);
+            key_workspace_id = key_rec.workspace_id.clone();
             org_id = key_rec.org_id;
             if let Some(hdr_agent) = headers
                 .get("x-aegis-agent")
@@ -672,6 +702,19 @@ pub(super) async fn guard_and_auth_middleware(
                     .find(|req| req != own)
                     .map(|req| format!("API key for org '{}' cannot access org '{}'", own, req))
             })
+            .or_else(|| {
+                key_workspace_id.as_deref().and_then(|bound_ws| {
+                    requested_workspaces(&full_target, &body_str)
+                        .into_iter()
+                        .find(|req_ws| req_ws.trim() != bound_ws.trim())
+                        .map(|req_ws| {
+                            format!(
+                                "API key is bound to workspace '{}' and cannot access workspace '{}'",
+                                bound_ws, req_ws
+                            )
+                        })
+                })
+            })
             .or(workspace_mismatch)
     };
 
@@ -722,6 +765,8 @@ pub(super) async fn guard_and_auth_middleware(
         bound_ws_path,
         is_operator,
         key_org,
+        key_scope,
+        key_workspace_id,
         scoped_ticket,
         auth_mode,
     });
