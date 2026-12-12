@@ -1149,6 +1149,7 @@ pub(crate) fn seed_agent_home(host_home: &Path, agent_home: &Path) -> anyhow::Re
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn collect_configs(
     host_home: &Path,
     agent_home: &Path,
@@ -1204,6 +1205,7 @@ pub(super) fn collect_configs(
     Ok(mounts)
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn collect_project_configs(project: &Path, shadow: &Path) -> anyhow::Result<Vec<FdMount>> {
     if aos_core::ablated("config_overmount") {
         return Ok(Vec::new());
@@ -1244,6 +1246,7 @@ pub(super) fn collect_project_configs(project: &Path, shadow: &Path) -> anyhow::
     Ok(mounts)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn collect_state_dirs(host_home: &Path) -> anyhow::Result<Vec<FdMount>> {
     let mut mounts = Vec::new();
     for rel in PERSISTED_AGENT_STATE_DIRS {
@@ -1258,6 +1261,7 @@ pub(super) fn collect_state_dirs(host_home: &Path) -> anyhow::Result<Vec<FdMount
     Ok(mounts)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn collect_toolchains(host_home: &Path) -> anyhow::Result<Vec<FdMount>> {
     let mut mounts = Vec::new();
     // Only expose the parts of a toolchain that are needed to run tools. In particular do not
@@ -1312,6 +1316,7 @@ pub(super) fn collect_toolchains(host_home: &Path) -> anyhow::Result<Vec<FdMount
     Ok(mounts)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_semver_tuple(ver: &str) -> (u64, u64, u64, String) {
     let trimmed = ver.trim().trim_start_matches('v');
     let mut parts = trimmed.split('.');
@@ -1331,6 +1336,7 @@ fn parse_semver_tuple(ver: &str) -> (u64, u64, u64, String) {
     (major, minor, patch, ver.to_string())
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn resolve_nvm_node_bin(host_home: &Path, host_path: Option<&str>) -> Option<String> {
     let node_versions_dir = host_home.join(".nvm/versions/node");
     if !node_versions_dir.is_dir() {
@@ -1391,6 +1397,7 @@ pub(super) fn resolve_nvm_node_bin(host_home: &Path, host_path: Option<&str>) ->
         .map(|ver| format!("{TOOLCHAIN_STAGE}/nvm/versions/node/{ver}/bin"))
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn resolve_toolchain_path_entries(
     host_home: &Path,
     host_path: Option<&str>,
@@ -1641,6 +1648,7 @@ exit 126
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn dependency_mounts(project: &Path, shadow: &Path) -> anyhow::Result<Vec<FdMount>> {
     let mut mounts = Vec::new();
     for dep in ["node_modules", ".venv", "venv"] {
@@ -1664,6 +1672,7 @@ pub(super) fn dependency_mounts(project: &Path, shadow: &Path) -> anyhow::Result
     Ok(mounts)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn nixos_mounts() -> anyhow::Result<Vec<FdMount>> {
     let mut mounts = Vec::new();
     let current = Path::new("/run/current-system");
@@ -1673,6 +1682,7 @@ pub(super) fn nixos_mounts() -> anyhow::Result<Vec<FdMount>> {
     Ok(mounts)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn resolv_conf_mounts() -> anyhow::Result<Vec<FdMount>> {
     // systemd-resolved / NetworkManager often make /etc/resolv.conf a symlink into /run.
     // /run is replaced by a tmpfs, so re-expose the target directory at the same path.

@@ -1677,6 +1677,7 @@ pub(crate) fn agent_doctor(host_home: &Path, agent: &str, runtime_dir: &Path) ->
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn agent_mounts(
     host_home: &Path,
     command: &mut [String],

@@ -36,8 +36,10 @@ use aos_vfs::CoWWorkspace;
 use anyhow::{bail, Context};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(any(target_os = "linux", test))]
 use std::fs::File;
 use std::io::{self, IsTerminal, Write};
+#[cfg(any(target_os = "linux", test))]
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -94,9 +96,13 @@ fn current_launcher_process_info() -> (u32, Option<u64>) {
 use staging::*;
 pub(crate) use staging::{ConfinedMcpTransport, install_git_shim, rewrite_hermes_config_for_l7, rewrite_opencode_config_for_l7, seed_agent_home, stage_confined_mcp_configs};
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) const STAGE_ROOT: &str = "/run/aegis";
+#[cfg(any(target_os = "linux", test))]
 pub(super) const HOST_STAGE: &str = "/run/aegis/host";
+#[cfg(any(target_os = "linux", test))]
 pub(super) const AGENT_STAGE: &str = "/run/aegis/agent";
+#[cfg(any(target_os = "linux", test))]
 pub(super) const TOOLCHAIN_STAGE: &str = "/run/aegis/toolchain";
 
 /// Sensitive agent configuration files that must stay host-owned and read-only in the sandbox.
@@ -189,6 +195,7 @@ pub(super) const SEEDED_AGENT_FILES: &[&str] = &[
 /// Runtime state that must survive across sessions (conversation history, todos).
 /// Note: `.local/share/opencode` is intentionally excluded because it stores plaintext API keys
 /// in `auth.json` and `opencode.db`; `seed_agent_home` seeds a placeholder-sanitized copy instead.
+#[cfg(target_os = "linux")]
 pub(super) const PERSISTED_AGENT_STATE_DIRS: &[&str] = &[
     ".claude/projects",
     ".claude/todos",
@@ -251,6 +258,7 @@ pub(super) const SEED_SKIP_NAMES: &[&str] = &[
 
 pub(super) const MAX_SEED_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) struct FdMount {
     pub(super) file: File,
     pub(super) dest: PathBuf,
@@ -370,12 +378,15 @@ pub(super) struct ExitTelemetryContext {
 }
 
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) struct LauncherPlan {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) bwrap: PathBuf,
     pub(super) project: PathBuf,
     pub(super) host_name: String,
     pub(super) fds: Vec<FdMount>,
     pub(super) network_shared: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     project_readonly: bool,
     command: Vec<String>,
     session_id: String,
@@ -383,6 +394,7 @@ pub(super) struct LauncherPlan {
     toolchain_paths: Vec<String>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn push_dir_chain(args: &mut Vec<String>, path: &Path) {
     let mut chain: Vec<&Path> = path.ancestors().collect();
     chain.reverse();
@@ -395,6 +407,7 @@ pub(super) fn push_dir_chain(args: &mut Vec<String>, path: &Path) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn mask_sensitive_host_paths(args: &mut Vec<String>) {
     const SENSITIVE_PATHS: &[&str] = &[
         "/etc/shadow",
@@ -457,6 +470,7 @@ pub(super) fn mask_sensitive_host_paths(args: &mut Vec<String>) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl LauncherPlan {
     fn linux_args(&self) -> Vec<String> {
         let mut args = vec![
@@ -622,6 +636,7 @@ impl LauncherPlan {
             .any(|m| m.dest == self.project.join(".git"))
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn mount_fds(&self) -> Vec<libc::c_int> {
         self.fds.iter().map(|m| m.file.as_raw_fd()).collect()
     }
@@ -633,6 +648,7 @@ pub(crate) fn host_home() -> anyhow::Result<PathBuf> {
         .context("HOME is not set; cannot locate agent configuration")
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn fd_mount(path: &Path, dest: impl Into<PathBuf>, readonly: bool) -> anyhow::Result<FdMount> {
     let file = File::open(path)
         .with_context(|| format!("opening {} for sandbox mount", path.display()))?;
@@ -657,6 +673,7 @@ pub(super) fn fd_mount(path: &Path, dest: impl Into<PathBuf>, readonly: bool) ->
 }
 
 
+#[cfg(target_os = "linux")]
 pub(super) fn git_view(
     host_project: &Path,
     shadow_root: &Path,

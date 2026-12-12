@@ -25,7 +25,9 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const CONTROL_DIR_IN_SANDBOX: &str = "/run/aegis/control";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const CONTROL_SOCKET_IN_SANDBOX: &str = "/run/aegis/control/control.sock";
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BROKER_CONNECTIONS: usize = 256;
@@ -86,6 +88,7 @@ pub(crate) struct BrokerState {
 }
 
 pub struct SessionBroker {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub control_dir: PathBuf,
     pub socket_path: PathBuf,
     pub agent_token: String,

@@ -211,6 +211,7 @@ pub(super) struct EgressGuard {
     pub(super) handle: Option<tokio::task::JoinHandle<()>>,
     pub(super) cred_watch_handle: Option<tokio::task::JoinHandle<()>>,
     pub(super) sock: Option<PathBuf>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) egress_dir: PathBuf,
     pub(super) temp_dir: Option<PathBuf>,
 }
@@ -232,11 +233,13 @@ impl Drop for EgressGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) struct PreviewGuard {
     pub(super) handles: Vec<tokio::task::JoinHandle<()>>,
     pub(super) dir: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for PreviewGuard {
     fn drop(&mut self) {
         for handle in self.handles.drain(..) {
