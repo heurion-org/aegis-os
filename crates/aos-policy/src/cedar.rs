@@ -72,7 +72,10 @@ pub struct CedarPolicySet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CedarToken {
     Ident(String),
-    Str(String),
+    Str {
+        value: String,
+        like_pattern: String,
+    },
     LParen,
     RParen,
     LBrace,
@@ -128,6 +131,7 @@ fn tokenize_cedar(src: &str) -> anyhow::Result<Vec<CedarToken>> {
         if ch == '"' {
             i += 1;
             let mut out = String::new();
+            let mut like_pattern = String::new();
             let mut closed = false;
             while i < chars.len() {
                 let c = chars[i];
@@ -143,23 +147,51 @@ fn tokenize_cedar(src: &str) -> anyhow::Result<Vec<CedarToken>> {
                         .copied()
                         .context("Unterminated escape in Cedar string literal")?;
                     match esc {
-                        '"' => out.push('"'),
-                        '\\' => out.push('\\'),
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        other => out.push(other),
+                        '"' => {
+                            out.push('"');
+                            like_pattern.push('"');
+                        }
+                        '\\' => {
+                            out.push('\\');
+                            like_pattern.push('\\');
+                            like_pattern.push('\\');
+                        }
+                        'n' => {
+                            out.push('\n');
+                            like_pattern.push('\n');
+                        }
+                        'r' => {
+                            out.push('\r');
+                            like_pattern.push('\r');
+                        }
+                        't' => {
+                            out.push('\t');
+                            like_pattern.push('\t');
+                        }
+                        '*' => {
+                            out.push('*');
+                            like_pattern.push('\\');
+                            like_pattern.push('*');
+                        }
+                        other => {
+                            out.push(other);
+                            like_pattern.push(other);
+                        }
                     }
                     i += 1;
                 } else {
                     out.push(c);
+                    like_pattern.push(c);
                     i += 1;
                 }
             }
             if !closed {
                 anyhow::bail!("Unterminated string literal in Cedar policy");
             }
-            tokens.push(CedarToken::Str(out));
+            tokens.push(CedarToken::Str {
+                value: out,
+                like_pattern,
+            });
             continue;
         }
         if let Some(&next) = chars.get(i + 1) {
@@ -240,7 +272,14 @@ impl<'a> CedarParser<'a> {
 
     fn expect_str_value(&mut self) -> anyhow::Result<String> {
         match self.next()? {
-            CedarToken::Str(s) => Ok(s.clone()),
+            CedarToken::Str { value, .. } => Ok(value.clone()),
+            other => anyhow::bail!("Expected string literal in Cedar policy, found {:?}", other),
+        }
+    }
+
+    fn expect_like_pattern_value(&mut self) -> anyhow::Result<String> {
+        match self.next()? {
+            CedarToken::Str { like_pattern, .. } => Ok(like_pattern.clone()),
             other => anyhow::bail!("Expected string literal in Cedar policy, found {:?}", other),
         }
     }
@@ -270,10 +309,13 @@ impl<'a> CedarParser<'a> {
         }
         if matches!(self.peek(), Some(CedarToken::EqEq)) {
             self.pos += 1;
-            if let Some(CedarToken::Str(_)) = self.peek() {
+            if let Some(CedarToken::Str { .. }) = self.peek() {
                 return Ok((None, vec![self.expect_str_value()?]));
             }
             let ty = self.expect_ident_value()?;
+            if ty != "Agent" {
+                anyhow::bail!("Unsupported principal entity type '{}'", ty);
+            }
             self.expect(&CedarToken::ColonColon)?;
             let id = self.expect_str_value()?;
             return Ok((Some(ty), vec![id]));
@@ -302,6 +344,9 @@ impl<'a> CedarParser<'a> {
                 return Ok((Some("Agent".to_string()), ids));
             }
             let ty = self.expect_ident_value()?;
+            if ty != "Agent" {
+                anyhow::bail!("Unsupported principal entity type '{}'", ty);
+            }
             self.expect(&CedarToken::ColonColon)?;
             let id = self.expect_str_value()?;
             return Ok((Some(ty), vec![id]));
@@ -365,16 +410,17 @@ impl<'a> CedarParser<'a> {
         }
         if matches!(self.peek(), Some(CedarToken::EqEq)) {
             self.pos += 1;
-            if matches!(self.peek(), Some(CedarToken::Str(_))) {
-                return Ok((None, Some(self.expect_str_value()?)));
+            if matches!(self.peek(), Some(CedarToken::Str { .. })) {
+                let exact = escape_cedar_like_literal(&self.expect_str_value()?);
+                return Ok((None, Some(exact)));
             }
             let rt = self.expect_ident_value()?;
             self.expect(&CedarToken::ColonColon)?;
-            let id = self.expect_str_value()?;
+            let id = escape_cedar_like_literal(&self.expect_str_value()?);
             return Ok((Some(rt), Some(id)));
         }
         if self.consume_ident("like") {
-            let pat = self.expect_str_value()?;
+            let pat = self.expect_like_pattern_value()?;
             return Ok((None, Some(pat)));
         }
         anyhow::bail!("Unsupported 'resource' clause syntax: {:?}", self.peek());
@@ -382,7 +428,7 @@ impl<'a> CedarParser<'a> {
 
     fn parse_operand(&mut self) -> anyhow::Result<CedarOperand> {
         match self.next()?.clone() {
-            CedarToken::Str(s) => Ok(CedarOperand::Literal(s)),
+            CedarToken::Str { value, .. } => Ok(CedarOperand::Literal(value)),
             CedarToken::Ident(root) => {
                 if (root == "true" || root == "false")
                     && !matches!(self.peek(), Some(CedarToken::Dot))
@@ -466,7 +512,7 @@ impl<'a> CedarParser<'a> {
             return Ok(CedarExpr::Ne(lhs, rhs));
         }
         if self.consume_ident("like") {
-            let pat = self.expect_str_value()?;
+            let pat = self.expect_like_pattern_value()?;
             return Ok(CedarExpr::Like(lhs, pat));
         }
         anyhow::bail!(
@@ -610,21 +656,142 @@ fn resolve_cedar_operand<'a>(
     }
 }
 
-fn eval_cedar_expr(expr: &CedarExpr, ctx: &PolicyContext) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriBool {
+    True,
+    False,
+    Indeterminate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LikeToken {
+    Wildcard,
+    Literal(char),
+}
+
+fn escape_cedar_like_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == '\\' || ch == '*' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn compile_cedar_like_pattern(pattern: &str) -> Vec<LikeToken> {
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' => tokens.push(LikeToken::Wildcard),
+            '\\' => match chars.next() {
+                Some(esc) => tokens.push(LikeToken::Literal(esc)),
+                None => tokens.push(LikeToken::Literal('\\')),
+            },
+            other => tokens.push(LikeToken::Literal(other)),
+        }
+    }
+    tokens
+}
+
+fn cedar_like_matches(pattern: &str, value: &str) -> bool {
+    let pat = compile_cedar_like_pattern(pattern);
+    let val: Vec<char> = value.chars().collect();
+    let (mut pi, mut vi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut match_vi = 0usize;
+    while vi < val.len() {
+        if pi < pat.len() && matches!(pat[pi], LikeToken::Literal(c) if c == val[vi]) {
+            pi += 1;
+            vi += 1;
+        } else if pi < pat.len() && pat[pi] == LikeToken::Wildcard {
+            star_pi = Some(pi);
+            match_vi = vi;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_vi += 1;
+            vi = match_vi;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == LikeToken::Wildcard {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn eval_cedar_expr(expr: &CedarExpr, ctx: &PolicyContext) -> TriBool {
     match expr {
-        CedarExpr::And(a, b) => eval_cedar_expr(a, ctx) && eval_cedar_expr(b, ctx),
-        CedarExpr::Or(a, b) => eval_cedar_expr(a, ctx) || eval_cedar_expr(b, ctx),
-        CedarExpr::Not(inner) => !eval_cedar_expr(inner, ctx),
-        CedarExpr::Eq(lhs, rhs) => matches!(
-            (resolve_cedar_operand(lhs, ctx), resolve_cedar_operand(rhs, ctx)),
-            (Some(a), Some(b)) if a.as_ref() == b.as_ref()
-        ),
-        CedarExpr::Ne(lhs, rhs) => matches!(
-            (resolve_cedar_operand(lhs, ctx), resolve_cedar_operand(rhs, ctx)),
-            (Some(a), Some(b)) if a.as_ref() != b.as_ref()
-        ),
-        CedarExpr::Like(lhs, pat) => resolve_cedar_operand(lhs, ctx)
-            .is_some_and(|v| AegisPolicyKernel::matches_pattern(pat, v.as_ref())),
+        CedarExpr::And(a, b) => match (eval_cedar_expr(a, ctx), eval_cedar_expr(b, ctx)) {
+            (TriBool::False, _) | (_, TriBool::False) => TriBool::False,
+            (TriBool::True, TriBool::True) => TriBool::True,
+            _ => TriBool::Indeterminate,
+        },
+        CedarExpr::Or(a, b) => match (eval_cedar_expr(a, ctx), eval_cedar_expr(b, ctx)) {
+            (TriBool::True, _) | (_, TriBool::True) => TriBool::True,
+            (TriBool::False, TriBool::False) => TriBool::False,
+            _ => TriBool::Indeterminate,
+        },
+        CedarExpr::Not(inner) => match eval_cedar_expr(inner, ctx) {
+            TriBool::True => TriBool::False,
+            TriBool::False => TriBool::True,
+            TriBool::Indeterminate => TriBool::Indeterminate,
+        },
+        CedarExpr::Eq(lhs, rhs) => {
+            match (resolve_cedar_operand(lhs, ctx), resolve_cedar_operand(rhs, ctx)) {
+                (Some(a), Some(b)) => {
+                    if a.as_ref() == b.as_ref() {
+                        TriBool::True
+                    } else {
+                        TriBool::False
+                    }
+                }
+                _ => TriBool::Indeterminate,
+            }
+        }
+        CedarExpr::Ne(lhs, rhs) => {
+            match (resolve_cedar_operand(lhs, ctx), resolve_cedar_operand(rhs, ctx)) {
+                (Some(a), Some(b)) => {
+                    if a.as_ref() != b.as_ref() {
+                        TriBool::True
+                    } else {
+                        TriBool::False
+                    }
+                }
+                _ => TriBool::Indeterminate,
+            }
+        }
+        CedarExpr::Like(lhs, pat) => match resolve_cedar_operand(lhs, ctx) {
+            Some(v) => {
+                if cedar_like_matches(pat, v.as_ref()) {
+                    TriBool::True
+                } else {
+                    TriBool::False
+                }
+            }
+            None => TriBool::Indeterminate,
+        },
+    }
+}
+
+fn eval_cedar_guard(cond: &CedarCondition, effect: CedarEffect, ctx: &PolicyContext) -> bool {
+    match (effect, cond) {
+        (CedarEffect::Permit, CedarCondition::When(expr)) => {
+            eval_cedar_expr(expr, ctx) == TriBool::True
+        }
+        (CedarEffect::Permit, CedarCondition::Unless(expr)) => {
+            eval_cedar_expr(expr, ctx) == TriBool::False
+        }
+        (CedarEffect::Forbid, CedarCondition::When(expr)) => {
+            eval_cedar_expr(expr, ctx) == TriBool::True
+        }
+        (CedarEffect::Forbid, CedarCondition::Unless(expr)) => {
+            eval_cedar_expr(expr, ctx) != TriBool::True
+        }
     }
 }
 
@@ -769,29 +936,20 @@ impl CedarPolicySet {
         }
         if let Some(ref req_rt) = rule.resource_type {
             let explicit_rt = ctx.metadata.get("resource_type").and_then(|v| v.as_str());
-            let effective_rt = explicit_rt.or_else(|| infer_builtin_resource_type(&ctx.action));
+            let effective_rt = infer_builtin_resource_type(&ctx.action).or(explicit_rt);
             match effective_rt {
                 Some(rt) if rt == req_rt.as_str() => {}
                 _ => return false,
             }
         }
         if let Some(ref pat) = rule.resource_pattern {
-            if !AegisPolicyKernel::matches_pattern(pat, &ctx.target_resource) {
+            if !cedar_like_matches(pat, &ctx.target_resource) {
                 return false;
             }
         }
         for cond in &rule.conditions {
-            match cond {
-                CedarCondition::When(expr) => {
-                    if !eval_cedar_expr(expr, ctx) {
-                        return false;
-                    }
-                }
-                CedarCondition::Unless(expr) => {
-                    if eval_cedar_expr(expr, ctx) {
-                        return false;
-                    }
-                }
+            if !eval_cedar_guard(cond, rule.effect, ctx) {
+                return false;
             }
         }
         true
@@ -932,5 +1090,146 @@ mod tests {
         assert!(CedarPolicySet::try_parse(&bangs).is_err());
         let parsed = CedarPolicySet::parse(&bangs);
         assert!(parsed.parse_error.is_some());
+    }
+
+    #[test]
+    fn builtin_action_resource_type_cannot_be_overridden_by_metadata() {
+        let policies = CedarPolicySet::try_parse(
+            r#"
+            forbid(
+                principal is Agent,
+                action == Action::"fs_read",
+                resource is WorkspaceResource
+            ) when {
+                resource.path like "/secret/*"
+            };
+            "#,
+        )
+        .unwrap();
+
+        let ctx = PolicyContext {
+            principal: AgentIdentity::new("acme", "agent-1", "Coder"),
+            action: "fs_read".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "/secret/key.txt".to_string(),
+            metadata: json!({ "resource_type": "SpoofedType" }),
+        };
+        assert!(
+            policies.find_custom_forbid(&ctx).is_some(),
+            "metadata.resource_type must not evade Cedar forbid on built-in actions"
+        );
+    }
+
+    #[test]
+    fn negated_indeterminate_comparison_fails_closed() {
+        let agent = AgentIdentity::new("acme", "agent-1", "Coder");
+        let absent_ctx = PolicyContext {
+            principal: agent,
+            action: "custom_op".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "item".to_string(),
+            metadata: json!({}),
+        };
+
+        let when_not_ne = CedarPolicySet::try_parse(
+            r#"
+            permit(principal is Agent, action == Action::"custom_op", resource)
+            when { !(context.tier != "blocked") };
+            "#,
+        )
+        .unwrap();
+        assert!(
+            when_not_ne.find_permit(&absent_ctx).is_none(),
+            "!(a != b) must stay Indeterminate and fail closed when attribute is absent"
+        );
+
+        let unless_ne = CedarPolicySet::try_parse(
+            r#"
+            permit(principal is Agent, action == Action::"custom_op", resource)
+            unless { context.tier != "ok" };
+            "#,
+        )
+        .unwrap();
+        assert!(
+            unless_ne.find_permit(&absent_ctx).is_none(),
+            "permit ... unless {{ missing != x }} must fail closed"
+        );
+
+        let forbid_unless_eq = CedarPolicySet::try_parse(
+            r#"
+            forbid(principal is Agent, action == Action::"custom_op", resource)
+            unless { context.mfa == "verified" };
+            "#,
+        )
+        .unwrap();
+        assert!(
+            forbid_unless_eq.find_custom_forbid(&absent_ctx).is_some(),
+            "forbid ... unless {{ missing == x }} must fail closed and forbid"
+        );
+
+        let present_ctx = PolicyContext {
+            metadata: json!({ "tier": "blocked", "mfa": "verified" }),
+            ..absent_ctx
+        };
+        assert!(when_not_ne.find_permit(&present_ctx).is_some());
+        assert!(forbid_unless_eq.find_custom_forbid(&present_ctx).is_none());
+    }
+
+    #[test]
+    fn cedar_like_preserves_escaped_asterisk_and_drops_question_wildcard() {
+        let policies = CedarPolicySet::try_parse(
+            r#"
+            permit(
+                principal is Agent,
+                action == Action::"custom_op",
+                resource like "/files/a\*b/c?d"
+            ) when {
+                context.tag like "v\\*1"
+            };
+            "#,
+        )
+        .unwrap();
+
+        let agent = AgentIdentity::new("acme", "agent-1", "Coder");
+        let make_ctx = |res: &str, tag: &str| PolicyContext {
+            principal: agent.clone(),
+            action: "custom_op".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: res.to_string(),
+            metadata: json!({ "tag": tag }),
+        };
+
+        assert!(policies
+            .find_permit(&make_ctx("/files/a*b/c?d", "v\\x1"))
+            .is_some());
+        assert!(policies
+            .find_permit(&make_ctx("/files/axb/c?d", "v\\x1"))
+            .is_none());
+        assert!(policies
+            .find_permit(&make_ctx("/files/a*b/cXd", "v\\x1"))
+            .is_none());
+        assert!(policies
+            .find_permit(&make_ctx("/files/a*b/c?d", "vx1"))
+            .is_none());
+    }
+
+    #[test]
+    fn principal_eq_and_in_reject_non_agent_types() {
+        assert!(CedarPolicySet::try_parse(
+            r#"permit(principal == User::"alice", action, resource);"#,
+        )
+        .is_err());
+        assert!(CedarPolicySet::try_parse(
+            r#"permit(principal in Group::"admins", action, resource);"#,
+        )
+        .is_err());
+        assert!(CedarPolicySet::try_parse(
+            r#"permit(principal == Agent::"alice", action, resource);"#,
+        )
+        .is_ok());
+        assert!(CedarPolicySet::try_parse(
+            r#"permit(principal in Agent::"alice", action, resource);"#,
+        )
+        .is_ok());
     }
 }

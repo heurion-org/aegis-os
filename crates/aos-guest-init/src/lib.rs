@@ -473,6 +473,336 @@ struct GuestRuntimeState {
     shutdown: Arc<Notify>,
 }
 
+struct PreparedBgJobLogs {
+    out_file: std::fs::File,
+    err_file: std::fs::File,
+    bg_dir: PathBuf,
+    tmp_out_name: String,
+    tmp_err_name: String,
+    #[cfg(unix)]
+    bg_dir_fd: std::os::fd::OwnedFd,
+}
+
+impl PreparedBgJobLogs {
+    #[cfg(unix)]
+    fn open_anchored(home_dir: &Path, tag: &str) -> std::io::Result<Self> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let bg_dir = home_dir.join("bg_jobs");
+        let c_home = CString::new(home_dir.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "home_dest contains interior NUL byte",
+            )
+        })?;
+        // SAFETY: `c_home` is a valid NUL-terminated path string.
+        let home_raw = unsafe {
+            libc::open(
+                c_home.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if home_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `home_raw` is a newly opened valid directory fd.
+        let home_fd = unsafe { OwnedFd::from_raw_fd(home_raw) };
+
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `home_fd` is a valid directory fd and `c"bg_jobs"` is a NUL-terminated literal.
+        let mut bg_raw = unsafe { libc::openat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), flags) };
+        if bg_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                // SAFETY: `home_fd` is a valid directory fd and `c"bg_jobs"` is a NUL-terminated literal.
+                let mk = unsafe { libc::mkdirat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), 0o700) };
+                if mk < 0 {
+                    let mk_err = std::io::Error::last_os_error();
+                    if mk_err.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(mk_err);
+                    }
+                }
+                // SAFETY: `home_fd` is a valid directory fd and `c"bg_jobs"` is a NUL-terminated literal.
+                bg_raw = unsafe { libc::openat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), flags) };
+            }
+        }
+        if bg_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink or non-directory at '{}'", bg_dir.display()),
+                ));
+            }
+            return Err(err);
+        }
+        // SAFETY: `bg_raw` is a newly opened valid directory fd.
+        let bg_dir_fd = unsafe { OwnedFd::from_raw_fd(bg_raw) };
+
+        let tmp_out_name = format!("job-{tag}.stdout.log");
+        let tmp_err_name = format!("job-{tag}.stderr.log");
+        let c_out = CString::new(tmp_out_name.as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid stdout log name")
+        })?;
+        let c_err = CString::new(tmp_err_name.as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid stderr log name")
+        })?;
+        let open_flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mode: libc::c_uint = 0o600;
+        // SAFETY: `bg_dir_fd` is valid, `c_out` is NUL-terminated, and `mode` is `libc::c_uint`.
+        let out_raw = unsafe { libc::openat(bg_dir_fd.as_raw_fd(), c_out.as_ptr(), open_flags, mode) };
+        if out_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `out_raw` is a newly created valid file descriptor.
+        let out_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(out_raw) });
+        // SAFETY: `bg_dir_fd` is valid, `c_err` is NUL-terminated, and `mode` is `libc::c_uint`.
+        let err_raw = unsafe { libc::openat(bg_dir_fd.as_raw_fd(), c_err.as_ptr(), open_flags, mode) };
+        if err_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: best-effort cleanup of staged stdout temp file inside `bg_dir_fd`.
+            unsafe {
+                libc::unlinkat(bg_dir_fd.as_raw_fd(), c_out.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+        // SAFETY: `err_raw` is a newly created valid file descriptor.
+        let err_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(err_raw) });
+
+        Ok(Self {
+            out_file,
+            err_file,
+            bg_dir,
+            tmp_out_name,
+            tmp_err_name,
+            bg_dir_fd,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn open_anchored(home_dir: &Path, tag: &str) -> std::io::Result<Self> {
+        let bg_dir = home_dir.join("bg_jobs");
+        if let Ok(meta) = std::fs::symlink_metadata(&bg_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink or non-directory at '{}'", bg_dir.display()),
+                ));
+            }
+        } else {
+            std::fs::create_dir_all(&bg_dir)?;
+        }
+        let tmp_out_name = format!("job-{tag}.stdout.log");
+        let tmp_err_name = format!("job-{tag}.stderr.log");
+        let out_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(bg_dir.join(&tmp_out_name))?;
+        let err_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(bg_dir.join(&tmp_err_name))?;
+        Ok(Self {
+            out_file,
+            err_file,
+            bg_dir,
+            tmp_out_name,
+            tmp_err_name,
+        })
+    }
+
+    #[cfg(unix)]
+    fn finalize_for_pid(self, pid: u32) -> (PathBuf, PathBuf, std::os::fd::OwnedFd) {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+
+        let dst_out_name = format!("{pid}.stdout.log");
+        let dst_err_name = format!("{pid}.stderr.log");
+        let pid_out = self.bg_dir.join(&dst_out_name);
+        let pid_err = self.bg_dir.join(&dst_err_name);
+        for (tmp_name, dst_name) in [
+            (&self.tmp_out_name, &dst_out_name),
+            (&self.tmp_err_name, &dst_err_name),
+        ] {
+            if let (Ok(c_tmp), Ok(c_dst)) = (
+                CString::new(tmp_name.as_bytes()),
+                CString::new(dst_name.as_bytes()),
+            ) {
+                // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: `self.bg_dir_fd` is valid, `c_dst` is NUL-terminated, and `&mut st` is writable.
+                let rc = unsafe {
+                    libc::fstatat(
+                        self.bg_dir_fd.as_raw_fd(),
+                        c_dst.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                let safe_dst = rc != 0 || (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+                if safe_dst {
+                    // SAFETY: `self.bg_dir_fd` is valid and both `c_tmp` and `c_dst` are NUL-terminated.
+                    let r_rc = unsafe {
+                        libc::renameat(
+                            self.bg_dir_fd.as_raw_fd(),
+                            c_tmp.as_ptr(),
+                            self.bg_dir_fd.as_raw_fd(),
+                            c_dst.as_ptr(),
+                        )
+                    };
+                    if r_rc == 0 {
+                        continue;
+                    }
+                }
+                // SAFETY: best-effort cleanup of temp log inside `self.bg_dir_fd`.
+                unsafe {
+                    libc::unlinkat(self.bg_dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+            }
+        }
+        (pid_out, pid_err, self.bg_dir_fd)
+    }
+
+    #[cfg(not(unix))]
+    fn finalize_for_pid(self, pid: u32) -> (PathBuf, PathBuf, PathBuf) {
+        let dst_out_name = format!("{pid}.stdout.log");
+        let dst_err_name = format!("{pid}.stderr.log");
+        let pid_out = self.bg_dir.join(&dst_out_name);
+        let pid_err = self.bg_dir.join(&dst_err_name);
+        for (tmp_name, dst_path) in [
+            (&self.tmp_out_name, &pid_out),
+            (&self.tmp_err_name, &pid_err),
+        ] {
+            let tmp_path = self.bg_dir.join(tmp_name);
+            let safe_dst = match std::fs::symlink_metadata(dst_path) {
+                Ok(m) => !m.file_type().is_symlink() && m.is_file(),
+                Err(_) => true,
+            };
+            if !safe_dst || std::fs::rename(&tmp_path, dst_path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+        (pid_out, pid_err, self.bg_dir)
+    }
+
+    fn cleanup_tmp(self) {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::fd::AsRawFd;
+            for tmp_name in [&self.tmp_out_name, &self.tmp_err_name] {
+                if let Ok(c_tmp) = CString::new(tmp_name.as_bytes()) {
+                    // SAFETY: `self.bg_dir_fd` is valid and `c_tmp` is NUL-terminated.
+                    unsafe {
+                        libc::unlinkat(self.bg_dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(self.bg_dir.join(&self.tmp_out_name));
+            let _ = std::fs::remove_file(self.bg_dir.join(&self.tmp_err_name));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_bg_exit_anchored(
+    bg_dir_fd: &std::os::fd::OwnedFd,
+    tag: &str,
+    pid: u32,
+    exit_code: i32,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let tmp_name = format!("job-{tag}.{pid}.exit.tmp");
+    let dst_name = format!("{pid}.exit");
+    let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid exit temp name")
+    })?;
+    let c_dst = CString::new(dst_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid exit file name")
+    })?;
+
+    let open_flags =
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mode: libc::c_uint = 0o600;
+    // SAFETY: `bg_dir_fd` is valid, `c_tmp` is NUL-terminated, and `mode` is `libc::c_uint`.
+    let raw = unsafe { libc::openat(bg_dir_fd.as_raw_fd(), c_tmp.as_ptr(), open_flags, mode) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly created valid file descriptor.
+    let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    if let Err(err) = f.write_all(exit_code.to_string().as_bytes()) {
+        drop(f);
+        // SAFETY: best-effort cleanup of staged exit temp file inside `bg_dir_fd`.
+        unsafe {
+            libc::unlinkat(bg_dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(err);
+    }
+    drop(f);
+
+    // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `bg_dir_fd` is valid, `c_dst` is NUL-terminated, and `&mut st` is writable.
+    let stat_rc = unsafe {
+        libc::fstatat(
+            bg_dir_fd.as_raw_fd(),
+            c_dst.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_rc == 0 {
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            // SAFETY: cleanup staged exit temp sibling inside `bg_dir_fd`.
+            unsafe {
+                libc::unlinkat(bg_dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to overwrite symlink or non-regular exit file",
+            ));
+        }
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            // SAFETY: cleanup staged exit temp sibling inside `bg_dir_fd`.
+            unsafe {
+                libc::unlinkat(bg_dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+    }
+
+    // SAFETY: both `c_tmp` and `c_dst` reside inside the anchored `bg_dir_fd`.
+    if unsafe {
+        libc::renameat(
+            bg_dir_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            bg_dir_fd.as_raw_fd(),
+            c_dst.as_ptr(),
+        )
+    } < 0
+    {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: cleanup staged exit temp sibling inside `bg_dir_fd`.
+        unsafe {
+            libc::unlinkat(bg_dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 impl GuestRuntimeState {
     fn build_guest_env(
         &self,
@@ -638,19 +968,32 @@ impl GuestRuntimeState {
         }
 
         if background {
-            let bg_dir = self.cfg.home_dest.join("bg_jobs");
-            if let Err(err) = std::fs::create_dir_all(&bg_dir) {
-                return GuestRpcResponse::Error {
-                    message: format!("creating bg_jobs dir: {err}"),
-                };
-            }
             let tag = uuid::Uuid::new_v4().to_string();
-            let tmp_out = bg_dir.join(format!("job-{tag}.stdout.log"));
-            let tmp_err = bg_dir.join(format!("job-{tag}.stderr.log"));
-            let (Ok(out_f), Ok(err_f)) = (std::fs::File::create(&tmp_out), std::fs::File::create(&tmp_err)) else {
-                return GuestRpcResponse::Error {
-                    message: "failed to create background job log files".to_string(),
-                };
+            let bg_logs = match PreparedBgJobLogs::open_anchored(&self.cfg.home_dest, &tag) {
+                Ok(logs) => logs,
+                Err(err) => {
+                    return GuestRpcResponse::Error {
+                        message: format!("preparing bg_jobs logs: {err}"),
+                    };
+                }
+            };
+            let out_f = match bg_logs.out_file.try_clone() {
+                Ok(f) => f,
+                Err(err) => {
+                    bg_logs.cleanup_tmp();
+                    return GuestRpcResponse::Error {
+                        message: format!("cloning background stdout log fd: {err}"),
+                    };
+                }
+            };
+            let err_f = match bg_logs.err_file.try_clone() {
+                Ok(f) => f,
+                Err(err) => {
+                    bg_logs.cleanup_tmp();
+                    return GuestRpcResponse::Error {
+                        message: format!("cloning background stderr log fd: {err}"),
+                    };
+                }
             };
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::from(out_f))
@@ -659,6 +1002,7 @@ impl GuestRuntimeState {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(err) => {
+                    bg_logs.cleanup_tmp();
                     return GuestRpcResponse::Error {
                         message: format!("spawning '{command}': {err}"),
                     };
@@ -672,15 +1016,25 @@ impl GuestRuntimeState {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(pid);
             }
-            let pid_out = bg_dir.join(format!("{pid}.stdout.log"));
-            let pid_err = bg_dir.join(format!("{pid}.stderr.log"));
-            let pid_exit = bg_dir.join(format!("{pid}.exit"));
-            let _ = std::fs::rename(&tmp_out, &pid_out);
-            let _ = std::fs::rename(&tmp_err, &pid_err);
+            let (pid_out, pid_err, exit_anchor) = bg_logs.finalize_for_pid(pid);
             let active = self.active_pgids.clone();
             tokio::spawn(async move {
                 if let Ok(st) = child.wait().await {
-                    let _ = tokio::fs::write(&pid_exit, st.code().unwrap_or(-1).to_string()).await;
+                    let code = st.code().unwrap_or(-1);
+                    #[cfg(unix)]
+                    let _ = write_bg_exit_anchored(&exit_anchor, &tag, pid, code);
+                    #[cfg(not(unix))]
+                    {
+                        let pid_exit = exit_anchor.join(format!("{pid}.exit"));
+                        let safe = match std::fs::symlink_metadata(&pid_exit) {
+                            Ok(m) => !m.file_type().is_symlink() && m.is_file(),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                            Err(_) => false,
+                        };
+                        if safe {
+                            let _ = tokio::fs::write(&pid_exit, code.to_string()).await;
+                        }
+                    }
                 }
                 if pid > 0 {
                     unregister_direct_child(pid);
@@ -2299,5 +2653,89 @@ mod tests {
             MAX_PIPE_CAPTURE_BYTES + PIPE_TRUNCATION_MARKER.len()
         );
         assert!(captured.ends_with(PIPE_TRUNCATION_MARKER));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_jobs_symlink_and_pid_exit_symlink_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        let ro = tmp.path().join("ro");
+        let pub_dir = tmp.path().join("pub");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. Symlinked `bg_jobs` directory must fail cleanly via RPC without touching `outside`.
+        symlink(&outside, home.join("bg_jobs")).unwrap();
+        let exec_sock = tmp.path().join("bg.sock");
+        let cfg = GuestBootConfig {
+            ws_dest: ws,
+            home_dest: home.clone(),
+            ro_dest: ro,
+            pub_dest: pub_dir,
+            host_ro_dest: None,
+            auth_token: "bg-tok".to_string(),
+            bridge_token: None,
+            proxy_port: 0,
+        };
+        let (_addr, guest_handle) =
+            serve_guest_unix(&exec_sock, None, "127.0.0.1:0", cfg)
+                .await
+                .unwrap();
+
+        let resp = roundtrip_rpc(
+            &exec_sock,
+            &GuestRpcRequest::Exec {
+                auth_token: "bg-tok".to_string(),
+                command: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo hi".to_string()],
+                cwd: None,
+                env: BTreeMap::new(),
+                timeout_ms: None,
+                background: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(resp, GuestRpcResponse::Error { ref message } if message.contains("preparing bg_jobs logs")),
+            "expected symlinked bg_jobs error, got {resp:?}"
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        let _ = roundtrip_rpc(
+            &exec_sock,
+            &GuestRpcRequest::Shutdown {
+                auth_token: "bg-tok".to_string(),
+            },
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), guest_handle).await;
+
+        // 2. Symlinked `<pid>.exit` inside real `bg_jobs` must be refused without overwriting target.
+        std::fs::remove_file(home.join("bg_jobs")).unwrap();
+        let logs = PreparedBgJobLogs::open_anchored(&home, "tag-exit").unwrap();
+        let (_, _, bg_dir_fd) = logs.finalize_for_pid(424242);
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"keep-me").unwrap();
+        symlink(&victim, home.join("bg_jobs/424242.exit")).unwrap();
+
+        let err = write_bg_exit_anchored(&bg_dir_fd, "tag-exit", 424242, 0).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep-me");
+
+        // Normal `<pid>.exit` write succeeds.
+        write_bg_exit_anchored(&bg_dir_fd, "tag-exit", 424243, 0).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("bg_jobs/424243.exit")).unwrap(),
+            "0"
+        );
     }
 }

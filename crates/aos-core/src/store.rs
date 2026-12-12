@@ -113,6 +113,9 @@ fn lock_at_path(path: &Path) -> Result<StoreLockGuard> {
                 break;
             }
             let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             if error.kind() == std::io::ErrorKind::WouldBlock
                 && std::time::Instant::now() < deadline
             {
@@ -167,7 +170,7 @@ impl<T: DeserializeOwned> FileBackedStore<T> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let mut file = match opts.open(&self.path) {
             Ok(f) => f,
@@ -178,6 +181,18 @@ impl<T: DeserializeOwned> FileBackedStore<T> {
                 });
             }
         };
+        #[cfg(unix)]
+        {
+            let meta = file.metadata().with_context(|| {
+                format!("failed to fstat store file '{}'", self.path.display())
+            })?;
+            if !meta.file_type().is_file() {
+                anyhow::bail!(
+                    "store path '{}' is not a regular file",
+                    self.path.display()
+                );
+            }
+        }
 
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).with_context(|| {
@@ -264,11 +279,10 @@ fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Rejects symlinks at the first existing ancestor (walking up from `path.parent()`).
+/// Rejects symlinks at every ancestor component from `path.parent()` up to `/`.
 ///
-/// Checking the immediate/first-existing ancestor rather than every root-to-leaf segment
-/// blocks symlinked state directories (e.g. `<base>/symlink_dir/state.json`) without false
-/// positives on macOS where `/var` is a system symlink to `/private/var`.
+/// On macOS, OS-managed root symlinks (`/var` -> `private/var`, `/tmp` -> `private/tmp`,
+/// `/etc` -> `private/etc`) are exempted so `tempfile::tempdir()` and system paths do not false-positive.
 fn reject_symlink_ancestors(path: &Path) -> Result<()> {
     let mut cur = path.parent();
     while let Some(dir) = cur {
@@ -278,6 +292,20 @@ fn reject_symlink_ancestors(path: &Path) -> Result<()> {
         match std::fs::symlink_metadata(dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let is_macos_system_link = matches!(
+                            dir.to_str(),
+                            Some("/var") | Some("/tmp") | Some("/etc")
+                        ) && std::fs::read_link(dir).is_ok_and(|target| {
+                            let expected = dir.file_name().map(|n| Path::new("private").join(n));
+                            Some(target.as_path()) == expected.as_deref()
+                        });
+                        if is_macos_system_link {
+                            cur = dir.parent();
+                            continue;
+                        }
+                    }
                     anyhow::bail!(
                         "refusing to traverse symlinked store ancestor '{}'",
                         dir.display()
@@ -289,17 +317,15 @@ fn reject_symlink_ancestors(path: &Path) -> Result<()> {
                         dir.display()
                     );
                 }
-                break;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                cur = dir.parent();
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(err).with_context(|| {
                     format!("failed to inspect store ancestor '{}'", dir.display())
                 });
             }
         }
+        cur = dir.parent();
     }
     Ok(())
 }
@@ -594,5 +620,59 @@ mod tests {
         };
         store.save_async(&state).await.unwrap();
         assert_eq!(store.load_async().await.unwrap(), Some(state));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_ancestor_behind_existing_subdirectory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_base = dir.path().join("real_base");
+        let existing_sub = real_base.join("existing_subdir");
+        std::fs::create_dir_all(&existing_sub).unwrap();
+        std::fs::write(
+            existing_sub.join("state.json"),
+            br#"{"counter":5,"label":"via-link"}"#,
+        )
+        .unwrap();
+
+        let symlink_dir = dir.path().join("symlink_dir");
+        symlink(&real_base, &symlink_dir).unwrap();
+
+        let nested_via_symlink = symlink_dir.join("existing_subdir").join("state.json");
+        let store = FileBackedStore::<SampleState>::new(&nested_via_symlink);
+        assert!(store.load().is_err(), "load must reject symlink ancestor");
+        assert!(
+            store
+                .save(&SampleState {
+                    counter: 9,
+                    label: "overwrite".to_string()
+                })
+                .is_err(),
+            "save must reject symlink ancestor"
+        );
+        assert!(store.lock().is_err(), "lock must reject symlink ancestor");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("state.fifo");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string in the temp directory.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let store = FileBackedStore::<SampleState>::new(&fifo_path);
+        let err = store.load().unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected fifo load error: {err}"
+        );
     }
 }

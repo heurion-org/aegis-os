@@ -292,38 +292,74 @@ impl CoWWorkspace {
             for action in staged_actions {
                 match action {
                     StagedCommitAction::CloneFromShadow { rel, shadow_path } => {
-                        let host_dst = Self::ensure_no_symlink_components(
+                        let _ = &shadow_path;
+                        let rel_path = PathBuf::from(&rel);
+                        let _ = Self::ensure_no_symlink_components(
                             &self.host_source_root,
-                            Path::new(&rel),
+                            &rel_path,
                         )?;
-                        let base_path = Self::ensure_no_symlink_components(
+                        let _ = Self::ensure_no_symlink_components(
                             &self.baseline_root,
-                            Path::new(&rel),
+                            &rel_path,
                         )?;
-                        if let Ok(shadow_rel) = shadow_path.strip_prefix(&self.shadow_root) {
-                            let _ = Self::ensure_no_symlink_components(
-                                &self.shadow_root,
-                                shadow_rel,
+                        let (src_root, src_rel) =
+                            if let Ok(shadow_rel) = shadow_path.strip_prefix(&self.shadow_root) {
+                                let _ = Self::ensure_no_symlink_components(
+                                    &self.shadow_root,
+                                    shadow_rel,
+                                )?;
+                                (self.shadow_root.clone(), shadow_rel.to_path_buf())
+                            } else {
+                                let sp_meta = std::fs::symlink_metadata(&shadow_path)?;
+                                if sp_meta.file_type().is_symlink() || !sp_meta.file_type().is_file() {
+                                    anyhow::bail!(
+                                        "Refusing non-regular or symlink staged shadow file '{}'",
+                                        shadow_path.display()
+                                    );
+                                }
+                                let parent = shadow_path
+                                    .parent()
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                    .unwrap_or_else(|| Path::new("."))
+                                    .to_path_buf();
+                                let leaf = shadow_path
+                                    .file_name()
+                                    .map(PathBuf::from)
+                                    .context("Staged shadow file missing filename")?;
+                                (parent, leaf)
+                            };
+                        let h_root = self.host_source_root.clone();
+                        let b_root = self.baseline_root.clone();
+                        let rel_clone = rel_path.clone();
+                        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                            let mut allow_reflink_host = true;
+                            Self::cow_clone_file_between_roots_inner(
+                                &src_root,
+                                &src_rel,
+                                &h_root,
+                                &rel_clone,
+                                false,
+                                &mut allow_reflink_host,
+                                None,
                             )?;
-                        }
-                        let sp_meta = std::fs::symlink_metadata(&shadow_path)?;
-                        if sp_meta.file_type().is_symlink() || !sp_meta.file_type().is_file() {
-                            anyhow::bail!(
-                                "Refusing non-regular or symlink staged shadow file '{}'",
-                                shadow_path.display()
+                            // Ensure host file mtime is bumped to `now` even when APFS `clonefile(2)`
+                            // preserves the older shadow edit timestamp, so Cargo/build systems detect changes.
+                            let _ = aos_core::security::touch_mtime_no_symlink_under_root(
+                                &h_root, &rel_clone,
                             );
-                        }
-                        if let Some(parent) = host_dst.parent() {
-                            tokio::fs::create_dir_all(parent).await?;
-                        }
-                        if let Some(parent) = base_path.parent() {
-                            tokio::fs::create_dir_all(parent).await?;
-                        }
-                        Self::cow_clone_file(&shadow_path, &host_dst).await?;
-                        // Ensure host file mtime is bumped to `now` even when APFS `clonefile(2)`
-                        // preserves the older shadow edit timestamp, so Cargo/build systems detect changes.
-                        Self::touch_mtime(&host_dst);
-                        Self::cow_clone_file(&shadow_path, &base_path).await?;
+                            let mut allow_reflink_base = true;
+                            Self::cow_clone_file_between_roots_inner(
+                                &src_root,
+                                &src_rel,
+                                &b_root,
+                                &rel_clone,
+                                false,
+                                &mut allow_reflink_base,
+                                None,
+                            )?;
+                            Ok(())
+                        })
+                        .await??;
                         committed.push(rel);
                     }
                     StagedCommitAction::WriteMerged {
@@ -331,6 +367,7 @@ impl CoWWorkspace {
                         shadow_path,
                         merged_content,
                     } => {
+                        let _ = &shadow_path;
                         let rel_path = PathBuf::from(&rel);
                         let _ = Self::ensure_no_symlink_components(
                             &self.host_source_root,
@@ -362,25 +399,35 @@ impl CoWWorkspace {
                             Ok(())
                         })
                         .await??;
-                        let host_dst = self.host_source_root.join(&rel_path);
-                        Self::touch_mtime(&host_dst);
+                        let h_root_touch = self.host_source_root.clone();
+                        let rel_touch = rel_path.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = aos_core::security::touch_mtime_no_symlink_under_root(
+                                &h_root_touch,
+                                &rel_touch,
+                            );
+                        })
+                        .await;
                         // Mirroring into the shadow is best-effort: the host write above already landed,
                         // and a missing shadow parent must not turn this into a half-applied commit.
                         let s_root = self.shadow_root.clone();
                         let rel_owned = rel_path;
                         let bytes = merged_content.into_bytes();
-                        if tokio::task::spawn_blocking(move || {
-                            aos_core::security::write_file_no_symlink_under_root(
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if aos_core::security::write_file_no_symlink_under_root(
                                 &s_root,
                                 &rel_owned,
                                 &bytes,
                             )
+                            .is_ok()
+                            {
+                                let _ = aos_core::security::touch_mtime_no_symlink_under_root(
+                                    &s_root,
+                                    &rel_owned,
+                                );
+                            }
                         })
-                        .await
-                        .is_ok_and(|r| r.is_ok())
-                        {
-                            Self::touch_mtime(&shadow_path);
-                        }
+                        .await;
                         committed.push(rel);
                     }
                     StagedCommitAction::DeleteFile { rel } => {
@@ -442,11 +489,31 @@ impl CoWWorkspace {
         Ok(())
     }
 
-    async fn clone_into(src: &Path, dst: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = dst.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        Self::cow_clone_file(src, dst).await
+    async fn clone_between_roots(
+        src_root: &Path,
+        src_rel: &Path,
+        dst_root: &Path,
+        dst_rel: &Path,
+    ) -> anyhow::Result<()> {
+        let (sr, srel, dr, drel) = (
+            src_root.to_path_buf(),
+            src_rel.to_path_buf(),
+            dst_root.to_path_buf(),
+            dst_rel.to_path_buf(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut allow_reflink = true;
+            Self::cow_clone_file_between_roots_inner(
+                &sr,
+                &srel,
+                &dr,
+                &drel,
+                false,
+                &mut allow_reflink,
+                None,
+            )
+        })
+        .await?
     }
 
     /// True when `a` and `clone_side` are provably unchanged copies of one another, judged from
@@ -489,7 +556,7 @@ impl CoWWorkspace {
         }
     }
 
-    fn touch_mtime(path: &Path) {
+    pub(crate) fn touch_mtime(path: &Path) {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true);
         #[cfg(unix)]
@@ -500,6 +567,14 @@ impl CoWWorkspace {
         if let Ok(f) = opts.open(path) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
+    }
+
+    async fn touch_mtime_under_root(root: &Path, rel: &Path) {
+        let (root, rel) = (root.to_path_buf(), rel.to_path_buf());
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = aos_core::security::touch_mtime_no_symlink_under_root(&root, &rel);
+        })
+        .await;
     }
 
     /// Relative paths whose shadow content differs from this Agent's baseline, i.e. exactly the set a
@@ -567,8 +642,8 @@ impl CoWWorkspace {
             }
             let rel_path = Path::new(rel);
             let _ = Self::ensure_no_symlink_components(&self.host_source_root, rel_path)?;
-            let shadow_dst = Self::ensure_no_symlink_components(&self.shadow_root, rel_path)?;
-            let base_dst = Self::ensure_no_symlink_components(&self.baseline_root, rel_path)?;
+            let _ = Self::ensure_no_symlink_components(&self.shadow_root, rel_path)?;
+            let _ = Self::ensure_no_symlink_components(&self.baseline_root, rel_path)?;
             // Host unchanged since our baseline: nothing to rebase, and no need to read anything.
             if let Some(base_path) = base.get(rel) {
                 if Self::same_fingerprint(host_path, base_path) {
@@ -613,13 +688,31 @@ impl CoWWorkspace {
                     }
                     match shadow_bytes {
                         Some(sb) if sb == base_bytes => {
-                            Self::clone_into(host_path, &shadow_dst).await?;
-                            Self::touch_mtime(&shadow_dst);
-                            Self::clone_into(host_path, &base_dst).await?;
+                            Self::clone_between_roots(
+                                &self.host_source_root,
+                                rel_path,
+                                &self.shadow_root,
+                                rel_path,
+                            )
+                            .await?;
+                            Self::touch_mtime_under_root(&self.shadow_root, rel_path).await;
+                            Self::clone_between_roots(
+                                &self.host_source_root,
+                                rel_path,
+                                &self.baseline_root,
+                                rel_path,
+                            )
+                            .await?;
                             report.fast_forwarded.push(rel.clone());
                         }
                         Some(sb) if sb == host_bytes => {
-                            Self::clone_into(host_path, &base_dst).await?;
+                            Self::clone_between_roots(
+                                &self.host_source_root,
+                                rel_path,
+                                &self.baseline_root,
+                                rel_path,
+                            )
+                            .await?;
                             report.merged.push(rel.clone());
                         }
                         Some(sb) => {
@@ -650,8 +743,14 @@ impl CoWWorkspace {
                                         )
                                     })
                                     .await??;
-                                    Self::touch_mtime(&shadow_dst);
-                                    Self::clone_into(host_path, &base_dst).await?;
+                                    Self::touch_mtime_under_root(&self.shadow_root, rel_path).await;
+                                    Self::clone_between_roots(
+                                        &self.host_source_root,
+                                        rel_path,
+                                        &self.baseline_root,
+                                        rel_path,
+                                    )
+                                    .await?;
                                     report.merged.push(rel.clone());
                                 }
                                 Err(detail) => {
@@ -671,13 +770,31 @@ impl CoWWorkspace {
                 }
                 None => match shadow_bytes {
                     None => {
-                        Self::clone_into(host_path, &shadow_dst).await?;
-                        Self::touch_mtime(&shadow_dst);
-                        Self::clone_into(host_path, &base_dst).await?;
+                        Self::clone_between_roots(
+                            &self.host_source_root,
+                            rel_path,
+                            &self.shadow_root,
+                            rel_path,
+                        )
+                        .await?;
+                        Self::touch_mtime_under_root(&self.shadow_root, rel_path).await;
+                        Self::clone_between_roots(
+                            &self.host_source_root,
+                            rel_path,
+                            &self.baseline_root,
+                            rel_path,
+                        )
+                        .await?;
                         report.added_from_host.push(rel.clone());
                     }
                     Some(sb) if sb == host_bytes => {
-                        Self::clone_into(host_path, &base_dst).await?;
+                        Self::clone_between_roots(
+                            &self.host_source_root,
+                            rel_path,
+                            &self.baseline_root,
+                            rel_path,
+                        )
+                        .await?;
                         report.merged.push(rel.clone());
                     }
                     Some(_) => {
@@ -769,96 +886,98 @@ impl CoWWorkspace {
     pub fn link_host_dependency_dirs(host_root: &Path, shadow_root: &Path) {
         #[cfg(unix)]
         {
+            use aos_core::security::AnchoredEntryKind;
             const DEP_DIRS: &[&str] = &["node_modules", ".venv", "venv"];
 
-            // 1. Clean up any broken symlinks inside `shadow_root` (up to depth 3) so stale links
-            //    from timed-out `proc_exec` commands never poison the workspace.
-            let mut clean_stack = vec![(shadow_root.to_path_buf(), 0usize)];
-            while let Some((cur_dir, depth)) = clean_stack.pop() {
-                if let Ok(rel) = cur_dir.strip_prefix(shadow_root) {
-                    if !rel.as_os_str().is_empty()
-                        && Self::ensure_no_symlink_components(shadow_root, rel).is_err()
-                    {
-                        continue;
-                    }
-                }
-                let Ok(rd) = std::fs::read_dir(&cur_dir) else {
+            // 1. Clean up any broken symlinks inside `shadow_root` (up to depth 3) via anchored
+            //    directory FDs so stale links from timed-out `proc_exec` commands never poison
+            //    the workspace and racing symlink swaps cannot escape `shadow_root`.
+            let mut clean_stack = vec![(PathBuf::new(), 0usize)];
+            while let Some((rel_dir, depth)) = clean_stack.pop() {
+                let Ok(entries) =
+                    aos_core::security::read_dir_entries_no_symlink_under_root(shadow_root, &rel_dir)
+                else {
                     continue;
                 };
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
+                for (name_os, kind) in entries {
+                    let rel_entry = if rel_dir.as_os_str().is_empty() {
+                        PathBuf::from(&name_os)
+                    } else {
+                        rel_dir.join(&name_os)
                     };
-                    if ft.is_symlink() {
-                        if !path.exists() {
-                            let _ = std::fs::remove_file(&path);
+                    if kind == AnchoredEntryKind::Symlink {
+                        let abs_entry = shadow_root.join(&rel_entry);
+                        if !abs_entry.exists() {
+                            let _ = aos_core::security::remove_file_or_symlink_no_symlink_under_root(
+                                shadow_root,
+                                &rel_entry,
+                            );
                         }
                         continue;
                     }
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if depth < 3 && ft.is_dir() && !Self::is_ignored_dir_name(&name) {
-                        clean_stack.push((path, depth + 1));
+                    let name = name_os.to_string_lossy();
+                    if depth < 3
+                        && kind == AnchoredEntryKind::Dir
+                        && !Self::is_ignored_dir_name(&name)
+                    {
+                        clean_stack.push((rel_entry, depth + 1));
                     }
                 }
             }
 
-            // 2. Link existing host dependency directories (`node_modules`, `.venv`, `venv`) into `shadow_root`.
-            let mut link_stack = vec![(host_root.to_path_buf(), shadow_root.to_path_buf(), 0usize)];
-            while let Some((h_dir, s_dir, depth)) = link_stack.pop() {
-                if let Ok(rel_s) = s_dir.strip_prefix(shadow_root) {
-                    if !rel_s.as_os_str().is_empty()
-                        && Self::ensure_no_symlink_components(shadow_root, rel_s).is_err()
-                    {
-                        continue;
-                    }
-                }
-                if let Ok(rel_h) = h_dir.strip_prefix(host_root) {
-                    if !rel_h.as_os_str().is_empty()
-                        && Self::ensure_no_symlink_components(host_root, rel_h).is_err()
-                    {
-                        continue;
-                    }
-                }
-                let Ok(rd) = std::fs::read_dir(&h_dir) else {
+            // 2. Link existing host dependency directories (`node_modules`, `.venv`, `venv`) into `shadow_root`
+            //    using anchored `openat(..., O_DIRECTORY | O_NOFOLLOW)` + `symlinkat`.
+            let mut link_stack = vec![(PathBuf::new(), 0usize)];
+            while let Some((rel_dir, depth)) = link_stack.pop() {
+                let Ok(entries) =
+                    aos_core::security::read_dir_entries_no_symlink_under_root(host_root, &rel_dir)
+                else {
                     continue;
                 };
-                for entry in rd.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    let h_path = entry.path();
-                    let s_path = s_dir.join(&name);
+                if !rel_dir.as_os_str().is_empty()
+                    && aos_core::security::open_dir_no_symlink_under_root(
+                        shadow_root,
+                        &rel_dir,
+                        false,
+                    )
+                    .is_err()
+                {
+                    // Allow non-existent shadow subdir (created on demand when a dep dir exists);
+                    // skip if `rel_dir` in shadow_root is a symlink or non-directory.
+                    if std::fs::symlink_metadata(shadow_root.join(&rel_dir)).is_ok() {
+                        continue;
+                    }
+                }
+                for (name_os, kind) in entries {
+                    let name = name_os.to_string_lossy();
+                    let rel_entry = if rel_dir.as_os_str().is_empty() {
+                        PathBuf::from(&name_os)
+                    } else {
+                        rel_dir.join(&name_os)
+                    };
+                    let h_path = host_root.join(&rel_entry);
 
-                    if DEP_DIRS.contains(&name.as_str()) {
-                        let Ok(rel_s_dir) = s_dir.strip_prefix(shadow_root) else {
-                            continue;
-                        };
-                        if !rel_s_dir.as_os_str().is_empty()
-                            && Self::ensure_no_symlink_components(shadow_root, rel_s_dir).is_err()
-                        {
-                            continue;
-                        }
-                        if h_path.exists() && std::fs::symlink_metadata(&s_path).is_err() {
-                            let _ = std::fs::create_dir_all(&s_dir);
-                            if rel_s_dir.as_os_str().is_empty()
-                                || Self::ensure_no_symlink_components(shadow_root, rel_s_dir).is_ok()
-                            {
-                                let _ = std::os::unix::fs::symlink(&h_path, &s_path);
-                            }
+                    if DEP_DIRS.contains(&name.as_ref()) {
+                        if h_path.exists() {
+                            let _ = aos_core::security::create_symlink_no_symlink_under_root(
+                                shadow_root,
+                                &rel_entry,
+                                &h_path,
+                            );
                         }
                         continue;
                     }
 
                     if depth < 2
                         && !Self::is_ignored_dir_name(&name)
-                        && entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
+                        && kind == AnchoredEntryKind::Dir
                     {
-                        if let Ok(rel_s_next) = s_path.strip_prefix(shadow_root) {
-                            if Self::ensure_no_symlink_components(shadow_root, rel_s_next).is_err()
-                            {
+                        if let Ok(meta) = std::fs::symlink_metadata(shadow_root.join(&rel_entry)) {
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
                                 continue;
                             }
                         }
-                        link_stack.push((h_path, s_path, depth + 1));
+                        link_stack.push((rel_entry, depth + 1));
                     }
                 }
             }
@@ -1070,9 +1189,6 @@ impl CoWWorkspace {
         cancel: Option<&AtomicBool>,
     ) -> anyhow::Result<()> {
         Self::check_cancelled(cancel)?;
-        #[cfg(not(target_os = "linux"))]
-        let _ = allow_reflink;
-
         let src_meta = std::fs::symlink_metadata(src)?;
         if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
             anyhow::bail!(
@@ -1080,173 +1196,318 @@ impl CoWWorkspace {
                 src.display()
             );
         }
-        if let Ok(dst_meta) = std::fs::symlink_metadata(dst) {
-            if dst_meta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "Refusing to overwrite symlink destination '{}' in CoW clone",
-                    dst.display()
-                );
-            }
-        }
+        let src_parent = src
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let Some(src_leaf) = src.file_name() else {
+            anyhow::bail!("CoW source '{}' has no filename", src.display());
+        };
+        let Some(dst_leaf) = dst.file_name() else {
+            anyhow::bail!("CoW destination '{}' has no filename", dst.display());
+        };
         let dst_parent = dst
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(dst_parent)?;
-        let target = if dst_is_fresh {
-            dst.to_path_buf()
-        } else {
-            dst_parent.join(format!(
-                ".aegis.cow.{}.{}",
-                std::process::id(),
-                uuid::Uuid::new_v4().simple()
-            ))
-        };
-        let mut created_target = false;
+        let mut dst_root = dst_parent.to_path_buf();
+        while !dst_root.as_os_str().is_empty() && std::fs::symlink_metadata(&dst_root).is_err() {
+            match dst_root.parent() {
+                Some(p) => dst_root = p.to_path_buf(),
+                None => break,
+            }
+        }
+        if dst_root.as_os_str().is_empty() {
+            dst_root = PathBuf::from(".");
+        }
+        if let Ok(root_meta) = std::fs::symlink_metadata(&dst_root) {
+            if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+                anyhow::bail!(
+                    "Refusing symlink or non-directory destination parent '{}' in CoW clone",
+                    dst_root.display()
+                );
+            }
+        }
+        let dst_rel = dst.strip_prefix(&dst_root).unwrap_or(Path::new(dst_leaf));
+        Self::cow_clone_file_between_roots_inner(
+            src_parent,
+            Path::new(src_leaf),
+            &dst_root,
+            dst_rel,
+            dst_is_fresh,
+            allow_reflink,
+            cancel,
+        )
+    }
 
-        let res: anyhow::Result<()> = (|| {
+    fn cow_clone_file_between_roots_inner(
+        src_root: &Path,
+        src_rel: &Path,
+        dst_root: &Path,
+        dst_rel: &Path,
+        dst_is_fresh: bool,
+        allow_reflink: &mut bool,
+        cancel: Option<&AtomicBool>,
+    ) -> anyhow::Result<()> {
+        Self::check_cancelled(cancel)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = allow_reflink;
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+
+            let (mut src_file, src_st) =
+                aos_core::security::open_regular_file_no_symlink_under_root(src_root, src_rel)?;
+            let meta = src_file.metadata()?;
+            if !meta.file_type().is_file() {
+                anyhow::bail!("CoW source '{}' is not a regular file", src_rel.display());
+            }
+
+            let dst_parent_rel = dst_rel.parent().unwrap_or_else(|| Path::new(""));
+            let dst_leaf = dst_rel
+                .file_name()
+                .context("CoW destination missing filename")?;
+            let dst_parent_fd =
+                aos_core::security::open_dir_no_symlink_under_root(dst_root, dst_parent_rel, true)?;
+
+            let c_dst_leaf = CString::new(dst_leaf.as_bytes())
+                .map_err(|_| anyhow::anyhow!("destination filename contains NUL byte"))?;
+            let check_dst_not_symlink = |dir_fd: &OwnedFd| -> anyhow::Result<()> {
+                // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: `dir_fd` is a valid directory FD and `c_dst_leaf` is NUL-terminated.
+                let rc = unsafe {
+                    libc::fstatat(
+                        dir_fd.as_raw_fd(),
+                        c_dst_leaf.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc == 0 && (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    anyhow::bail!(
+                        "Refusing to overwrite symlink or non-regular destination '{}' in CoW clone",
+                        dst_rel.display()
+                    );
+                }
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ENOENT) {
+                        return Err(err.into());
+                    }
+                }
+                Ok(())
+            };
+            check_dst_not_symlink(&dst_parent_fd)?;
+
+            let target_name_owned;
+            let c_target = if dst_is_fresh {
+                c_dst_leaf.clone()
+            } else {
+                target_name_owned = format!(
+                    ".aegis.cow.{}.{}",
+                    std::process::id(),
+                    uuid::Uuid::new_v4().simple()
+                );
+                CString::new(target_name_owned.as_bytes())?
+            };
+
             #[cfg(target_os = "macos")]
             {
-                use std::ffi::CString;
-                use std::os::unix::ffi::OsStrExt;
-                if let (Ok(c_src), Ok(c_target)) = (
-                    CString::new(src.as_os_str().as_bytes()),
-                    CString::new(target.as_os_str().as_bytes()),
-                ) {
-                    const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
-                    // SAFETY: `c_src` and `c_target` are valid NUL-terminated path strings.
-                    let rc = unsafe {
-                        libc::clonefile(c_src.as_ptr(), c_target.as_ptr(), CLONE_NOFOLLOW)
-                    };
-                    if rc == 0 {
-                        return Ok(());
+                const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
+                // SAFETY: `src_file`, `dst_parent_fd`, and `c_target` are valid anchored descriptors/strings.
+                let rc = unsafe {
+                    libc::fclonefileat(
+                        src_file.as_raw_fd(),
+                        dst_parent_fd.as_raw_fd(),
+                        c_target.as_ptr(),
+                        CLONE_NOFOLLOW,
+                    )
+                };
+                if rc == 0 {
+                    if !dst_is_fresh {
+                        if let Err(err) = check_dst_not_symlink(&dst_parent_fd) {
+                            // SAFETY: best-effort cleanup of staged temp inside `dst_parent_fd`.
+                            unsafe {
+                                libc::unlinkat(dst_parent_fd.as_raw_fd(), c_target.as_ptr(), 0);
+                            }
+                            return Err(err);
+                        }
+                        // SAFETY: both `c_target` and `c_dst_leaf` live inside `dst_parent_fd`.
+                        if unsafe {
+                            libc::renameat(
+                                dst_parent_fd.as_raw_fd(),
+                                c_target.as_ptr(),
+                                dst_parent_fd.as_raw_fd(),
+                                c_dst_leaf.as_ptr(),
+                            )
+                        } < 0
+                        {
+                            let err = std::io::Error::last_os_error();
+                            // SAFETY: best-effort cleanup of staged temp inside `dst_parent_fd`.
+                            unsafe {
+                                libc::unlinkat(dst_parent_fd.as_raw_fd(), c_target.as_ptr(), 0);
+                            }
+                            return Err(err.into());
+                        }
                     }
+                    return Ok(());
                 }
             }
 
-            #[cfg(unix)]
-            let mut src_file = {
-                use std::os::unix::fs::OpenOptionsExt;
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(src)?
+            let mode: libc::c_uint = libc::c_uint::from(src_st.st_mode & 0o777);
+            // SAFETY: `dst_parent_fd` is a valid directory FD, `c_target` is NUL-terminated,
+            // and `mode` is `libc::c_uint` for C variadic promotion soundness.
+            let dst_raw = unsafe {
+                libc::openat(
+                    dst_parent_fd.as_raw_fd(),
+                    c_target.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    mode,
+                )
             };
-            #[cfg(not(unix))]
-            let mut src_file = std::fs::File::open(src)?;
-
-            let meta = src_file.metadata()?;
-            if !meta.file_type().is_file() {
-                anyhow::bail!("CoW source '{}' is not a regular file", src.display());
+            if dst_raw < 0 {
+                return Err(std::io::Error::last_os_error().into());
             }
+            // SAFETY: `dst_raw` is a newly created valid file descriptor.
+            let mut dst_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(dst_raw) });
 
-            #[cfg(unix)]
-            let mut dst_file = {
-                use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(meta.mode())
-                    .open(&target)?
-            };
-            #[cfg(not(unix))]
-            let mut dst_file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)?;
-            created_target = true;
-
-            #[cfg(target_os = "linux")]
-            let cloned = {
-                use std::collections::HashSet;
-                use std::os::unix::fs::MetadataExt;
-                use std::os::unix::io::AsRawFd;
-                use std::sync::{LazyLock, Mutex};
-                // Linux `FICLONE` ioctl request code (`_IOW(0x94, 9, int)` = 0x40049409)
-                const FICLONE: libc::c_ulong = 0x40049409;
-                static NO_REFLINK: LazyLock<Mutex<HashSet<(u64, u64)>>> =
-                    LazyLock::new(|| Mutex::new(HashSet::new()));
-                let mut did_clone = false;
-                if *allow_reflink {
-                    let known_unavailable = NO_REFLINK
-                        .lock()
-                        .map(|g| {
-                            !g.is_empty()
-                                && dst_file
-                                    .metadata()
-                                    .map(|d| g.contains(&(meta.dev(), d.dev())))
-                                    .unwrap_or(false)
-                        })
-                        .unwrap_or(false);
-                    if known_unavailable {
-                        *allow_reflink = false;
-                    } else {
-                        // SAFETY: `dst_file` and `src_file` are open `File` fds valid for the `FICLONE` ioctl.
-                        let rc = unsafe {
-                            libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd())
-                        };
-                        if rc == 0 {
-                            did_clone = true;
+            let res: anyhow::Result<()> = (|| {
+                #[cfg(target_os = "linux")]
+                let cloned = {
+                    use std::collections::HashSet;
+                    use std::sync::{LazyLock, Mutex};
+                    // Linux `FICLONE` ioctl request code (`_IOW(0x94, 9, int)` = 0x40049409)
+                    const FICLONE: libc::c_ulong = 0x40049409;
+                    static NO_REFLINK: LazyLock<Mutex<HashSet<(u64, u64)>>> =
+                        LazyLock::new(|| Mutex::new(HashSet::new()));
+                    let mut did_clone = false;
+                    if *allow_reflink {
+                        let known_unavailable = NO_REFLINK
+                            .lock()
+                            .map(|g| {
+                                !g.is_empty()
+                                    && dst_file
+                                        .metadata()
+                                        .map(|d| g.contains(&(meta.dev(), d.dev())))
+                                        .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        if known_unavailable {
+                            *allow_reflink = false;
                         } else {
-                            let errno = std::io::Error::last_os_error().raw_os_error();
-                            if matches!(
-                                errno,
-                                Some(libc::EOPNOTSUPP) | Some(libc::EXDEV) | Some(libc::ENOTTY)
-                            ) {
-                                *allow_reflink = false;
-                                if let (Ok(dmeta), Ok(mut guard)) =
-                                    (dst_file.metadata(), NO_REFLINK.lock())
-                                {
-                                    if guard.insert((meta.dev(), dmeta.dev()))
-                                        && std::env::var_os("AOS_VERBOSE_VFS").is_some()
+                            // SAFETY: `dst_file` and `src_file` are open `File` fds valid for `FICLONE`.
+                            let rc = unsafe {
+                                libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd())
+                            };
+                            if rc == 0 {
+                                did_clone = true;
+                            } else {
+                                let errno = std::io::Error::last_os_error().raw_os_error();
+                                if matches!(
+                                    errno,
+                                    Some(libc::EOPNOTSUPP) | Some(libc::EXDEV) | Some(libc::ENOTTY)
+                                ) {
+                                    *allow_reflink = false;
+                                    if let (Ok(dmeta), Ok(mut guard)) =
+                                        (dst_file.metadata(), NO_REFLINK.lock())
                                     {
-                                        eprintln!(
-                                            "[aos-vfs] WARNING: reflink (FICLONE) unavailable between {} and {} \
-                                             (errno {:?}); falling back to full file copies. Place the runtime \
-                                             directory on btrfs/XFS(reflink) to restore copy-on-write cloning.",
-                                            src.display(),
-                                            dst.display(),
-                                            errno
-                                        );
+                                        if guard.insert((meta.dev(), dmeta.dev()))
+                                            && std::env::var_os("AOS_VERBOSE_VFS").is_some()
+                                        {
+                                            eprintln!(
+                                                "[aos-vfs] WARNING: reflink (FICLONE) unavailable between {} and {} \
+                                                 (errno {:?}); falling back to full file copies. Place the runtime \
+                                                 directory on btrfs/XFS(reflink) to restore copy-on-write cloning.",
+                                                src_root.join(src_rel).display(),
+                                                dst_root.join(dst_rel).display(),
+                                                errno
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                did_clone
-            };
-            #[cfg(not(target_os = "linux"))]
-            let cloned = false;
+                    did_clone
+                };
+                #[cfg(not(target_os = "linux"))]
+                let cloned = false;
 
-            if !cloned {
-                Self::copy_file_cancellable(&mut src_file, &mut dst_file, cancel)?;
+                if !cloned {
+                    Self::copy_file_cancellable(&mut src_file, &mut dst_file, cancel)?;
+                }
+                let times = [
+                    libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: libc::UTIME_OMIT,
+                    },
+                    libc::timespec {
+                        tv_sec: src_st.st_mtime,
+                        tv_nsec: src_st.st_mtime_nsec,
+                    },
+                ];
+                // SAFETY: `dst_file` is an open file descriptor and `times` points to 2 `timespec`s.
+                let _ = unsafe { libc::futimens(dst_file.as_raw_fd(), times.as_ptr()) };
+                if !dst_is_fresh {
+                    dst_file.sync_all()?;
+                }
+                Ok(())
+            })();
+            drop(dst_file);
+
+            if let Err(err) = res {
+                // SAFETY: best-effort cleanup of staged temp inside `dst_parent_fd`.
+                unsafe {
+                    libc::unlinkat(dst_parent_fd.as_raw_fd(), c_target.as_ptr(), 0);
+                }
+                return Err(err);
             }
-            if let Ok(m) = meta.modified() {
-                let _ = dst_file.set_modified(m);
-            }
-            // Only fsync and atomic-rename on existing targets (e.g. host commits & baseline updates).
-            // Bulk fresh-tree creation writes to a staging directory protected by `.initialized`,
-            // avoiding per-file `fsync()` stalls on ext4.
             if !dst_is_fresh {
-                dst_file.sync_all()?;
+                if let Err(err) = check_dst_not_symlink(&dst_parent_fd) {
+                    // SAFETY: best-effort cleanup of staged temp inside `dst_parent_fd`.
+                    unsafe {
+                        libc::unlinkat(dst_parent_fd.as_raw_fd(), c_target.as_ptr(), 0);
+                    }
+                    return Err(err);
+                }
+                // SAFETY: both `c_target` and `c_dst_leaf` reside inside `dst_parent_fd`.
+                if unsafe {
+                    libc::renameat(
+                        dst_parent_fd.as_raw_fd(),
+                        c_target.as_ptr(),
+                        dst_parent_fd.as_raw_fd(),
+                        c_dst_leaf.as_ptr(),
+                    )
+                } < 0
+                {
+                    let err = std::io::Error::last_os_error();
+                    // SAFETY: best-effort cleanup of staged temp inside `dst_parent_fd`.
+                    unsafe {
+                        libc::unlinkat(dst_parent_fd.as_raw_fd(), c_target.as_ptr(), 0);
+                    }
+                    return Err(err.into());
+                }
             }
             Ok(())
-        })();
+        }
 
-        if let Err(err) = res {
-            if created_target {
-                let _ = std::fs::remove_file(&target);
-            }
-            return Err(err);
+        #[cfg(not(unix))]
+        {
+            let _ = (dst_is_fresh, allow_reflink);
+            aos_core::security::copy_file_no_symlink_between_roots(
+                src_root, src_rel, dst_root, dst_rel,
+            )
+            .map_err(Into::into)
         }
-        if !dst_is_fresh {
-            if let Err(err) = std::fs::rename(&target, dst) {
-                let _ = std::fs::remove_file(&target);
-                return Err(err.into());
-            }
-        }
-        Ok(())
     }
 
     pub fn is_ignored_dir_name(name: &str) -> bool {
@@ -3084,5 +3345,68 @@ mod frozen_stage_tests {
             assert_eq!(std::mem::size_of::<BtrfsIoctlVolArgs>(), 4096);
             assert_eq!(std::mem::offset_of!(BtrfsIoctlVolArgs, name), 8);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn anchored_cow_ops_block_intermediate_symlinks_in_refresh_link_and_clone() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let rt = tmp.path().join("rt");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(host.join("init.txt"), "v1\n").unwrap();
+
+        let ws = CoWWorkspace::init(&host, &rt).await.unwrap();
+
+        // 1. `refresh_from_host` rejects intermediate symlink in shadow_root without writing outside.
+        symlink(&outside, ws.shadow_root().join("esc")).unwrap();
+        std::fs::create_dir_all(host.join("esc")).unwrap();
+        std::fs::write(host.join("esc/new.txt"), "secret\n").unwrap();
+        assert!(
+            ws.refresh_from_host().await.is_err(),
+            "refresh_from_host must reject intermediate symlink in shadow_root"
+        );
+        assert!(!outside.join("new.txt").exists());
+        std::fs::remove_file(ws.shadow_root().join("esc")).unwrap();
+
+        // 2. `link_host_dependency_dirs` refuses symlink intermediate dirs both for linking and cleanup.
+        let host2 = tmp.path().join("host2");
+        let shadow2 = tmp.path().join("shadow2");
+        let outside2 = tmp.path().join("outside2");
+        std::fs::create_dir_all(host2.join("apps/web/node_modules")).unwrap();
+        std::fs::create_dir_all(shadow2.join("real_sub")).unwrap();
+        std::fs::create_dir_all(outside2.join("web")).unwrap();
+        symlink(&outside2, shadow2.join("apps")).unwrap();
+        symlink("/nonexistent/outside_target", outside2.join("stale_outside")).unwrap();
+        symlink("/nonexistent/shadow_target", shadow2.join("real_sub/broken_link")).unwrap();
+
+        CoWWorkspace::link_host_dependency_dirs(&host2, &shadow2);
+        assert!(
+            !outside2.join("web/node_modules").exists(),
+            "must not create symlink inside symlinked intermediate dir"
+        );
+        assert!(
+            std::fs::symlink_metadata(outside2.join("stale_outside")).is_ok(),
+            "must not unlink broken symlinks outside shadow_root via symlinked dir"
+        );
+        assert!(
+            std::fs::symlink_metadata(shadow2.join("real_sub/broken_link")).is_err(),
+            "broken symlink under real shadow subdir should still be cleaned"
+        );
+
+        // 3. `cow_clone_file` rejects symlinked destination parent directory.
+        let src_file = tmp.path().join("src.txt");
+        std::fs::write(&src_file, b"payload").unwrap();
+        assert!(
+            CoWWorkspace::cow_clone_file(&src_file, &shadow2.join("apps/pwn.txt"))
+                .await
+                .is_err(),
+            "cow_clone_file must refuse symlinked destination parent"
+        );
+        assert!(!outside2.join("pwn.txt").exists());
     }
 }

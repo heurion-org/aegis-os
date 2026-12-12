@@ -266,10 +266,11 @@ pub fn create_private_dir_0700(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn extract_normal_segments(rel: &Path) -> io::Result<Vec<&OsStr>> {
+fn extract_normal_segments_allow_empty(rel: &Path) -> io::Result<Vec<&OsStr>> {
     let mut segs = Vec::new();
     for comp in rel.components() {
         match comp {
+            std::path::Component::CurDir => {}
             std::path::Component::Normal(seg) => segs.push(seg),
             _ => {
                 return Err(io::Error::new(
@@ -282,6 +283,11 @@ fn extract_normal_segments(rel: &Path) -> io::Result<Vec<&OsStr>> {
             }
         }
     }
+    Ok(segs)
+}
+
+fn extract_normal_segments(rel: &Path) -> io::Result<Vec<&OsStr>> {
+    let segs = extract_normal_segments_allow_empty(rel)?;
     if segs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -291,11 +297,20 @@ fn extract_normal_segments(rel: &Path) -> io::Result<Vec<&OsStr>> {
     Ok(segs)
 }
 
+/// Entry kind returned by [`read_dir_entries_no_symlink_under_root`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchoredEntryKind {
+    Dir,
+    File,
+    Symlink,
+    Other,
+}
+
 #[cfg(unix)]
 mod unix_anchored {
     use super::*;
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -310,7 +325,16 @@ mod unix_anchored {
         })
     }
 
-    fn open_dir_anchored(
+    fn unique_temp_name() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!(".aegis-tmp-{}-{}-{}", std::process::id(), seq, nanos)
+    }
+
+    pub(super) fn open_dir_anchored(
         root: &Path,
         dir_segments: &[&OsStr],
         create_missing: bool,
@@ -370,133 +394,11 @@ mod unix_anchored {
         Ok(cur_fd)
     }
 
-    pub(super) fn write_file(root: &Path, segs: &[&OsStr], bytes: &[u8]) -> io::Result<()> {
-        let (dir_segments, leaf) = segs.split_at(segs.len() - 1);
-        let parent_fd = open_dir_anchored(root, dir_segments, true)?;
-        let c_leaf = to_cstring(leaf[0])?;
-
-        // SAFETY: `st` is initialized before inspection on success.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `parent_fd` is a valid directory FD and `c_leaf` is NUL-terminated.
-        let stat_rc = unsafe {
-            libc::fstatat(
-                parent_fd.as_raw_fd(),
-                c_leaf.as_ptr(),
-                &mut st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        let mode: libc::c_uint = if stat_rc == 0 {
-            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "refusing to overwrite symlink or non-regular file",
-                ));
-            }
-            libc::c_uint::from(st.st_mode & 0o777)
-        } else {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ENOENT) {
-                0o644
-            } else {
-                return Err(err);
-            }
-        };
-
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".aegis-tmp-{}-{}-{}", std::process::id(), seq, nanos);
-        let c_tmp = to_cstring(OsStr::new(&tmp_name))?;
-
-        // SAFETY: `parent_fd` is a valid directory FD, `c_tmp` is NUL-terminated, and `mode`
-        // is passed as `libc::c_uint` for C variadic promotion soundness on ARM64 macOS.
-        let tmp_raw = unsafe {
-            libc::openat(
-                parent_fd.as_raw_fd(),
-                c_tmp.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                mode,
-            )
-        };
-        if tmp_raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `tmp_raw` is a newly created valid file descriptor.
-        let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(tmp_raw) });
-
-        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-            drop(file);
-            // SAFETY: best-effort cleanup of temp sibling inside `parent_fd`.
-            unsafe {
-                libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
-            }
-            return Err(err);
-        }
-        drop(file);
-
-        // Re-check destination before rename so a concurrent swap to a symlink is refused.
-        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
-        let mut st_after: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `parent_fd` is a valid directory FD and `c_leaf` is NUL-terminated.
-        let after_rc = unsafe {
-            libc::fstatat(
-                parent_fd.as_raw_fd(),
-                c_leaf.as_ptr(),
-                &mut st_after,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if after_rc == 0 {
-            if (st_after.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                // SAFETY: cleanup staged temp sibling inside `parent_fd`.
-                unsafe {
-                    libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "refusing to overwrite symlink or non-regular file",
-                ));
-            }
-        } else {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::ENOENT) {
-                // SAFETY: cleanup staged temp sibling inside `parent_fd`.
-                unsafe {
-                    libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
-                }
-                return Err(err);
-            }
-        }
-
-        // SAFETY: both `c_tmp` and `c_leaf` reside inside the anchored `parent_fd`.
-        if unsafe {
-            libc::renameat(
-                parent_fd.as_raw_fd(),
-                c_tmp.as_ptr(),
-                parent_fd.as_raw_fd(),
-                c_leaf.as_ptr(),
-            )
-        } < 0
-        {
-            let err = io::Error::last_os_error();
-            // SAFETY: cleanup staged temp sibling on rename failure.
-            unsafe {
-                libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
-            }
-            return Err(err);
-        }
-
-        Ok(())
-    }
-
-    pub(super) fn read_file(root: &Path, segs: &[&OsStr]) -> io::Result<Vec<u8>> {
-        let (dir_segments, leaf) = segs.split_at(segs.len() - 1);
-        let parent_fd = open_dir_anchored(root, dir_segments, false)?;
-        let c_leaf = to_cstring(leaf[0])?;
-
+    fn open_regular_file_nofollow_at(
+        parent_fd: &OwnedFd,
+        leaf: &OsStr,
+    ) -> io::Result<(std::fs::File, libc::stat)> {
+        let c_leaf = to_cstring(leaf)?;
         // SAFETY: `parent_fd` is a valid directory FD and `c_leaf` is NUL-terminated.
         // O_NONBLOCK prevents opening a FIFO/named pipe from blocking indefinitely before fstat.
         let raw = unsafe {
@@ -511,7 +413,7 @@ mod unix_anchored {
             if err.raw_os_error() == Some(libc::ELOOP) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!("refusing to read symlink '{}'", leaf[0].to_string_lossy()),
+                    format!("refusing symlink '{}'", leaf.to_string_lossy()),
                 ));
             }
             return Err(err);
@@ -527,16 +429,133 @@ mod unix_anchored {
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "refusing to read non-regular file",
+                "refusing non-regular file",
             ));
         }
-        let mut file = std::fs::File::from(fd);
+        Ok((std::fs::File::from(fd), st))
+    }
+
+    fn stat_regular_or_missing_at(
+        parent_fd: &OwnedFd,
+        c_leaf: &CStr,
+    ) -> io::Result<Option<libc::stat>> {
+        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `parent_fd` is a valid directory FD and `c_leaf` is NUL-terminated.
+        let stat_rc = unsafe {
+            libc::fstatat(
+                parent_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 {
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing to overwrite symlink or non-regular file",
+                ));
+            }
+            Ok(Some(st))
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    fn create_temp_regular_at(
+        parent_fd: &OwnedFd,
+        mode: libc::c_uint,
+    ) -> io::Result<(std::fs::File, CString)> {
+        let tmp_name = unique_temp_name();
+        let c_tmp = to_cstring(OsStr::new(&tmp_name))?;
+        // SAFETY: `parent_fd` is a valid directory FD, `c_tmp` is NUL-terminated, and `mode`
+        // is passed as `libc::c_uint` for C variadic promotion soundness on ARM64 macOS.
+        let tmp_raw = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode,
+            )
+        };
+        if tmp_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `tmp_raw` is a newly created valid file descriptor.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(tmp_raw) });
+        Ok((file, c_tmp))
+    }
+
+    fn unlink_at_best_effort(parent_fd: &OwnedFd, c_name: &CStr) {
+        // SAFETY: best-effort cleanup of temp sibling inside `parent_fd`.
+        unsafe {
+            libc::unlinkat(parent_fd.as_raw_fd(), c_name.as_ptr(), 0);
+        }
+    }
+
+    fn commit_temp_file_at(
+        parent_fd: &OwnedFd,
+        c_tmp: &CStr,
+        c_leaf: &CStr,
+    ) -> io::Result<()> {
+        if let Err(err) = stat_regular_or_missing_at(parent_fd, c_leaf) {
+            unlink_at_best_effort(parent_fd, c_tmp);
+            return Err(err);
+        }
+        // SAFETY: both `c_tmp` and `c_leaf` reside inside the anchored `parent_fd`.
+        if unsafe {
+            libc::renameat(
+                parent_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                parent_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+            )
+        } < 0
+        {
+            let err = io::Error::last_os_error();
+            unlink_at_best_effort(parent_fd, c_tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_file(root: &Path, segs: &[&OsStr], bytes: &[u8]) -> io::Result<()> {
+        let (dir_segments, leaf) = segs.split_at(segs.len() - 1);
+        let parent_fd = open_dir_anchored(root, dir_segments, true)?;
+        let c_leaf = to_cstring(leaf[0])?;
+
+        let mode: libc::c_uint = match stat_regular_or_missing_at(&parent_fd, &c_leaf)? {
+            Some(st) => libc::c_uint::from(st.st_mode & 0o777),
+            None => 0o644,
+        };
+
+        let (mut file, c_tmp) = create_temp_regular_at(&parent_fd, mode)?;
+        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            unlink_at_best_effort(&parent_fd, &c_tmp);
+            return Err(err);
+        }
+        drop(file);
+
+        commit_temp_file_at(&parent_fd, &c_tmp, &c_leaf)
+    }
+
+    pub(super) fn read_file(root: &Path, segs: &[&OsStr]) -> io::Result<Vec<u8>> {
+        let (dir_segments, leaf) = segs.split_at(segs.len() - 1);
+        let parent_fd = open_dir_anchored(root, dir_segments, false)?;
+        let (mut file, _) = open_regular_file_nofollow_at(&parent_fd, leaf[0])?;
         let mut out = Vec::new();
         file.read_to_end(&mut out)?;
         Ok(out)
     }
 
-    pub(super) fn remove_file(root: &Path, segs: &[&OsStr]) -> io::Result<bool> {
+    fn remove_entry(root: &Path, segs: &[&OsStr], allow_symlink: bool) -> io::Result<bool> {
         let (dir_segments, leaf) = segs.split_at(segs.len() - 1);
         let parent_fd = match open_dir_anchored(root, dir_segments, false) {
             Ok(fd) => fd,
@@ -563,14 +582,20 @@ mod unix_anchored {
             }
             return Err(err);
         }
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        let fmt = st.st_mode & libc::S_IFMT;
+        let allowed = fmt == libc::S_IFREG || (allow_symlink && fmt == libc::S_IFLNK);
+        if !allowed {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "refusing to delete symlink or non-regular file",
+                if allow_symlink {
+                    "refusing to delete non-regular/non-symlink entry"
+                } else {
+                    "refusing to delete symlink or non-regular file"
+                },
             ));
         }
 
-        // SAFETY: `parent_fd` is valid and `c_leaf` was verified as a regular file.
+        // SAFETY: `parent_fd` is valid and `c_leaf` was verified as an allowed entry type.
         if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), 0) } < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ENOENT) {
@@ -579,6 +604,170 @@ mod unix_anchored {
             return Err(err);
         }
         Ok(true)
+    }
+
+    pub(super) fn remove_file(root: &Path, segs: &[&OsStr]) -> io::Result<bool> {
+        remove_entry(root, segs, false)
+    }
+
+    pub(super) fn remove_file_or_symlink(root: &Path, segs: &[&OsStr]) -> io::Result<bool> {
+        remove_entry(root, segs, true)
+    }
+
+    pub(super) fn create_symlink(root: &Path, segs: &[&OsStr], target: &Path) -> io::Result<()> {
+        let (dir_segments, leaf) = segs.split_at(segs.len() - 1);
+        let parent_fd = open_dir_anchored(root, dir_segments, true)?;
+        let c_leaf = to_cstring(leaf[0])?;
+        let c_target = to_cstring(target.as_os_str())?;
+        // SAFETY: `parent_fd` is a valid anchored directory FD and both `c_target` and `c_leaf`
+        // are valid NUL-terminated C strings. `symlinkat` fails with EEXIST if `c_leaf` exists.
+        if unsafe { libc::symlinkat(c_target.as_ptr(), parent_fd.as_raw_fd(), c_leaf.as_ptr()) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn copy_file_between_roots(
+        src_root: &Path,
+        src_segs: &[&OsStr],
+        dst_root: &Path,
+        dst_segs: &[&OsStr],
+    ) -> io::Result<()> {
+        let (src_dirs, src_leaf) = src_segs.split_at(src_segs.len() - 1);
+        let src_parent_fd = open_dir_anchored(src_root, src_dirs, false)?;
+        let (mut src_file, src_st) = open_regular_file_nofollow_at(&src_parent_fd, src_leaf[0])?;
+
+        let (dst_dirs, dst_leaf) = dst_segs.split_at(dst_segs.len() - 1);
+        let dst_parent_fd = open_dir_anchored(dst_root, dst_dirs, true)?;
+        let c_dst_leaf = to_cstring(dst_leaf[0])?;
+        let _ = stat_regular_or_missing_at(&dst_parent_fd, &c_dst_leaf)?;
+
+        let mode: libc::c_uint = libc::c_uint::from(src_st.st_mode & 0o777);
+        let (mut dst_file, c_tmp) = create_temp_regular_at(&dst_parent_fd, mode)?;
+
+        let copy_res = (|| -> io::Result<()> {
+            std::io::copy(&mut src_file, &mut dst_file)?;
+            let times = [
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_OMIT,
+                },
+                libc::timespec {
+                    tv_sec: src_st.st_mtime,
+                    tv_nsec: src_st.st_mtime_nsec,
+                },
+            ];
+            // SAFETY: `dst_file` is a valid open file descriptor and `times` points to 2 `timespec`s.
+            if unsafe { libc::futimens(dst_file.as_raw_fd(), times.as_ptr()) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            dst_file.sync_all()?;
+            Ok(())
+        })();
+        drop(dst_file);
+
+        if let Err(err) = copy_res {
+            unlink_at_best_effort(&dst_parent_fd, &c_tmp);
+            return Err(err);
+        }
+
+        commit_temp_file_at(&dst_parent_fd, &c_tmp, &c_dst_leaf)
+    }
+
+    pub(super) fn touch_mtime(root: &Path, segs: &[&OsStr]) -> io::Result<()> {
+        let (dir_segments, leaf) = segs.split_at(segs.len() - 1);
+        let parent_fd = open_dir_anchored(root, dir_segments, false)?;
+        let c_leaf = to_cstring(leaf[0])?;
+        if stat_regular_or_missing_at(&parent_fd, &c_leaf)?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("regular file '{}' not found", leaf[0].to_string_lossy()),
+            ));
+        }
+        // SAFETY: `parent_fd` is a valid directory FD, `c_leaf` is NUL-terminated, and
+        // `std::ptr::null()` sets timestamps to current time without following leaf symlinks.
+        if unsafe {
+            libc::utimensat(
+                parent_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                std::ptr::null(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_regular_file(
+        root: &Path,
+        segs: &[&OsStr],
+    ) -> io::Result<(std::fs::File, libc::stat)> {
+        let (dir_segments, leaf) = segs.split_at(segs.len() - 1);
+        let parent_fd = open_dir_anchored(root, dir_segments, false)?;
+        open_regular_file_nofollow_at(&parent_fd, leaf[0])
+    }
+
+    pub(super) fn read_dir_entries(
+        root: &Path,
+        segs: &[&OsStr],
+    ) -> io::Result<Vec<(std::ffi::OsString, AnchoredEntryKind)>> {
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is a valid open `DIR*` from `fdopendir`.
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+
+        let dir_fd = open_dir_anchored(root, segs, false)?;
+        let raw_fd = dir_fd.into_raw_fd();
+        // SAFETY: `raw_fd` is a valid open directory FD transferred to `fdopendir`.
+        let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
+        if dir_ptr.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed, so we retain ownership of `raw_fd` and close it cleanly.
+            drop(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+            return Err(err);
+        }
+        let guard = DirGuard(dir_ptr);
+        // SAFETY: `guard.0` is a valid `DIR*`.
+        let dirfd = unsafe { libc::dirfd(guard.0) };
+        let mut entries = Vec::new();
+        loop {
+            // SAFETY: `guard.0` is a valid `DIR*`; `readdir` returns NULL at end of stream.
+            let ent = unsafe { libc::readdir(guard.0) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: `ent` is non-null and `d_name` is a NUL-terminated C string inside it.
+            let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let name_bytes = c_name.to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `dirfd` is valid and `c_name` is a NUL-terminated entry name inside it.
+            let rc = unsafe {
+                libc::fstatat(dirfd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+            };
+            if rc < 0 {
+                continue;
+            }
+            let kind = match st.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => AnchoredEntryKind::Dir,
+                libc::S_IFREG => AnchoredEntryKind::File,
+                libc::S_IFLNK => AnchoredEntryKind::Symlink,
+                _ => AnchoredEntryKind::Other,
+            };
+            entries.push((OsStr::from_bytes(name_bytes).to_os_string(), kind));
+        }
+        Ok(entries)
     }
 }
 
@@ -651,6 +840,58 @@ mod non_unix_anchored {
             Err(e) => Err(e),
         }
     }
+
+    pub(super) fn remove_file_or_symlink(root: &Path, segs: &[&OsStr]) -> io::Result<bool> {
+        let (dir_segments, leaf) = segs.split_at(segs.len() - 1);
+        let parent = reject_symlink_ancestors(root, dir_segments)?;
+        let dst = parent.join(leaf[0]);
+        match std::fs::symlink_metadata(&dst) {
+            Ok(meta) => {
+                if !meta.file_type().is_symlink() && !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "refusing to delete non-regular/non-symlink entry",
+                    ));
+                }
+                std::fs::remove_file(dst)?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn create_symlink(_root: &Path, _segs: &[&OsStr], _target: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "create_symlink_no_symlink_under_root is only supported on Unix",
+        ))
+    }
+
+    pub(super) fn copy_file_between_roots(
+        src_root: &Path,
+        src_segs: &[&OsStr],
+        dst_root: &Path,
+        dst_segs: &[&OsStr],
+    ) -> io::Result<()> {
+        let bytes = read_file(src_root, src_segs)?;
+        write_file(dst_root, dst_segs, &bytes)
+    }
+
+    pub(super) fn touch_mtime(root: &Path, segs: &[&OsStr]) -> io::Result<()> {
+        let (dir_segments, leaf) = segs.split_at(segs.len() - 1);
+        let parent = reject_symlink_ancestors(root, dir_segments)?;
+        let dst = parent.join(leaf[0]);
+        let meta = std::fs::symlink_metadata(&dst)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing symlink or non-regular file",
+            ));
+        }
+        let f = std::fs::OpenOptions::new().write(true).open(&dst)?;
+        f.set_modified(std::time::SystemTime::now())
+    }
 }
 
 /// Atomically writes `bytes` to `rel` strictly anchored under `root`, traversing every directory
@@ -693,6 +934,107 @@ pub fn remove_file_no_symlink_under_root(root: &Path, rel: &Path) -> io::Result<
     {
         non_unix_anchored::remove_file(root, &segs)
     }
+}
+
+/// Removes a regular file OR a symlink at `rel` strictly anchored under `root` without following
+/// any intermediate directory symlinks. Refuses directories and non-regular entries.
+pub fn remove_file_or_symlink_no_symlink_under_root(root: &Path, rel: &Path) -> io::Result<bool> {
+    let segs = extract_normal_segments(rel)?;
+    #[cfg(unix)]
+    {
+        unix_anchored::remove_file_or_symlink(root, &segs)
+    }
+    #[cfg(not(unix))]
+    {
+        non_unix_anchored::remove_file_or_symlink(root, &segs)
+    }
+}
+
+/// Atomically creates a symlink at `rel` pointing to `target`, strictly anchored under `root`
+/// via `openat(..., O_DIRECTORY | O_NOFOLLOW)` and `symlinkat`. Fails if any intermediate
+/// directory is a symlink or if `rel` already exists.
+pub fn create_symlink_no_symlink_under_root(
+    root: &Path,
+    rel: &Path,
+    target: &Path,
+) -> io::Result<()> {
+    let segs = extract_normal_segments(rel)?;
+    #[cfg(unix)]
+    {
+        unix_anchored::create_symlink(root, &segs, target)
+    }
+    #[cfg(not(unix))]
+    {
+        non_unix_anchored::create_symlink(root, &segs, target)
+    }
+}
+
+/// Copies a regular file from `src_root/src_rel` to `dst_root/dst_rel` strictly using anchored
+/// directory FD traversal (`openat(..., O_DIRECTORY | O_NOFOLLOW)`), `O_CREAT | O_EXCL | O_NOFOLLOW`
+/// temp sibling, `futimens` mtime preservation, and `renameat`, never following symlinks.
+pub fn copy_file_no_symlink_between_roots(
+    src_root: &Path,
+    src_rel: &Path,
+    dst_root: &Path,
+    dst_rel: &Path,
+) -> io::Result<()> {
+    let src_segs = extract_normal_segments(src_rel)?;
+    let dst_segs = extract_normal_segments(dst_rel)?;
+    #[cfg(unix)]
+    {
+        unix_anchored::copy_file_between_roots(src_root, &src_segs, dst_root, &dst_segs)
+    }
+    #[cfg(not(unix))]
+    {
+        non_unix_anchored::copy_file_between_roots(src_root, &src_segs, dst_root, &dst_segs)
+    }
+}
+
+/// Updates the modification timestamp of the regular file at `rel` strictly anchored under `root`
+/// without following any intermediate or leaf symlink.
+pub fn touch_mtime_no_symlink_under_root(root: &Path, rel: &Path) -> io::Result<()> {
+    let segs = extract_normal_segments(rel)?;
+    #[cfg(unix)]
+    {
+        unix_anchored::touch_mtime(root, &segs)
+    }
+    #[cfg(not(unix))]
+    {
+        non_unix_anchored::touch_mtime(root, &segs)
+    }
+}
+
+/// Opens a directory `rel_dir` strictly anchored under `root` via `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
+#[cfg(unix)]
+pub fn open_dir_no_symlink_under_root(
+    root: &Path,
+    rel_dir: &Path,
+    create_missing: bool,
+) -> io::Result<std::os::fd::OwnedFd> {
+    let segs = extract_normal_segments_allow_empty(rel_dir)?;
+    unix_anchored::open_dir_anchored(root, &segs, create_missing)
+}
+
+/// Opens a regular file `rel` strictly anchored under `root` without following any intermediate or
+/// leaf symlink, returning the opened `File` and its `fstat` metadata.
+#[cfg(unix)]
+pub fn open_regular_file_no_symlink_under_root(
+    root: &Path,
+    rel: &Path,
+) -> io::Result<(std::fs::File, libc::stat)> {
+    let segs = extract_normal_segments(rel)?;
+    unix_anchored::open_regular_file(root, &segs)
+}
+
+/// Lists directory entries at `rel_dir` strictly anchored under `root` without following any
+/// intermediate or leaf symlink.
+#[cfg(unix)]
+pub fn read_dir_entries_no_symlink_under_root(
+    root: &Path,
+    rel_dir: &Path,
+) -> io::Result<Vec<(std::ffi::OsString, AnchoredEntryKind)>> {
+    let segs = extract_normal_segments_allow_empty(rel_dir)?;
+    unix_anchored::read_dir_entries(root, &segs)
 }
 
 /// Strips outer nested test harness temp prefixes so red-line path checks inside nested test
@@ -990,5 +1332,122 @@ mod tests {
         ] {
             assert!(!is_loopback_host_header(bad), "expected rejection for {bad:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anchored_symlink_copy_and_dir_ops_block_escapes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_root = tmp.path().join("src_root");
+        let dst_root = tmp.path().join("dst_root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(src_root.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let src_file = src_root.join("sub/data.bin");
+        std::fs::write(&src_file, b"hello-anchored").unwrap();
+        std::fs::set_permissions(&src_file, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        // Copy between roots creates missing subdirs and preserves mode + mtime.
+        let rel = Path::new("sub/data.bin");
+        copy_file_no_symlink_between_roots(&src_root, rel, &dst_root, rel).unwrap();
+        assert_eq!(
+            std::fs::read(dst_root.join(rel)).unwrap(),
+            b"hello-anchored"
+        );
+        let dst_meta = std::fs::symlink_metadata(dst_root.join(rel)).unwrap();
+        assert_eq!(dst_meta.permissions().mode() & 0o777, 0o750);
+        assert_eq!(
+            dst_meta.modified().unwrap(),
+            std::fs::metadata(&src_file).unwrap().modified().unwrap()
+        );
+
+        // Symlink creation + removal under root.
+        let link_rel = Path::new("apps/web/node_modules");
+        create_symlink_no_symlink_under_root(&dst_root, link_rel, Path::new("/nonexistent/nm"))
+            .unwrap();
+        assert!(std::fs::symlink_metadata(dst_root.join(link_rel))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(remove_file_or_symlink_no_symlink_under_root(&dst_root, link_rel).unwrap());
+        assert!(!remove_file_or_symlink_no_symlink_under_root(&dst_root, link_rel).unwrap());
+
+        // Intermediate symlink under dst_root is rejected for copy, create_symlink, and remove.
+        symlink(&outside, dst_root.join("esc_dir")).unwrap();
+        assert_eq!(
+            copy_file_no_symlink_between_roots(
+                &src_root,
+                rel,
+                &dst_root,
+                Path::new("esc_dir/pwn.bin"),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            create_symlink_no_symlink_under_root(
+                &dst_root,
+                Path::new("esc_dir/link"),
+                Path::new("/tmp"),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        assert_eq!(
+            remove_file_or_symlink_no_symlink_under_root(&dst_root, Path::new("esc_dir/keep.txt"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+
+        // Intermediate and leaf symlinks under src_root are rejected for copy.
+        symlink(&outside, src_root.join("src_esc")).unwrap();
+        assert_eq!(
+            copy_file_no_symlink_between_roots(
+                &src_root,
+                Path::new("src_esc/keep.txt"),
+                &dst_root,
+                Path::new("out.txt"),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        symlink(outside.join("keep.txt"), src_root.join("leaf_link")).unwrap();
+        assert_eq!(
+            copy_file_no_symlink_between_roots(
+                &src_root,
+                Path::new("leaf_link"),
+                &dst_root,
+                Path::new("out.txt"),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // read_dir_entries_no_symlink_under_root rejects intermediate symlinks and classifies entries.
+        let entries = read_dir_entries_no_symlink_under_root(&dst_root, Path::new("sub")).unwrap();
+        assert_eq!(
+            entries,
+            vec![(
+                std::ffi::OsString::from("data.bin"),
+                AnchoredEntryKind::File
+            )]
+        );
+        assert_eq!(
+            read_dir_entries_no_symlink_under_root(&dst_root, Path::new("esc_dir"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }

@@ -226,28 +226,36 @@ impl Effect {
         principal: crate::AgentIdentity,
         target_org_id: impl Into<String>,
     ) -> crate::PolicyContext {
-        let mut metadata = serde_json::json!({
-            "effect_kind": self.kind.action(),
-            "domain": self.domain,
-            "scope": self.scope,
-            "artifact_kind": self.artifact_kind,
-            "baseline_hash": self.baseline_hash.clone(),
-            "reversible": self.reversible,
-            "source": self.source,
-        });
-        // Flatten caller metadata (paths, evidence_hash, task_id, ...) so existing policy/lease
-        // matching can read the same top-level keys it already uses.
-        if let (Some(dst), Some(src)) = (metadata.as_object_mut(), self.metadata.as_object()) {
+        // Flatten caller metadata FIRST (paths, evidence_hash, task_id, ...), then insert
+        // trusted `Effect` keys AFTER so caller metadata can never overwrite them.
+        let mut map = serde_json::Map::new();
+        if let Some(src) = self.metadata.as_object() {
             for (key, value) in src {
-                dst.insert(key.clone(), value.clone());
+                map.insert(key.clone(), value.clone());
             }
         }
+        map.insert(
+            "effect_kind".to_string(),
+            serde_json::json!(self.kind.action()),
+        );
+        map.insert("domain".to_string(), serde_json::json!(self.domain));
+        map.insert("scope".to_string(), serde_json::json!(self.scope));
+        map.insert(
+            "artifact_kind".to_string(),
+            serde_json::json!(self.artifact_kind),
+        );
+        map.insert(
+            "baseline_hash".to_string(),
+            serde_json::json!(self.baseline_hash.clone()),
+        );
+        map.insert("reversible".to_string(), serde_json::json!(self.reversible));
+        map.insert("source".to_string(), serde_json::json!(self.source));
         crate::PolicyContext {
             principal,
             action: self.kind.policy_action().to_string(),
             target_org_id: target_org_id.into(),
             target_resource: self.resource.clone(),
-            metadata,
+            metadata: serde_json::Value::Object(map),
         }
     }
 }
@@ -304,5 +312,42 @@ mod tests {
         let back: Effect = serde_json::from_str(&json).unwrap();
         assert_eq!(effect, back);
         assert_eq!(back.action(), "fs.write");
+    }
+
+    #[test]
+    fn caller_metadata_cannot_override_trusted_effect_keys() {
+        let mut effect = Effect::new(
+            EffectKind::ProcExec,
+            WorkspaceDomain::Binary,
+            ResourceScope::System,
+            "sudo id",
+            ArtifactKind::Binary,
+            Reversibility::Irreversible,
+            EffectSource::Command,
+        );
+        effect.baseline_hash = Some("real-hash".to_string());
+        effect.metadata = serde_json::json!({
+            "effect_kind": "fs.read",
+            "domain": "code",
+            "scope": "shadow",
+            "artifact_kind": "text",
+            "baseline_hash": "spoofed-hash",
+            "reversible": "reversible",
+            "source": "native_tool",
+            "task_id": "task-42",
+        });
+
+        let ctx = effect.to_policy_context(
+            crate::AgentIdentity::new("org", "agent", "test"),
+            "org",
+        );
+        assert_eq!(ctx.metadata["effect_kind"], "proc.exec");
+        assert_eq!(ctx.metadata["domain"], "binary");
+        assert_eq!(ctx.metadata["scope"], "system");
+        assert_eq!(ctx.metadata["artifact_kind"], "binary");
+        assert_eq!(ctx.metadata["baseline_hash"], "real-hash");
+        assert_eq!(ctx.metadata["reversible"], "irreversible");
+        assert_eq!(ctx.metadata["source"], "command");
+        assert_eq!(ctx.metadata["task_id"], "task-42");
     }
 }

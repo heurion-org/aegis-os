@@ -369,21 +369,12 @@ impl AegisPolicyKernel {
     /// (`build.rs`, `Makefile`, `package.json`, `.cargo/config.toml`, `.vscode/tasks.json`).
     pub fn is_commit_poisoning_path(p: &str) -> bool {
         let p = aos_core::security::strip_nested_test_tmpdir(p);
-        // Normalize Windows separators (`\` -> `/`) and case-fold before matching: on
-        // case-insensitive filesystems (APFS/HFS+ default, NTFS) `.GIT\hooks\x` or
-        // `.GitHub/Workflows/x.yml` lands on the real `.git/hooks/x` / `.github/workflows/x.yml`.
-        // All literals below are therefore lowercase.
-        let normalized = p.replace('\\', "/").to_lowercase();
-        let mut norm = normalized.as_str();
-        loop {
-            if let Some(rest) = norm.strip_prefix("./") {
-                norm = rest;
-            } else if let Some(rest) = norm.strip_prefix('/') {
-                norm = rest;
-            } else {
-                break;
-            }
-        }
+        // Normalize Windows separators (`\` -> `/`), lexical segments (`//`, `/./`, `..`),
+        // trailing `/`, and ASCII case before matching: on case-insensitive filesystems
+        // (APFS/HFS+ default, NTFS) `.GIT\hooks\x` or `.GitHub/Workflows/x.yml` lands on the real
+        // `.git/hooks/x` / `.github/workflows/x.yml`. All literals below are therefore lowercase.
+        let normalized = ring0::normalize_for_match(p);
+        let norm = normalized.trim_start_matches('/');
         let file_name = norm.rsplit('/').next().unwrap_or(norm);
         // A bare `.git` *file* (gitlink: `gitdir: <path>`) can redirect Git to another directory.
         file_name == ".git"
@@ -396,30 +387,26 @@ impl AegisPolicyKernel {
             || norm.contains(".cargo/config")
             || norm.contains(".vscode/tasks.json")
             || norm.contains(".vscode/launch.json")
-            || norm.starts_with(".agents/")
-            || norm.contains("/.agents/")
-            || norm.starts_with(".agent/")
-            || norm.contains("/.agent/")
-            || norm.starts_with("_agents/")
-            || norm.contains("/_agents/")
-            || norm.starts_with("_agent/")
-            || norm.contains("/_agent/")
-            || norm.starts_with(".aegis/")
-            || norm.contains("/.aegis/")
-            || norm.starts_with(".claude/")
-            || norm.contains("/.claude/")
+            || norm.split('/').any(|seg| {
+                matches!(
+                    seg,
+                    ".agents"
+                        | ".agent"
+                        | "_agents"
+                        | "_agent"
+                        | ".aegis"
+                        | ".claude"
+                        | ".cursor"
+                        | ".gemini"
+                        | ".codex"
+                        | ".opencode"
+                        | ".husky"
+                )
+            })
             || file_name == ".claude.json"
-            || norm.starts_with(".cursor/")
-            || norm.contains("/.cursor/")
             || file_name == ".mcp.json"
-            || norm.starts_with(".gemini/")
-            || norm.contains("/.gemini/")
-            || norm.starts_with(".codex/")
-            || norm.contains("/.codex/")
             || file_name == "opencode.json"
             || file_name == "opencode.jsonc"
-            || norm.starts_with(".opencode/")
-            || norm.contains("/.opencode/")
             || file_name == "build.rs"
             || file_name == "makefile"
             || file_name == "gnumakefile"
@@ -427,8 +414,6 @@ impl AegisPolicyKernel {
             || file_name == "package.json"
             || file_name == "setup.py"
             // Also execute code on routine dev commands (git hooks, test runners, build scripts).
-            || norm.starts_with(".husky/")
-            || norm.contains("/.husky/")
             || file_name == ".pre-commit-config.yaml"
             || file_name == ".gitattributes"
             || file_name == "pyproject.toml"
@@ -502,28 +487,6 @@ impl AegisPolicyKernel {
             .map(str::trim)
             .any(Self::segment_invokes_privesc)
     }
-
-    const PROTECTED_CLIENT_CONFIG_MARKERS: &'static [&'static str] = &[
-        "/.git/",
-        "/.gemini/",
-        "/.claude/",
-        "/.codex/",
-        "/.cursor/",
-        "/.opencode/",
-        "/.hermes/",
-        "/.aegis/",
-        "/.agents/hooks.json",
-        "/.agent/hooks.json",
-        "/_agents/hooks.json",
-        "/_agent/hooks.json",
-        "/.agents/plugins/",
-        "/.agent/plugins/",
-        "/_agents/plugins/",
-        "/_agent/plugins/",
-        "/plugins.json",
-        "/hooks.json",
-        "/mcp_config.json",
-    ];
 
     /// Returns true when a host path points to credentials, runtime internals, or dotenv secrets
     /// that must never be imported via `fs_import_file`.
@@ -742,8 +705,12 @@ impl AegisPolicyKernel {
                                 lease.task_id.is_none() || lease.task_id.as_deref() == ctx_task_id
                             }
                         };
+                        let wildcard_ok = !disallow_wildcard_resource
+                            || (!lease.resource_pattern.contains('*')
+                                && !lease.resource_pattern.contains('?'));
                         if valid
                             && taint_epoch_ok
+                            && wildcard_ok
                             && task_ok
                             && lease.org_id == ctx.principal.org_id
                             && (lease.agent_id == "*" || lease.agent_id == ctx.principal.agent_id)
@@ -788,8 +755,9 @@ impl AegisPolicyKernel {
                 };
                 let taint_epoch_ok = min_created_exclusive_ms
                     .is_none_or(|min_ms| lease.created_at_ms > min_ms);
-                let wildcard_ok =
-                    !disallow_wildcard_resource || lease.resource_pattern.trim() != "*";
+                let wildcard_ok = !disallow_wildcard_resource
+                    || (!lease.resource_pattern.contains('*')
+                        && !lease.resource_pattern.contains('?'));
                 let task_ok = match kind {
                     LeaseKind::TaskScoped => {
                         ctx_task_id.is_some() && lease.task_id.as_deref() == ctx_task_id
@@ -1246,7 +1214,157 @@ impl PolicyEngine for AegisPolicyKernel {
             });
         }
 
-        // 1. Multi-Tenant / Cross-Organization Boundary Check (R1):
+        // 1. Hard Red-Line Sensitive Host Resource Check & Loopback SSRF Gate (runs BEFORE
+        //    cross-org `workstation_peer_verified` fast-path and session leases so red-lines can
+        //    never be bypassed by cross-org leases):
+        if ctx.action == "egress_unlisted_domain"
+            && Self::is_loopback_or_link_local_target(&ctx.target_resource)
+        {
+            return Ok(PolicyDecision::Deny {
+                reason: format!(
+                    "Outbound egress escalation to loopback or link-local address '{}' is strictly forbidden by Aegis OS SSRF policy",
+                    ctx.target_resource
+                ),
+            });
+        }
+
+        let redline_target = ring0::normalize_for_match(
+            aos_core::security::strip_nested_test_tmpdir(&ctx.target_resource),
+        );
+        if ring0::contains_credential_marker(&redline_target)
+            || ring0::contains_runtime_state_marker(&redline_target)
+        {
+            return Ok(PolicyDecision::Deny {
+                reason: format!(
+                    "Access to protected host path '{}' is strictly forbidden by Aegis OS Host Red-Line policy",
+                    ctx.target_resource
+                ),
+            });
+        }
+        for forbidden in &self.forbidden_host_prefixes {
+            let forbidden_folded = ring0::normalize_for_match(forbidden);
+            if redline_target.starts_with(&forbidden_folded) {
+                return Ok(PolicyDecision::Deny {
+                    reason: format!(
+                        "Access to protected host path '{}' is strictly forbidden by Aegis OS Host Red-Line policy",
+                        ctx.target_resource
+                    ),
+                });
+            }
+        }
+
+        // Sandbox command hard red-lines must run BEFORE cross-org/session-lease matching so even
+        // a wildcard lease can never authorize privilege escalation (`sudo`/`doas`/`pkexec`/`su`)
+        // or credential scraping.
+        if matches!(ctx.action.as_str(), "proc_exec" | "proc_manage") {
+            let mut cmd_parts: Vec<String> = Vec::new();
+            if let Some(cmd) = ctx.metadata.get("command").and_then(|v| v.as_str()) {
+                if !cmd.trim().is_empty() {
+                    cmd_parts.push(cmd.to_string());
+                }
+            }
+            if let Some(args_arr) = ctx.metadata.get("args").and_then(|v| v.as_array()) {
+                for a in args_arr.iter().filter_map(|v| v.as_str()) {
+                    if !a.trim().is_empty() {
+                        cmd_parts.push(a.to_string());
+                    }
+                }
+            }
+            if !cmd_parts.is_empty() {
+                let combined_cmd = cmd_parts.join(" ");
+                if Self::command_invokes_privesc(&combined_cmd) {
+                    return Ok(PolicyDecision::Deny {
+                        reason: "Privilege escalation ('sudo') is forbidden inside Aegis OS sandbox"
+                            .to_string(),
+                    });
+                }
+                let cmd_norm = ring0::normalize_for_match(
+                    aos_core::security::strip_nested_test_tmpdir(&combined_cmd),
+                );
+                let token_hits_ring0 = cmd_parts.iter().any(|part| {
+                    let tok = aos_core::security::strip_nested_test_tmpdir(part);
+                    ring0::contains_credential_marker(tok)
+                        || ring0::contains_runtime_state_marker(tok)
+                });
+                if token_hits_ring0
+                    || ring0::contains_credential_marker(&cmd_norm)
+                    || ring0::contains_runtime_state_marker(&cmd_norm)
+                {
+                    return Ok(PolicyDecision::Deny {
+                        reason: "Command attempts to access protected host credentials".to_string(),
+                    });
+                }
+            }
+        }
+
+        // 1a. Hard Red-Line & Poisoning Guard for `fs_export_file` and `fs_import_file` (runs before
+        // cross-org / session-lease matching so even a wildcard lease can never export over git hooks,
+        // shell startup scripts, or client configs, or import credentials / dotenv secrets).
+        if ctx.action == "fs_export_file" {
+            let res = aos_core::security::strip_nested_test_tmpdir(ctx.target_resource.as_str());
+            let norm = ring0::normalize_for_match(res);
+            let poisoned = Self::is_commit_poisoning_path(res)
+                || ring0::contains_protected_client_config_marker(&norm);
+            if poisoned {
+                return Ok(PolicyDecision::Deny {
+                    reason: format!(
+                        "Exporting to protected or build/hook-sensitive host path '{}' is strictly forbidden by Aegis OS policy",
+                        ctx.target_resource
+                    ),
+                });
+            }
+        }
+        if ctx.action == "fs_import_file" {
+            let mut src_candidates: Vec<&str> = vec![ctx.target_resource.as_str()];
+            if let Some(src_path) = ctx.metadata.get("src_host_path").and_then(|v| v.as_str()) {
+                src_candidates.push(src_path);
+            }
+            if let Some(arr) = ctx.metadata.get("src_host_paths").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        src_candidates.push(s);
+                    }
+                }
+            }
+            for src_path in src_candidates {
+                if Self::is_forbidden_import_source(src_path) {
+                    return Ok(PolicyDecision::Deny {
+                        reason: format!(
+                            "Importing protected host credential or secret file '{}' is strictly forbidden by Aegis OS policy",
+                            src_path
+                        ),
+                    });
+                }
+            }
+            if ctx.metadata.get("import_to").and_then(|v| v.as_str()) == Some("shadow") {
+                let mut dst_candidates: Vec<&str> = Vec::new();
+                if let Some(dst_rel) = ctx.metadata.get("dst_path").and_then(|v| v.as_str()) {
+                    dst_candidates.push(dst_rel);
+                }
+                if let Some(arr) = ctx.metadata.get("dst_paths").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            dst_candidates.push(s);
+                        }
+                    }
+                }
+                for dst_rel in dst_candidates {
+                    let norm = ring0::normalize_for_match(dst_rel);
+                    if Self::is_commit_poisoning_path(dst_rel)
+                        || ring0::contains_protected_client_config_marker(&norm)
+                    {
+                        return Ok(PolicyDecision::Deny {
+                            reason: format!(
+                                "Importing external file directly into sensitive workspace path '{}' is strictly forbidden by Aegis OS policy",
+                                dst_rel
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Multi-Tenant / Cross-Organization Boundary Check (R1):
         //    - Verified local workstation peer discovery & IPC (`workstation_peer_verified = true`) is allowed across directories/repos.
         //    - Cross-org CAS/KV reads among verified workstation peers escalate to `Ask` (or pass via an active session lease).
         //    - Unverified cross-tenant access is unconditionally Denied.
@@ -1303,158 +1421,6 @@ impl PolicyEngine for AegisPolicyKernel {
                     ctx.principal.org_id, ctx.target_org_id
                 ),
             });
-        }
-
-        // 2. Hard Red-Line Sensitive Host Resource Check & Loopback SSRF Gate:
-        if ctx.action == "egress_unlisted_domain"
-            && Self::is_loopback_or_link_local_target(&ctx.target_resource)
-        {
-            return Ok(PolicyDecision::Deny {
-                reason: format!(
-                    "Outbound egress escalation to loopback or link-local address '{}' is strictly forbidden by Aegis OS SSRF policy",
-                    ctx.target_resource
-                ),
-            });
-        }
-
-        let redline_target = ring0::normalize_for_match(
-            aos_core::security::strip_nested_test_tmpdir(&ctx.target_resource),
-        );
-        if ring0::contains_credential_marker(&redline_target)
-            || ring0::contains_runtime_state_marker(&redline_target)
-        {
-            return Ok(PolicyDecision::Deny {
-                reason: format!(
-                    "Access to protected host path '{}' is strictly forbidden by Aegis OS Host Red-Line policy",
-                    ctx.target_resource
-                ),
-            });
-        }
-        for forbidden in &self.forbidden_host_prefixes {
-            let forbidden_folded = ring0::normalize_for_match(forbidden);
-            if redline_target.starts_with(&forbidden_folded) {
-                return Ok(PolicyDecision::Deny {
-                    reason: format!(
-                        "Access to protected host path '{}' is strictly forbidden by Aegis OS Host Red-Line policy",
-                        ctx.target_resource
-                    ),
-                });
-            }
-        }
-
-        // Sandbox command hard red-lines must run BEFORE session-lease matching so even a wildcard
-        // lease can never authorize privilege escalation (`sudo`/`doas`/`pkexec`/`su`) or credential scraping.
-        if matches!(ctx.action.as_str(), "proc_exec" | "proc_manage") {
-            let mut cmd_parts: Vec<String> = Vec::new();
-            if let Some(cmd) = ctx.metadata.get("command").and_then(|v| v.as_str()) {
-                if !cmd.trim().is_empty() {
-                    cmd_parts.push(cmd.to_string());
-                }
-            }
-            if let Some(args_arr) = ctx.metadata.get("args").and_then(|v| v.as_array()) {
-                for a in args_arr.iter().filter_map(|v| v.as_str()) {
-                    if !a.trim().is_empty() {
-                        cmd_parts.push(a.to_string());
-                    }
-                }
-            }
-            if !cmd_parts.is_empty() {
-                let combined_cmd = cmd_parts.join(" ");
-                if Self::command_invokes_privesc(&combined_cmd) {
-                    return Ok(PolicyDecision::Deny {
-                        reason: "Privilege escalation ('sudo') is forbidden inside Aegis OS sandbox"
-                            .to_string(),
-                    });
-                }
-                let cmd_norm = ring0::normalize_for_match(
-                    aos_core::security::strip_nested_test_tmpdir(&combined_cmd),
-                );
-                let token_hits_ring0 = cmd_parts.iter().any(|part| {
-                    let tok = aos_core::security::strip_nested_test_tmpdir(part);
-                    ring0::contains_credential_marker(tok)
-                        || ring0::contains_runtime_state_marker(tok)
-                });
-                if token_hits_ring0
-                    || ring0::contains_credential_marker(&cmd_norm)
-                    || ring0::contains_runtime_state_marker(&cmd_norm)
-                {
-                    return Ok(PolicyDecision::Deny {
-                        reason: "Command attempts to access protected host credentials".to_string(),
-                    });
-                }
-            }
-        }
-
-        // 2a. Hard Red-Line & Poisoning Guard for `fs_export_file` and `fs_import_file` (runs before
-        // lease matching so even a wildcard lease can never export over git hooks/client configs or
-        // import credentials / dotenv secrets).
-        if ctx.action == "fs_export_file" {
-            let res = aos_core::security::strip_nested_test_tmpdir(ctx.target_resource.as_str());
-            let res_folded = res.to_lowercase();
-            let poisoned = Self::is_commit_poisoning_path(res)
-                || Self::PROTECTED_CLIENT_CONFIG_MARKERS
-                    .iter()
-                    .any(|marker| res_folded.contains(marker));
-            if poisoned {
-                return Ok(PolicyDecision::Deny {
-                    reason: format!(
-                        "Exporting to protected or build/hook-sensitive host path '{}' is strictly forbidden by Aegis OS policy",
-                        ctx.target_resource
-                    ),
-                });
-            }
-        }
-        if ctx.action == "fs_import_file" {
-            let mut src_candidates: Vec<&str> = vec![ctx.target_resource.as_str()];
-            if let Some(src_path) = ctx.metadata.get("src_host_path").and_then(|v| v.as_str()) {
-                src_candidates.push(src_path);
-            }
-            if let Some(arr) = ctx.metadata.get("src_host_paths").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        src_candidates.push(s);
-                    }
-                }
-            }
-            for src_path in src_candidates {
-                if Self::is_forbidden_import_source(src_path) {
-                    return Ok(PolicyDecision::Deny {
-                        reason: format!(
-                            "Importing protected host credential or secret file '{}' is strictly forbidden by Aegis OS policy",
-                            src_path
-                        ),
-                    });
-                }
-            }
-            if ctx.metadata.get("import_to").and_then(|v| v.as_str()) == Some("shadow") {
-                let mut dst_candidates: Vec<&str> = Vec::new();
-                if let Some(dst_rel) = ctx.metadata.get("dst_path").and_then(|v| v.as_str()) {
-                    dst_candidates.push(dst_rel);
-                }
-                if let Some(arr) = ctx.metadata.get("dst_paths").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            dst_candidates.push(s);
-                        }
-                    }
-                }
-                for dst_rel in dst_candidates {
-                    let slash_norm = format!("/{}", dst_rel.trim_start_matches("./").trim_start_matches('/'))
-                        .to_lowercase();
-                    if Self::is_commit_poisoning_path(dst_rel)
-                        || Self::PROTECTED_CLIENT_CONFIG_MARKERS
-                            .iter()
-                            .any(|marker| slash_norm.contains(marker))
-                    {
-                        return Ok(PolicyDecision::Deny {
-                            reason: format!(
-                                "Importing external file directly into sensitive workspace path '{}' is strictly forbidden by Aegis OS policy",
-                                dst_rel
-                            ),
-                        });
-                    }
-                }
-            }
         }
 
         let mut pending_sensitive_check: Option<(&'static str, Vec<String>)> = None;
@@ -5475,5 +5441,146 @@ forbid(principal is Agent, action == Action::"mcp_request_install", resource) wh
         assert!(live_kernel.evaluate(&commit_ctx).await.is_err());
         assert_eq!(std::fs::read(&state_path).unwrap(), b"{corrupt");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn commit_poisoning_normalizes_redundant_slashes_and_dot_segments() {
+        for p in [
+            ".github//workflows/ci.yml",
+            "./sub/../.github//./workflows/release.yml",
+            r".github\\workflows\\ci.yml",
+            ".git/",
+            ".agents/",
+        ] {
+            assert!(
+                AegisPolicyKernel::is_commit_poisoning_path(p),
+                "{p} must be detected as commit poisoning after normalization"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tainted_wildcard_rejects_double_star_and_glob_patterns() {
+        let kernel = AegisPolicyKernel::new();
+        let agent = AgentIdentity::new("acme", "coder-1", "Engineer");
+        let taint = kernel
+            .record_untrusted_taint(
+                "acme",
+                "coder-1",
+                None,
+                TaintSourceEntry {
+                    server_id: "untrusted-mcp".to_string(),
+                    tool_name: "fetch".to_string(),
+                    summary: "taint".to_string(),
+                    timestamp_ms: Utc::now().timestamp_millis(),
+                },
+                300,
+            )
+            .await
+            .unwrap();
+
+        let post_taint_ms = taint.updated_at_ms + 5;
+        for (idx, pat) in ["**", "*.*", "*.evil.example", "api.?.example"]
+            .into_iter()
+            .enumerate()
+        {
+            kernel
+                .grant_lease(LeaseGrant {
+                    lease_id: format!("wild-{idx}"),
+                    org_id: "acme".to_string(),
+                    agent_id: "coder-1".to_string(),
+                    action_pattern: "egress_unlisted_domain".to_string(),
+                    resource_pattern: pat.to_string(),
+                    created_at_ms: post_taint_ms,
+                    expires_at_ms: post_taint_ms + 60_000,
+                    granted_by: "user".to_string(),
+                    kind: LeaseKind::Ttl,
+                    task_id: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let ctx = PolicyContext {
+            principal: agent,
+            action: "egress_unlisted_domain".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "api.x.example".to_string(),
+            metadata: json!({}),
+        };
+        assert!(
+            matches!(kernel.evaluate(&ctx).await.unwrap(), PolicyDecision::Ask { .. }),
+            "tainted egress must reject wildcard lease patterns including **, *.*, and ?"
+        );
+    }
+
+    #[tokio::test]
+    async fn step2_redlines_block_protected_client_configs_and_cross_org_fast_path() {
+        let kernel = AegisPolicyKernel::new();
+        let agent = AgentIdentity::new("org-a", "coder-1", "Engineer");
+
+        kernel.leases.write().await.push(LeaseGrant {
+            lease_id: "cross-org-wild".to_string(),
+            org_id: "org-a".to_string(),
+            agent_id: "*".to_string(),
+            action_pattern: "*".to_string(),
+            resource_pattern: "*".to_string(),
+            created_at_ms: 0,
+            expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+            granted_by: "user".to_string(),
+            kind: LeaseKind::Ttl,
+            task_id: None,
+        });
+
+        // 1. Exporting to ~/.bashrc, ~/.zshrc, or ~/.aegis-bin must be denied via ring0 marker check.
+        for export_target in [
+            "~/.bashrc",
+            "/Users/alice//.zshrc",
+            "/Users/alice/sub/../.aegis-bin/helper",
+        ] {
+            let export_ctx = PolicyContext {
+                principal: agent.clone(),
+                action: "fs_export_file".to_string(),
+                target_org_id: "org-a".to_string(),
+                target_resource: export_target.to_string(),
+                metadata: json!({}),
+            };
+            assert!(
+                matches!(
+                    kernel.evaluate(&export_ctx).await.unwrap(),
+                    PolicyDecision::Deny { .. }
+                ),
+                "export to '{export_target}' must be hard-denied"
+            );
+        }
+
+        // 2. Cross-org workstation_peer_verified + wildcard lease must NOT bypass Step 2 red-lines.
+        let cross_org_sudo = PolicyContext {
+            principal: agent.clone(),
+            action: "proc_exec".to_string(),
+            target_org_id: "org-b".to_string(),
+            target_resource: "sandbox:cmd".to_string(),
+            metadata: json!({
+                "workstation_peer_verified": true,
+                "command": "sudo",
+                "args": ["id"],
+            }),
+        };
+        assert!(matches!(
+            kernel.evaluate(&cross_org_sudo).await.unwrap(),
+            PolicyDecision::Deny { .. }
+        ));
+
+        let cross_org_ssh = PolicyContext {
+            principal: agent,
+            action: "fs_read".to_string(),
+            target_org_id: "org-b".to_string(),
+            target_resource: "~/.ssh/id_rsa".to_string(),
+            metadata: json!({ "workstation_peer_verified": true }),
+        };
+        assert!(matches!(
+            kernel.evaluate(&cross_org_ssh).await.unwrap(),
+            PolicyDecision::Deny { .. }
+        ));
     }
 }

@@ -223,19 +223,47 @@ fn set_dir_mode(path: &Path, mode: u32) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn which_in_path(bin: &str) -> Option<PathBuf> {
-    if bin.contains('/') {
-        let p = PathBuf::from(bin);
-        return if p.is_file() { Some(p) } else { None };
+const TRUSTED_SYSTEM_BIN_DIRS: &[&str] = &[
+    "/usr/sbin",
+    "/sbin",
+    "/usr/bin",
+    "/bin",
+    "/usr/local/sbin",
+    "/usr/local/bin",
+];
+
+#[cfg(target_os = "linux")]
+fn resolve_trusted_binary_in_dirs(bin: &str, dirs: &[&str]) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if bin.is_empty()
+        || bin == "."
+        || bin == ".."
+        || bin.contains('/')
+        || bin.contains('\\')
+        || bin.contains('\0')
+    {
+        return None;
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return Some(candidate);
+    for dir in dirs {
+        let candidate = Path::new(dir).join(bin);
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
         }
+        let mode = meta.permissions().mode();
+        if (mode & 0o002) != 0 || (mode & 0o111) == 0 {
+            continue;
+        }
+        return Some(candidate);
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_trusted_system_binary(bin: &str) -> Option<PathBuf> {
+    resolve_trusted_binary_in_dirs(bin, TRUSTED_SYSTEM_BIN_DIRS)
 }
 
 fn decode_hex_32(raw: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
@@ -368,23 +396,31 @@ fn random_bytes_32() -> anyhow::Result<Zeroizing<[u8; 32]>> {
     Ok(buf)
 }
 
-fn run_cmd_with_stdin(program: &str, args: &[&str], stdin_bytes: &[u8]) -> anyhow::Result<Output> {
-    let mut child = Command::new(program)
+fn run_cmd_with_stdin(
+    program: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+    stdin_bytes: &[u8],
+) -> anyhow::Result<Output> {
+    let program_ref = program.as_ref();
+    let mut child = Command::new(program_ref)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("failed to spawn `{}`", program))?;
+        .with_context(|| format!("failed to spawn `{}`", program_ref.to_string_lossy()))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(stdin_bytes)
-            .with_context(|| format!("failed to write secret to `{}` stdin", program))?;
+        stdin.write_all(stdin_bytes).with_context(|| {
+            format!(
+                "failed to write secret to `{}` stdin",
+                program_ref.to_string_lossy()
+            )
+        })?;
         // Dropping `stdin` sends EOF immediately.
     }
     child
         .wait_with_output()
-        .with_context(|| format!("failed waiting for `{}`", program))
+        .with_context(|| format!("failed waiting for `{}`", program_ref.to_string_lossy()))
 }
 
 /// A 256-bit master KEK along with the backend identifier that loaded or created it.
@@ -709,14 +745,16 @@ impl DefaultOsKekProvider {
 
     #[cfg(target_os = "linux")]
     fn try_linux_secret_service(&self) -> anyhow::Result<Option<Zeroizing<[u8; 32]>>> {
-        if which_in_path("secret-tool").is_none()
-            || std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
-                .filter(|v| !v.is_empty())
-                .is_none()
+        let Some(secret_tool) = resolve_trusted_system_binary("secret-tool") else {
+            return Ok(None);
+        };
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+            .filter(|v| !v.is_empty())
+            .is_none()
         {
             return Ok(None);
         }
-        let mut lookup = Command::new("secret-tool")
+        let mut lookup = Command::new(&secret_tool)
             .args([
                 "lookup",
                 "service",
@@ -737,7 +775,7 @@ impl DefaultOsKekProvider {
         let generated = random_bytes_32()?;
         let hex_key = Zeroizing::new(hex::encode(*generated));
         let store = run_cmd_with_stdin(
-            "secret-tool",
+            &secret_tool,
             &[
                 "store",
                 "--label=Aegis OS Vault Master KEK",
@@ -831,14 +869,16 @@ impl MasterKekProvider for DefaultOsKekProvider {
             "linux_secret_service" => {
                 #[cfg(target_os = "linux")]
                 {
-                    if which_in_path("secret-tool").is_none()
-                        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
-                            .filter(|v| !v.is_empty())
-                            .is_none()
+                    let Some(secret_tool) = resolve_trusted_system_binary("secret-tool") else {
+                        bail!("secret-tool unavailable in trusted system directories");
+                    };
+                    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+                        .filter(|v| !v.is_empty())
+                        .is_none()
                     {
                         bail!("secret-tool or DBUS_SESSION_BUS_ADDRESS unavailable for existing KEK");
                     }
-                    let mut lookup = Command::new("secret-tool")
+                    let mut lookup = Command::new(&secret_tool)
                         .args([
                             "lookup",
                             "service",
@@ -1347,18 +1387,19 @@ impl OsVolumeMounter {
     #[cfg(target_os = "linux")]
     fn has_luks_btrfs_tools() -> bool {
         Self::is_root()
-            && which_in_path("cryptsetup").is_some()
-            && which_in_path("mkfs.btrfs").is_some()
-            && which_in_path("mount").is_some()
-            && which_in_path("umount").is_some()
+            && resolve_trusted_system_binary("cryptsetup").is_some()
+            && resolve_trusted_system_binary("mkfs.btrfs").is_some()
+            && resolve_trusted_system_binary("mount").is_some()
+            && resolve_trusted_system_binary("umount").is_some()
     }
 
     #[cfg(target_os = "linux")]
     fn has_gocryptfs_tools() -> bool {
         !Self::is_root()
             && Path::new("/dev/fuse").exists()
-            && which_in_path("gocryptfs").is_some()
-            && (which_in_path("fusermount").is_some() || which_in_path("fusermount3").is_some())
+            && resolve_trusted_system_binary("gocryptfs").is_some()
+            && (resolve_trusted_system_binary("fusermount").is_some()
+                || resolve_trusted_system_binary("fusermount3").is_some())
     }
 
     #[cfg(target_os = "linux")]
@@ -1368,12 +1409,16 @@ impl OsVolumeMounter {
         mount_dir: &Path,
         dek: &str,
     ) -> anyhow::Result<()> {
+        let cryptsetup = resolve_trusted_system_binary("cryptsetup")
+            .context("cryptsetup not found in trusted system directories")?;
+        let mount_bin = resolve_trusted_system_binary("mount")
+            .context("mount not found in trusted system directories")?;
         let mapper = mapper_name_for(&runtime_root_from_mount_dir(mount_dir), org_id);
         let mapper_dev = PathBuf::from("/dev/mapper").join(&mapper);
         let backing_str = backing_path.to_string_lossy();
         if !mapper_dev.exists() {
             let open_out = run_cmd_with_stdin(
-                "cryptsetup",
+                &cryptsetup,
                 &[
                     "open",
                     "--type",
@@ -1397,7 +1442,7 @@ impl OsVolumeMounter {
         let _ = set_dir_0700(mount_dir);
         let dev_str = mapper_dev.to_string_lossy();
         let mount_str = mount_dir.to_string_lossy();
-        let mnt_out = Command::new("mount")
+        let mnt_out = Command::new(&mount_bin)
             .args([
                 "-t",
                 "btrfs",
@@ -1409,7 +1454,7 @@ impl OsVolumeMounter {
             .output()
             .context("spawning mount -t btrfs")?;
         if !mnt_out.status.success() {
-            let _ = Command::new("cryptsetup").args(["close", &mapper]).output();
+            let _ = Command::new(&cryptsetup).args(["close", &mapper]).output();
             bail!(
                 "mount btrfs on '{}' failed: {}",
                 mount_dir.display(),
@@ -1429,6 +1474,10 @@ impl OsVolumeMounter {
         dek: &str,
     ) -> anyhow::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
+        let cryptsetup = resolve_trusted_system_binary("cryptsetup")
+            .context("cryptsetup not found in trusted system directories")?;
+        let mkfs_btrfs = resolve_trusted_system_binary("mkfs.btrfs")
+            .context("mkfs.btrfs not found in trusted system directories")?;
         let len_bytes = size_gb.saturating_mul(1024 * 1024 * 1024);
         let file = std::fs::OpenOptions::new()
             .create_new(true)
@@ -1443,7 +1492,7 @@ impl OsVolumeMounter {
 
         let backing_str = backing_path.to_string_lossy();
         let fmt_out = run_cmd_with_stdin(
-            "cryptsetup",
+            &cryptsetup,
             &[
                 "luksFormat",
                 "--type",
@@ -1470,7 +1519,7 @@ impl OsVolumeMounter {
         let mapper = mapper_name_for(&runtime_root_from_mount_dir(mount_dir), org_id);
         let mapper_dev = PathBuf::from("/dev/mapper").join(&mapper);
         let open_out = run_cmd_with_stdin(
-            "cryptsetup",
+            &cryptsetup,
             &[
                 "open",
                 "--type",
@@ -1493,12 +1542,12 @@ impl OsVolumeMounter {
 
         let dev_str = mapper_dev.to_string_lossy();
         let label = volume_label(org_id);
-        let mkfs_out = Command::new("mkfs.btrfs")
+        let mkfs_out = Command::new(&mkfs_btrfs)
             .args(["-q", "-L", &label, dev_str.as_ref()])
             .output()
             .context("spawning mkfs.btrfs")?;
         if !mkfs_out.status.success() {
-            let _ = Command::new("cryptsetup").args(["close", &mapper]).output();
+            let _ = Command::new(&cryptsetup).args(["close", &mapper]).output();
             let _ = std::fs::remove_file(backing_path);
             bail!(
                 "mkfs.btrfs failed: {}",
@@ -1507,7 +1556,7 @@ impl OsVolumeMounter {
         }
 
         if let Err(err) = Self::luks_open_and_mount(org_id, backing_path, mount_dir, dek) {
-            let _ = Command::new("cryptsetup").args(["close", &mapper]).output();
+            let _ = Command::new(&cryptsetup).args(["close", &mapper]).output();
             let _ = std::fs::remove_file(backing_path);
             return Err(err);
         }
@@ -1517,8 +1566,10 @@ impl OsVolumeMounter {
     #[cfg(target_os = "linux")]
     fn luks_unmount(org_id: &str, mount_dir: &Path) -> anyhow::Result<()> {
         if is_mountpoint(mount_dir) {
+            let umount_bin = resolve_trusted_system_binary("umount")
+                .context("umount not found in trusted system directories")?;
             let mount_str = mount_dir.to_string_lossy();
-            let umnt = Command::new("umount")
+            let umnt = Command::new(&umount_bin)
                 .arg(mount_str.as_ref())
                 .output()
                 .context("spawning umount")?;
@@ -1532,7 +1583,9 @@ impl OsVolumeMounter {
         }
         let mapper = mapper_name_for(&runtime_root_from_mount_dir(mount_dir), org_id);
         if Path::new("/dev/mapper").join(&mapper).exists() {
-            let close = Command::new("cryptsetup")
+            let cryptsetup = resolve_trusted_system_binary("cryptsetup")
+                .context("cryptsetup not found in trusted system directories")?;
+            let close = Command::new(&cryptsetup)
                 .args(["close", &mapper])
                 .output()
                 .context("spawning cryptsetup close")?;
@@ -1614,12 +1667,14 @@ impl VolumeMounter for OsVolumeMounter {
             VaultBackendKind::GocryptfsFuse => {
                 #[cfg(target_os = "linux")]
                 {
+                    let gocryptfs = resolve_trusted_system_binary("gocryptfs")
+                        .context("gocryptfs not found in trusted system directories")?;
                     std::fs::create_dir_all(backing_path)?;
                     let _ = set_dir_0700(backing_path);
                     let pass_line = Zeroizing::new(format!("{}\n", dek));
                     let backing_str = backing_path.to_string_lossy();
                     let init = run_cmd_with_stdin(
-                        "gocryptfs",
+                        &gocryptfs,
                         &["-init", "-q", "-scryptn", "10", "-passfile", "/dev/stdin", backing_str.as_ref()],
                         pass_line.as_bytes(),
                     )?;
@@ -1680,13 +1735,15 @@ impl VolumeMounter for OsVolumeMounter {
             VaultBackendKind::GocryptfsFuse => {
                 #[cfg(target_os = "linux")]
                 {
+                    let gocryptfs = resolve_trusted_system_binary("gocryptfs")
+                        .context("gocryptfs not found in trusted system directories")?;
                     std::fs::create_dir_all(mount_dir)?;
                     let _ = set_dir_0700(mount_dir);
                     let pass_line = Zeroizing::new(format!("{}\n", dek));
                     let backing_str = backing_path.to_string_lossy();
                     let mount_str = mount_dir.to_string_lossy();
                     let mnt = run_cmd_with_stdin(
-                        "gocryptfs",
+                        &gocryptfs,
                         &[
                             "-q",
                             "-nosyslog",
@@ -1766,24 +1823,22 @@ impl VolumeMounter for OsVolumeMounter {
                         return Ok(());
                     }
                     let mount_str = mount_dir.to_string_lossy();
-                    let fusermount = if which_in_path("fusermount").is_some() {
-                        "fusermount"
-                    } else {
-                        "fusermount3"
-                    };
+                    let fusermount = resolve_trusted_system_binary("fusermount")
+                        .or_else(|| resolve_trusted_system_binary("fusermount3"))
+                        .context("fusermount/fusermount3 not found in trusted system directories")?;
                     let args: &[&str] = if force {
                         &["-u", "-z", mount_str.as_ref()]
                     } else {
                         &["-u", mount_str.as_ref()]
                     };
-                    let out = Command::new(fusermount)
+                    let out = Command::new(&fusermount)
                         .args(args)
                         .output()
-                        .with_context(|| format!("spawning {} -u", fusermount))?;
+                        .with_context(|| format!("spawning {} -u", fusermount.display()))?;
                     if !out.status.success() && is_mountpoint(mount_dir) {
                         bail!(
                             "{} -u failed: {}",
-                            fusermount,
+                            fusermount.display(),
                             String::from_utf8_lossy(&out.stderr).trim()
                         );
                     }
@@ -3425,5 +3480,82 @@ pub mod tests {
         mgr.lock_org("acme").unwrap();
         mgr.destroy_org("acme").unwrap();
         assert_eq!(mounter.cleanup_calls.load(Ordering::Relaxed), before + 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trusted_binary_resolver_ignores_malicious_path_and_rejects_symlinks_and_world_writable() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        struct PathGuard(Option<std::ffi::OsString>);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("PATH", prev),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let evil_dir = tmp.path().join("evil_path");
+        std::fs::create_dir_all(&evil_dir).unwrap();
+        for name in [
+            "aegis-malicious-cryptsetup",
+            "cryptsetup",
+            "gocryptfs",
+            "secret-tool",
+        ] {
+            let p = evil_dir.join(name);
+            std::fs::write(&p, b"#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let prev_path = std::env::var_os("PATH");
+        let _guard = PathGuard(prev_path.clone());
+        let mut new_paths = vec![evil_dir.clone()];
+        if let Some(ref prev) = prev_path {
+            new_paths.extend(std::env::split_paths(prev));
+        }
+        std::env::set_var("PATH", std::env::join_paths(new_paths).unwrap());
+
+        // Malicious binary only in PATH must never be resolved.
+        assert!(resolve_trusted_system_binary("aegis-malicious-cryptsetup").is_none());
+        // Even if resolved from trusted system dirs, it must never point into `evil_dir`.
+        for bin in ["cryptsetup", "gocryptfs", "secret-tool", "mount", "umount"] {
+            if let Some(resolved) = resolve_trusted_system_binary(bin) {
+                assert!(
+                    !resolved.starts_with(&evil_dir),
+                    "resolved {bin} to untrusted PATH entry: {}",
+                    resolved.display()
+                );
+            }
+        }
+
+        // Direct directory-list checks: reject symlinks, world-writable files, non-exec, and `/`.
+        let dir_str = evil_dir.to_str().unwrap();
+        let real_bin = evil_dir.join("good-tool");
+        std::fs::write(&real_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_trusted_binary_in_dirs("good-tool", &[dir_str]),
+            Some(real_bin.clone())
+        );
+
+        let sym_bin = evil_dir.join("sym-tool");
+        symlink(&real_bin, &sym_bin).unwrap();
+        assert!(resolve_trusted_binary_in_dirs("sym-tool", &[dir_str]).is_none());
+
+        let ww_bin = evil_dir.join("ww-tool");
+        std::fs::write(&ww_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&ww_bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(resolve_trusted_binary_in_dirs("ww-tool", &[dir_str]).is_none());
+
+        let noexec_bin = evil_dir.join("noexec-tool");
+        std::fs::write(&noexec_bin, b"data").unwrap();
+        std::fs::set_permissions(&noexec_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(resolve_trusted_binary_in_dirs("noexec-tool", &[dir_str]).is_none());
+
+        assert!(resolve_trusted_binary_in_dirs("../good-tool", &[dir_str]).is_none());
     }
 }
