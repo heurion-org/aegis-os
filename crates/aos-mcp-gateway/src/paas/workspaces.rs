@@ -1450,13 +1450,24 @@ impl PaasControlPlane {
 
         let org_disk_dir = kernel.runtime_data_root.join("orgs").join(org_id);
         let org_disk_existed = tokio::fs::try_exists(&org_disk_dir).await.unwrap_or(false);
-        let _ = tokio::fs::remove_dir_all(&org_disk_dir).await;
         let ws_disk_dir = self.workspaces_root.join(org_id);
         let ws_disk_existed = tokio::fs::try_exists(&ws_disk_dir).await.unwrap_or(false);
-        let _ = tokio::fs::remove_dir_all(&ws_disk_dir).await;
         let vault = kernel.vault.clone();
         let destroy_org_id = org_id.to_string();
         let _ = tokio::task::spawn_blocking(move || vault.destroy_org(&destroy_org_id)).await;
+        #[cfg(unix)]
+        if let Ok(meta) = tokio::fs::symlink_metadata(&org_disk_dir).await {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = tokio::fs::set_permissions(
+                    &org_disk_dir,
+                    std::fs::Permissions::from_mode(0o700),
+                )
+                .await;
+            }
+        }
+        let _ = tokio::fs::remove_dir_all(&org_disk_dir).await;
+        let _ = tokio::fs::remove_dir_all(&ws_disk_dir).await;
 
         counts.insert("mcp_servers".to_string(), json!(mcp_servers_purged));
         counts.insert("mcp_outbox".to_string(), json!(mcp_outbox_purged));
@@ -2305,6 +2316,10 @@ mod p1_tests {
             .await
             .unwrap();
 
+        let org_disk_dir = rt.join("orgs/purge-org");
+        std::fs::create_dir_all(&org_disk_dir).unwrap();
+        std::fs::write(org_disk_dir.join("stale.txt"), "old").unwrap();
+
         // Hibernate must NOT clear active_agents paywall tracking!
         kernel
             .paas
@@ -2358,9 +2373,6 @@ mod p1_tests {
             )
             .await
             .unwrap();
-        let org_disk_dir = rt.join("orgs/purge-org");
-        std::fs::create_dir_all(&org_disk_dir).unwrap();
-        std::fs::write(org_disk_dir.join("stale.txt"), "old").unwrap();
 
         let res = kernel.paas.delete_org(&kernel, "purge-org", true).await.unwrap();
         assert_eq!(res["status"], "deleted");
