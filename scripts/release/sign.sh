@@ -13,8 +13,9 @@ cd "$DIR"
 rm -f SHA256SUMS RELEASE_MANIFEST ./*.sig
 assets=()
 while IFS= read -r f; do
+  f="${f#./}"
   [[ -n "$f" && -f "$f" ]] && assets+=("$f")
-done < <(LC_ALL=C find . -maxdepth 1 -type f ! -name '*.sig' ! -name 'SHA256SUMS' ! -name 'RELEASE_MANIFEST' -exec basename {} + | LC_ALL=C sort)
+done < <(LC_ALL=C find . -maxdepth 1 -type f ! -name '*.sig' ! -name 'SHA256SUMS' ! -name 'RELEASE_MANIFEST' | LC_ALL=C sort)
 
 if [[ ${#assets[@]} -eq 0 ]]; then
   echo "no release assets in $DIR" >&2
