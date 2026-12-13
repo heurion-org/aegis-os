@@ -4184,5 +4184,5 @@ fn p1_12_bwrap_unshares_pid_ipc_masks_runtime_root_and_nested_dotenv() {
             "{joined}"
         );
     }
-    let _ = rt_root;
+    let _ = (&plan, &rt_root);
 }
