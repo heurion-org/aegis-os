@@ -1,27 +1,27 @@
 class AegisOs < Formula
   desc "Kernel-enforced sandbox, CoW shadow workspace, and MCP firewall for Claude Code, Codex, OpenCode, Hermes, and AGY"
   homepage "https://github.com/heurion-org/aegis-os"
-  version "0.17.0"
+  version "0.17.1"
   license "Apache-2.0"
   head "https://github.com/heurion-org/aegis-os.git", branch: "main"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/heurion-org/aegis-os/releases/download/v0.17.0/aegis-os-v0.17.0-aarch64-apple-darwin.tar.gz"
-      sha256 "9daf33f4393525038dc5effefb568cdeb04151ab580b4edd1780ec8cdef85eb5"
+      url "https://github.com/heurion-org/aegis-os/releases/download/v0.17.1/aegis-os-v0.17.1-aarch64-apple-darwin.tar.gz"
+      sha256 "414a29a9cee3c4075d46a75c4b2f109e61aa3a8c5802f67ab9c0d2c4563ba375"
     else
-      url "https://github.com/heurion-org/aegis-os/releases/download/v0.17.0/aegis-os-v0.17.0-x86_64-apple-darwin.tar.gz"
-      sha256 "4bdad99c5204dcd96f956a498ee5eedaed502062c3127eebbfb4ebdeee9a7b8f"
+      url "https://github.com/heurion-org/aegis-os/releases/download/v0.17.1/aegis-os-v0.17.1-x86_64-apple-darwin.tar.gz"
+      sha256 "c33f9d1b117d19013aea737879a1cb2a1d29cf9eeb97e38427e4d0400642f165"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/heurion-org/aegis-os/releases/download/v0.17.0/aegis-os-v0.17.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "10972106480936f83709b234837e59deb4162546952049ebab8d27ef9dee48ee"
+      url "https://github.com/heurion-org/aegis-os/releases/download/v0.17.1/aegis-os-v0.17.1-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "ddbf8689149e6e0228c08492776675101e79b065a827ba3970c81d6b1b154325"
     else
-      url "https://github.com/heurion-org/aegis-os/releases/download/v0.17.0/aegis-os-v0.17.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "56b542b96c70f0c145af56829002cf62349935f1452dab2380d23737f3290f4c"
+      url "https://github.com/heurion-org/aegis-os/releases/download/v0.17.1/aegis-os-v0.17.1-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "091318c5254ab64ad2571a1d221d482fb1b4023e352a06876fa15f681a10f238"
     end
   end
 
