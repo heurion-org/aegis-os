@@ -224,6 +224,8 @@ pub(super) fn stdio_os_sandbox_available() -> bool {
                     "/proc",
                     "--tmpfs",
                     "/tmp",
+                    "--unshare-pid",
+                    "--unshare-ipc",
                     "--die-with-parent",
                     "/bin/true",
                 ])
@@ -282,6 +284,7 @@ pub struct StdioSandboxOptions {
     pub linux_bridge_sock: Option<PathBuf>,
     pub linux_bridge_dir: Option<PathBuf>,
     pub extra_ro_dirs: Vec<PathBuf>,
+    pub runtime_data_root: Option<PathBuf>,
 }
 
 /// Builds an OS-confined command plan for an upstream `stdio` MCP child (`npx` / `uvx` / local bin)
@@ -309,17 +312,30 @@ fn collect_safe_arg_tmp_paths(
     args: &[String],
     host_home: Option<&Path>,
     extra_ro_dirs: &[PathBuf],
+    runtime_data_root: Option<&Path>,
 ) -> std::collections::BTreeSet<PathBuf> {
+    let env_tmp = std::env::temp_dir();
+    let valid_env_tmp = env_tmp.is_absolute() && env_tmp != Path::new("/");
     #[cfg(not(target_os = "macos"))]
-    let raw_roots = vec![PathBuf::from("/tmp")];
+    let raw_roots = {
+        let mut r = vec![PathBuf::from("/tmp")];
+        if valid_env_tmp {
+            r.push(env_tmp.clone());
+        }
+        r
+    };
     #[cfg(target_os = "macos")]
     let raw_roots = {
         let mut r = vec![PathBuf::from("/tmp"), PathBuf::from("/private/tmp")];
-        let env_tmp = std::env::temp_dir();
-        if env_tmp.is_absolute() {
-            r.push(env_tmp);
+        if valid_env_tmp {
+            r.push(env_tmp.clone());
         }
         r
+    };
+    let canon_env_tmp = if valid_env_tmp {
+        std::fs::canonicalize(&env_tmp).ok()
+    } else {
+        None
     };
     let mut canon_roots: Vec<PathBuf> = Vec::new();
     for r in &raw_roots {
@@ -341,6 +357,18 @@ fn collect_safe_arg_tmp_paths(
             .iter()
             .any(|ro| p == ro.as_path() || p.starts_with(ro))
     };
+    let canon_rt = runtime_data_root.map(resolve_path_preserving_nonexistent);
+    let is_under_runtime_root = |p: &Path| {
+        runtime_data_root.is_some_and(|rt| p == rt || p.starts_with(rt))
+            || canon_rt
+                .as_ref()
+                .is_some_and(|crt| p == crt.as_path() || p.starts_with(crt))
+    };
+    let is_inside_env_tmp = |p: &Path| {
+        canon_env_tmp
+            .as_ref()
+            .is_some_and(|cet| p != cet.as_path() && p.starts_with(cet))
+    };
     let is_safe_tmp_target = |raw: &Path, resolved: &Path| -> bool {
         let raw_str = raw.to_string_lossy();
         let res_str = resolved.to_string_lossy();
@@ -349,17 +377,20 @@ fn collect_safe_arg_tmp_paths(
             .any(|r| resolved != r.as_path() && resolved.starts_with(r))
             && !is_extra_ro(raw)
             && !is_extra_ro(resolved)
+            && !is_under_runtime_root(raw)
+            && !is_under_runtime_root(resolved)
             && !aos_core::security::is_dotenv_secret_path(&raw_str)
             && !aos_core::security::is_dotenv_secret_path(&res_str)
             && !aos_core::security::is_git_internal_path(&raw_str)
             && !aos_core::security::is_git_internal_path(&res_str)
             && host_home.is_none_or(|hh| {
-                raw != hh
-                    && !raw.starts_with(hh)
-                    && !is_unsafe_home_subpath(hh, raw)
-                    && resolved != hh
-                    && !resolved.starts_with(hh)
+                !is_unsafe_home_subpath(hh, raw)
                     && !is_unsafe_home_subpath(hh, resolved)
+                    && (is_inside_env_tmp(resolved)
+                        || (raw != hh
+                            && !raw.starts_with(hh)
+                            && resolved != hh
+                            && !resolved.starts_with(hh)))
             })
     };
 
@@ -406,6 +437,55 @@ pub(crate) fn escape_sbpl_string(raw: &str) -> anyhow::Result<String> {
     Ok(raw.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+#[cfg(target_os = "linux")]
+fn mask_nested_git_and_dotenv_for_bwrap(root: &Path, bargs: &mut Vec<String>) {
+    const MAX_DEPTH: usize = 16;
+    const MAX_ENTRIES: usize = 20_000;
+    let mut visited = 0usize;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if visited >= MAX_ENTRIES {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            if visited >= MAX_ENTRIES {
+                break;
+            }
+            visited += 1;
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = ent.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.eq_ignore_ascii_case(".git") {
+                if meta.is_dir() {
+                    bargs.push("--tmpfs".to_string());
+                    bargs.push(p.display().to_string());
+                } else if meta.is_file() {
+                    bargs.push("--ro-bind".to_string());
+                    bargs.push("/dev/null".to_string());
+                    bargs.push(p.display().to_string());
+                }
+                continue;
+            }
+            if meta.is_file() && aos_core::security::is_dotenv_secret_filename(&name_s) {
+                bargs.push("--ro-bind".to_string());
+                bargs.push("/dev/null".to_string());
+                bargs.push(p.display().to_string());
+            } else if meta.is_dir() && depth < MAX_DEPTH {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+}
+
 /// Full OS-confined `stdio` MCP command plan builder supporting network namespace isolation,
 /// Linux `egress-shim` bridge or macOS Seatbelt loopback proxy allowlisting, and read-only `.mcpb`
 /// bundle mounts.
@@ -441,6 +521,8 @@ pub fn build_stdio_sandbox_plan_full(
                 "/proc".to_string(),
                 "--tmpfs".to_string(),
                 "/tmp".to_string(),
+                "--unshare-pid".to_string(),
+                "--unshare-ipc".to_string(),
             ];
             if opts.isolate_network {
                 bargs.push("--unshare-net".to_string());
@@ -450,15 +532,42 @@ pub fn build_stdio_sandbox_plan_full(
                     .iter()
                     .any(|ro| p == ro.as_path() || p.starts_with(ro))
             };
-            let rw_tmp_paths = collect_safe_arg_tmp_paths(args, host_home, &opts.extra_ro_dirs);
+            let is_under_rt = |p: &Path| {
+                opts.runtime_data_root.as_ref().is_some_and(|rt| {
+                    let crt = resolve_path_preserving_nonexistent(rt);
+                    let cp = resolve_path_preserving_nonexistent(p);
+                    p == rt.as_path()
+                        || p.starts_with(rt)
+                        || cp == crt
+                        || cp.starts_with(&crt)
+                })
+            };
+            let rw_tmp_paths = collect_safe_arg_tmp_paths(
+                args,
+                host_home,
+                &opts.extra_ro_dirs,
+                opts.runtime_data_root.as_deref(),
+            );
+            let is_under_host_home = |p: &Path| {
+                host_home.is_some_and(|hh| {
+                    let ch = resolve_path_preserving_nonexistent(hh);
+                    let cp = resolve_path_preserving_nonexistent(p);
+                    p == hh || p.starts_with(hh) || cp == ch || cp.starts_with(&ch)
+                })
+            };
+            let mut post_home_tmp_paths = Vec::new();
             for path in &rw_tmp_paths {
                 let covered_by_parent_dir = rw_tmp_paths
                     .iter()
                     .any(|anc| anc != path && anc.is_dir() && path.starts_with(anc));
                 if !covered_by_parent_dir {
-                    bargs.push("--bind".to_string());
-                    bargs.push(path.display().to_string());
-                    bargs.push(path.display().to_string());
+                    if is_under_host_home(path) {
+                        post_home_tmp_paths.push(path.clone());
+                    } else {
+                        bargs.push("--bind".to_string());
+                        bargs.push(path.display().to_string());
+                        bargs.push(path.display().to_string());
+                    }
                 }
             }
             if let Some(hh) = host_home {
@@ -477,6 +586,29 @@ pub fn build_stdio_sandbox_plan_full(
                         bargs.push(cmd_p.display().to_string());
                     }
                 }
+            }
+            if let Some(ref rt_root) = opts.runtime_data_root {
+                let canon_rt = resolve_path_preserving_nonexistent(rt_root);
+                let masked_by_home = host_home.is_some_and(|hh| {
+                    let ch = resolve_path_preserving_nonexistent(hh);
+                    canon_rt == ch || canon_rt.starts_with(&ch)
+                });
+                let masked_by_tmp =
+                    canon_rt == Path::new("/tmp") || canon_rt.starts_with("/tmp/");
+                if rt_root.is_dir()
+                    && rt_root.is_absolute()
+                    && !masked_by_home
+                    && !masked_by_tmp
+                    && rt_root != iso_home
+                {
+                    bargs.push("--tmpfs".to_string());
+                    bargs.push(rt_root.display().to_string());
+                }
+            }
+            for path in &post_home_tmp_paths {
+                bargs.push("--bind".to_string());
+                bargs.push(path.display().to_string());
+                bargs.push(path.display().to_string());
             }
             let bridge_active = opts.isolate_network
                 && opts.proxy_url.is_some()
@@ -543,36 +675,19 @@ pub fn build_stdio_sandbox_plan_full(
                     if dir == iso_home || canon_dir.starts_with(&canon_iso) {
                         bargs.push("--chdir".to_string());
                         bargs.push(dir.display().to_string());
-                    } else if host_home.is_none_or(|hh| {
-                        !is_unsafe_home_subpath(hh, dir) && !is_unsafe_home_subpath(hh, &canon_dir)
-                    }) && !aos_core::security::is_git_internal_path(&canon_dir.to_string_lossy())
+                    } else if !is_under_rt(dir)
+                        && !is_under_rt(&canon_dir)
+                        && host_home.is_none_or(|hh| {
+                            !is_unsafe_home_subpath(hh, dir)
+                                && !is_unsafe_home_subpath(hh, &canon_dir)
+                        })
+                        && !aos_core::security::is_git_internal_path(&canon_dir.to_string_lossy())
                         && !aos_core::security::is_dotenv_secret_path(&canon_dir.to_string_lossy())
                     {
                         bargs.push("--ro-bind".to_string());
                         bargs.push(dir.display().to_string());
                         bargs.push(dir.display().to_string());
-                        let git_dir = dir.join(".git");
-                        if git_dir.is_dir() {
-                            bargs.push("--tmpfs".to_string());
-                            bargs.push(git_dir.display().to_string());
-                        } else if git_dir.is_file() {
-                            bargs.push("--ro-bind".to_string());
-                            bargs.push("/dev/null".to_string());
-                            bargs.push(git_dir.display().to_string());
-                        }
-                        if let Ok(entries) = std::fs::read_dir(dir) {
-                            for ent in entries.flatten() {
-                                let name = ent.file_name();
-                                let name_s = name.to_string_lossy();
-                                if aos_core::security::is_dotenv_secret_filename(&name_s)
-                                    && ent.path().is_file()
-                                {
-                                    bargs.push("--ro-bind".to_string());
-                                    bargs.push("/dev/null".to_string());
-                                    bargs.push(ent.path().display().to_string());
-                                }
-                            }
-                        }
+                        mask_nested_git_and_dotenv_for_bwrap(dir, &mut bargs);
                         bargs.push("--chdir".to_string());
                         bargs.push(dir.display().to_string());
                     } else {
@@ -691,6 +806,26 @@ pub fn build_stdio_sandbox_plan_full(
             }
             sb.push_str(")\n");
 
+            if let Some(ref rt_root) = opts.runtime_data_root {
+                let rt_str = rt_root.display().to_string();
+                let Ok(rt_q) = escape_sbpl_string(&rt_str) else {
+                    return fail_closed_plan();
+                };
+                sb.push_str(&format!("(deny file-read* file-write* (subpath \"{rt_q}\"))\n"));
+                if push_private_mirror(&mut sb, "deny file-read* file-write*", &rt_str).is_err() {
+                    return fail_closed_plan();
+                }
+                let rt_canon = resolve_path_preserving_nonexistent(rt_root)
+                    .display()
+                    .to_string();
+                if rt_canon != rt_str {
+                    let Ok(rc_q) = escape_sbpl_string(&rt_canon) else {
+                        return fail_closed_plan();
+                    };
+                    sb.push_str(&format!("(deny file-read* file-write* (subpath \"{rc_q}\"))\n"));
+                }
+            }
+
             let iso_str = iso_home.display().to_string();
             let Ok(iso_q) = escape_sbpl_string(&iso_str) else {
                 return fail_closed_plan();
@@ -772,7 +907,12 @@ pub fn build_stdio_sandbox_plan_full(
                 }
             }
 
-            let rw_tmp_paths = collect_safe_arg_tmp_paths(args, host_home, &opts.extra_ro_dirs);
+            let rw_tmp_paths = collect_safe_arg_tmp_paths(
+                args,
+                host_home,
+                &opts.extra_ro_dirs,
+                opts.runtime_data_root.as_deref(),
+            );
             for path in &rw_tmp_paths {
                 let covered_by_parent_dir = rw_tmp_paths
                     .iter()
@@ -1035,8 +1175,9 @@ pub(super) async fn spawn_upstream_stdio(
 
     let iso_home = runtime_data_root
         .join("mcp_homes")
+        .join(sanitize_server_id(&server.org_id))
         .join(sanitize_server_id(&server.server_id));
-    if server.policy.isolate_upstream_home {
+    if server.policy.isolate_upstream_home || server.policy.isolate_upstream_network {
         tokio::fs::create_dir_all(&iso_home).await?;
         #[cfg(unix)]
         {
@@ -1054,6 +1195,7 @@ pub(super) async fn spawn_upstream_stdio(
 
     let mut sandbox_opts = StdioSandboxOptions {
         isolate_network: server.policy.isolate_upstream_network,
+        runtime_data_root: Some(runtime_data_root.to_path_buf()),
         ..Default::default()
     };
 

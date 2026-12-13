@@ -224,6 +224,16 @@ fn split_shell_words(segment: &str) -> Vec<String> {
                     in_token = true;
                 }
             },
+            '(' | ')' | '{' | '}' => {
+                if in_token {
+                    words.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+                words.push(c.to_string());
+            }
+            '!' if !in_token => {
+                words.push("!".to_string());
+            }
             c if c.is_whitespace() => {
                 if in_token {
                     words.push(std::mem::take(&mut current));
@@ -259,7 +269,7 @@ fn advance_past_wrapper(tokens: &[String], idx: usize) -> Option<usize> {
     let w = tokens.get(idx)?.as_str();
     let base = basename(w);
     match base {
-        "(" | "{" => Some(idx + 1),
+        "(" | "{" | "!" => Some(idx + 1),
         "nohup" => Some(idx + 1),
         "time" => {
             let mut j = idx + 1;
@@ -1161,9 +1171,13 @@ fn shell_dash_c_script(words: &[String], start_idx: usize) -> Option<&str> {
     while k < words.len() {
         let tok = words[k].as_str();
         if tok == "-c"
-            || (tok.starts_with('-') && !tok.starts_with("--") && tok.ends_with('c'))
+            || (tok.starts_with('-') && !tok.starts_with("--") && tok[1..].contains('c'))
         {
-            return words.get(k + 1).map(String::as_str);
+            let next = words.get(k + 1).map(String::as_str)?;
+            if next == "--" {
+                return words.get(k + 2).map(String::as_str);
+            }
+            return Some(next);
         }
         if !tok.starts_with('-') {
             break;
@@ -1171,6 +1185,38 @@ fn shell_dash_c_script(words: &[String], start_idx: usize) -> Option<&str> {
         k += 1;
     }
     None
+}
+
+fn invokes_sudo(cmd: &str) -> bool {
+    invokes_sudo_depth(cmd, 0)
+}
+
+fn invokes_sudo_depth(cmd: &str, depth: usize) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    for sub in extract_subshell_segments(cmd) {
+        if invokes_sudo_depth(&sub, depth + 1) {
+            return true;
+        }
+    }
+    for seg in split_segments(cmd) {
+        let (_, words) = leading_words(&seg);
+        if words.first().map(|w| basename(w) == "sudo").unwrap_or(false) {
+            return true;
+        }
+        for (i, w) in words.iter().enumerate() {
+            let base = basename(w);
+            if is_shell_interpreter_bin(base) {
+                if let Some(script) = shell_dash_c_script(&words, i) {
+                    if invokes_sudo_depth(script, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Classify a native `run_command` invocation.
@@ -1263,23 +1309,27 @@ fn invokes_approval_cli_depth(cmd: &str, depth: usize) -> bool {
                     rest.push(tok);
                     j += 1;
                 }
-                if rest.first().copied() == Some("approve")
-                    || rest.first().copied() == Some("commit")
-                    || rest.windows(2).any(|pair| {
-                        matches!(
-                            pair,
-                            ["policy", "approve"]
-                                | ["policy", "lease"]
-                                | ["workspace", "commit"]
-                                | ["approvals", "approve"]
-                                | ["approvals", "deny"]
-                                | ["approvals", "serve"]
-                                | ["cloud", "approve"]
-                                | ["cloud", "approver"]
-                                | ["memory", "approve"]
-                                | ["memory", "deny"]
-                                | ["memory", "ui"]
-                                | ["memory", "connect"]
+                if matches!(
+                    rest.first().copied(),
+                    Some("approve" | "commit" | "console" | "ui" | "web" | "desktop-daemon")
+                ) || rest.windows(2).any(|pair| {
+                    matches!(
+                        pair,
+                        ["policy", "approve"]
+                            | ["policy", "lease"]
+                            | ["workspace", "commit"]
+                            | ["approvals", "approve"]
+                            | ["approvals", "deny"]
+                            | ["approvals", "serve"]
+                            | ["cloud", "approve"]
+                            | ["cloud", "approver"]
+                            | ["memory", "approve"]
+                            | ["memory", "deny"]
+                            | ["memory", "pending"]
+                            | ["memory", "staged"]
+                            | ["memory", "approvals"]
+                            | ["memory", "ui"]
+                            | ["memory", "connect"]
                                 | ["mcp", "install"]
                                 | ["mcp", "add"]
                                 | ["mcp", "remove"]
@@ -1352,14 +1402,11 @@ pub(crate) fn classify_run_command_for_client_and_platform(
         };
     }
 
-    // Ring-0 first: any segment or embedded command substitution.
-    for seg in &segments {
-        let (_, words) = leading_words(seg);
-        if words.first().map(|w| basename(w) == "sudo").unwrap_or(false) {
-            return Route::Deny {
-                reason: "Blocked by Aegis OS Ring-0 policy: privilege escalation (`sudo`) is forbidden for agents.".to_string(),
-            };
-        }
+    // Ring-0 first: any segment, embedded command substitution, or inline `sh -c` script.
+    if invokes_sudo(trimmed) {
+        return Route::Deny {
+            reason: "Blocked by Aegis OS Ring-0 policy: privilege escalation (`sudo`) is forbidden for agents.".to_string(),
+        };
     }
     if aos_policy::ring0::contains_credential_marker(trimmed) {
         return Route::Deny {
@@ -2886,5 +2933,67 @@ mod tests {
         };
         assert!(claude_git.contains("mcp__aegis-os__workspace_git"), "{claude_git}");
         assert!(!claude_git.contains("mcp_aegis-os_"), "{claude_git}");
+    }
+
+    #[test]
+    fn subshell_negation_inline_dash_c_and_extended_approval_clis_are_blocked() {
+        let ws = Path::new("/repo");
+        let sh = shadow();
+
+        for blocked_sudo in [
+            "(sudo id)",
+            "(!sudo id)",
+            "! sudo id",
+            "!sudo id",
+            "{ sudo id; }",
+            "bash -c \"sudo id\"",
+            "sh -c \"sudo id\"",
+            "zsh -c \"sudo id\"",
+            "dash -c \"sudo id\"",
+            "env bash -lc \"sh -c 'sudo id'\"",
+        ] {
+            assert_eq!(
+                classify_run_command(blocked_sudo, &sh, ws).kind(),
+                "deny_ring0",
+                "expected deny_ring0 for `{blocked_sudo}`"
+            );
+        }
+
+        for blocked_cli in [
+            "(aegis-os approve esc-1)",
+            "{ aegis-os approve esc-1; }",
+            "! aegis-os approve esc-1",
+            "aegis-os console",
+            "aegis-os --runtime-dir /tmp/rt console",
+            "aegis-os desktop-daemon",
+            "aegis-os memory approve req-1",
+            "aegis-os memory deny req-1",
+            "aegis-os memory pending",
+            "aegis-os memory staged list",
+            "bash -c \"aegis-os console\"",
+            "dash -c \"(aegis-os approve esc-1)\"",
+        ] {
+            assert!(
+                invokes_approval_cli(blocked_cli),
+                "expected invokes_approval_cli for `{blocked_cli}`"
+            );
+            assert_eq!(
+                classify_run_command(blocked_cli, &sh, ws).kind(),
+                "deny_ring0",
+                "expected deny_ring0 for `{blocked_cli}`"
+            );
+        }
+
+        for allowed in [
+            "sh -c \"grep -rn sudo crates/\"",
+            "grep console crates/aos-cli/src/main.rs",
+        ] {
+            assert!(!invokes_approval_cli(allowed), "false positive on `{allowed}`");
+            assert_eq!(
+                classify_run_command(allowed, &sh, ws).kind(),
+                "redirect_proc_exec",
+                "expected redirect_proc_exec for `{allowed}`"
+            );
+        }
     }
 }

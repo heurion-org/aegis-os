@@ -17,7 +17,7 @@ pub use crypto::{
 };
 pub use handoff::{
     BlobStore, CommitHandoffRequest, HandoffManifestRecord, HandoffStore, LocalFsBlobStore,
-    MAX_HANDOFF_CHUNK_BYTES,
+    MAX_HANDOFF_CHUNK_BYTES, UNCOMMITTED_CHUNK_TTL_MS,
 };
 pub use hub::RelayHub;
 pub use protocol::{
@@ -119,5 +119,11 @@ impl RelayState {
             hub: Arc::new(RelayHub::new()),
             handoff: Arc::new(HandoffStore::new(dir)),
         }
+    }
+
+    pub async fn purge_org(&self, org_id: &str) {
+        self.hub.disconnect_org(org_id).await;
+        let _ = self.store.purge_org(org_id).await;
+        let _ = self.handoff.purge_org(org_id).await;
     }
 }

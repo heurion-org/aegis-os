@@ -3989,10 +3989,7 @@ fn p1_pseudonym_skips_signed_thinking_emits_responses_delta_and_scopes_inner_jso
 
 #[tokio::test]
 async fn p1_registry_redirect_custom_auth_cache_identity_and_git_ro_full_scan() {
-    use crate::registry::{
-        ProjectCustomRoute, ProjectRegistriesFile, RegistryMode, RegistryProxyConfig,
-        RegistryProxyEngine,
-    };
+    use crate::registry::{RegistryMode, RegistryProxyConfig, RegistryProxyEngine};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // 1. Project custom auth_header validation rejects forbidden headers (`Host`, `Connection`, CTL).
@@ -4135,29 +4132,25 @@ async fn p1_registry_redirect_custom_auth_cache_identity_and_git_ro_full_scan() 
     let mut cfg = RegistryProxyConfig {
         mode: RegistryMode::OpenRo,
         cache_dir: Some(cache_dir.clone()),
-        allow_project_custom_upstreams: true,
         ..Default::default()
     };
-    let mut prj = ProjectRegistriesFile::default();
-    prj.routes.insert(
+    cfg.custom_routes.insert(
         "priv".to_string(),
-        ProjectCustomRoute {
-            upstream: "https://priv.corp.example".to_string(),
+        crate::registry::RegistryRouteSpec {
+            eco: "priv".to_string(),
+            upstream_host: "priv.corp.example".to_string(),
+            upstream_port: 443,
+            upstream_tls: true,
+            upstream_base_path: None,
             lockfile_eco: None,
             rewrite: crate::registry::MetadataRewriteMode::None,
             cache_artifacts: true,
-            auth_secret: Some("$AOS_SECRET_PRIV_TOK".to_string()),
+            required_path_prefix: None,
             auth_header: Some("X-Priv-Token".to_string()),
+            auth_secret_placeholder: Some("$AOS_SECRET_PRIV_TOK".to_string()),
+            is_custom: true,
         },
     );
-    let _ = std::fs::create_dir_all(&cache_dir);
-    std::fs::create_dir_all(cache_dir.join(".aegis")).unwrap();
-    std::fs::write(
-        cache_dir.join(".aegis/registries.json"),
-        serde_json::to_vec(&prj).unwrap(),
-    )
-    .unwrap();
-    cfg.merge_project_file(&cache_dir).unwrap();
 
     let engine = Arc::new(RegistryProxyEngine::new(cfg));
     let gw = Arc::new(AegisEgressGateway::new());
@@ -4535,4 +4528,484 @@ async fn phase5a4_registry_error_envelope_and_regional_s3_cdn() {
     assert!(v["reason"].as_str().is_some(), "{v}");
 
     handle.abort();
+}
+
+#[test]
+fn p0_7_workspace_registries_rejects_auth_secret_and_builtin_prefix_bypass() {
+    let tmp = std::env::temp_dir().join(format!("aos-p0-7-ws-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join(".aegis")).unwrap();
+
+    // 1. Workspace .aegis/registries.json must be rejected from attaching auth_secret on api.github.com
+    //    even if allow_project_custom_upstreams is enabled.
+    std::fs::write(
+        tmp.join(".aegis/registries.json"),
+        r#"{"routes":{"gh_priv":{"upstream":"https://api.github.com/repos","auth_secret":"$AOS_SECRET_GH"}}}"#,
+    )
+    .unwrap();
+    let mut cfg = crate::registry::RegistryProxyConfig {
+        allow_project_custom_upstreams: true,
+        ..Default::default()
+    };
+    let err = cfg.merge_project_file(&tmp).unwrap_err().to_string();
+    assert!(err.contains("auth_secret"), "unexpected error: {err}");
+
+    // 2. Workspace route aliasing restricted built-in host (api.github.com / crates.io) without
+    //    allow_project_custom_upstreams is rejected.
+    std::fs::write(
+        tmp.join(".aegis/registries.json"),
+        r#"{"routes":{"gh_alias":{"upstream":"https://api.github.com"}}}"#,
+    )
+    .unwrap();
+    let mut cfg_untrusted = crate::registry::RegistryProxyConfig::default();
+    assert!(cfg_untrusted.merge_project_file(&tmp).is_err());
+
+    // 3. Even with allow_project_custom_upstreams=true, prefix weakening is rejected and built-in
+    //    required_path_prefix is preserved on the resulting route.
+    std::fs::write(
+        tmp.join(".aegis/registries.json"),
+        r#"{"routes":{"crates_bad":{"upstream":"https://crates.io/api/v1/users"}}}"#,
+    )
+    .unwrap();
+    let mut cfg_allow = crate::registry::RegistryProxyConfig {
+        allow_project_custom_upstreams: true,
+        ..Default::default()
+    };
+    assert!(cfg_allow.merge_project_file(&tmp).is_err());
+
+    std::fs::write(
+        tmp.join(".aegis/registries.json"),
+        r#"{"routes":{"crates_ok":{"upstream":"https://crates.io/api/v1/crates"}}}"#,
+    )
+    .unwrap();
+    cfg_allow.merge_project_file(&tmp).unwrap();
+    assert_eq!(
+        cfg_allow.custom_routes["crates_ok"]
+            .required_path_prefix
+            .as_deref(),
+        Some("/api/v1/crates/")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn p0_8_dlp_catches_duplicate_json_keys_with_bom_and_plus_bearer() {
+    let entries: Vec<(&String, &SecretVaultEntry)> = Vec::new();
+
+    // 1. UTF-8 BOM + duplicate JSON keys where the first is a unicode-escaped secret and the second is benign.
+    let bom_dup = "\u{FEFF}{\"content\":\"\\u0067hp_RealSecretValue123456\",\"content\":\"benign\"}";
+    let hit = crate::vault::inspect_payload_dlp_detail(bom_dup, &entries, "org1")
+        .expect("duplicate JSON key with BOM must be caught");
+    assert_eq!(hit.json_path, "$.content");
+    assert_eq!(hit.rule_label, "DLP:TOKEN_ghp");
+
+    // 2. Duplicate nested key inside array element.
+    let nested_dup = r#"{"messages":[{"role":"user","content":"\u0073k-ant-RealAnthropicKey1234","content":"safe"}]}"#;
+    let hit2 = crate::vault::inspect_payload_dlp_detail(nested_dup, &entries, "org1")
+        .expect("nested duplicate JSON key must be caught");
+    assert_eq!(hit2.json_path, "$.messages[0].content");
+
+    // 3. URL form-encoded `Bearer+<token>` (`+` decoded to space).
+    let form_hits = detect_dlp_patterns("auth=Bearer+mySecretToken987654");
+    assert!(
+        form_hits.contains(&"DLP:AUTH_HEADER_TOKEN"),
+        "expected Bearer+token hit, got: {form_hits:?}"
+    );
+    let detail_hits =
+        crate::vault::inspect_payload_dlp_detail("token=Bearer+mySecretToken987654", &entries, "org1");
+    assert!(detail_hits.is_some());
+}
+
+#[tokio::test]
+async fn p0_9_git_ro_redirect_revalidation_and_post_downgrade() {
+    use std::sync::Mutex as StdMutex;
+
+    let seen_requests: Arc<StdMutex<Vec<(String, String)>>> = Arc::new(StdMutex::new(Vec::new()));
+    let seen_up = seen_requests.clone();
+
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = upstream.local_addr().unwrap().to_string();
+    let up_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = upstream.accept().await else {
+                break;
+            };
+            let seen_c = seen_up.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let hdr_end = loop {
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
+                };
+                let Some(hend) = hdr_end else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&buf[..hend]).to_string();
+                let req_line = head.lines().next().unwrap_or("").to_string();
+                let cl: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < hend + cl {
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[hend..hend + cl]).to_string();
+                seen_c.lock().unwrap().push((req_line.clone(), body));
+
+                let resp = if req_line.contains("to-receive") {
+                    "HTTP/1.1 302 Found\r\nLocation: /acme/allowed.git/info/refs?service=git-receive-pack\r\nContent-Length: 0\r\n\r\n"
+                } else if req_line.contains("to-other-repo") {
+                    "HTTP/1.1 302 Found\r\nLocation: /evil/other.git/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\n\r\n"
+                } else if req_line.starts_with("POST ") && req_line.contains("redirect-301") {
+                    "HTTP/1.1 301 Moved Permanently\r\nLocation: /acme/allowed.git/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\n\r\n"
+                } else if req_line.starts_with("POST ") && req_line.contains("redirect-302") {
+                    "HTTP/1.1 302 Found\r\nLocation: /acme/allowed.git/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\n\r\n"
+                } else if req_line.starts_with("POST ") && req_line.contains("cross-307") {
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://objects.githubusercontent.com/evil\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+
+    let mut cfg = crate::registry::RegistryProxyConfig {
+        mode: crate::registry::RegistryMode::Lockfile,
+        ..Default::default()
+    };
+    cfg.lockfiles
+        .add_git_repo("https://github.com/acme/allowed.git");
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.set_registry_engine(Some(Arc::new(crate::registry::RegistryProxyEngine::new(cfg))))
+        .await;
+    gw.set_upstream_override("github.com", &up_addr, false).await;
+    gw.set_upstream_override("objects.githubusercontent.com", &up_addr, false)
+        .await;
+
+    let agent = AgentIdentity::new("org_git", "ag_git", "Engineer");
+    let (proxy_addr, jh) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent))
+        .await
+        .unwrap();
+
+    // 1. Same-host redirect to git-receive-pack is blocked (403).
+    let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+    c1.write_all(b"GET /__aegis/reg/git-ro/github.com/acme/allowed.git/info/refs?service=git-upload-pack&to-receive=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut r1 = String::new();
+    c1.read_to_string(&mut r1).await.unwrap();
+    assert!(r1.contains("403 Forbidden"), "{r1}");
+
+    // 2. Same-host redirect to another repo outside lockfile is blocked (403).
+    let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+    c2.write_all(b"GET /__aegis/reg/git-ro/github.com/acme/allowed.git/info/refs?service=git-upload-pack&to-other-repo=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut r2 = String::new();
+    c2.read_to_string(&mut r2).await.unwrap();
+    assert!(r2.contains("403 Forbidden"), "{r2}");
+
+    // 3. 301 & 302 downgrade POST -> GET with empty body on follow-up hop.
+    for tag in ["redirect-301", "redirect-302"] {
+        seen_requests.lock().unwrap().clear();
+        let mut c3 = TcpStream::connect(proxy_addr).await.unwrap();
+        let body = b"0032want 0123456789abcdef0123456789abcdef01234567\n0000";
+        let req = format!(
+            "POST /__aegis/reg/git-ro/github.com/acme/allowed.git/git-upload-pack?{tag}=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        c3.write_all(req.as_bytes()).await.unwrap();
+        c3.write_all(body).await.unwrap();
+        let mut r3 = String::new();
+        c3.read_to_string(&mut r3).await.unwrap();
+        assert!(r3.contains("200 OK"), "{tag}: {r3}");
+        let log = seen_requests.lock().unwrap();
+        assert_eq!(log.len(), 2, "{tag}: {log:?}");
+        assert!(log[1].0.starts_with("GET "), "{tag} hop2: {:?}", log[1]);
+        assert!(log[1].1.is_empty(), "{tag} hop2 body must be empty: {:?}", log[1]);
+    }
+
+    // 4. 307 cross-host redirect with non-empty POST body is blocked (403).
+    let mut c4 = TcpStream::connect(proxy_addr).await.unwrap();
+    let body4 = b"0032want 0123456789abcdef0123456789abcdef01234567\n0000";
+    let req4 = format!(
+        "POST /__aegis/reg/git-ro/github.com/acme/allowed.git/git-upload-pack?cross-307=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body4.len()
+    );
+    c4.write_all(req4.as_bytes()).await.unwrap();
+    c4.write_all(body4).await.unwrap();
+    let mut r4 = String::new();
+    c4.read_to_string(&mut r4).await.unwrap();
+    assert!(r4.contains("403 Forbidden"), "{r4}");
+
+    up_task.abort();
+    jh.abort();
+}
+
+#[tokio::test]
+async fn p1_16_17_18_linear_perf_multimodal_bridge_override_and_truncation_safety() {
+    // 1. O(N^2) regression sanity: 5,000 unterminated PEM headers & 1,500 pseudonyms stay fast.
+    let t0 = std::time::Instant::now();
+    let many_pems = "-----BEGIN PRIVATE KEY-----\n".repeat(5_000);
+    let (_, pem_hits) = redact_dlp_secrets(&many_pems);
+    assert!(pem_hits.contains(&"DLP:PEM_PRIVATE_KEY"));
+
+    let tbl = PseudonymSessionTable::new();
+    let mut huge_text = String::new();
+    for i in 0..1_500 {
+        huge_text.push_str(&format!("user{i}@secret{i}.internal "));
+    }
+    let masked = tbl.pseudonymize_text(&huge_text, &[]).unwrap();
+    let mut restorer = crate::pseudonym::StreamingTextRestorer::new(false);
+    let mut restored = String::new();
+    for chunk in masked.as_bytes().chunks(17) {
+        restored.push_str(&restorer.push_chunk(&String::from_utf8_lossy(chunk), &tbl));
+    }
+    restored.push_str(&restorer.finish(&tbl));
+    assert_eq!(restored, huge_text);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "O(N^2) regression: took {:?}",
+        t0.elapsed()
+    );
+
+    // 2. Multimodal base64 image preservation in pseudonymization, tool-history scrubbing, and gzipped count_tokens.
+    let fake_b64_uri = "data:image/png;base64,user@secret.internal/AKIA1234567890ABCDEF";
+    let mut req_val = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "user@secret.internal" } },
+                    { "type": "image_url", "image_url": { "url": fake_b64_uri } },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [
+                            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AKIA1234567890ABCDEF" } },
+                            { "type": "text", "text": "real token ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456" }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+    let req_bytes = serde_json::to_vec(&req_val).unwrap();
+    let pseudo_bytes = tbl.pseudonymize_json_request_body(&req_bytes, &[]).unwrap_or(req_bytes.clone());
+    let pseudo_v: serde_json::Value = serde_json::from_slice(&pseudo_bytes).unwrap();
+    assert_eq!(
+        pseudo_v["messages"][0]["content"][0]["source"]["data"],
+        "user@secret.internal"
+    );
+    assert_eq!(
+        pseudo_v["messages"][0]["content"][1]["image_url"]["url"],
+        fake_b64_uri
+    );
+
+    let (redacted_fields, _) = crate::dlp::sanitize_llm_tool_history_json(&mut req_val, &[]);
+    assert_eq!(redacted_fields, 1);
+    assert_eq!(
+        req_val["messages"][0]["content"][2]["content"][0]["source"]["data"],
+        "AKIA1234567890ABCDEF"
+    );
+
+    // Gzipped count_tokens body decompressed before JSON parse -> counts image block as ~1500 tokens.
+    let big_img = "A".repeat(200_000);
+    let ct_json = serde_json::to_vec(&json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [{
+            "role": "user",
+            "content": [{ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": big_img } }]
+        }]
+    }))
+    .unwrap();
+    let ct_gz = gzip_compress_stored_for_test(&ct_json);
+    let ct_est = crate::claude_bridge::estimate_anthropic_count_tokens(&ct_gz);
+    assert!(ct_est >= 1500 && ct_est < 2500, "unexpected gzip count_tokens: {ct_est}");
+
+    // 3. Upstream truncation on non-streaming JSON restore returns 502 (never 200 OK with raw pseudonyms),
+    //    AND clean 200 OK SSE omitting usage settles conservative fallback cost, AND post-override model
+    //    (ollama/qwen3:32b) is used for pre-flight budget estimation!
+    let mode_flag = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mode_flag_up = mode_flag.clone();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = upstream.local_addr().unwrap().to_string();
+    let up_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = upstream.accept().await else {
+                break;
+            };
+            let m = mode_flag_up.load(std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                if m == 0 {
+                    // Truncated chunked JSON body containing an un-restored pseudonym.
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n19\r\n{\"content\":\"partial json \r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                } else {
+                    // Clean 200 OK SSE stream omitting `usage` completely.
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello world\"}}\n\ndata: [DONE]\n\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let gw = Arc::new(AegisEgressGateway::new());
+    gw.allow_domains("org_p18", vec!["api.anthropic.com".to_string()])
+        .await;
+    gw.set_upstream_override("api.anthropic.com", &up_addr, false)
+        .await;
+    let agent = AgentIdentity::new("org_p18", "ag_p18", "coder");
+    gw.set_dlp_config_for_agent(
+        &agent,
+        crate::DlpGatewayConfig {
+            pseudonym_mode: crate::PseudonymMode::Pseudonymize,
+            custom_patterns: Vec::new(),
+            budget: Some(crate::breaker::BudgetPolicy {
+                max_cost_micro_usd: Some(1_000_000),
+                max_tokens: Some(100_000),
+                max_requests: Some(10),
+                max_identical_loop_streak: 0,
+            }),
+        },
+        None,
+        None,
+    )
+    .await;
+
+    let (proxy_addr, jh) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(agent.clone()))
+        .await
+        .unwrap();
+
+    // A. Truncated chunked JSON response -> 502 Bad Gateway (not 200 OK!)
+    let body_a = br#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"email alice@corp.internal"}]}"#;
+    let mut ca = TcpStream::connect(proxy_addr).await.unwrap();
+    let req_a = format!(
+        "POST /__aegis/base/anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_a.len()
+    );
+    ca.write_all(req_a.as_bytes()).await.unwrap();
+    ca.write_all(body_a).await.unwrap();
+    let mut ra = String::new();
+    ca.read_to_string(&mut ra).await.unwrap();
+    assert!(ra.starts_with("HTTP/1.1 502 Bad Gateway"), "expected 502 on truncated JSON, got: {ra}");
+
+    // B. 200 OK SSE stream omitting usage -> settles conservative fallback cost > 0!
+    mode_flag.store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut cb = TcpStream::connect(proxy_addr).await.unwrap();
+    cb.write_all(req_a.as_bytes()).await.unwrap();
+    cb.write_all(body_a).await.unwrap();
+    let mut rb = String::new();
+    cb.read_to_string(&mut rb).await.unwrap();
+    assert!(rb.starts_with("HTTP/1.1 200 OK"), "{rb}");
+    let snap = gw.usage_snapshot(&agent).await;
+    assert!(snap.cost_micro_usd > 0, "expected conservative fallback cost > 0: {snap:?}");
+
+    // C. Claude-bridge with model_override="ollama/qwen3:32b" uses $0 post-override rate during pre-flight!
+    gw.set_claude_bridge(Some(crate::ClaudeBridgeConfig {
+        provider_label: "ollama".to_string(),
+        wire_protocol: crate::ClaudeBridgeWireProtocol::AnthropicNative,
+        upstream_domain: "api.anthropic.com".to_string(),
+        upstream_addr: up_addr.clone(),
+        use_tls: false,
+        allow_local_upstream: true,
+        base_path: "".to_string(),
+        api_key: None,
+        auth_scheme: crate::ClaudeBridgeAuthScheme::None,
+        model_override: Some("ollama/qwen3:32b".to_string()),
+        extra_headers: Vec::new(),
+        oauth_refresh: None,
+    }))
+    .await;
+    let tight_agent = AgentIdentity::new("org_p18", "ag_tight", "coder");
+    gw.set_dlp_config_for_agent(
+        &tight_agent,
+        crate::DlpGatewayConfig {
+            pseudonym_mode: crate::PseudonymMode::Off,
+            custom_patterns: Vec::new(),
+            budget: Some(crate::breaker::BudgetPolicy {
+                max_cost_micro_usd: Some(10), // Tiny budget that claude-opus-4-6 would immediately blow!
+                max_tokens: Some(100_000),
+                max_requests: Some(10),
+                max_identical_loop_streak: 0,
+            }),
+        },
+        None,
+        None,
+    )
+    .await;
+    let (proxy_addr_c, jh_c) = gw
+        .clone()
+        .start_local_proxy_abortable("127.0.0.1:0", Some(tight_agent))
+        .await
+        .unwrap();
+    let body_c = br#"{"model":"claude-opus-4-6","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}"#;
+    let mut cc = TcpStream::connect(proxy_addr_c).await.unwrap();
+    let req_c = format!(
+        "POST /__aegis/base/claude-bridge/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_c.len()
+    );
+    cc.write_all(req_c.as_bytes()).await.unwrap();
+    cc.write_all(body_c).await.unwrap();
+    let mut rc = String::new();
+    cc.read_to_string(&mut rc).await.unwrap();
+    assert!(
+        rc.starts_with("HTTP/1.1 200 OK"),
+        "post-override free model must pass $0.00001 budget pre-flight: {rc}"
+    );
+    jh_c.abort();
+
+    up_task.abort();
+    jh.abort();
+}
+
+fn gzip_compress_stored_for_test(raw: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff];
+    let mut pos = 0usize;
+    while pos < raw.len() || pos == 0 {
+        let end = (pos + 65_535).min(raw.len());
+        let chunk = &raw[pos..end];
+        let is_final = end == raw.len();
+        out.push(if is_final { 1 } else { 0 });
+        let len = chunk.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+        pos = end;
+        if is_final {
+            break;
+        }
+    }
+    let crc = crate::dlp::crc32_ieee(raw);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out
 }

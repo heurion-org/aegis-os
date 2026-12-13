@@ -94,7 +94,7 @@ pub fn prune_hibernated_workspace_caches(ws_root: &Path, agent_shadows_root: Opt
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if name == ".git" {
+                if name.eq_ignore_ascii_case(".git") {
                     continue;
                 }
                 let is_transient_cache = matches!(
@@ -123,6 +123,34 @@ pub fn prune_hibernated_workspace_caches(ws_root: &Path, agent_shadows_root: Opt
 }
 
 impl PaasControlPlane {
+    fn org_op_lock(state_file: &Path, org_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex as StdMutex, OnceLock};
+        static LOCKS: OnceLock<StdMutex<HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>> =
+            OnceLock::new();
+        let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry((state_file.to_path_buf(), org_id.to_string()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    async fn resolve_target_org(&self, org_id: &str, workspace_id: &str) -> String {
+        if org_id != "*" {
+            return org_id.to_string();
+        }
+        self.reload().await;
+        self.state
+            .read()
+            .await
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == workspace_id)
+            .map(|w| w.org_id.clone())
+            .unwrap_or_else(|| org_id.to_string())
+    }
+
     pub async fn list_workspaces(&self, org_id: Option<&str>) -> Vec<CloudWorkspaceRecord> {
         self.reload().await;
         self.state
@@ -684,11 +712,11 @@ impl PaasControlPlane {
         if rel_path.as_os_str().is_empty() {
             bail!("Empty relative path is forbidden");
         }
-        if rel_path
-            .components()
-            .next()
-            .is_some_and(|c| c.as_os_str() == ".git")
-        {
+        if rel_path.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+        }) {
             bail!("Refusing to write inside .git directory");
         }
         let mut cur = root.to_path_buf();
@@ -741,9 +769,11 @@ impl PaasControlPlane {
         agents: Vec<String>,
         allow_local_source: bool,
     ) -> anyhow::Result<CloudWorkspaceRecord> {
-        self.reload().await;
         let org_id = org_id.trim();
         Self::validate_identifier("org_id", org_id)?;
+        let org_lock_arc = Self::org_op_lock(&self.state_file, org_id);
+        let _org_lock = org_lock_arc.lock().await;
+        self.reload().await;
         let ws_id = if workspace_id.trim().is_empty() {
             format!("ws-{}", &Uuid::new_v4().to_string()[..8])
         } else {
@@ -1021,8 +1051,8 @@ impl PaasControlPlane {
             org_id: org_id.to_string(),
             source_url: source_url_or_path.to_string(),
             branch: branch.to_string(),
-            host_repo_path: host_repo,
-            agents: agent_list,
+            host_repo_path: host_repo.clone(),
+            agents: agent_list.clone(),
             created_at_ms: now,
             status: WorkspaceLifecycleState::Active,
             last_active_ms: now,
@@ -1034,24 +1064,73 @@ impl PaasControlPlane {
         let org_owned = org_id.to_string();
         let ws_id_owned = ws_id.clone();
         let rec_insert = record.clone();
-        self.with_state_mut(move |state| {
-            state
-                .workspaces
-                .retain(|w| !(w.org_id == org_owned && w.workspace_id == ws_id_owned));
-            state.workspaces.push(rec_insert);
-            let total_disk: u64 = state
-                .workspaces
-                .iter()
-                .filter(|w| w.org_id == org_owned)
-                .map(|w| w.disk_usage_bytes)
-                .sum();
-            if let Some(t) = state.tenants.iter_mut().find(|t| t.org_id == org_owned) {
-                t.total_disk_usage_bytes = total_disk;
-                t.updated_at_ms = now;
-            }
-            Ok(())
-        })
-        .await?;
+        let insert_res = self
+            .with_state_mut(move |state| {
+                let tier = state
+                    .tenants
+                    .iter()
+                    .find(|t| t.org_id == org_owned)
+                    .map(|t| t.plan_tier)
+                    .unwrap_or(PlanTier::Community);
+                let max_ag = state
+                    .tenants
+                    .iter()
+                    .find(|t| t.org_id == org_owned)
+                    .map(|t| t.max_concurrent_agents)
+                    .unwrap_or_else(|| tier.max_concurrent_agents());
+                let other_ws_count = state
+                    .workspaces
+                    .iter()
+                    .filter(|w| w.org_id == org_owned && w.workspace_id != ws_id_owned)
+                    .count();
+                if other_ws_count >= tier.max_workspaces() {
+                    bail!(
+                        "Tenant '{}' plan ({}) allows at most {} cloud workspace (upgrade to Pro for multiple workspaces)",
+                        org_owned,
+                        tier.as_str(),
+                        tier.max_workspaces()
+                    );
+                }
+                if rec_insert.agents.len() > max_ag {
+                    bail!(
+                        "Tenant '{}' plan allows at most {} concurrent cloud agents (requested {})",
+                        org_owned,
+                        max_ag,
+                        rec_insert.agents.len()
+                    );
+                }
+                let other_disk: u64 = state
+                    .workspaces
+                    .iter()
+                    .filter(|w| w.org_id == org_owned && w.workspace_id != ws_id_owned)
+                    .map(|w| w.disk_usage_bytes)
+                    .sum();
+                let total_disk = other_disk.saturating_add(rec_insert.disk_usage_bytes);
+                if total_disk > tier.max_workspace_disk_bytes() {
+                    bail!(
+                        "QUOTA_EXCEEDED: Tenant '{}' ({} plan) disk usage ({} bytes) exceeds max workspace disk quota of {} bytes.",
+                        org_owned,
+                        tier.as_str(),
+                        total_disk,
+                        tier.max_workspace_disk_bytes()
+                    );
+                }
+                state
+                    .workspaces
+                    .retain(|w| !(w.org_id == org_owned && w.workspace_id == ws_id_owned));
+                state.workspaces.push(rec_insert);
+                if let Some(t) = state.tenants.iter_mut().find(|t| t.org_id == org_owned) {
+                    t.total_disk_usage_bytes = total_disk;
+                    t.updated_at_ms = now;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(err) = insert_res {
+            kernel.evict_agent_environments(org_id, &agent_list).await;
+            let _ = tokio::fs::remove_dir_all(&host_repo).await;
+            return Err(err);
+        }
         let _ = self
             .record_usage(org_id, Some(&ws_id), 1, 0, cow_saved)
             .await;
@@ -1066,6 +1145,10 @@ impl PaasControlPlane {
         org_id: &str,
         workspace_id: &str,
     ) -> anyhow::Result<CloudWorkspaceRecord> {
+        let target_org = self.resolve_target_org(org_id, workspace_id).await;
+        let org_lock_arc = Self::org_op_lock(&self.state_file, &target_org);
+        let _org_lock = org_lock_arc.lock().await;
+
         let now = Utc::now().timestamp_millis();
         let org_owned = org_id.to_string();
         let ws_owned = workspace_id.to_string();
@@ -1084,7 +1167,6 @@ impl PaasControlPlane {
                 ws.hibernated_at_ms = Some(now);
                 let cloned = ws.clone();
                 if let Some(t) = state.tenants.iter_mut().find(|t| t.org_id == cloned.org_id) {
-                    t.active_agents.clear();
                     t.updated_at_ms = now;
                 }
                 let has_other = state.workspaces.iter().any(|w| {
@@ -1137,7 +1219,7 @@ impl PaasControlPlane {
 
         let rec_org = record.org_id.clone();
         let rec_ws_id = record.workspace_id.clone();
-        let updated_record = self
+        let (updated_record, has_other_active_now) = self
             .with_state_mut(move |state| {
                 let mut out = None;
                 if let Some(ws) = state
@@ -1158,16 +1240,20 @@ impl PaasControlPlane {
                     t.total_disk_usage_bytes = total_disk;
                     t.updated_at_ms = now;
                 }
-                Ok(out)
+                let has_other_now = state
+                    .workspaces
+                    .iter()
+                    .any(|w| w.org_id == rec_org && w.status == WorkspaceLifecycleState::Active);
+                Ok((out, has_other_now))
             })
-            .await?
-            .unwrap_or_else(|| {
-                let mut fallback = record;
-                fallback.disk_usage_bytes = new_disk_bytes;
-                fallback
-            });
+            .await?;
+        let updated_record = updated_record.unwrap_or_else(|| {
+            let mut fallback = record;
+            fallback.disk_usage_bytes = new_disk_bytes;
+            fallback
+        });
 
-        if !has_other_active {
+        if !has_other_active_now {
             let vault = kernel.vault.clone();
             let lock_org_id = updated_record.org_id.clone();
             let _ = tokio::task::spawn_blocking(move || vault.lock_org(&lock_org_id)).await;
@@ -1229,6 +1315,10 @@ impl PaasControlPlane {
         org_id: &str,
         workspace_id: &str,
     ) -> anyhow::Result<Value> {
+        let target_org = self.resolve_target_org(org_id, workspace_id).await;
+        let org_lock_arc = Self::org_op_lock(&self.state_file, &target_org);
+        let _org_lock = org_lock_arc.lock().await;
+
         let now = Utc::now().timestamp_millis();
         let org_owned = org_id.to_string();
         let ws_owned = workspace_id.to_string();
@@ -1288,8 +1378,10 @@ impl PaasControlPlane {
         {
             bail!("Invalid org_id '{}'", org_id);
         }
+        let org_lock_arc = Self::org_op_lock(&self.state_file, org_id);
+        let _org_lock = org_lock_arc.lock().await;
         let org_owned = org_id.to_string();
-        let (workspaces, counts) = self
+        let (workspaces, mut counts) = self
             .with_state_mut(move |state| {
                 if !force
                     && state
@@ -1326,19 +1418,73 @@ impl PaasControlPlane {
                 Ok((workspaces, counts))
             })
             .await?;
-        let found = counts.values().any(|n| n.as_u64() != Some(0));
         for ws in &workspaces {
             kernel.evict_agent_environments(&ws.org_id, &ws.agents).await;
         }
-        let _ = tokio::fs::remove_dir_all(self.workspaces_root.join(org_id)).await;
+        {
+            let mut agents = kernel.agents.write().await;
+            agents.retain(|_, env| env.identity.org_id != org_id);
+        }
+        {
+            let mut bridged = kernel.hot_bridged_mcp_servers.write().await;
+            bridged.retain(|(o, _), _| o != org_id);
+        }
+        {
+            let mut oauth_sessions = kernel.mcp_oauth_sessions.write().await;
+            oauth_sessions.retain(|_, s| s.org_id != org_id);
+        }
+        kernel.mcp_proxy_pool.drop_org_backends(org_id).await;
+        let (mcp_servers_purged, mcp_outbox_purged) =
+            kernel.mcp_firewall.purge_org(org_id).await.unwrap_or((0, 0));
+        let mcp_bundles_purged = kernel.mcp_bundles.purge_org(org_id).await.unwrap_or(0);
+        let mut mcp_realms_purged = 0usize;
+        for realm in kernel.mcp_oauth.list_realms_redacted(Some(org_id)).await {
+            if let Some(realm_id) = realm.get("realm_id").and_then(|v| v.as_str()) {
+                if kernel.mcp_oauth.purge_realm(org_id, realm_id).await.unwrap_or(false) {
+                    mcp_realms_purged += 1;
+                }
+            }
+        }
+        kernel.relay.purge_org(org_id).await;
+        kernel.egress.purge_org(org_id).await;
+
+        let org_disk_dir = kernel.runtime_data_root.join("orgs").join(org_id);
+        let org_disk_existed = tokio::fs::try_exists(&org_disk_dir).await.unwrap_or(false);
+        let _ = tokio::fs::remove_dir_all(&org_disk_dir).await;
+        let ws_disk_dir = self.workspaces_root.join(org_id);
+        let ws_disk_existed = tokio::fs::try_exists(&ws_disk_dir).await.unwrap_or(false);
+        let _ = tokio::fs::remove_dir_all(&ws_disk_dir).await;
         let vault = kernel.vault.clone();
         let destroy_org_id = org_id.to_string();
         let _ = tokio::task::spawn_blocking(move || vault.destroy_org(&destroy_org_id)).await;
+
+        counts.insert("mcp_servers".to_string(), json!(mcp_servers_purged));
+        counts.insert("mcp_outbox".to_string(), json!(mcp_outbox_purged));
+        counts.insert("mcp_bundles".to_string(), json!(mcp_bundles_purged));
+        counts.insert("mcp_realms".to_string(), json!(mcp_realms_purged));
+        counts.insert(
+            "org_dirs".to_string(),
+            json!((org_disk_existed || ws_disk_existed) as u64),
+        );
+        let found = counts.values().any(|n| n.as_u64() != Some(0));
         Ok(json!({ "status": if found { "deleted" } else { "not_found" }, "org_id": org_id, "removed": counts }))
     }
 
     /// Wake a `Hibernated` Cloud Workspace back to `Active` in milliseconds by re-attaching CoW directories.
     pub async fn wake_workspace_if_needed(
+        &self,
+        kernel: &AegisRuntimeKernel,
+        org_id: &str,
+        workspace_id: &str,
+    ) -> anyhow::Result<(CloudWorkspaceRecord, u64)> {
+        let target_org = self.resolve_target_org(org_id, workspace_id).await;
+        let org_lock_arc = Self::org_op_lock(&self.state_file, &target_org);
+        let _org_lock = org_lock_arc.lock().await;
+        self.wake_workspace_if_needed_unlocked(kernel, org_id, workspace_id)
+            .await
+    }
+
+    async fn wake_workspace_if_needed_unlocked(
         &self,
         kernel: &AegisRuntimeKernel,
         org_id: &str,
@@ -1430,8 +1576,12 @@ impl PaasControlPlane {
         files: Vec<SourceFileEntry>,
         max_disk_override: Option<u64>,
     ) -> anyhow::Result<Value> {
+        let target_org = self.resolve_target_org(org_id, workspace_id).await;
+        let org_lock_arc = Self::org_op_lock(&self.state_file, &target_org);
+        let _org_lock = org_lock_arc.lock().await;
+
         let (ws, _) = self
-            .wake_workspace_if_needed(kernel, org_id, workspace_id)
+            .wake_workspace_if_needed_unlocked(kernel, org_id, workspace_id)
             .await?;
 
         let all_deleted = files.iter().all(|e| e.deleted);
@@ -2118,5 +2268,105 @@ mod p1_tests {
         drop(guard);
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(tokio::net::TcpStream::connect(&addr_str).await.is_err());
+    }
+
+    #[test]
+    fn p1_14_host_repo_path_rejects_git_case_insensitively() {
+        let root = PathBuf::from("/tmp/fake_ws");
+        assert!(PaasControlPlane::host_repo_path_for_write(&root, ".git/config").is_err());
+        assert!(PaasControlPlane::host_repo_path_for_write(&root, ".GIT/hooks/pre-commit").is_err());
+        assert!(PaasControlPlane::host_repo_path_for_write(&root, "sub/.Git/HEAD").is_err());
+        assert!(PaasControlPlane::host_repo_path_for_write(&root, "src/main.rs").is_ok());
+    }
+
+    #[tokio::test]
+    async fn p1_14_delete_org_purges_all_subsystems_and_hibernate_preserves_active_agents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let kernel = AegisRuntimeKernel::new(&rt).await.unwrap();
+
+        // Provision workspace + seed MCP server, relay device, and org disk files.
+        let _ws = kernel
+            .paas
+            .provision_workspace_with_policy(
+                &kernel,
+                "purge-org",
+                "ws-1",
+                "cloud-sync",
+                "main",
+                vec!["agent-1".to_string()],
+                true,
+            )
+            .await
+            .unwrap();
+        kernel
+            .paas
+            .check_and_enforce_paywall("purge-org", "agent-1", "read_file")
+            .await
+            .unwrap();
+
+        // Hibernate must NOT clear active_agents paywall tracking!
+        kernel
+            .paas
+            .hibernate_workspace(&kernel, "purge-org", "ws-1")
+            .await
+            .unwrap();
+        let paywall_err = kernel
+            .paas
+            .check_and_enforce_paywall("purge-org", "agent-2", "read_file")
+            .await
+            .unwrap_err();
+        assert_eq!(paywall_err["code"], "PAYWALL_CONCURRENT_AGENTS_LIMIT");
+
+        kernel
+            .mcp_firewall
+            .register_http_server_with_options(
+                "purge-org",
+                "ext-srv",
+                "https://mcp.example.com/mcp",
+                std::collections::BTreeMap::new(),
+                crate::mcp_firewall::McpServerPolicy::default(),
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let dev_key = aos_relay::DeviceIdentityKey::generate().unwrap();
+        let dev_id = dev_key.device_id();
+        let pop_sig = {
+            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+            let tr = aos_relay::crypto::device_register_pop_transcript(
+                "purge-org",
+                &dev_id,
+                &dev_key.public_key_sec1(),
+            );
+            B64.encode(dev_key.sign(&tr).unwrap())
+        };
+        kernel
+            .relay
+            .store
+            .register_device_with_pop(
+                "purge-org",
+                aos_relay::RelayPlanTier::Pro,
+                "laptop",
+                "linux",
+                &dev_key.public_key_b64(),
+                None,
+                Some(&pop_sig),
+                None,
+            )
+            .await
+            .unwrap();
+        let org_disk_dir = rt.join("orgs/purge-org");
+        std::fs::create_dir_all(&org_disk_dir).unwrap();
+        std::fs::write(org_disk_dir.join("stale.txt"), "old").unwrap();
+
+        let res = kernel.paas.delete_org(&kernel, "purge-org", true).await.unwrap();
+        assert_eq!(res["status"], "deleted");
+        assert!(kernel.mcp_firewall.list_servers(Some("purge-org")).await.is_empty());
+        assert!(kernel.relay.store.list_devices("purge-org").await.is_empty());
+        assert!(!org_disk_dir.exists(), "org disk dir must be deleted");
+        assert!(kernel.paas.list_tenants(Some("purge-org")).await.is_empty());
     }
 }

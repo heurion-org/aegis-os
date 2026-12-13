@@ -87,6 +87,36 @@ pub(crate) struct BrokerState {
     fallback_pseudonym_table: Arc<aos_egress::PseudonymSessionTable>,
 }
 
+#[cfg(test)]
+impl BrokerState {
+    pub(crate) fn new_for_test(
+        runtime_dir: PathBuf,
+        session: BrokerSession,
+        session_dir: PathBuf,
+        identity: AgentIdentity,
+        kernel: Arc<AegisRuntimeKernel>,
+    ) -> Self {
+        let mcp_proxy_pool = kernel.mcp_proxy_pool.clone();
+        Self {
+            runtime_dir,
+            session,
+            session_dir: session_dir.clone(),
+            identity,
+            agent_token: "tok_agent_test".to_string(),
+            human_token: Arc::new(std::sync::RwLock::new("tok_human_test".to_string())),
+            kernel,
+            effects_path: session_dir.join("effects.jsonl"),
+            hello: RwLock::new(None),
+            web_console_addr: RwLock::new(None),
+            startup_bin_mtime: None,
+            hot_reload_home_override: None,
+            egress_gateway: None,
+            mcp_proxy_pool,
+            fallback_pseudonym_table: Arc::new(aos_egress::PseudonymSessionTable::new()),
+        }
+    }
+}
+
 pub struct SessionBroker {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub control_dir: PathBuf,
@@ -358,6 +388,7 @@ impl SessionBroker {
                     },
                     registry_git_config: has_reg_cfg.then_some(reg_git_cfg),
                     registry_proxy_task: None,
+                    bg_pids: tokio::sync::RwLock::new(std::collections::HashSet::new()),
                 },
             )
             .await;

@@ -92,19 +92,79 @@ impl ModelPricingTable {
         false
     }
 
+    fn has_local_ollama_tag(lower: &str) -> bool {
+        let Some((_, tag)) = lower.rsplit_once(':') else {
+            return false;
+        };
+        if tag == "latest"
+            || tag.starts_with("q4")
+            || tag.starts_with("q5")
+            || tag.starts_with("q6")
+            || tag.starts_with("q8")
+            || tag == "fp16"
+        {
+            return true;
+        }
+        // Ollama parameter-size tags like `:3b`, `:7b`, `:8b`, `:14b`, `:32b`, `:70b`, `:1.5b`.
+        let Some(prefix) = tag.strip_suffix('b') else {
+            return false;
+        };
+        !prefix.is_empty()
+            && prefix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && prefix.bytes().any(|b| b.is_ascii_digit())
+    }
+
     fn builtin_rate_for(lower: &str) -> ModelRate {
         if lower.contains("ollama")
             || lower.contains("vllm")
             || lower.contains("lmstudio")
             || lower.contains("lm-studio")
-            || lower.contains("llama")
-            || lower.contains("qwen")
-            || lower.ends_with(":latest")
+            || Self::has_local_ollama_tag(lower)
         {
             ModelRate {
                 input_micro_usd_per_mtok: 0,
                 output_micro_usd_per_mtok: 0,
                 cached_input_micro_usd_per_mtok: 0,
+            }
+        } else if lower.contains("llama") {
+            if lower.contains("405b") {
+                ModelRate {
+                    input_micro_usd_per_mtok: 2_000_000,
+                    output_micro_usd_per_mtok: 2_000_000,
+                    cached_input_micro_usd_per_mtok: 500_000,
+                }
+            } else if lower.contains("8b") || lower.contains("3b") || lower.contains("1b") {
+                ModelRate {
+                    input_micro_usd_per_mtok: 50_000,
+                    output_micro_usd_per_mtok: 80_000,
+                    cached_input_micro_usd_per_mtok: 12_500,
+                }
+            } else {
+                ModelRate {
+                    input_micro_usd_per_mtok: 590_000,
+                    output_micro_usd_per_mtok: 790_000,
+                    cached_input_micro_usd_per_mtok: 147_500,
+                }
+            }
+        } else if lower.contains("qwen") {
+            if lower.contains("qwen-max") || lower.contains("qwen3-max") {
+                ModelRate {
+                    input_micro_usd_per_mtok: 1_600_000,
+                    output_micro_usd_per_mtok: 6_400_000,
+                    cached_input_micro_usd_per_mtok: 400_000,
+                }
+            } else if lower.contains("coder") || lower.contains("235b") || lower.contains("480b") {
+                ModelRate {
+                    input_micro_usd_per_mtok: 600_000,
+                    output_micro_usd_per_mtok: 2_400_000,
+                    cached_input_micro_usd_per_mtok: 150_000,
+                }
+            } else {
+                ModelRate {
+                    input_micro_usd_per_mtok: 400_000,
+                    output_micro_usd_per_mtok: 1_200_000,
+                    cached_input_micro_usd_per_mtok: 100_000,
+                }
             }
         } else if lower.contains("opus-4-5")
             || lower.contains("opus-4.5")
@@ -357,7 +417,7 @@ mod tests {
         // Free local models must bill at $0
         for local in [
             "ollama/qwen3:32b",
-            "llama-3.3-70b-instruct",
+            "ollama/llama-3.3-70b-instruct",
             "qwen2.5-coder:14b",
             "vllm/deepseek-r1",
             "lmstudio/mistral",
@@ -370,6 +430,20 @@ mod tests {
                 "expected $0 rate for local model {local}"
             );
             assert_eq!(table.compute_cost_micro_usd(local, 100_000, 50_000, 10_000), 0);
+        }
+        // Hosted Llama and Qwen models must have non-zero pricing.
+        for hosted in [
+            "llama-3.3-70b-instruct",
+            "llama-3.3-70b-versatile",
+            "meta-llama/llama-3.1-8b-instruct",
+            "qwen/qwen-2.5-72b-instruct",
+            "qwen3-coder-480b",
+        ] {
+            let r = table.rate_for(hosted);
+            assert!(
+                r.input_micro_usd_per_mtok > 0 && r.output_micro_usd_per_mtok > 0,
+                "expected non-zero hosted rate for {hosted}, got {r:?}"
+            );
         }
         assert_eq!(
             table.compute_cost_micro_usd("custom-test-model", 1_000_000, 500_000, 500_000),

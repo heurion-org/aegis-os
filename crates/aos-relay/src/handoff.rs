@@ -12,6 +12,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 pub const MAX_HANDOFF_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+pub const UNCOMMITTED_CHUNK_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffManifestRecord {
@@ -60,6 +61,8 @@ pub trait BlobStore: Send + Sync {
     async fn chunk_size(&self, org_id: &str, sha256: &str) -> Result<Option<u64>>;
     async fn delete_chunk(&self, org_id: &str, sha256: &str) -> Result<u64>;
     async fn org_usage_bytes(&self, org_id: &str) -> Result<u64>;
+    async fn list_chunks(&self, org_id: Option<&str>) -> Result<Vec<(String, String, i64)>>;
+    async fn purge_org(&self, org_id: &str) -> Result<()>;
 }
 
 pub struct LocalFsBlobStore {
@@ -170,6 +173,70 @@ impl BlobStore for LocalFsBlobStore {
             }
         }
         Ok(total)
+    }
+
+    async fn list_chunks(&self, org_id: Option<&str>) -> Result<Vec<(String, String, i64)>> {
+        let mut out = Vec::new();
+        let org_dirs: Vec<(String, PathBuf)> = if let Some(o) = org_id {
+            let clean = Self::validate_org(o)?.to_string();
+            let dir = self.base_dir.join(&clean);
+            vec![(clean, dir)]
+        } else {
+            let Ok(mut rd) = tokio::fs::read_dir(&self.base_dir).await else {
+                return Ok(out);
+            };
+            let mut dirs = Vec::new();
+            while let Ok(Some(ent)) = rd.next_entry().await {
+                if let Ok(meta) = tokio::fs::symlink_metadata(ent.path()).await {
+                    if !meta.file_type().is_symlink() && meta.is_dir() {
+                        if let Some(name) = ent.file_name().to_str() {
+                            if Self::validate_org(name).is_ok() {
+                                dirs.push((name.to_string(), ent.path()));
+                            }
+                        }
+                    }
+                }
+            }
+            dirs
+        };
+        for (org, dir) in org_dirs {
+            let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
+                continue;
+            };
+            while let Ok(Some(ent)) = rd.next_entry().await {
+                let p = ent.path();
+                let Ok(meta) = tokio::fs::symlink_metadata(&p).await else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let Some(fname) = ent.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let Ok(clean_sha) = Self::validate_sha256(&fname) else {
+                    continue;
+                };
+                let modified_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                out.push((org.clone(), clean_sha, modified_ms));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn purge_org(&self, org_id: &str) -> Result<()> {
+        let org = Self::validate_org(org_id)?;
+        let org_dir = self.base_dir.join(org);
+        match tokio::fs::remove_dir_all(&org_dir).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("purging handoff blobs for org '{}'", org)),
+        }
     }
 }
 
@@ -513,7 +580,7 @@ impl HandoffStore {
         let _flock = aos_core::session::acquire_file_lock(&self.index_file).await?;
         self.reload_unlocked().await;
 
-        let (removed_count, orphan_pairs) = {
+        let (removed_count, still_referenced, mut seen_orphans, mut orphan_pairs) = {
             let mut idx = self.index.write().await;
             let mut kept = Vec::with_capacity(idx.manifests.len());
             let mut expired = Vec::new();
@@ -542,9 +609,23 @@ impl HandoffStore {
                 }
             }
             idx.manifests = kept;
-            (removed_count, orphans)
+            (removed_count, still_referenced, seen_orphans, orphans)
         };
         self.flush_unlocked().await?;
+
+        // Also sweep stale uncommitted chunks that are not referenced by any active manifest
+        // and are older than `UNCOMMITTED_CHUNK_TTL_MS`.
+        if let Ok(all_blobs) = self.blobs.list_chunks(None).await {
+            for (org_id, sha, modified_ms) in all_blobs {
+                let key = (org_id, sha);
+                if !still_referenced.contains(&key)
+                    && modified_ms.saturating_add(UNCOMMITTED_CHUNK_TTL_MS) <= now_ms
+                    && seen_orphans.insert(key.clone())
+                {
+                    orphan_pairs.push(key);
+                }
+            }
+        }
 
         let mut deleted_blobs = 0usize;
         for (org_id, sha) in orphan_pairs {
@@ -553,6 +634,24 @@ impl HandoffStore {
             }
         }
         Ok((removed_count, deleted_blobs))
+    }
+
+    pub async fn purge_org(&self, org_id: &str) -> Result<usize> {
+        let _io = self.io_gate.lock().await;
+        if let Some(parent) = self.index_file.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let _flock = aos_core::session::acquire_file_lock(&self.index_file).await?;
+        self.reload_unlocked().await;
+        let removed = {
+            let mut idx = self.index.write().await;
+            let before = idx.manifests.len();
+            idx.manifests.retain(|m| m.org_id != org_id);
+            before - idx.manifests.len()
+        };
+        self.flush_unlocked().await?;
+        self.blobs.purge_org(org_id).await?;
+        Ok(removed)
     }
 }
 
@@ -722,5 +821,25 @@ mod tests {
         assert_eq!(m3.core_bytes, expected_core_len);
         assert_eq!(m3.total_bytes, expected_core_len + ct_bytes.len() as u64);
         assert_eq!(m3.chunk_hashes, vec![ct_sha]);
+
+        // Uncommitted stale chunks are swept by gc_expired after UNCOMMITTED_CHUNK_TTL_MS
+        let stale_pt = vec![0xCDu8; 4096];
+        let (stale_sha, _, stale_ct) = encrypt_handoff_chunk(&sync_key, "org1", &stale_pt).unwrap();
+        store
+            .put_chunk("org1", PlanTier::Pro, &stale_sha, &stale_ct)
+            .await
+            .unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        // Fresh uncommitted chunk is preserved before TTL
+        let (_, swept_early) = store.gc_expired(now_ms + 1000).await.unwrap();
+        assert_eq!(swept_early, 0);
+        assert!(store.get_chunk("org1", &stale_sha).await.unwrap().is_some());
+        // After UNCOMMITTED_CHUNK_TTL_MS, uncommitted chunk is swept
+        let (_, swept_late) = store
+            .gc_expired(now_ms + UNCOMMITTED_CHUNK_TTL_MS + 5000)
+            .await
+            .unwrap();
+        assert_eq!(swept_late, 1);
+        assert!(store.get_chunk("org1", &stale_sha).await.unwrap().is_none());
     }
 }

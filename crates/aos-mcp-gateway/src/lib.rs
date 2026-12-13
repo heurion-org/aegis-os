@@ -91,6 +91,7 @@ pub struct AgentEnvironment {
     pub registry_mode: aos_egress::RegistryMode,
     pub registry_git_config: Option<PathBuf>,
     pub registry_proxy_task: Option<tokio::task::AbortHandle>,
+    pub bg_pids: RwLock<std::collections::HashSet<u32>>,
 }
 
 impl Drop for AgentEnvironment {
@@ -501,6 +502,7 @@ impl AegisRuntimeKernel {
         }
     }
 
+    #[allow(dead_code)]
     fn slice_poll_log_bytes(
         bytes: &[u8],
         offset: Option<usize>,
@@ -2358,6 +2360,7 @@ impl AegisRuntimeKernel {
             registry_mode,
             registry_git_config,
             registry_proxy_task,
+            bg_pids: RwLock::new(std::collections::HashSet::new()),
         });
 
         self.agents.write().await.insert(key, env.clone());
@@ -3078,21 +3081,22 @@ impl AegisRuntimeKernel {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
 
-                if matches!(profile, GatewayToolProfile::Minimal | GatewayToolProfile::Collab)
-                    && !profile.allows_tool(name)
-                {
-                    return Ok(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": -32601,
-                            "message": format!(
-                                "Tool '{}' is not enabled under active tool profile '{}'",
-                                name,
-                                profile.as_str()
-                            )
-                        }
-                    }));
+                if matches!(profile, GatewayToolProfile::Minimal | GatewayToolProfile::Collab) {
+                    let caps = self.dynamic_tool_capabilities(identity, false).await;
+                    if !profile.allows_tool_with_caps(name, caps) {
+                        return Ok(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32601,
+                                "message": format!(
+                                    "Tool '{}' is not enabled under active tool profile '{}'",
+                                    name,
+                                    profile.as_str()
+                                )
+                            }
+                        }));
+                    }
                 }
 
                 let include_source_files = arguments
@@ -3818,3 +3822,169 @@ fn format_capped_mcp_tool_text(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stream2_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn p1_6_collab_profile_allows_cap_unlocked_tools_in_tools_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt"))
+            .await
+            .unwrap();
+        let agent = AgentIdentity::new("org-p16", "agent-1", "Worker");
+
+        // Enable host_exec dynamically.
+        kernel
+            .set_host_exec_config(HostExecBrokerConfig {
+                session_dir: tmp.path().join("ses"),
+                host_home: tmp.path().to_path_buf(),
+                clean_host_path: "/usr/bin:/bin".to_string(),
+                host_workspace_root: tmp.path().to_path_buf(),
+                on_run_finished: None,
+            })
+            .await;
+
+        let list = kernel
+            .handle_jsonrpc_message_with_profile(
+                &agent,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+                GatewayToolProfile::Collab,
+            )
+            .await
+            .unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"host_exec"), "{names:?}");
+        assert!(names.contains(&"ipc_list_peers"), "{names:?}");
+
+        // Calling host_exec under Collab must NOT be rejected with -32601 profile gating.
+        let call_resp = kernel
+            .handle_jsonrpc_message_with_profile(
+                &agent,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "host_exec", "arguments": {} }
+                }),
+                GatewayToolProfile::Collab,
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            call_resp.get("error").and_then(|e| e.get("code")).and_then(|c| c.as_i64()),
+            Some(-32601),
+            "Collab tools/call must not reject advertised host_exec with -32601: {call_resp}"
+        );
+
+        // Calling ipc_list_peers under Collab succeeds.
+        let ipc_resp = kernel
+            .handle_jsonrpc_message_with_profile(
+                &agent,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "ipc_list_peers", "arguments": {} }
+                }),
+                GatewayToolProfile::Collab,
+            )
+            .await
+            .unwrap();
+        assert!(ipc_resp.get("error").is_none(), "{ipc_resp}");
+
+        // Minimal profile still rejects ipc_send with -32601.
+        let min_resp = kernel
+            .handle_jsonrpc_message_with_profile(
+                &agent,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": { "name": "ipc_send", "arguments": {} }
+                }),
+                GatewayToolProfile::Minimal,
+            )
+            .await
+            .unwrap();
+        assert_eq!(min_resp["error"]["code"], -32601, "{min_resp}");
+    }
+
+    #[tokio::test]
+    async fn p1_8_proc_exec_rejects_cwd_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt"))
+            .await
+            .unwrap();
+        let agent = AgentIdentity::new("org-p18", "agent-1", "Worker");
+        kernel
+            .ensure_agent_environment(
+                agent.clone(),
+                &host,
+                IsolationTier::NativeOsSandbox,
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let err = kernel
+            .call_tool(
+                &agent,
+                "proc_exec",
+                json!({ "command": "pwd", "cwd": "../../etc" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Path traversal outside shadow workspace is forbidden"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_2_kill_pid_rejects_non_gateway_pid_and_uses_bg_jobs_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt"))
+            .await
+            .unwrap();
+        let agent = AgentIdentity::new("org-p02", "agent-1", "Worker");
+        let env = kernel
+            .ensure_agent_environment(
+                agent.clone(),
+                &host,
+                IsolationTier::NativeOsSandbox,
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // Even if a marker file exists in bg_jobs_dir, kill_pid must fail closed if the PID was
+        // not spawned by this gateway session (i.e. absent from env.bg_pids).
+        let bg_dir = aos_sandbox::NativeOsSandboxInstance::bg_jobs_dir_for(
+            &env.sandbox.config().agent_home_dir,
+        );
+        std::fs::create_dir_all(&bg_dir).unwrap();
+        std::fs::write(bg_dir.join("999999.stdout.log"), "hi\n").unwrap();
+
+        let err = kernel
+            .call_tool(&agent, "proc_exec", json!({ "kill_pid": 999999 }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("was not spawned by this gateway session"),
+            "unexpected error: {err}"
+        );
+    }
+}

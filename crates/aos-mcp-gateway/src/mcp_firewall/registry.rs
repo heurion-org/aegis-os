@@ -489,6 +489,24 @@ impl McpFirewallRegistry {
         .await
     }
 
+    pub async fn purge_org(&self, org_id: &str) -> anyhow::Result<(usize, usize)> {
+        let removed = self
+            .with_state_mut(|st| {
+                let s_before = st.servers.len();
+                st.servers.retain(|s| s.org_id != org_id);
+                let o_before = st.outbox.len();
+                st.outbox.retain(|t| t.org_id != org_id);
+                Ok((s_before - st.servers.len(), o_before - st.outbox.len()))
+            })
+            .await?;
+        let org_homes = self
+            .runtime_data_root
+            .join("mcp_homes")
+            .join(sanitize_server_id(org_id));
+        let _ = tokio::fs::remove_dir_all(org_homes).await;
+        Ok(removed)
+    }
+
     /// Scans client MCP configurations and adopts matching servers:
     /// - Seals plaintext env/header secrets using `VaultKeyStore`
     /// - Seals the lossless original config snippet inside `AdoptedConfigOrigin`

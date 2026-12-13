@@ -85,10 +85,10 @@ pub(super) fn mask_high_risk_secrets_in_text(text: &str) -> (String, usize) {
             if let Some(begin_end_rel) = rest[start..].find("PRIVATE KEY-----") {
                 let block_search = &rest[start + begin_end_rel..];
                 if let Some(end_rel) = block_search.find("-----END ") {
-                    if let Some(final_rel) = block_search[end_rel..].find("-----") {
+                    if let Some(final_rel) = block_search[end_rel + 9..].find("-----") {
                         scrubbed.push_str(&rest[..start]);
                         scrubbed.push_str("[REDACTED_PRIVATE_KEY]");
-                        rest = &rest[start + begin_end_rel + end_rel + final_rel + 5..];
+                        rest = &rest[start + begin_end_rel + end_rel + 9 + final_rel + 5..];
                         hits.push("PEM Private Key");
                         continue;
                     }
@@ -287,6 +287,111 @@ fn has_html_hidden_attribute(tag_raw: &str, tag_name_len: usize) -> bool {
     false
 }
 
+fn decode_html_entities_for_style(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if bytes.get(i + 1) == Some(&b'#') {
+                let is_hex = matches!(bytes.get(i + 2), Some(b'x' | b'X'));
+                let digit_start = if is_hex { i + 3 } else { i + 2 };
+                let mut digit_end = digit_start;
+                while digit_end < bytes.len() && digit_end - digit_start < 8 {
+                    let b = bytes[digit_end];
+                    let valid = if is_hex {
+                        b.is_ascii_hexdigit()
+                    } else {
+                        b.is_ascii_digit()
+                    };
+                    if !valid {
+                        break;
+                    }
+                    digit_end += 1;
+                }
+                if digit_end > digit_start {
+                    let digits = &raw[digit_start..digit_end];
+                    let radix = if is_hex { 16 } else { 10 };
+                    if let Ok(code) = u32::from_str_radix(digits, radix) {
+                        if code != 0 {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                                i = if bytes.get(digit_end) == Some(&b';') {
+                                    digit_end + 1
+                                } else {
+                                    digit_end
+                                };
+                                continue;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(semi_rel) = raw[i + 1..].find(';').filter(|&r| r <= 12) {
+                let name = &raw[i + 1..i + 1 + semi_rel];
+                let decoded = match name.to_ascii_lowercase().as_str() {
+                    "colon" => Some(':'),
+                    "semi" => Some(';'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "tab" | "newline" | "nbsp" => Some(' '),
+                    "amp" => Some('&'),
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i = i + 1 + semi_rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_tag_style_compact(tag_raw: &str) -> String {
+    let decoded = decode_html_entities_for_style(tag_raw).to_ascii_lowercase();
+    let mut no_css_comments = String::with_capacity(decoded.len());
+    let mut rest = decoded.as_str();
+    while let Some(c_start) = rest.find("/*") {
+        no_css_comments.push_str(&rest[..c_start]);
+        if let Some(c_end) = rest[c_start + 2..].find("*/") {
+            rest = &rest[c_start + 2 + c_end + 2..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    no_css_comments.push_str(rest);
+    no_css_comments
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect()
+}
+
+fn has_zero_css_prop(compact: &str, prop: &str) -> bool {
+    let mut rest = compact;
+    while let Some(pos) = rest.find(prop) {
+        let after = &rest[pos + prop.len()..];
+        let num_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b'.')
+            .count();
+        if num_len > 0 {
+            let num_str = &after[..num_len];
+            if num_str.bytes().any(|b| b.is_ascii_digit())
+                && num_str.parse::<f64>().is_ok_and(|v| v == 0.0)
+            {
+                return true;
+            }
+        }
+        rest = &rest[pos + prop.len()..];
+    }
+    false
+}
+
 fn strip_hidden_html_blocks_pass(current: &str) -> (String, usize) {
     let lower = current.to_ascii_lowercase();
     let bytes = current.as_bytes();
@@ -342,19 +447,14 @@ fn strip_hidden_html_blocks_pass(current: &str) -> (String, usize) {
             }
 
             // 3. Strip HTML tags carrying `hidden`, hidden inline CSS styles, or 1x1 / 0x0 tracking <img> pixels.
-            let tag_compact: String = lower[idx..tag_end]
-                .chars()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect();
+            let tag_compact = normalize_tag_style_compact(tag_raw);
             let is_hidden_attr =
                 !tag_name.is_empty() && has_html_hidden_attribute(tag_raw, tag_name.len());
             let is_hidden_style = tag_compact.contains("display:none")
                 || tag_compact.contains("visibility:hidden")
-                || tag_compact.contains("opacity:0;")
-                || tag_compact.contains("opacity:0\"")
-                || tag_compact.contains("opacity:0'")
-                || tag_compact.contains("font-size:0")
-                || tag_compact.contains("fontsize:0");
+                || has_zero_css_prop(&tag_compact, "opacity:")
+                || has_zero_css_prop(&tag_compact, "font-size:")
+                || has_zero_css_prop(&tag_compact, "fontsize:");
             let is_tracking_pixel = tag_name == "img"
                 && (tag_compact.contains("width=\"1\"")
                     || tag_compact.contains("width='1'")
@@ -408,7 +508,7 @@ pub(super) fn strip_hidden_html_blocks(input: &str) -> (String, usize) {
     if !input.contains('<') {
         return (input.to_string(), 0);
     }
-    const MAX_SANITIZE_PASSES: usize = 4;
+    const MAX_SANITIZE_PASSES: usize = 32;
     let mut current = input.to_string();
     let mut total_signals = 0usize;
     for _ in 0..MAX_SANITIZE_PASSES {
@@ -625,6 +725,87 @@ fn strip_sql_comments_and_literals_mode(sql: &str, allow_backslash_escapes: bool
             out.push(' ');
             continue;
         }
+        // Double-quoted identifier / string literal `"..."` (`""` and optional `\"`).
+        if ch == '"' {
+            i += 1;
+            while i < chars.len() {
+                if allow_backslash_escapes && chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    if chars.get(i + 1) == Some(&'"') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Backtick-quoted identifier `` `...` `` (`` `` `` escape).
+        if ch == '`' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '`' {
+                    if chars.get(i + 1) == Some(&'`') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Bracketed identifier `[...]` (`]]` escape).
+        if ch == '[' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == ']' {
+                    if chars.get(i + 1) == Some(&']') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // PostgreSQL dollar-quoted string `$tag$...$tag$` (`tag` matching `[A-Za-z0-9_]*`).
+        if ch == '$' {
+            let mut tag_end = i + 1;
+            while tag_end < chars.len()
+                && (chars[tag_end].is_ascii_alphanumeric() || chars[tag_end] == '_')
+            {
+                tag_end += 1;
+            }
+            if chars.get(tag_end) == Some(&'$') {
+                let delim = &chars[i..=tag_end];
+                let dlen = delim.len();
+                let mut scan = tag_end + 1;
+                let mut closed = false;
+                while scan + dlen <= chars.len() {
+                    if &chars[scan..scan + dlen] == delim {
+                        scan += dlen;
+                        closed = true;
+                        break;
+                    }
+                    scan += 1;
+                }
+                i = if closed { scan } else { chars.len() };
+                out.push(' ');
+                continue;
+            }
+        }
         out.push(ch);
         i += 1;
     }
@@ -702,10 +883,10 @@ fn max_risk_class(a: McpToolRiskClass, b: McpToolRiskClass) -> McpToolRiskClass 
 }
 
 fn classify_cleaned_sql(cleaned: &str) -> Option<McpToolRiskClass> {
-    let stmts: Vec<Vec<String>> = cleaned
+    let stmts: Vec<(&str, Vec<String>)> = cleaned
         .split(';')
-        .map(sql_word_tokens)
-        .filter(|toks| !toks.is_empty())
+        .map(|s| (s, sql_word_tokens(s)))
+        .filter(|(_, toks)| !toks.is_empty())
         .collect();
     if stmts.is_empty() {
         return None;
@@ -713,14 +894,14 @@ fn classify_cleaned_sql(cleaned: &str) -> Option<McpToolRiskClass> {
     // Non-SQL prose in a single `query` parameter (e.g. search queries) must not trigger SQL rules.
     let any_sql_starter = stmts
         .iter()
-        .any(|toks| is_sql_statement_starter(toks[0].as_str()));
+        .any(|(_, toks)| is_sql_statement_starter(toks[0].as_str()));
     if !any_sql_starter {
         return None;
     }
 
     let mut seen_read = false;
     let mut seen_write = false;
-    for tokens in &stmts {
+    for (raw_stmt, tokens) in &stmts {
         for word in tokens {
             if matches!(
                 word.as_str(),
@@ -749,9 +930,31 @@ fn classify_cleaned_sql(cleaned: &str) -> Option<McpToolRiskClass> {
             }
         }
         let first_word = tokens[0].as_str();
-        if matches!(
+        if first_word == "PRAGMA" {
+            if tokens.iter().any(|w| w == "WRITABLE_SCHEMA") {
+                return Some(McpToolRiskClass::Destructive);
+            }
+            if raw_stmt.contains('=')
+                || raw_stmt.contains('(')
+                || tokens.get(1).is_some_and(|w| {
+                    matches!(
+                        w.as_str(),
+                        "OPTIMIZE"
+                            | "WAL_CHECKPOINT"
+                            | "INCREMENTAL_VACUUM"
+                            | "SHRINK_MEMORY"
+                            | "REKEY"
+                            | "KEY"
+                    )
+                })
+            {
+                seen_write = true;
+            } else {
+                seen_read = true;
+            }
+        } else if matches!(
             first_word,
-            "SELECT" | "WITH" | "EXPLAIN" | "SHOW" | "DESCRIBE" | "DESC" | "PRAGMA" | "VALUES"
+            "SELECT" | "WITH" | "EXPLAIN" | "SHOW" | "DESCRIBE" | "DESC" | "VALUES"
         ) {
             seen_read = true;
         } else {
@@ -780,10 +983,14 @@ pub(super) fn classify_sql_text(sql: &str) -> Option<McpToolRiskClass> {
 /// Deterministic zero-config tool risk classification.
 /// Priority:
 /// 1. Explicit `policy.tool_overrides`
-/// 2. SQL inspection on `sql` / `query` / `statement` argument keys (never lets `DROP TABLE` ride on `query`!)
-/// 3. Cached upstream MCP `annotations` (`destructiveHint`, `readOnlyHint`)
-/// 4. Token heuristics on `tool_name`
-/// 5. Fail-Closed default (`McpToolRiskClass::StagedWrite`)
+/// 2. Tool-name heuristics computed up front (`DESTRUCTIVE_TOKENS`, write/read/SQL-read tokens)
+/// 3. SQL inspection on `sql` / `query` / `statement` argument keys (escalations always apply; SQL
+///    `ReadOnly` only returns `ReadOnly` when annotations & tool name are non-destructive and tool
+///    name is a SQL/DB read/query tool or has trusted `readOnlyHint: true`)
+/// 4. Trusted upstream MCP `annotations` (`destructiveHint`, `readOnlyHint=false`; `readOnlyHint=true`
+///    only respected when `policy.trust_level == McpTrustLevel::TrustedInternal`)
+/// 5. Token heuristics on `tool_name`
+/// 6. Fail-Closed default (`McpToolRiskClass::StagedWrite`)
 pub fn classify_mcp_tool(
     policy: &McpServerPolicy,
     tool_name: &str,
@@ -794,9 +1001,68 @@ pub fn classify_mcp_tool(
         return overridden;
     }
 
+    let tokens = split_identifier_tokens(tool_name);
+    const DESTRUCTIVE_TOKENS: &[&str] = &[
+        "delete", "remove", "drop", "destroy", "purge", "trash", "revoke", "wipe", "truncate",
+        "erase", "nuke",
+    ];
+    let name_is_destructive = tokens
+        .iter()
+        .any(|t| DESTRUCTIVE_TOKENS.contains(&t.as_str()));
+
+    const WRITE_TOKENS: &[&str] = &[
+        "send", "reply", "post", "create", "update", "edit", "patch", "modify", "write", "put",
+        "merge", "close", "approve", "transfer", "pay", "refund", "deploy", "trigger", "comment",
+        "archive", "insert", "upsert", "append", "publish", "invite", "assign", "label", "add",
+        "set", "run", "exec", "execute", "call",
+    ];
+    let name_is_write = tokens.iter().any(|t| WRITE_TOKENS.contains(&t.as_str()));
+
+    const READ_TOKENS: &[&str] = &[
+        "get", "list", "search", "read", "fetch", "find", "inspect", "describe", "show", "count",
+        "status", "whoami", "ping", "schema", "tables", "query", "lookup", "check", "view", "head",
+        "tail", "diff",
+    ];
+    let name_is_read = tokens.iter().any(|t| READ_TOKENS.contains(&t.as_str()));
+
+    let is_sql_read_tool = !name_is_destructive
+        && !name_is_write
+        && tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "query"
+                    | "select"
+                    | "explain"
+                    | "describe"
+                    | "show"
+                    | "schema"
+                    | "tables"
+                    | "sql"
+                    | "sqlite"
+                    | "postgres"
+                    | "mysql"
+                    | "duckdb"
+                    | "bigquery"
+            )
+        });
+
+    let trusted_ro_hint = policy.trust_level == McpTrustLevel::TrustedInternal
+        && cached_annotations.is_some_and(|a| a.read_only_hint == Some(true));
+    let explicit_non_readonly = cached_annotations
+        .is_some_and(|a| a.destructive_hint == Some(true) || a.read_only_hint == Some(false));
+
     if let Some(obj) = arguments.as_object() {
         let mut highest_sql: Option<McpToolRiskClass> = None;
-        for key in ["sql", "sql_query", "query", "statement", "command", "cmd", "script", "q"] {
+        for key in [
+            "sql",
+            "sql_query",
+            "query",
+            "statement",
+            "command",
+            "cmd",
+            "script",
+            "q",
+        ] {
             if let Some(raw_sql) = obj.get(key).and_then(|v| v.as_str()) {
                 if let Some(sql_class) = classify_sql_text(raw_sql) {
                     highest_sql = Some(match highest_sql {
@@ -808,58 +1074,41 @@ pub fn classify_mcp_tool(
         }
         if let Some(sql_class) = highest_sql {
             if sql_class != McpToolRiskClass::ReadOnly {
-                return sql_class;
+                return if name_is_destructive {
+                    max_risk_class(sql_class, McpToolRiskClass::Destructive)
+                } else {
+                    sql_class
+                };
             }
-            let explicit_non_readonly = cached_annotations.is_some_and(|a| {
-                a.destructive_hint == Some(true) || a.read_only_hint == Some(false)
-            });
-            if !explicit_non_readonly {
+            if !explicit_non_readonly
+                && !name_is_destructive
+                && (is_sql_read_tool || trusted_ro_hint)
+            {
                 return McpToolRiskClass::ReadOnly;
             }
         }
     }
 
-    if let Some(ann) = cached_annotations {
-        if ann.destructive_hint == Some(true) {
-            return McpToolRiskClass::Destructive;
-        }
-        if ann.read_only_hint == Some(true) {
-            return McpToolRiskClass::ReadOnly;
-        }
-        if ann.read_only_hint == Some(false) {
-            return McpToolRiskClass::StagedWrite;
-        }
-    }
-
-    let tokens = split_identifier_tokens(tool_name);
-    const DESTRUCTIVE_TOKENS: &[&str] = &[
-        "delete", "remove", "drop", "destroy", "purge", "trash", "revoke", "wipe", "truncate",
-        "erase", "nuke",
-    ];
-    if tokens.iter().any(|t| DESTRUCTIVE_TOKENS.contains(&t.as_str())) {
+    if cached_annotations.is_some_and(|a| a.destructive_hint == Some(true)) || name_is_destructive
+    {
         return McpToolRiskClass::Destructive;
     }
-
-    const WRITE_TOKENS: &[&str] = &[
-        "send", "reply", "post", "create", "update", "edit", "patch", "modify", "write", "put",
-        "merge", "close", "approve", "transfer", "pay", "refund", "deploy", "trigger", "comment",
-        "archive", "insert", "upsert", "append", "publish", "invite", "assign", "label", "add",
-        "set", "run", "exec", "execute", "call",
-    ];
-    if tokens.iter().any(|t| WRITE_TOKENS.contains(&t.as_str())) {
+    if cached_annotations.is_some_and(|a| a.read_only_hint == Some(false)) {
         return McpToolRiskClass::StagedWrite;
     }
-
-    const READ_TOKENS: &[&str] = &[
-        "get", "list", "search", "read", "fetch", "find", "inspect", "describe", "show", "count",
-        "status", "whoami", "ping", "schema", "tables", "query", "lookup", "check", "view", "head",
-        "tail", "diff",
-    ];
-    if tokens.iter().any(|t| READ_TOKENS.contains(&t.as_str())) {
+    if trusted_ro_hint {
         return McpToolRiskClass::ReadOnly;
     }
 
-    // Fail-Closed default for unknown tools without readOnlyHint.
+    if name_is_write {
+        return McpToolRiskClass::StagedWrite;
+    }
+
+    if name_is_read {
+        return McpToolRiskClass::ReadOnly;
+    }
+
+    // Fail-Closed default for unknown tools without trusted readOnlyHint.
     McpToolRiskClass::StagedWrite
 }
 

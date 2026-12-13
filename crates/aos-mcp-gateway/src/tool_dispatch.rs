@@ -2252,24 +2252,24 @@ impl AegisRuntimeKernel {
                         );
                     };
                     let pid = kill_pid as u32;
-                    let bg_dir = env.sandbox.config().agent_home_dir.join("bg_jobs");
-                    let out_path = bg_dir.join(format!("{}.stdout.log", pid));
-                    let err_path = bg_dir.join(format!("{}.stderr.log", pid));
-                    let exit_path = bg_dir.join(format!("{}.exit", pid));
-                    let has_bg_marker = tokio::fs::try_exists(&out_path).await.unwrap_or(false)
-                        || tokio::fs::try_exists(&err_path).await.unwrap_or(false)
-                        || tokio::fs::try_exists(&exit_path).await.unwrap_or(false);
+                    if !env.bg_pids.read().await.contains(&pid) {
+                        bail!(
+                            "Background job pid {} was not spawned by this gateway session",
+                            pid
+                        );
+                    }
+                    let bg_dir = aos_sandbox::NativeOsSandboxInstance::bg_jobs_dir_for(
+                        &env.sandbox.config().agent_home_dir,
+                    );
+                    let has_bg_marker = has_bg_job_marker_no_symlink(&bg_dir, pid)?;
                     if !has_bg_marker {
                         bail!("Background job pid {} not found for this agent", pid);
                     }
-                    let mut recorded_exit = tokio::fs::read_to_string(&exit_path)
-                        .await
-                        .ok()
-                        .and_then(|s| s.trim().parse::<i32>().ok());
+                    let mut recorded_exit = read_bg_job_exit_no_symlink(&bg_dir, pid)?;
                     let mut killed = false;
                     #[cfg(unix)]
                     if recorded_exit.is_none() {
-                        // SAFETY: `pid` is validated in `1..=i32::MAX` and verified to belong to this agent's `bg_jobs`.
+                        // SAFETY: `pid` is validated in `1..=i32::MAX` and verified to belong to this gateway session's `bg_pids` and `bg_jobs`.
                         let alive = unsafe { libc::kill(pid as i32, 0) == 0 };
                         if alive {
                             // SAFETY: `pid` is a process-group leader (`process_group(0)` in `aos-sandbox`); send SIGTERM to its process group and pid.
@@ -2279,10 +2279,7 @@ impl AegisRuntimeKernel {
                             }
                             for _ in 0..8 {
                                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                                recorded_exit = tokio::fs::read_to_string(&exit_path)
-                                    .await
-                                    .ok()
-                                    .and_then(|s| s.trim().parse::<i32>().ok());
+                                recorded_exit = read_bg_job_exit_no_symlink(&bg_dir, pid)?;
                                 // SAFETY: `pid` is validated in `1..=i32::MAX`; `kill(pid, 0)` probes liveness.
                                 if recorded_exit.is_some() || unsafe { libc::kill(pid as i32, 0) != 0 } {
                                     break;
@@ -2291,37 +2288,45 @@ impl AegisRuntimeKernel {
                             // SAFETY: `pid` is validated in `1..=i32::MAX`; `kill(pid, 0)` probes liveness.
                             let still_alive = unsafe { libc::kill(pid as i32, 0) == 0 };
                             if recorded_exit.is_none() && still_alive {
-                                // SAFETY: `pid` is validated in `1..=i32::MAX` and belongs to this agent's `bg_jobs`; escalate to SIGKILL after SIGTERM grace wait.
+                                // SAFETY: `pid` is validated in `1..=i32::MAX` and belongs to this gateway session's `bg_pids`; escalate to SIGKILL after SIGTERM grace wait.
                                 unsafe {
                                     let _ = libc::killpg(pid as i32, libc::SIGKILL);
                                     let _ = libc::kill(pid as i32, libc::SIGKILL);
                                 }
                                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                                recorded_exit = tokio::fs::read_to_string(&exit_path)
-                                    .await
-                                    .ok()
-                                    .and_then(|s| s.trim().parse::<i32>().ok());
+                                recorded_exit = read_bg_job_exit_no_symlink(&bg_dir, pid)?;
                             }
                             killed = true;
                         }
                     }
-                    let out_bytes = tokio::fs::read(&out_path).await.unwrap_or_default();
-                    let err_bytes = tokio::fs::read(&err_path).await.unwrap_or_default();
                     let tail_bytes = args
                         .get("tail_bytes")
                         .and_then(|v| v.as_u64())
                         .map(|n| usize::try_from(n).unwrap_or(usize::MAX).min(262_144))
                         .unwrap_or(32_768);
                     let (stdout, stdout_total_bytes, stdout_truncated, stdout_offset_returned) =
-                        Self::slice_poll_log_bytes(&out_bytes, None, tail_bytes);
+                        read_bg_job_log_slice_no_symlink(
+                            &bg_dir,
+                            &format!("{pid}.stdout.log"),
+                            None,
+                            tail_bytes,
+                        )?;
                     let (stderr, stderr_total_bytes, stderr_truncated, stderr_offset_returned) =
-                        Self::slice_poll_log_bytes(&err_bytes, None, tail_bytes);
+                        read_bg_job_log_slice_no_symlink(
+                            &bg_dir,
+                            &format!("{pid}.stderr.log"),
+                            None,
+                            tail_bytes,
+                        )?;
                     #[cfg(unix)]
                     let still_running = recorded_exit.is_none()
                         // SAFETY: `pid` is validated in `1..=i32::MAX`; `kill(pid, 0)` probes liveness.
                         && unsafe { libc::kill(pid as i32, 0) == 0 };
                     #[cfg(not(unix))]
                     let still_running = false;
+                    if !still_running {
+                        env.bg_pids.write().await.remove(&pid);
+                    }
                     let exit_status = if still_running {
                         "running"
                     } else if killed {
@@ -2365,20 +2370,14 @@ impl AegisRuntimeKernel {
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0)
                         .min(15_000);
-                    let bg_dir = env.sandbox.config().agent_home_dir.join("bg_jobs");
-                    let out_path = bg_dir.join(format!("{}.stdout.log", pid));
-                    let err_path = bg_dir.join(format!("{}.stderr.log", pid));
-                    let exit_path = bg_dir.join(format!("{}.exit", pid));
-                    let has_bg_marker = tokio::fs::try_exists(&out_path).await.unwrap_or(false)
-                        || tokio::fs::try_exists(&err_path).await.unwrap_or(false)
-                        || tokio::fs::try_exists(&exit_path).await.unwrap_or(false);
+                    let bg_dir = aos_sandbox::NativeOsSandboxInstance::bg_jobs_dir_for(
+                        &env.sandbox.config().agent_home_dir,
+                    );
+                    let has_bg_marker = has_bg_job_marker_no_symlink(&bg_dir, pid)?;
 
                     let wait_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(wait_ms);
-                    let mut recorded_exit = tokio::fs::read_to_string(&exit_path)
-                        .await
-                        .ok()
-                        .and_then(|s| s.trim().parse::<i32>().ok());
+                    let mut recorded_exit = read_bg_job_exit_no_symlink(&bg_dir, pid)?;
                     #[cfg(unix)]
                     let mut running = recorded_exit.is_none()
                         && has_bg_marker
@@ -2389,10 +2388,7 @@ impl AegisRuntimeKernel {
 
                     while running && std::time::Instant::now() < wait_deadline {
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        recorded_exit = tokio::fs::read_to_string(&exit_path)
-                            .await
-                            .ok()
-                            .and_then(|s| s.trim().parse::<i32>().ok());
+                        recorded_exit = read_bg_job_exit_no_symlink(&bg_dir, pid)?;
                         #[cfg(unix)]
                         {
                             running = recorded_exit.is_none()
@@ -2406,8 +2402,6 @@ impl AegisRuntimeKernel {
                         }
                     }
 
-                    let out_bytes = tokio::fs::read(&out_path).await.unwrap_or_default();
-                    let err_bytes = tokio::fs::read(&err_path).await.unwrap_or_default();
                     let tail_bytes = args
                         .get("tail_bytes")
                         .and_then(|v| v.as_u64())
@@ -2422,9 +2416,19 @@ impl AegisRuntimeKernel {
                         .and_then(|v| v.as_u64())
                         .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
                     let (stdout, stdout_total_bytes, stdout_truncated, stdout_offset_returned) =
-                        Self::slice_poll_log_bytes(&out_bytes, stdout_offset, tail_bytes);
+                        read_bg_job_log_slice_no_symlink(
+                            &bg_dir,
+                            &format!("{pid}.stdout.log"),
+                            stdout_offset,
+                            tail_bytes,
+                        )?;
                     let (stderr, stderr_total_bytes, stderr_truncated, stderr_offset_returned) =
-                        Self::slice_poll_log_bytes(&err_bytes, stderr_offset, tail_bytes);
+                        read_bg_job_log_slice_no_symlink(
+                            &bg_dir,
+                            &format!("{pid}.stderr.log"),
+                            stderr_offset,
+                            tail_bytes,
+                        )?;
                     // No `.exit` record while the pid is gone means the job outlived the gateway that
                     // started it (or is being reaped right now): its status is unknown, not success.
                     let exit_status = match (recorded_exit, running) {
@@ -2459,11 +2463,16 @@ impl AegisRuntimeKernel {
                     .get("args")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
-                let cwd = args
+                let cwd = match args
                     .get("cwd")
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|rel| env.workspace.shadow_root().join(rel.trim_start_matches('/')));
+                {
+                    None => None,
+                    Some("." | "./" | "/") => Some(env.workspace.shadow_root().to_path_buf()),
+                    Some(rel) => Some(env.workspace.shadow_root().join(shadow_relative(rel)?)),
+                };
                 let background = args
                     .get("background")
                     .and_then(|v| v.as_bool())
@@ -2541,6 +2550,16 @@ impl AegisRuntimeKernel {
                     None
                 };
                 let mut out_val = serde_json::to_value(out)?;
+                if background {
+                    if let Some(pid) = out_val
+                        .get("pid")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|p| u32::try_from(p).ok())
+                        .filter(|&p| p > 0 && p <= i32::MAX as u32)
+                    {
+                        env.bg_pids.write().await.insert(pid);
+                    }
+                }
                 if !background {
                     const SYNC_PROC_EXEC_INLINE_CAP_BYTES: usize = 32 * 1024;
                     const SYNC_PROC_EXEC_TAIL_BYTES: usize = 12 * 1024;
@@ -2697,11 +2716,24 @@ impl AegisRuntimeKernel {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            let (clean, full_path) =
+                            let (clean, _full_path) =
                                 shadow_path_for_write(env.workspace.shadow_root(), dest_path)?;
+                            let (base_root, rel_in_base) = anchored_root_and_rel(
+                                FsScope::Shadow,
+                                &clean,
+                                env.workspace.shadow_root(),
+                                &env.sandbox.config().agent_home_dir,
+                            )?;
                             let size_bytes = bytes.len();
-                            aos_core::session::write_bytes_atomic_synced_async(&full_path, bytes)
-                                .await?;
+                            tokio::task::spawn_blocking(move || {
+                                aos_core::security::write_file_no_symlink_under_root(
+                                    &base_root,
+                                    &rel_in_base,
+                                    &bytes,
+                                )
+                            })
+                            .await
+                            .context("org_artifact_fetch write task failed")??;
                             return Ok(json!({
                                 "artifact": meta,
                                 "written_to_shadow": clean,
@@ -4297,5 +4329,228 @@ mod fs_search {
             }
         }
         (matches, truncated)
+    }
+}
+
+const MAX_BG_EXIT_FILE_BYTES: usize = 256;
+const MAX_BG_LOG_SLICE_BYTES: usize = 262_144;
+
+#[cfg(unix)]
+fn open_bg_job_file_no_symlink(bg_dir: &Path, filename: &str) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+        || filename == "."
+        || filename == ".."
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid bg_jobs filename '{filename}'"),
+        ));
+    }
+
+    let c_dir = CString::new(bg_dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "bg_dir contains NUL")
+    })?;
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `c_dir` is a valid NUL-terminated path; `O_NOFOLLOW | O_DIRECTORY` refuses symlinks.
+    let dir_raw = unsafe { libc::open(c_dir.as_ptr(), dir_flags) };
+    if dir_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing symlink or non-directory at '{}'", bg_dir.display()),
+            ));
+        }
+        return Err(err);
+    }
+    // SAFETY: `dir_raw` is a newly opened directory fd.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+
+    let c_name = CString::new(filename.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "filename contains NUL")
+    })?;
+    let file_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    // SAFETY: `dir_fd` is valid and `c_name` is a NUL-terminated single filename.
+    let file_raw = unsafe { libc::openat(dir_fd.as_raw_fd(), c_name.as_ptr(), file_flags) };
+    if file_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::EISDIR)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing symlink or directory at '{}/{}'",
+                    bg_dir.display(),
+                    filename
+                ),
+            ));
+        }
+        return Err(err);
+    }
+    // SAFETY: `file_raw` is a newly opened file descriptor.
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(file_raw) });
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing non-regular file at '{}/{}'",
+                bg_dir.display(),
+                filename
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_bg_job_file_no_symlink(bg_dir: &Path, filename: &str) -> std::io::Result<std::fs::File> {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+        || filename == "."
+        || filename == ".."
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid bg_jobs filename '{filename}'"),
+        ));
+    }
+    let dir_meta = std::fs::symlink_metadata(bg_dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing symlink or non-directory at '{}'", bg_dir.display()),
+        ));
+    }
+    let target = bg_dir.join(filename);
+    let meta = std::fs::symlink_metadata(&target)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing symlink or non-regular file at '{}'", target.display()),
+        ));
+    }
+    std::fs::File::open(&target)
+}
+
+fn has_bg_job_marker_no_symlink(bg_dir: &Path, pid: u32) -> anyhow::Result<bool> {
+    for suffix in ["stdout.log", "stderr.log", "exit"] {
+        let name = format!("{pid}.{suffix}");
+        match open_bg_job_file_no_symlink(bg_dir, &name) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(false)
+}
+
+fn read_bg_job_exit_no_symlink(bg_dir: &Path, pid: u32) -> anyhow::Result<Option<i32>> {
+    use std::io::Read;
+    let name = format!("{pid}.exit");
+    let file = match open_bg_job_file_no_symlink(bg_dir, &name) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_BG_EXIT_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_BG_EXIT_FILE_BYTES {
+        bail!(
+            "Background job exit file '{}/{}' exceeds {} byte cap",
+            bg_dir.display(),
+            name,
+            MAX_BG_EXIT_FILE_BYTES
+        );
+    }
+    Ok(String::from_utf8_lossy(&buf).trim().parse::<i32>().ok())
+}
+
+fn read_bg_job_log_slice_no_symlink(
+    bg_dir: &Path,
+    filename: &str,
+    offset: Option<usize>,
+    tail_bytes: usize,
+) -> anyhow::Result<(String, usize, bool, usize)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match open_bg_job_file_no_symlink(bg_dir, filename) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((String::new(), 0, false, 0));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let total_u64 = file.metadata()?.len();
+    let cap = tail_bytes.min(MAX_BG_LOG_SLICE_BYTES) as u64;
+    let (start_u64, end_u64, truncated) = match offset {
+        Some(req_off) => {
+            let start = (req_off as u64).min(total_u64);
+            let end = start.saturating_add(cap).min(total_u64);
+            (start, end, end < total_u64)
+        }
+        None => {
+            let start = total_u64.saturating_sub(cap);
+            (start, total_u64, start > 0)
+        }
+    };
+    let to_read = end_u64.saturating_sub(start_u64);
+    file.seek(SeekFrom::Start(start_u64))?;
+    let mut buf = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0));
+    file.take(to_read).read_to_end(&mut buf)?;
+    let raw_text = String::from_utf8_lossy(&buf);
+    let (redacted, _) = redact_dlp_secrets(&raw_text);
+    Ok((
+        redacted,
+        usize::try_from(total_u64).unwrap_or(usize::MAX),
+        truncated,
+        usize::try_from(start_u64).unwrap_or(usize::MAX),
+    ))
+}
+
+#[cfg(test)]
+mod stream2_bg_tests {
+    use super::*;
+
+    #[test]
+    fn p0_2_bg_job_log_helpers_reject_symlinks_bound_reads_and_redact_dlp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bg_dir = tmp.path().join("bg_jobs");
+        std::fs::create_dir_all(&bg_dir).unwrap();
+
+        let secret = "sk-ant-api03-1234567890abcdefghijklmnopqrstuvwxyzABCD";
+        std::fs::write(bg_dir.join("123.stdout.log"), format!("token={secret}\n")).unwrap();
+        std::fs::write(bg_dir.join("123.exit"), "0\n").unwrap();
+
+        let (out, total, trunc, off) =
+            read_bg_job_log_slice_no_symlink(&bg_dir, "123.stdout.log", None, 32_768).unwrap();
+        assert!(!out.contains(secret), "DLP secret leaked: {out}");
+        assert!(out.contains("REDACTED"), "expected DLP redaction: {out}");
+        assert!(total > 0 && !trunc && off == 0);
+        assert_eq!(read_bg_job_exit_no_symlink(&bg_dir, 123).unwrap(), Some(0));
+
+        // Oversized exit file is rejected by bounded cap.
+        std::fs::write(bg_dir.join("124.exit"), vec![b'1'; 512]).unwrap();
+        assert!(read_bg_job_exit_no_symlink(&bg_dir, 124).is_err());
+
+        // Symlinked log/exit files are rejected via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.txt");
+            std::fs::write(&outside, "leaked\n").unwrap();
+            std::os::unix::fs::symlink(&outside, bg_dir.join("125.stdout.log")).unwrap();
+            assert!(
+                read_bg_job_log_slice_no_symlink(&bg_dir, "125.stdout.log", None, 1024).is_err()
+            );
+            assert!(has_bg_job_marker_no_symlink(&bg_dir, 125).is_err());
+        }
     }
 }

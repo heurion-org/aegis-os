@@ -1014,12 +1014,14 @@ impl CoWWorkspace {
         {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
+            const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
             if let (Ok(c_src), Ok(c_dst)) = (
                 CString::new(src.as_os_str().as_bytes()),
                 CString::new(dst.as_os_str().as_bytes()),
             ) {
                 // SAFETY: `c_src` and `c_dst` are valid NUL-terminated path strings.
-                if unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
+                if unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) } == 0
+                {
                     return Ok(());
                 }
             }
@@ -1817,25 +1819,36 @@ impl CoWWorkspace {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn contains_ignored_subdir(root: &Path, dir: &Path) -> bool {
+        let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+            return true;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return true;
+        }
         let mut stack = vec![dir.to_path_buf()];
         while let Some(cur) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&cur) else {
-                continue;
+                return true;
             };
-            for entry in rd.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                let Ok(ft) = entry.file_type() else {
+            for entry in rd {
+                let Ok(entry) = entry else {
                     return true;
                 };
-                if ft.is_symlink() {
+                let entry_path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                    return true;
+                };
+                let ft = meta.file_type();
+                if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
                     return true;
                 }
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
                 if ft.is_dir() {
                     if Self::is_ignored_dir_at(root, &cur, &name_str) {
                         return true;
                     }
-                    stack.push(entry.path());
+                    stack.push(entry_path);
                 } else if ft.is_file() && aos_core::security::is_dotenv_secret_filename(&name_str) {
                     return true;
                 }
@@ -2043,12 +2056,15 @@ impl CoWWorkspace {
         if !Self::contains_ignored_subdir(src, src) {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
+            const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
             if let (Ok(c_src), Ok(c_dst)) = (
                 CString::new(src.as_os_str().as_bytes()),
                 CString::new(dst.as_os_str().as_bytes()),
             ) {
                 // SAFETY: `c_src` and `c_dst` are valid NUL-terminated path strings.
-                let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+                let rc = unsafe {
+                    libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW)
+                };
                 if rc == 0 {
                     if let Some(p) = progress {
                         if let Ok(files) = Self::collect_files_blocking(dst) {
@@ -2105,12 +2121,16 @@ impl CoWWorkspace {
                     if !Self::contains_ignored_subdir(src, &entry_src) {
                         use std::ffi::CString;
                         use std::os::unix::ffi::OsStrExt;
+                        const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
                         if let (Ok(c_src), Ok(c_dst)) = (
                             CString::new(entry_src.as_os_str().as_bytes()),
                             CString::new(entry_dst.as_os_str().as_bytes()),
                         ) {
                             // SAFETY: `c_src` and `c_dst` are valid NUL-terminated path strings.
-                            if unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
+                            if unsafe {
+                                libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW)
+                            } == 0
+                            {
                                 if let Some(p) = progress {
                                     if let Ok(files) = Self::collect_files_blocking(&entry_dst) {
                                         p.fetch_add(files.len(), Ordering::Relaxed);
@@ -2173,12 +2193,15 @@ impl CoWWorkspace {
         if !Self::contains_ignored_subdir(src, src) {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
+            const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
             if let (Ok(c_src), Ok(c_dst)) = (
                 CString::new(src.as_os_str().as_bytes()),
                 CString::new(dst.as_os_str().as_bytes()),
             ) {
                 // SAFETY: `c_src` and `c_dst` are valid NUL-terminated path strings.
-                let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+                let rc = unsafe {
+                    libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW)
+                };
                 if rc == 0 {
                     let count = Self::collect_files_blocking(dst)?.len();
                     if let Some(p) = progress {
@@ -3538,5 +3561,40 @@ mod frozen_stage_tests {
             "pub fn b() { 1 }\n"
         );
         assert!(host.join("pkg/out/extra.go").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contains_ignored_subdir_rejects_symlinks_and_special_files() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clean = tmp.path().join("clean");
+        std::fs::create_dir_all(clean.join("src")).unwrap();
+        std::fs::write(clean.join("src/lib.rs"), "pub fn ok() {}").unwrap();
+        assert!(!CoWWorkspace::contains_ignored_subdir(&clean, &clean));
+
+        // 1. Symlink at dir root must be rejected.
+        let link_root = tmp.path().join("link_root");
+        symlink(&clean, &link_root).unwrap();
+        assert!(CoWWorkspace::contains_ignored_subdir(&link_root, &link_root));
+
+        // 2. Symlink inside dir (even named as a normal dir) must be rejected.
+        let with_link = tmp.path().join("with_link");
+        std::fs::create_dir_all(&with_link).unwrap();
+        symlink(tmp.path(), with_link.join("ext")).unwrap();
+        assert!(CoWWorkspace::contains_ignored_subdir(&with_link, &with_link));
+
+        // 3. Special file (FIFO) inside dir must be rejected before fast-path clone.
+        let with_fifo = tmp.path().join("with_fifo");
+        std::fs::create_dir_all(&with_fifo).unwrap();
+        let fifo_path = with_fifo.join("pipe");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is NUL-terminated and valid.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        assert!(CoWWorkspace::contains_ignored_subdir(&with_fifo, &with_fifo));
     }
 }

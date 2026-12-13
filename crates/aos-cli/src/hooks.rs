@@ -953,10 +953,13 @@ pub(crate) async fn evaluate_broker_hook(
             .map(|s| routing::RoutingMode::from_str_opt(Some(s)))
             .unwrap_or(routing::RoutingMode::Enforce)
     };
-    let inline_approve = req
-        .get("inline_approve")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let inline_approve = if session_enforced {
+        false
+    } else {
+        req.get("inline_approve")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
     let force_wrap_cmd = if session_enforced {
         false
     } else {
@@ -2808,6 +2811,66 @@ mod fail_safe_hook_tests {
             .await
             .is_none(),
             "Linux bwrap must not trigger macOS Seatbelt stale host read redirect"
+        );
+    }
+
+    #[tokio::test]
+    async fn enforced_broker_hook_forces_inline_approve_false_and_issues_no_commit_ticket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let session_dir = tmp.path().join("session");
+        let ws = tmp.path().join("ws");
+        let shadow = tmp.path().join("shadow");
+        let agent_home = session_dir.join("agent_home");
+        for d in [&rt, &session_dir, &ws, &shadow, &agent_home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let kernel = std::sync::Arc::new(AegisRuntimeKernel::new(&rt).await.unwrap());
+        let identity = AgentIdentity::new("acme", "claude-1", "Engineer");
+        kernel
+            .ensure_agent_environment(
+                identity.clone(),
+                &ws,
+                aos_core::IsolationTier::NativeOsSandbox,
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+
+        let state = crate::session_broker::BrokerState::new_for_test(
+            rt.clone(),
+            crate::session_broker::BrokerSession {
+                session_id: "ses_enforced".to_string(),
+                mode: "implement".to_string(),
+                enforcement: "enforced".to_string(),
+                workspace: ws.display().to_string(),
+                shadow: shadow.display().to_string(),
+                agent_home: agent_home.display().to_string(),
+            },
+            session_dir,
+            identity,
+            kernel,
+        );
+
+        let req = json!({
+            "event": "PreToolUse",
+            "client": "claude",
+            "is_claude": true,
+            "inline_approve": true,
+            "payload": {
+                "tool_name": "mcp__aegis-os__workspace_commit",
+                "tool_input": { "summary": "ship it" }
+            }
+        });
+        let resp = evaluate_broker_hook(&state, &req).await.unwrap();
+        assert_ne!(
+            resp["hookSpecificOutput"]["permissionDecision"],
+            "ask",
+            "enforced /v1/hook must not trigger inline approval: {resp}"
+        );
+        assert!(
+            !rt.join("hook_commit_tickets.json").exists(),
+            "enforced /v1/hook with inline_approve:true must not issue a commit ticket"
         );
     }
 }

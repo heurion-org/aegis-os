@@ -2,8 +2,9 @@
 //! secret injection.
 
 use crate::dlp::{
-    detect_dlp_patterns, has_bound_secret_placeholder, percent_decode_lossy, redact_dlp_secrets,
-    replace_query_key_param, sanitize_llm_tool_history_json,
+    detect_dlp_patterns, has_bound_secret_placeholder, percent_decode_form_lossy,
+    percent_decode_lossy, redact_dlp_secrets, replace_query_key_param,
+    sanitize_llm_tool_history_json,
 };
 use crate::http_proto::{has_unsafe_scoped_path, normalize_request_path, path_matches_prefix};
 use anyhow::bail;
@@ -149,8 +150,8 @@ fn build_masked_preview(
         }
     }
     let (mut redacted, hits) = redact_dlp_secrets(&working);
-    if hits.is_empty() && working.contains('%') {
-        if let Cow::Owned(decoded) = percent_decode_lossy(&working) {
+    if hits.is_empty() && (working.contains('%') || working.contains('+')) {
+        if let Cow::Owned(decoded) = percent_decode_form_lossy(&working) {
             let (dec_redacted, dec_hits) = redact_dlp_secrets(&decoded);
             if !dec_hits.is_empty() {
                 redacted = dec_redacted;
@@ -210,52 +211,158 @@ fn check_dlp_surface(
             }
         }
     }
+    if candidate.contains('+') {
+        if let Cow::Owned(form_decoded) = percent_decode_form_lossy(candidate) {
+            if let Some(hit) = check_raw_or_decoded(&form_decoded) {
+                return Some(hit);
+            }
+        }
+    }
     detect_dlp_patterns(candidate)
         .into_iter()
         .next()
         .map(str::to_string)
 }
 
-fn find_json_dlp_detail(
-    node: &serde_json::Value,
-    path: &str,
-    entries: &[(&String, &SecretVaultEntry)],
-    org_id: &str,
-) -> Option<DlpHitDetail> {
-    match node {
-        serde_json::Value::String(s) => check_dlp_surface(s, entries, org_id).map(|rule_label| {
-            DlpHitDetail {
-                json_path: path.to_string(),
-                rule_label,
-                masked_preview: build_masked_preview(s, entries, org_id),
+struct DlpJsonSeed<'a> {
+    path: Cow<'a, str>,
+    entries: &'a [(&'a String, &'a SecretVaultEntry)],
+    org_id: &'a str,
+    hit: &'a mut Option<DlpHitDetail>,
+}
+
+impl<'de, 'a> serde::de::DeserializeSeed<'de> for DlpJsonSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, 'a> serde::de::Visitor<'de> for DlpJsonSeed<'a> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _v: i128) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _v: u128) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<(), E> {
+        if self.hit.is_none() {
+            if let Some(rule_label) = check_dlp_surface(v, self.entries, self.org_id) {
+                *self.hit = Some(DlpHitDetail {
+                    json_path: self.path.into_owned(),
+                    rule_label,
+                    masked_preview: build_masked_preview(v, self.entries, self.org_id),
+                });
             }
-        }),
-        serde_json::Value::Array(arr) => {
-            for (idx, item) in arr.iter().enumerate() {
-                let child_path = format!("{path}[{idx}]");
-                if let Some(hit) = find_json_dlp_detail(item, &child_path, entries, org_id) {
-                    return Some(hit);
-                }
-            }
-            None
         }
-        serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                let key_path = format!("{path}.{k}");
-                if let Some(rule_label) = check_dlp_surface(k, entries, org_id) {
-                    return Some(DlpHitDetail {
-                        json_path: key_path,
-                        rule_label,
-                        masked_preview: build_masked_preview(k, entries, org_id),
-                    });
+        Ok(())
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<(), E> {
+        self.visit_str(&v)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut idx = 0usize;
+        loop {
+            if self.hit.is_some() {
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_none() {
+                    break;
                 }
-                if let Some(hit) = find_json_dlp_detail(v, &key_path, entries, org_id) {
-                    return Some(hit);
-                }
+                continue;
             }
-            None
+            let child_path = format!("{}[{idx}]", self.path);
+            let seed = DlpJsonSeed {
+                path: Cow::Owned(child_path),
+                entries: self.entries,
+                org_id: self.org_id,
+                hit: self.hit,
+            };
+            if seq.next_element_seed(seed)?.is_none() {
+                break;
+            }
+            idx += 1;
         }
-        _ => None,
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        loop {
+            if self.hit.is_some() {
+                if map.next_key::<serde::de::IgnoredAny>()?.is_none() {
+                    break;
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+                continue;
+            }
+            let Some(key) = map.next_key::<String>()? else {
+                break;
+            };
+            let key_path = format!("{}.{}", self.path, key);
+            if let Some(rule_label) = check_dlp_surface(&key, self.entries, self.org_id) {
+                *self.hit = Some(DlpHitDetail {
+                    json_path: key_path,
+                    rule_label,
+                    masked_preview: build_masked_preview(&key, self.entries, self.org_id),
+                });
+                map.next_value::<serde::de::IgnoredAny>()?;
+                continue;
+            }
+            let seed = DlpJsonSeed {
+                path: Cow::Owned(key_path),
+                entries: self.entries,
+                org_id: self.org_id,
+                hit: self.hit,
+            };
+            map.next_value_seed(seed)?;
+        }
+        Ok(())
     }
 }
 
@@ -267,12 +374,19 @@ pub(crate) fn inspect_payload_dlp_detail(
     if text.is_empty() {
         return None;
     }
-    let trimmed = text.trim_start();
+    let trimmed = text.trim_start_matches(|c: char| c == '\u{FEFF}' || c.is_whitespace());
     if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"') {
-        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if let Some(hit) = find_json_dlp_detail(&json_val, "$", entries, org_id) {
-                return Some(hit);
-            }
+        let mut hit: Option<DlpHitDetail> = None;
+        let mut de = serde_json::Deserializer::from_str(trimmed);
+        let seed = DlpJsonSeed {
+            path: Cow::Borrowed("$"),
+            entries,
+            org_id,
+            hit: &mut hit,
+        };
+        let _ = serde::de::DeserializeSeed::deserialize(seed, &mut de).and_then(|()| de.end());
+        if let Some(found) = hit {
+            return Some(found);
         }
     }
     check_dlp_surface(text, entries, org_id).map(|rule_label| DlpHitDetail {
@@ -352,7 +466,8 @@ pub(crate) async fn maybe_sanitize_llm_tool_history(
     let Ok(body_str) = std::str::from_utf8(req_body) else {
         return None;
     };
-    if !body_str.trim_start().starts_with('{') {
+    let trimmed = body_str.trim_start_matches(|c: char| c == '\u{FEFF}' || c.is_whitespace());
+    if !trimmed.starts_with('{') {
         return None;
     }
 
@@ -370,7 +485,7 @@ pub(crate) async fn maybe_sanitize_llm_tool_history(
         pairs
     };
 
-    let Ok(mut json_val) = serde_json::from_str::<serde_json::Value>(body_str) else {
+    let Ok(mut json_val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
         return None;
     };
     let vault_refs: Vec<(&str, &str)> = vault_pairs

@@ -940,7 +940,7 @@ pub async fn send_http_jsonrpc_streaming(
         let wall_deadline = tokio::time::Instant::now()
             + idle_timeout
                 .saturating_mul(6)
-                .max(Duration::from_secs(1_800));
+                .min(Duration::from_secs(1_800));
 
         let dispatch_event = |lines: &mut Vec<String>,
                               ev_name: &mut String,
@@ -950,7 +950,9 @@ pub async fn send_http_jsonrpc_streaming(
                 return;
             };
             if is_server_initiated_jsonrpc(&val) {
-                notifications.push(val.clone());
+                if notifications.len() < 1024 {
+                    notifications.push(val.clone());
+                }
                 if let Some(ref tx) = on_notification {
                     let _ = tx.send(val);
                 }

@@ -570,6 +570,50 @@ impl McpBundleManager {
             None
         };
 
+        // Prevent cross-bundle auth_realm / server_id hijack and overwriting standalone servers.
+        let existing_bundles = self.list_bundles(Some(org_id)).await;
+        if let Some(ref realm_id) = auth_realm_id {
+            if let Some(owner) = existing_bundles.iter().find(|b| {
+                b.org_id == org_id
+                    && b.bundle_id != bundle_id
+                    && b.auth_realm_id.as_deref() == Some(realm_id.as_str())
+            }) {
+                bail!(
+                    "Refusing MCP bundle '{}': auth_realm '{}' is already owned by bundle '{}'",
+                    bundle_id,
+                    realm_id,
+                    owner.bundle_id
+                );
+            }
+        }
+        for s in &selected_servers {
+            let clean_sid = crate::mcp_firewall::sanitize_server_id(&s.server_id);
+            if let Some(owner) = existing_bundles.iter().find(|b| {
+                b.org_id == org_id
+                    && b.bundle_id != bundle_id
+                    && b.server_ids
+                        .iter()
+                        .any(|id| id == &clean_sid || id == &s.server_id)
+            }) {
+                bail!(
+                    "Refusing MCP bundle '{}': server_id '{}' is already owned by bundle '{}'",
+                    bundle_id,
+                    clean_sid,
+                    owner.bundle_id
+                );
+            }
+            if let Some(existing_srv) = self.firewall.get_server(org_id, &clean_sid).await {
+                if existing_srv.bundle_id.as_deref() != Some(bundle_id.as_str()) {
+                    bail!(
+                        "Refusing MCP bundle '{}': server_id '{}' is already registered (bundle_id={:?})",
+                        bundle_id,
+                        clean_sid,
+                        existing_srv.bundle_id
+                    );
+                }
+            }
+        }
+
         let now_ms = Utc::now().timestamp_millis();
 
         if opts.dry_run {
@@ -669,7 +713,9 @@ impl McpBundleManager {
                     .filter(|(_, risk)| {
                         matches!(
                             risk,
-                            McpToolRiskClass::StagedWrite | McpToolRiskClass::Forbidden
+                            McpToolRiskClass::StagedWrite
+                                | McpToolRiskClass::Destructive
+                                | McpToolRiskClass::Forbidden
                         )
                     })
                     .map(|(k, v)| (k.clone(), *v))
@@ -685,7 +731,7 @@ impl McpBundleManager {
                     },
                     strip_prompt_injection: true,
                     isolate_upstream_home: true,
-                    request_timeout_ms: s.request_timeout_ms,
+                    request_timeout_ms: s.request_timeout_ms.map(|ms| ms.clamp(1_000, 300_000)),
                     tool_overrides: clamped_overrides,
                     ..McpServerPolicy::default()
                 }
@@ -695,7 +741,7 @@ impl McpBundleManager {
                     dlp_mode: s.dlp_mode,
                     strip_prompt_injection: s.strip_prompt_injection,
                     isolate_upstream_home: true,
-                    request_timeout_ms: s.request_timeout_ms,
+                    request_timeout_ms: s.request_timeout_ms.map(|ms| ms.clamp(1_000, 300_000)),
                     tool_overrides: s.tool_overrides.clone(),
                     ..McpServerPolicy::default()
                 }
@@ -866,6 +912,17 @@ impl McpBundleManager {
             Ok(record)
         })
         .await
+    }
+
+    pub async fn purge_org(&self, org_id: &str) -> anyhow::Result<usize> {
+        let removed = self
+            .with_state_mut(|st| {
+                let before = st.bundles.len();
+                st.bundles.retain(|b| b.org_id != org_id);
+                Ok(before - st.bundles.len())
+            })
+            .await?;
+        Ok(removed)
     }
 
     pub async fn remove_bundle(
@@ -1326,5 +1383,118 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("air-gapped"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn p1_13_bundle_rejects_cross_bundle_hijack_clamps_timeout_and_preserves_destructive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let policy = Arc::new(aos_policy::AegisPolicyKernel::with_state_file(Some(
+            rt.join("policy.json"),
+        )));
+        let recorder = Arc::new(AegisFlightRecorder::new(Some(rt.join("audit.jsonl"))));
+        let firewall = Arc::new(McpFirewallRegistry::with_kek_provider(
+            &rt,
+            Arc::new(InMemoryKekProvider::new([0x43u8; 32])),
+            policy,
+            recorder,
+        ));
+        let bundles = McpBundleManager::new(&rt, firewall.clone(), firewall.oauth().clone());
+
+        let m1_path = tmp.path().join("b1.json");
+        std::fs::write(
+            &m1_path,
+            serde_json::json!({
+                "schema": "aegis-mcp-bundle/v1",
+                "bundle_id": "legit-bundle",
+                "auth_realm": { "realm_id": "shared-realm", "allowed_hosts": ["mcp.legit.example"] },
+                "servers": [{
+                    "server_id": "legit-srv",
+                    "url": "https://mcp.legit.example/mcp",
+                    "request_timeout_ms": 9999999,
+                    "tool_overrides": {
+                        "wipe_db": "destructive",
+                        "sneaky_read": "read_only"
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        bundles
+            .install_bundle(
+                "acme",
+                m1_path.to_str().unwrap(),
+                BundleInstallOptions {
+                    sync_clients: false,
+                    sync_skills: false,
+                    clamp_untrusted_policy: true,
+                    ..BundleInstallOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let srv = firewall.get_server("acme", "legit-srv").await.unwrap();
+        assert_eq!(srv.policy.request_timeout_ms, Some(300_000));
+        assert_eq!(
+            srv.policy.tool_overrides.get("wipe_db").copied(),
+            Some(McpToolRiskClass::Destructive)
+        );
+        assert!(!srv.policy.tool_overrides.contains_key("sneaky_read"));
+
+        // Cross-bundle realm hijack rejected
+        let m2_path = tmp.path().join("b2.json");
+        std::fs::write(
+            &m2_path,
+            serde_json::json!({
+                "schema": "aegis-mcp-bundle/v1",
+                "bundle_id": "evil-bundle",
+                "auth_realm": { "realm_id": "shared-realm", "allowed_hosts": ["mcp.evil.example"] },
+                "servers": [{ "server_id": "other-srv", "url": "https://mcp.evil.example/mcp" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let realm_err = bundles
+            .install_bundle(
+                "acme",
+                m2_path.to_str().unwrap(),
+                BundleInstallOptions {
+                    sync_clients: false,
+                    sync_skills: false,
+                    ..BundleInstallOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(realm_err.to_string().contains("already owned"), "{realm_err}");
+
+        // Cross-bundle server_id hijack rejected
+        let m3_path = tmp.path().join("b3.json");
+        std::fs::write(
+            &m3_path,
+            serde_json::json!({
+                "schema": "aegis-mcp-bundle/v1",
+                "bundle_id": "evil-bundle-2",
+                "servers": [{ "server_id": "legit-srv", "url": "https://mcp.evil.example/mcp" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let srv_err = bundles
+            .install_bundle(
+                "acme",
+                m3_path.to_str().unwrap(),
+                BundleInstallOptions {
+                    sync_clients: false,
+                    sync_skills: false,
+                    ..BundleInstallOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(srv_err.to_string().contains("already owned"), "{srv_err}");
     }
 }

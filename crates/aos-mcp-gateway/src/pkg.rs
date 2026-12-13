@@ -8,15 +8,21 @@ pub(crate) const PKG_MANIFEST_FILES: &[&str] = &[
     "bun.lockb",
     "bun.lock",
     "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
     "requirements.txt",
     "uv.lock",
+    "uv.toml",
     "Cargo.toml",
     "Cargo.lock",
     "go.mod",
     "go.sum",
+    "go.work",
     ".npmrc",
+    ".pnpmfile.cjs",
     ".yarnrc",
     ".yarnrc.yml",
+    "bunfig.toml",
     ".cargo/config.toml",
     ".cargo/config",
     "pip.conf",
@@ -25,8 +31,12 @@ pub(crate) const PKG_MANIFEST_FILES: &[&str] = &[
 
 pub(crate) const PKG_CONFIG_FILES: &[&str] = &[
     ".npmrc",
+    ".pnpmfile.cjs",
     ".yarnrc",
     ".yarnrc.yml",
+    "bunfig.toml",
+    "uv.toml",
+    "go.work",
     ".cargo/config.toml",
     ".cargo/config",
     "pip.conf",
@@ -77,8 +87,32 @@ pub(crate) fn is_safe_package_spec(spec: &str) -> bool {
         || spec.contains("git+")
         || spec.contains("file:")
         || spec.contains("ssh:")
+        || spec.contains(':')
     {
         return false;
+    }
+    if spec.contains('/') {
+        if let Some(after_at) = spec.strip_prefix('@') {
+            let mut parts = after_at.split('/');
+            let scope = parts.next().unwrap_or("");
+            let pkg = parts.next().unwrap_or("");
+            if scope.is_empty() || pkg.is_empty() || parts.next().is_some() {
+                return false;
+            }
+        } else {
+            // Reject bare `owner/repo` npm GitHub shorthand; only domain-qualified Go module
+            // paths (whose first segment contains `.`) may contain `/` without a leading `@`.
+            let first_seg = spec
+                .split('@')
+                .next()
+                .unwrap_or(spec)
+                .split('/')
+                .next()
+                .unwrap_or("");
+            if first_seg.is_empty() || !first_seg.contains('.') {
+                return false;
+            }
+        }
     }
     spec.chars().all(|c| {
         c.is_ascii()
@@ -663,5 +697,43 @@ mod tests {
         assert!(pip_only_binary_failure_hint("pip", true, false).is_none());
         assert!(pip_only_binary_failure_hint("pip", false, true).is_none());
         assert!(pip_only_binary_failure_hint("npm", false, false).is_none());
+    }
+
+    #[test]
+    fn p1_10_manifest_tracking_and_package_spec_shorthand() {
+        for required in [
+            "setup.py",
+            "setup.cfg",
+            ".pnpmfile.cjs",
+            "bunfig.toml",
+            "uv.toml",
+            "go.work",
+        ] {
+            assert!(
+                super::PKG_MANIFEST_FILES.contains(&required),
+                "missing manifest {required}"
+            );
+        }
+
+        // Reject bare owner/repo npm GitHub shorthand and colons.
+        for bad in ["owner/repo", "a/b", "github:owner/repo", "@scope/", "@/pkg", "@a/b/c"] {
+            assert!(
+                !super::is_safe_package_spec(bad),
+                "expected rejection for '{bad}'"
+            );
+        }
+        // Allow scoped npm packages and normal specs + qualified Go module paths.
+        for good in [
+            "lodash",
+            "lodash@4.17.21",
+            "@scope/pkg",
+            "@scope/pkg@1.2.3",
+            "github.com/pkg/errors@v0.9.1",
+        ] {
+            assert!(
+                super::is_safe_package_spec(good),
+                "expected acceptance for '{good}'"
+            );
+        }
     }
 }

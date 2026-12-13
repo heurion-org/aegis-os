@@ -1574,8 +1574,9 @@ pub(crate) fn restore_native_oauth_store_for_agent(
                     let is_oauth = entry
                         .get("type")
                         .and_then(|v| v.as_str())
-                        .is_some_and(|t| t != "api");
-                    if is_oauth || opencode_provider_secret_spec(&prov).is_none() {
+                        .is_some_and(|t| t.eq_ignore_ascii_case("oauth"))
+                        && entry.get("key").is_none();
+                    if is_oauth {
                         dst_map.insert(prov, entry);
                         changed = true;
                     }

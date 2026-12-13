@@ -16,9 +16,9 @@ use crate::pseudonym::{PseudonymMode, PseudonymSessionTable};
 use crate::registry::{RegistryGatewayDeps, RegistryProxyEngine, RegistryRequestContext};
 use crate::upstream_client::{
     ActivityTrackStream, CONNECT_TUNNEL_IDLE_TIMEOUT, ConnectedUpstreamResponse, ForwardHttpRequest,
-    UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_WRITE_TIMEOUT, UpstreamDialTarget, connect_upstream_stream,
-    connect_upstream_tcp, forward_l7_model_proxy, forward_reverse_proxy, read_decoded_upstream_body,
-    send_and_read_response_head,
+    ForwardLlmOutcome, UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_WRITE_TIMEOUT, UpstreamDialTarget,
+    connect_upstream_stream, connect_upstream_tcp, forward_l7_model_proxy, forward_reverse_proxy,
+    read_decoded_upstream_body, send_and_read_response_head,
 };
 use crate::vault::{EgressVerdict, OutboundRequestSpec};
 use crate::{AegisEgressGateway, DlpGatewayConfig};
@@ -566,7 +566,7 @@ async fn forward_claude_bridge_openai(
     gw: &AegisEgressGateway,
     client: &mut TcpStream,
     mut params: OpenAiBridgeForwardParams<'_>,
-) -> anyhow::Result<(UsageReport, bool)> {
+) -> anyhow::Result<ForwardLlmOutcome> {
     let chat_path = claude_bridge::join_openai_chat_path(&params.bridge.base_path);
     if !claude_bridge::is_safe_http_path(&chat_path) {
         bail!("unsafe OpenAI upstream request path");
@@ -643,7 +643,7 @@ async fn forward_claude_bridge_openai(
         {
             let _ = write_and_flush_with_timeout(client, &translated).await;
         }
-        return Ok((UsageReport::default(), false));
+        return Ok(ForwardLlmOutcome::new(UsageReport::default(), false, 0));
     }
 
     let mut tmp = [0u8; 8192];
@@ -653,7 +653,11 @@ async fn forward_claude_bridge_openai(
             .await
             .is_err()
         {
-            return Ok((UsageReport::default(), status_code == 200));
+            return Ok(ForwardLlmOutcome::new(
+                UsageReport::default(),
+                status_code == 200,
+                0,
+            ));
         }
 
         let mut sse_tx = claude_bridge::OpenAiToAnthropicSseTranslator::new(
@@ -665,6 +669,7 @@ async fn forward_claude_bridge_openai(
         } else {
             None
         };
+        let mut observed_stream_bytes: u64 = 0;
         let mut client_disconnected = false;
         let mut stream_io_err = false;
 
@@ -676,11 +681,17 @@ async fn forward_claude_bridge_openai(
             } {
                 Ok(plain) => {
                     if !plain.is_empty() {
+                        observed_stream_bytes =
+                            observed_stream_bytes.saturating_add(plain.len() as u64);
                         let out = sse_tx.push_bytes(&plain);
                         if !out.is_empty()
                             && write_and_flush_with_timeout(client, &out).await.is_err()
                         {
-                            return Ok((sse_tx.usage_report(), status_code == 200));
+                            return Ok(ForwardLlmOutcome::new(
+                                sse_tx.usage_report(),
+                                status_code == 200,
+                                observed_stream_bytes,
+                            ));
                         }
                     }
                 }
@@ -710,6 +721,8 @@ async fn forward_claude_bridge_openai(
                             }
                         };
                         if !plain.is_empty() {
+                            observed_stream_bytes =
+                                observed_stream_bytes.saturating_add(plain.len() as u64);
                             let out = sse_tx.push_bytes(&plain);
                             if !out.is_empty()
                                 && write_and_flush_with_timeout(client, &out).await.is_err()
@@ -719,7 +732,16 @@ async fn forward_claude_bridge_openai(
                             }
                         }
                     }
-                    Ok(Err(_)) | Err(_) => {
+                    Ok(Err(e)) => {
+                        if !(e.kind() == std::io::ErrorKind::UnexpectedEof
+                            && !parsed_head.is_chunked)
+                            && !sse_tx.is_stopped()
+                        {
+                            stream_io_err = true;
+                        }
+                        break;
+                    }
+                    Err(_) => {
                         if !sse_tx.is_stopped() {
                             stream_io_err = true;
                         }
@@ -729,14 +751,26 @@ async fn forward_claude_bridge_openai(
             }
         }
         if client_disconnected || stream_io_err {
-            return Ok((sse_tx.usage_report(), status_code == 200));
+            return Ok(ForwardLlmOutcome::new(
+                sse_tx.usage_report(),
+                status_code == 200,
+                observed_stream_bytes,
+            ));
         }
 
         let tail = sse_tx.finish();
         if !tail.is_empty() && write_and_flush_with_timeout(client, &tail).await.is_err() {
-            return Ok((sse_tx.usage_report(), status_code == 200));
+            return Ok(ForwardLlmOutcome::new(
+                sse_tx.usage_report(),
+                status_code == 200,
+                observed_stream_bytes,
+            ));
         }
-        return Ok((sse_tx.usage_report(), false));
+        return Ok(ForwardLlmOutcome::new(
+            sse_tx.usage_report(),
+            status_code == 200,
+            observed_stream_bytes,
+        ));
     }
 
     if parsed_head.is_compressed {
@@ -768,7 +802,7 @@ async fn forward_claude_bridge_openai(
     {
         let _ = write_and_flush_with_timeout(client, &anthropic_body).await;
     }
-    Ok((report, false))
+    Ok(ForwardLlmOutcome::new(report, false, 0))
 }
 
 struct CodexBridgeForwardParams<'a> {
@@ -787,7 +821,7 @@ async fn forward_claude_bridge_codex_responses(
     gw: &AegisEgressGateway,
     client: &mut TcpStream,
     mut params: CodexBridgeForwardParams<'_>,
-) -> anyhow::Result<(UsageReport, bool)> {
+) -> anyhow::Result<ForwardLlmOutcome> {
     let mut oauth_refresh_failed = false;
     let mut active_bridge = match maybe_refresh_claude_bridge_oauth(gw, false, None).await {
         Some(refreshed) => refreshed,
@@ -901,7 +935,7 @@ async fn forward_claude_bridge_codex_responses(
             {
                 let _ = write_and_flush_with_timeout(client, &translated).await;
             }
-            return Ok((UsageReport::default(), false));
+            return Ok(ForwardLlmOutcome::new(UsageReport::default(), false, 0));
         }
 
         if parsed_head.is_compressed {
@@ -914,7 +948,11 @@ async fn forward_claude_bridge_codex_responses(
                 .await
                 .is_err()
             {
-                return Ok((UsageReport::default(), status_code == 200));
+                return Ok(ForwardLlmOutcome::new(
+                    UsageReport::default(),
+                    status_code == 200,
+                    0,
+                ));
             }
         }
 
@@ -928,6 +966,7 @@ async fn forward_claude_bridge_codex_responses(
             None
         };
         let mut buffered_upstream_bytes: usize = 0;
+        let mut observed_stream_bytes: u64 = 0;
         let mut client_disconnected = false;
         let mut stream_io_err = false;
 
@@ -940,6 +979,8 @@ async fn forward_claude_bridge_codex_responses(
             match plain_res {
                 Ok(plain) => {
                     if !plain.is_empty() {
+                        observed_stream_bytes =
+                            observed_stream_bytes.saturating_add(plain.len() as u64);
                         if !params.client_wanted_stream {
                             buffered_upstream_bytes =
                                 buffered_upstream_bytes.saturating_add(plain.len());
@@ -955,7 +996,11 @@ async fn forward_claude_bridge_codex_responses(
                             && !out.is_empty()
                             && write_and_flush_with_timeout(client, &out).await.is_err()
                         {
-                            return Ok((sse_tx.usage_report(), status_code == 200));
+                            return Ok(ForwardLlmOutcome::new(
+                                sse_tx.usage_report(),
+                                status_code == 200,
+                                observed_stream_bytes,
+                            ));
                         }
                     }
                 }
@@ -992,6 +1037,8 @@ async fn forward_claude_bridge_codex_responses(
                             }
                         };
                         if !plain.is_empty() {
+                            observed_stream_bytes =
+                                observed_stream_bytes.saturating_add(plain.len() as u64);
                             if !params.client_wanted_stream {
                                 buffered_upstream_bytes =
                                     buffered_upstream_bytes.saturating_add(plain.len());
@@ -1012,7 +1059,16 @@ async fn forward_claude_bridge_codex_responses(
                             }
                         }
                     }
-                    Ok(Err(_)) | Err(_) => {
+                    Ok(Err(e)) => {
+                        if !(e.kind() == std::io::ErrorKind::UnexpectedEof
+                            && !parsed_head.is_chunked)
+                            && !sse_tx.is_stopped()
+                        {
+                            stream_io_err = true;
+                        }
+                        break;
+                    }
+                    Err(_) => {
                         if !sse_tx.is_stopped() {
                             stream_io_err = true;
                         }
@@ -1022,15 +1078,27 @@ async fn forward_claude_bridge_codex_responses(
             }
         }
         if client_disconnected || (params.client_wanted_stream && stream_io_err) {
-            return Ok((sse_tx.usage_report(), status_code == 200));
+            return Ok(ForwardLlmOutcome::new(
+                sse_tx.usage_report(),
+                status_code == 200,
+                observed_stream_bytes,
+            ));
         }
 
         if params.client_wanted_stream {
             let tail = sse_tx.finish();
             if !tail.is_empty() && write_and_flush_with_timeout(client, &tail).await.is_err() {
-                return Ok((sse_tx.usage_report(), status_code == 200));
+                return Ok(ForwardLlmOutcome::new(
+                    sse_tx.usage_report(),
+                    status_code == 200,
+                    observed_stream_bytes,
+                ));
             }
-            return Ok((sse_tx.usage_report(), false));
+            return Ok(ForwardLlmOutcome::new(
+                sse_tx.usage_report(),
+                status_code == 200,
+                observed_stream_bytes,
+            ));
         }
 
         if stream_io_err {
@@ -1049,7 +1117,7 @@ async fn forward_claude_bridge_codex_responses(
                 {
                     let _ = write_and_flush_with_timeout(client, &anthropic_body).await;
                 }
-                return Ok((report, false));
+                return Ok(ForwardLlmOutcome::new(report, false, 0));
             }
             Err(err) => {
                 let err_payload = format_upstream_502_json(
@@ -1068,7 +1136,7 @@ async fn forward_claude_bridge_codex_responses(
                 {
                     let _ = write_and_flush_with_timeout(client, &err_payload).await;
                 }
-                return Ok((UsageReport::default(), false));
+                return Ok(ForwardLlmOutcome::new(UsageReport::default(), false, 0));
             }
         }
     }
@@ -1379,17 +1447,11 @@ async fn handle_mcp_broker_relay(
     }
 }
 
-const GZIP_SPAWN_BLOCKING_THRESHOLD: usize = 64 * 1024;
-
 async fn gunzip_bounded_async(raw_body: &[u8]) -> Result<Vec<u8>, &'static str> {
-    if raw_body.len() > GZIP_SPAWN_BLOCKING_THRESHOLD {
-        let owned = raw_body.to_vec();
-        tokio::task::spawn_blocking(move || gunzip_bounded(&owned, MAX_PROXY_BODY_BYTES))
-            .await
-            .unwrap_or(Err("gzip decompression task failed"))
-    } else {
-        gunzip_bounded(raw_body, MAX_PROXY_BODY_BYTES)
-    }
+    let owned = raw_body.to_vec();
+    tokio::task::spawn_blocking(move || gunzip_bounded(&owned, MAX_PROXY_BODY_BYTES))
+        .await
+        .unwrap_or(Err("gzip decompression task failed"))
 }
 
 async fn send_dlp_body_decode_error(stream: &mut TcpStream, err: DlpBodyDecodeError) {
@@ -1433,6 +1495,7 @@ async fn prepare_and_authorize_llm_request<'a>(
     headers: &HashMap<String, String>,
     raw_body: &'a [u8],
     dlp_block_hint: Option<&str>,
+    model_override: Option<&str>,
 ) -> Option<PreparedLlmRequest<'a>> {
     let encoding = match parse_supported_content_encoding(headers) {
         Ok(enc) => enc,
@@ -1502,9 +1565,10 @@ async fn prepare_and_authorize_llm_request<'a>(
             let pricing_snapshot = gw_conn.pricing.read().await.clone();
 
             let pre_flight = if let Some(ref b) = breaker {
-                match b.pre_flight_check_and_reserve_with_detail(
+                match b.pre_flight_check_and_reserve_with_detail_and_model(
                     effective_req_body.as_ref(),
                     &pricing_snapshot,
+                    model_override,
                 ) {
                     Ok(res) => Some(res),
                     Err(rej) => {
@@ -1650,16 +1714,17 @@ async fn settle_or_cancel_llm_result(
     breaker: &Option<Arc<breaker::SessionBreakerState>>,
     pre_flight: Option<breaker::PreFlightReservation>,
     pricing_snapshot: &crate::pricing::ModelPricingTable,
-    result: anyhow::Result<(UsageReport, bool)>,
+    result: anyhow::Result<ForwardLlmOutcome>,
 ) {
     match result {
-        Ok((report, charge_preflight_on_zero)) => {
+        Ok(outcome) => {
             if let (Some(b), Some(res)) = (breaker.as_ref(), pre_flight) {
-                if let Some(ev) = b.settle_reservation_with_floor(
+                if let Some(ev) = b.settle_reservation_with_stream_bytes(
                     res,
-                    &report,
+                    &outcome.usage,
                     pricing_snapshot,
-                    charge_preflight_on_zero,
+                    outcome.charge_fallback_on_zero,
+                    outcome.observed_stream_bytes,
                 ) {
                     gw_conn.emit_guard_event(ev).await;
                 }
@@ -1700,10 +1765,42 @@ async fn handle_claude_bridge_request(
         return;
     };
 
+    let sub_path_only = sub_path.split('?').next().unwrap_or(sub_path);
+    let aux_body_cow: Cow<'_, [u8]> = if parsed.method.eq_ignore_ascii_case("POST")
+        && matches!(sub_path_only, "/v1/messages/count_tokens" | "/messages/count_tokens")
+        && !parsed.body.is_empty()
+    {
+        let encoding = match parse_supported_content_encoding(&parsed.headers) {
+            Ok(enc) => enc,
+            Err(msg) => {
+                send_dlp_body_decode_error(stream, DlpBodyDecodeError::UnsupportedEncoding(msg))
+                    .await;
+                return;
+            }
+        };
+        if encoding == ContentEncodingKind::Gzip || parsed.body.starts_with(&[0x1f, 0x8b, 0x08]) {
+            match gunzip_bounded_async(&parsed.body).await {
+                Ok(plain) => Cow::Owned(plain),
+                Err(msg) => {
+                    if encoding == ContentEncodingKind::Gzip {
+                        send_dlp_body_decode_error(stream, DlpBodyDecodeError::InvalidGzip(msg))
+                            .await;
+                        return;
+                    }
+                    Cow::Borrowed(parsed.body.as_slice())
+                }
+            }
+        } else {
+            Cow::Borrowed(parsed.body.as_slice())
+        }
+    } else {
+        Cow::Borrowed(parsed.body.as_slice())
+    };
+
     if let Some((status, aux_body)) = claude_bridge::maybe_handle_auxiliary_endpoint(
         &parsed.method,
         sub_path,
-        &parsed.body,
+        aux_body_cow.as_ref(),
         &bridge_cfg,
     ) {
         drop(body_permits);
@@ -1717,13 +1814,53 @@ async fn handle_claude_bridge_request(
     route_headers.retain(|k, _| !k.eq_ignore_ascii_case("host"));
     let spec_path = match bridge_cfg.wire_protocol {
         ClaudeBridgeWireProtocol::AnthropicNative => {
-            claude_bridge::join_anthropic_path(&bridge_cfg.base_path, sub_path)
+            match claude_bridge::join_anthropic_path_checked(&bridge_cfg.base_path, sub_path) {
+                Ok(p) => p,
+                Err(err) => {
+                    let body = json!({
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": err.to_string(),
+                        }
+                    })
+                    .to_string();
+                    send_json_response(stream, "HTTP/1.1 400 Bad Request", &body).await;
+                    return;
+                }
+            }
         }
         ClaudeBridgeWireProtocol::OpenAiChatCompletions => {
-            claude_bridge::join_openai_chat_path(&bridge_cfg.base_path)
+            let p = claude_bridge::join_openai_chat_path(&bridge_cfg.base_path);
+            if !claude_bridge::is_safe_http_path(&p) {
+                let body = json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "unsafe OpenAI upstream request path",
+                    }
+                })
+                .to_string();
+                send_json_response(stream, "HTTP/1.1 400 Bad Request", &body).await;
+                return;
+            }
+            p
         }
         ClaudeBridgeWireProtocol::OpenAiCodexResponses => {
-            claude_bridge::join_codex_responses_path(&bridge_cfg.base_path)
+            let p = claude_bridge::join_codex_responses_path(&bridge_cfg.base_path);
+            if !claude_bridge::is_safe_http_path(&p) {
+                let body = json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "unsafe Codex upstream request path",
+                    }
+                })
+                .to_string();
+                send_json_response(stream, "HTTP/1.1 400 Bad Request", &body).await;
+                return;
+            }
+            p
         }
     };
     let spec = OutboundRequestSpec {
@@ -1741,6 +1878,7 @@ async fn handle_claude_bridge_request(
         &parsed.headers,
         &parsed.body,
         Some(" (not an Anthropic/provider login error — do NOT run /login)"),
+        bridge_cfg.model_override.as_deref(),
     )
     .await
     else {
@@ -1964,6 +2102,7 @@ async fn handle_base_url_reverse_proxy(
         &parsed.headers,
         &parsed.body,
         Some(" (not an Anthropic/provider login error — do NOT run /login)"),
+        None,
     )
     .await
     else {

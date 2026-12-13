@@ -31,6 +31,26 @@ pub(crate) const UPSTREAM_IDLE_READ_TIMEOUT: std::time::Duration =
 pub(crate) const CONNECT_TUNNEL_IDLE_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(300);
 
+pub(crate) struct ForwardLlmOutcome {
+    pub usage: UsageReport,
+    pub charge_fallback_on_zero: bool,
+    pub observed_stream_bytes: u64,
+}
+
+impl ForwardLlmOutcome {
+    pub(crate) fn new(
+        usage: UsageReport,
+        charge_fallback_on_zero: bool,
+        observed_stream_bytes: u64,
+    ) -> Self {
+        Self {
+            usage,
+            charge_fallback_on_zero,
+            observed_stream_bytes,
+        }
+    }
+}
+
 pub(crate) trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ProxyStream for T {}
 
@@ -435,29 +455,65 @@ pub(crate) async fn read_decoded_upstream_body(
             break;
         }
         if let Some(cl) = content_length {
+            if cl > max_bytes {
+                bail!("upstream body exceeded {} byte limit", max_bytes);
+            }
             if decoded_body.len() >= cl {
                 break;
             }
         }
         if decoded_body.len() >= max_bytes {
+            if chunk_dec.as_ref().is_some_and(|d| !d.is_done()) {
+                bail!("upstream chunked body exceeded {} byte limit", max_bytes);
+            }
             break;
         }
         match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
-            Ok(Ok(0)) => break,
+            Ok(Ok(0)) => {
+                if chunk_dec.as_ref().is_some_and(|d| !d.is_done()) {
+                    bail!("upstream closed connection before completing chunked body");
+                }
+                if let Some(cl) = content_length {
+                    if decoded_body.len() < cl {
+                        bail!(
+                            "upstream closed connection before Content-Length ({} of {} bytes)",
+                            decoded_body.len(),
+                            cl
+                        );
+                    }
+                }
+                break;
+            }
             Ok(Ok(n)) => {
                 if let Some(ref mut dec) = chunk_dec {
                     let part = dec
                         .push(&tmp[..n])
                         .map_err(|e| anyhow::anyhow!("malformed upstream chunked body: {e}"))?;
-                    let remaining = max_bytes.saturating_sub(decoded_body.len());
-                    decoded_body.extend_from_slice(&part[..part.len().min(remaining)]);
+                    if decoded_body.len().saturating_add(part.len()) > max_bytes {
+                        bail!("upstream chunked body exceeded {} byte limit", max_bytes);
+                    }
+                    decoded_body.extend_from_slice(&part);
                 } else {
                     let limit = content_length.map(|cl| cl.min(max_bytes)).unwrap_or(max_bytes);
                     let remaining = limit.saturating_sub(decoded_body.len());
+                    if n > remaining && content_length.is_none() {
+                        bail!("upstream body exceeded {} byte limit", max_bytes);
+                    }
                     decoded_body.extend_from_slice(&tmp[..n.min(remaining)]);
                 }
             }
-            Ok(Err(_)) | Err(_) => break,
+            Ok(Err(e)) => {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof
+                    && chunk_dec.is_none()
+                    && content_length.is_none()
+                {
+                    break;
+                }
+                return Err(e.into());
+            }
+            Err(_) => {
+                bail!("upstream body read timed out");
+            }
         }
     }
     Ok(decoded_body)
@@ -561,7 +617,7 @@ pub(crate) async fn forward_l7_model_proxy(
     req: ForwardHttpRequest<'_>,
     pseudonym_table: Option<&PseudonymSessionTable>,
     body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
-) -> anyhow::Result<(UsageReport, bool)> {
+) -> anyhow::Result<ForwardLlmOutcome> {
     let request = build_forwarded_http_head(&req, true);
     let upstream = connect_upstream_stream(&req.target, tls_config, 2).await?;
     let ConnectedUpstreamResponse {
@@ -614,7 +670,11 @@ pub(crate) async fn forward_l7_model_proxy(
             .await
             .is_err()
         {
-            return Ok((UsageReport::default(), status_code == 200));
+            return Ok(ForwardLlmOutcome::new(
+                UsageReport::default(),
+                status_code == 200,
+                0,
+            ));
         }
 
         let mut sse_tx = SseResponseTransformer::new(table);
@@ -650,7 +710,12 @@ pub(crate) async fn forward_l7_model_proxy(
                                 .await,
                                 Ok(Ok(()))
                             ) {
-                                return Ok((acc.into_report(), status_code == 200));
+                                let (usage, obs_bytes) = acc.into_report_with_bytes();
+                                return Ok(ForwardLlmOutcome::new(
+                                    usage,
+                                    status_code == 200,
+                                    obs_bytes,
+                                ));
                             }
                         }
                     }
@@ -667,7 +732,12 @@ pub(crate) async fn forward_l7_model_proxy(
                     break;
                 }
                 match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
-                    Ok(Ok(0)) => break,
+                    Ok(Ok(0)) => {
+                        if chunk_dec.as_ref().is_some_and(|d| !d.is_done()) {
+                            stream_err = true;
+                        }
+                        break;
+                    }
                     Ok(Ok(n)) => {
                         let plain = match if let Some(ref mut dec) = chunk_dec {
                             dec.push(&tmp[..n])
@@ -702,7 +772,14 @@ pub(crate) async fn forward_l7_model_proxy(
                             }
                         }
                     }
-                    Ok(Err(_)) | Err(_) => {
+                    Ok(Err(e)) => {
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof && !parsed_head.is_chunked {
+                            break;
+                        }
+                        stream_err = true;
+                        break;
+                    }
+                    Err(_) => {
                         stream_err = true;
                         break;
                     }
@@ -711,7 +788,12 @@ pub(crate) async fn forward_l7_model_proxy(
         }
 
         if client_disconnected {
-            return Ok((acc.into_report(), status_code == 200));
+            let (usage, obs_bytes) = acc.into_report_with_bytes();
+            return Ok(ForwardLlmOutcome::new(
+                usage,
+                status_code == 200,
+                obs_bytes,
+            ));
         }
 
         if !stream_err {
@@ -726,14 +808,24 @@ pub(crate) async fn forward_l7_model_proxy(
                     .await,
                     Ok(Ok(()))
                 ) {
-                    return Ok((acc.into_report(), status_code == 200));
+                    let (usage, obs_bytes) = acc.into_report_with_bytes();
+                    return Ok(ForwardLlmOutcome::new(
+                        usage,
+                        status_code == 200,
+                        obs_bytes,
+                    ));
                 }
             }
             if parsed_head.is_chunked {
                 let _ = write_and_flush_with_timeout(client, b"0\r\n\r\n").await;
             }
         }
-        return Ok((acc.into_report(), status_code == 200 && stream_err));
+        let (usage, obs_bytes) = acc.into_report_with_bytes();
+        return Ok(ForwardLlmOutcome::new(
+            usage,
+            status_code == 200,
+            obs_bytes,
+        ));
     }
 
     if need_json_restore {
@@ -750,9 +842,23 @@ pub(crate) async fn forward_l7_model_proxy(
 
         let mut acc = UsageAccumulator::new();
         acc.observe_body_bytes(&decoded_body);
-        let final_body = table
-            .restore_json_response_body(&decoded_body)
-            .unwrap_or(decoded_body);
+        let final_body = match table.restore_json_response_body(&decoded_body) {
+            Some(restored) => restored,
+            None => {
+                if serde_json::from_slice::<serde_json::Value>(&decoded_body).is_err() {
+                    if status_code == 200 && parsed_head.content_type.contains("json") {
+                        bail!("upstream returned truncated or invalid JSON response body");
+                    }
+                    if let Ok(text) = std::str::from_utf8(&decoded_body) {
+                        table.restore_all_in_str(text, false).into_bytes()
+                    } else {
+                        decoded_body
+                    }
+                } else {
+                    decoded_body
+                }
+            }
+        };
 
         let mut out_head = format!("{}\r\n", parsed_head.status_line);
         for (k, v) in &parsed_head.headers {
@@ -772,27 +878,29 @@ pub(crate) async fn forward_l7_model_proxy(
         if write_all_with_timeout(client, out_head.as_bytes()).await.is_ok() {
             let _ = write_and_flush_with_timeout(client, &final_body).await;
         }
-        return Ok((acc.into_report(), false));
+        let (usage, obs_bytes) = acc.into_report_with_bytes();
+        return Ok(ForwardLlmOutcome::new(usage, false, obs_bytes));
     }
 
     // Passthrough with zero-latency `StreamingUsageTap` (used for Block+Budget or compressed responses).
     let is_200_sse = status_code == 200 && parsed_head.is_sse;
     let mut tap = StreamingUsageTap::new(parsed_head.is_chunked, parsed_head.is_sse);
     if write_all_with_timeout(client, head_bytes).await.is_err() {
-        return Ok((tap.finish(), is_200_sse));
+        let (usage, obs_bytes) = tap.finish_with_bytes();
+        return Ok(ForwardLlmOutcome::new(usage, is_200_sse, obs_bytes));
     }
     if !initial_body.is_empty() {
         tap.push_wire_bytes(initial_body);
         if write_all_with_timeout(client, initial_body).await.is_err() {
-            return Ok((tap.finish(), is_200_sse));
+            let (usage, obs_bytes) = tap.finish_with_bytes();
+            return Ok(ForwardLlmOutcome::new(usage, is_200_sse, obs_bytes));
         }
     }
     if flush_with_timeout(client).await.is_err() {
-        return Ok((tap.finish(), is_200_sse));
+        let (usage, obs_bytes) = tap.finish_with_bytes();
+        return Ok(ForwardLlmOutcome::new(usage, is_200_sse, obs_bytes));
     }
 
-    let mut client_disconnected = false;
-    let mut stream_err = false;
     loop {
         match tokio::time::timeout(idle_read_timeout, upstream.read(&mut tmp)).await {
             Ok(Ok(0)) => break,
@@ -802,15 +910,14 @@ pub(crate) async fn forward_l7_model_proxy(
                     .await
                     .is_err()
                 {
-                    client_disconnected = true;
                     break;
                 }
             }
             Ok(Err(_)) | Err(_) => {
-                stream_err = true;
                 break;
             }
         }
     }
-    Ok((tap.finish(), is_200_sse && (client_disconnected || stream_err)))
+    let (usage, obs_bytes) = tap.finish_with_bytes();
+    Ok(ForwardLlmOutcome::new(usage, is_200_sse, obs_bytes))
 }

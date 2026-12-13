@@ -192,8 +192,10 @@ fn is_mcp_ui_cookie_route(method: &str, req_path: &str) -> bool {
                 || req_path == "/api/status"
                 || req_path == "/approve"
                 || req_path == "/dashboard"
-                || req_path == "/mcp-ui"))
+                || req_path == "/mcp-ui"
+                || req_path == "/v1/approver"))
         || (matches!(method, "GET" | "POST") && req_path.starts_with("/v1/approvals/"))
+        || (method == "POST" && req_path == "/v1/leases/revoke")
 }
 
 fn extract_cookie_value<'a>(cookie_hdr: &'a str, name: &str) -> Option<&'a str> {
@@ -511,7 +513,9 @@ pub(super) async fn guard_and_auth_middleware(
         || req_path.starts_with("/v1/approvals/")
         || req_path.starts_with("/v1/mcp/")
         || req_path == "/v1/devices"
-        || req_path.starts_with("/v1/devices/");
+        || req_path.starts_with("/v1/devices/")
+        || (method == "GET" && req_path == "/v1/approver")
+        || (method == "POST" && req_path == "/v1/leases/revoke");
     if is_mcp_ui_session && is_mcp_ui_api_route {
         if state.local_addr.ip().is_loopback() && !has_trusted_proxy {
             if let Some(host_hdr) = headers.get("host") {
@@ -560,7 +564,9 @@ pub(super) async fn guard_and_auth_middleware(
                 || req_path == "/api/status"
                 || req_path.starts_with("/v1/approvals/")
                 || (method == "GET" && req_path == "/v1/devices")
-                || (method == "DELETE" && req_path.starts_with("/v1/devices/"))));
+                || (method == "DELETE" && req_path.starts_with("/v1/devices/"))
+                || (method == "GET" && req_path == "/v1/approver")
+                || (method == "POST" && req_path == "/v1/leases/revoke")));
 
     // Enforce 2 MiB limit before authentication / on non-handoff routes; only authenticated
     // handoff routes may stream up to MAX_HTTP_BODY_BYTES (64 MiB).
@@ -867,4 +873,17 @@ pub(crate) fn extract_client_ip_from_xff(
         }
     }
     fallback.unwrap_or(peer_ip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_mcp_ui_cookie_route;
+
+    #[test]
+    fn p1_7_cookie_routes_include_leases_revoke_and_approver_get() {
+        assert!(is_mcp_ui_cookie_route("POST", "/v1/leases/revoke"));
+        assert!(is_mcp_ui_cookie_route("GET", "/v1/approver"));
+        assert!(!is_mcp_ui_cookie_route("DELETE", "/v1/approver"));
+        assert!(!is_mcp_ui_cookie_route("GET", "/v1/leases/revoke"));
+    }
 }

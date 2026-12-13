@@ -116,6 +116,8 @@ pub(super) const PROTECTED_AGENT_CONFIGS: &[&str] = &[
     ".gemini/antigravity-cli/mcp_config.json",
     ".cursor/mcp.json",
     ".hermes/config.yaml",
+    ".config/opencode/opencode.json",
+    ".config/opencode/opencode.jsonc",
     ".run/aegis-broker.json",
     ".aegis/git-ro.gitconfig",
     ".m2/settings.xml",
@@ -199,7 +201,6 @@ pub(super) const SEEDED_AGENT_FILES: &[&str] = &[
 pub(super) const PERSISTED_AGENT_STATE_DIRS: &[&str] = &[
     ".claude/projects",
     ".claude/todos",
-    ".claude/shell-snapshots",
     ".codex/sessions",
     ".codex/log",
     ".gemini/antigravity-cli/brain",
@@ -1659,8 +1660,6 @@ pub(crate) fn append_credential_and_tls_envs(
     }
     for key in [
         "OPENAI_ORG_ID",
-        "OPENCODE_API_KEY",
-        "HERMES_API_KEY",
         "NODE_EXTRA_CA_CERTS",
         "SSL_CERT_FILE",
         "REQUESTS_CA_BUNDLE",
@@ -2431,6 +2430,130 @@ pub(super) fn terminal_size() -> libc::winsize {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn sbpl_quote(p: &Path) -> String {
+    canonicalize_allowing_missing(p)
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn macos_protected_config_seatbelt_rules(
+    agent_home: &Path,
+    shadow: &Path,
+    command: &[String],
+) -> String {
+    let mut seatbelt = String::new();
+    let allow_hermes_cfg_write = is_hermes_config_subcommand(command);
+    for rel in PROTECTED_AGENT_CONFIGS {
+        if *rel == ".hermes/config.yaml" && allow_hermes_cfg_write {
+            continue;
+        }
+        seatbelt.push_str(&format!(
+            "(deny file-write* (literal \"{}\"))\n",
+            sbpl_quote(&agent_home.join(rel))
+        ));
+    }
+    for rel_dir in PROTECTED_AGENT_PLUGIN_DIRS {
+        seatbelt.push_str(&format!(
+            "(deny file-write* (subpath \"{}\"))\n",
+            sbpl_quote(&agent_home.join(rel_dir))
+        ));
+    }
+    let mut agent_parent_dirs = std::collections::BTreeSet::<String>::new();
+    for rel in PROTECTED_AGENT_CONFIGS
+        .iter()
+        .chain(PROTECTED_AGENT_PLUGIN_DIRS.iter())
+    {
+        let mut cur = Path::new(rel).parent();
+        while let Some(p) = cur {
+            if p.as_os_str().is_empty() {
+                break;
+            }
+            agent_parent_dirs.insert(p.to_string_lossy().into_owned());
+            cur = p.parent();
+        }
+    }
+    for rel_dir in agent_parent_dirs {
+        seatbelt.push_str(&format!(
+            "(deny file-write-unlink (literal \"{}\"))\n",
+            sbpl_quote(&agent_home.join(&rel_dir))
+        ));
+    }
+    for rel in PROJECT_PROTECTED_CONFIGS {
+        seatbelt.push_str(&format!(
+            "(deny file-write* (literal \"{}\"))\n",
+            sbpl_quote(&shadow.join(rel))
+        ));
+    }
+    for rel_dir in PROJECT_PROTECTED_SUBDIRS {
+        seatbelt.push_str(&format!(
+            "(deny file-write* (subpath \"{}\"))\n",
+            sbpl_quote(&shadow.join(rel_dir))
+        ));
+    }
+    for rel_dir in [".claude", ".gemini", ".codex", ".cursor", ".opencode"] {
+        seatbelt.push_str(&format!(
+            "(deny file-write* (subpath \"{}\"))\n",
+            sbpl_quote(&shadow.join(rel_dir))
+        ));
+    }
+    let mut shadow_parent_dirs = std::collections::BTreeSet::<String>::new();
+    for rel_dir in [
+        ".claude",
+        ".gemini",
+        ".gemini/config",
+        ".codex",
+        ".config",
+        ".config/opencode",
+    ] {
+        shadow_parent_dirs.insert(rel_dir.to_string());
+    }
+    for rel in PROJECT_PROTECTED_CONFIGS
+        .iter()
+        .chain(PROJECT_PROTECTED_SUBDIRS.iter())
+    {
+        let mut cur = Path::new(rel).parent();
+        while let Some(p) = cur {
+            if p.as_os_str().is_empty() {
+                break;
+            }
+            shadow_parent_dirs.insert(p.to_string_lossy().into_owned());
+            cur = p.parent();
+        }
+    }
+    for rel_dir in shadow_parent_dirs {
+        seatbelt.push_str(&format!(
+            "(deny file-write-unlink (literal \"{}\"))\n",
+            sbpl_quote(&shadow.join(&rel_dir))
+        ));
+    }
+    seatbelt
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn resolve_macos_opencode_binary(raw_prog: &str, host_path: &str) -> PathBuf {
+    let raw_path = Path::new(raw_prog);
+    let search_name = if raw_prog.contains('/') {
+        if !raw_path.parent().is_some_and(is_aegis_shim_dir) {
+            return PathBuf::from(raw_prog);
+        }
+        raw_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(raw_prog)
+    } else {
+        raw_prog
+    };
+    std::env::split_paths(host_path)
+        .filter(|d| !d.as_os_str().is_empty() && d.is_absolute() && !is_aegis_shim_dir(d))
+        .map(|d| d.join(search_name))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(search_name))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn build_macos_agent_path(
     agent_home: &Path,
     current_exe: Option<&Path>,
@@ -2994,13 +3117,6 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
         })
         .await?;
     let mut seatbelt = sandbox.confinement_profile();
-    let sbpl_quote = |p: &Path| -> String {
-        canonicalize_allowing_missing(p)
-            .display()
-            .to_string()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-    };
     if !aos_core::ablated("git_guard") {
         seatbelt.push_str(&format!(
             "\n(deny file-write* (subpath \"{}\"))\n",
@@ -3013,40 +3129,11 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
         ));
     }
     if !aos_core::ablated("config_overmount") {
-        let allow_hermes_cfg_write = is_hermes_config_subcommand(command);
-        for rel in PROTECTED_AGENT_CONFIGS {
-            if *rel == ".hermes/config.yaml" && allow_hermes_cfg_write {
-                continue;
-            }
-            seatbelt.push_str(&format!(
-                "(deny file-write* (literal \"{}\"))\n",
-                sbpl_quote(&agent_home.join(rel))
-            ));
-        }
-        for rel_dir in PROTECTED_AGENT_PLUGIN_DIRS {
-            seatbelt.push_str(&format!(
-                "(deny file-write* (subpath \"{}\"))\n",
-                sbpl_quote(&agent_home.join(rel_dir))
-            ));
-        }
-        for rel in PROJECT_PROTECTED_CONFIGS {
-            seatbelt.push_str(&format!(
-                "(deny file-write* (literal \"{}\"))\n",
-                sbpl_quote(&shadow.join(rel))
-            ));
-        }
-        for rel_dir in PROJECT_PROTECTED_SUBDIRS {
-            seatbelt.push_str(&format!(
-                "(deny file-write* (subpath \"{}\"))\n",
-                sbpl_quote(&shadow.join(rel_dir))
-            ));
-        }
-        for rel_dir in [".claude", ".gemini", ".codex", ".cursor", ".opencode"] {
-            seatbelt.push_str(&format!(
-                "(deny file-write* (subpath \"{}\"))\n",
-                sbpl_quote(&shadow.join(rel_dir))
-            ));
-        }
+        seatbelt.push_str(&macos_protected_config_seatbelt_rules(
+            &agent_home,
+            &shadow,
+            command,
+        ));
     }
     if let Some(addr) = broker.tcp_addr {
         seatbelt.push_str(&format!(
@@ -3101,17 +3188,7 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
     push(&mut envs, "PATH", path);
     let mut exec_command: Vec<String> = command.to_vec();
     if let (Some(oc_port), Some(wrapper)) = (opencode_pinned_port, opencode_wrapper.as_ref()) {
-        let raw_prog = &command[0];
-        let resolved_oc = if raw_prog.contains('/') {
-            PathBuf::from(raw_prog)
-        } else {
-            host_path
-                .split(':')
-                .filter(|d| !d.is_empty())
-                .map(|d| Path::new(d).join(raw_prog))
-                .find(|p| p.is_file())
-                .unwrap_or_else(|| PathBuf::from(raw_prog))
-        };
+        let resolved_oc = resolve_macos_opencode_binary(&command[0], &host_path);
         let oc_pw = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),

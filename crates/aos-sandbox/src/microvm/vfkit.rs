@@ -16,6 +16,12 @@ pub enum VfkitFlavor {
     Krunkit,
 }
 
+/// Host directory exposed to the guest via `vfkit` / `krunkit` `virtio-fs`.
+///
+/// Note: upstream `vfkit` CLI rejects `,readonly` / `readOnly=true` options on
+/// `--device virtio-fs` (`unknown option for virtio-fs devices`), so read-only
+/// enforcement for `aegis_ro` relies on `aos-guest-init` mounting it with
+/// `MS_RDONLY` inside the guest rather than an invalid CLI flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VfkitMountSpec {
     pub shared_dir: PathBuf,

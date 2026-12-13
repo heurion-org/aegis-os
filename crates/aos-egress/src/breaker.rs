@@ -380,6 +380,10 @@ pub struct PreFlightReservation {
     pub reserved_cost_micro_usd: u64,
     pub reserved_tokens: u64,
     pub pool_reservation: Option<PoolReservation>,
+    est_input_tokens: u64,
+    had_loop_update: bool,
+    prev_last_tool_turn: Option<String>,
+    prev_loop_streak: u32,
     breaker: Option<Arc<SessionBreakerState>>,
     shared_pool: Option<Arc<SharedBudgetPool>>,
     settled: bool,
@@ -409,6 +413,9 @@ impl Drop for PreFlightReservation {
             breaker.release_unsettled_fields(
                 self.reserved_cost_micro_usd,
                 self.reserved_tokens,
+                self.had_loop_update,
+                self.prev_last_tool_turn.take(),
+                self.prev_loop_streak,
                 pool_res,
                 pool,
             );
@@ -595,17 +602,37 @@ impl SessionBreakerState {
         req_body: &[u8],
         pricing: &ModelPricingTable,
     ) -> Result<PreFlightReservation, Box<PreFlightRejection>> {
+        self.pre_flight_check_and_reserve_with_detail_and_model(req_body, pricing, None)
+    }
+
+    /// Detailed pre-flight reservation using an explicit post-`model_override` model name
+    /// when configured (e.g., `claude-bridge` routing Claude Code requests to Ollama/OpenAI).
+    pub(crate) fn pre_flight_check_and_reserve_with_detail_and_model(
+        self: &Arc<Self>,
+        req_body: &[u8],
+        pricing: &ModelPricingTable,
+        model_override: Option<&str>,
+    ) -> Result<PreFlightReservation, Box<PreFlightRejection>> {
         let parsed = serde_json::from_slice::<Value>(req_body).ok();
-        let model = parsed
-            .as_ref()
-            .and_then(|v| v.get("model").and_then(|m| m.as_str()))
-            .unwrap_or("default")
-            .to_string();
+        let model = model_override
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                parsed
+                    .as_ref()
+                    .and_then(|v| v.get("model").and_then(|m| m.as_str()))
+                    .unwrap_or("default")
+                    .to_string()
+            });
         let tool_turn = parsed
             .as_ref()
             .and_then(extract_latest_tool_turn_fingerprint);
 
-        let est_in = ((req_body.len() / 4) as u64).max(1);
+        let est_in = parsed
+            .as_ref()
+            .map(crate::dlp::estimate_json_tokens_excluding_images)
+            .unwrap_or_else(|| ((req_body.len() / 4) as u64).max(1));
         let requested_max_output = parsed.as_ref().and_then(|v| {
             v.get("max_completion_tokens")
                 .or_else(|| v.get("max_output_tokens"))
@@ -680,27 +707,30 @@ impl SessionBreakerState {
             }
         }
 
-        if g.policy.max_identical_loop_streak > 0 {
+        let pending_loop_update: Option<(Option<String>, u32)> = if g.policy.max_identical_loop_streak > 0 {
             if let Some(ref turn) = tool_turn {
-                if g.last_tool_turn.as_ref() == Some(&turn.signature) {
-                    g.loop_streak = g.loop_streak.saturating_add(1);
+                let next_streak = if g.last_tool_turn.as_ref() == Some(&turn.signature) {
+                    g.loop_streak.saturating_add(1)
                 } else {
+                    1
+                };
+                if next_streak >= g.policy.max_identical_loop_streak {
                     g.last_tool_turn = Some(turn.signature.clone());
-                    g.loop_streak = 1;
-                }
-                if g.loop_streak >= g.policy.max_identical_loop_streak {
+                    g.loop_streak = next_streak;
                     let reason = CircuitTripReason::LoopDetected {
-                        streak: g.loop_streak,
+                        streak: next_streak,
                         threshold: g.policy.max_identical_loop_streak,
                         tool_signature: turn.display_name.clone(),
                     };
                     return Err(make_trip_err(&mut g, reason, true, None, None));
                 }
+                Some((Some(turn.signature.clone()), next_streak))
             } else {
-                g.last_tool_turn = None;
-                g.loop_streak = 0;
+                Some((None, 0))
             }
-        }
+        } else {
+            None
+        };
 
         let cur_tokens = g
             .input_tokens
@@ -774,6 +804,15 @@ impl SessionBreakerState {
             None
         };
 
+        let (had_loop_update, prev_last_tool_turn, prev_loop_streak) =
+            if let Some((next_turn, next_streak)) = pending_loop_update {
+                let prev_turn = std::mem::replace(&mut g.last_tool_turn, next_turn);
+                let prev_streak = std::mem::replace(&mut g.loop_streak, next_streak);
+                (true, prev_turn, prev_streak)
+            } else {
+                (false, None, 0)
+            };
+
         g.requests = g.requests.saturating_add(1);
         g.inflight_tokens = g.inflight_tokens.saturating_add(est_tokens);
         g.inflight_cost_micro_usd = g.inflight_cost_micro_usd.saturating_add(est_cost);
@@ -784,6 +823,10 @@ impl SessionBreakerState {
             reserved_cost_micro_usd: est_cost,
             reserved_tokens: est_tokens,
             pool_reservation,
+            est_input_tokens: est_in,
+            had_loop_update,
+            prev_last_tool_turn,
+            prev_loop_streak,
             breaker: Some(Arc::clone(self)),
             shared_pool,
             settled: false,
@@ -804,10 +847,21 @@ impl SessionBreakerState {
     /// disconnected early before any usage tokens were reported.
     pub fn settle_reservation_with_floor(
         &self,
+        res: PreFlightReservation,
+        usage: &UsageReport,
+        pricing: &ModelPricingTable,
+        charge_preflight_on_zero: bool,
+    ) -> Option<EgressGuardEvent> {
+        self.settle_reservation_with_stream_bytes(res, usage, pricing, charge_preflight_on_zero, 0)
+    }
+
+    pub(crate) fn settle_reservation_with_stream_bytes(
+        &self,
         mut res: PreFlightReservation,
         usage: &UsageReport,
         pricing: &ModelPricingTable,
         charge_preflight_on_zero: bool,
+        observed_stream_bytes: u64,
     ) -> Option<EgressGuardEvent> {
         res.settled = true;
         res.breaker = None;
@@ -821,14 +875,27 @@ impl SessionBreakerState {
         };
         let reported_tokens = usage.total_tokens();
         let use_preflight_floor = charge_preflight_on_zero && reported_tokens == 0;
-        let (actual_tokens, actual_cost, add_input, add_output, add_cached) = if use_preflight_floor {
-            (
-                res.reserved_tokens,
-                res.reserved_cost_micro_usd,
-                res.reserved_tokens,
-                0,
-                0,
-            )
+        let (actual_tokens, actual_cost, add_input, add_output, add_cached) = if use_preflight_floor
+        {
+            if observed_stream_bytes > 0 {
+                let est_out = (observed_stream_bytes / 4).max(1);
+                let byte_cost =
+                    pricing.compute_cost_micro_usd(model_name, res.est_input_tokens, est_out, 0);
+                let byte_tokens = res.est_input_tokens.saturating_add(est_out);
+                let actual_tokens = res.reserved_tokens.max(byte_tokens);
+                let actual_cost = res.reserved_cost_micro_usd.max(byte_cost);
+                let add_in = res.est_input_tokens.min(actual_tokens);
+                let add_out = actual_tokens.saturating_sub(add_in);
+                (actual_tokens, actual_cost, add_in, add_out, 0)
+            } else {
+                (
+                    res.reserved_tokens,
+                    res.reserved_cost_micro_usd,
+                    res.reserved_tokens,
+                    0,
+                    0,
+                )
+            }
         } else if reported_tokens > 0 {
             let cost = pricing.compute_cost_micro_usd(
                 model_name,
@@ -920,15 +987,22 @@ impl SessionBreakerState {
         self.release_unsettled_fields(
             res.reserved_cost_micro_usd,
             res.reserved_tokens,
+            res.had_loop_update,
+            res.prev_last_tool_turn.take(),
+            res.prev_loop_streak,
             pool_res,
             pool,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn release_unsettled_fields(
         &self,
         reserved_cost_micro_usd: u64,
         reserved_tokens: u64,
+        had_loop_update: bool,
+        prev_last_tool_turn: Option<String>,
+        prev_loop_streak: u32,
         pool_reservation: Option<PoolReservation>,
         shared_pool: Option<Arc<SharedBudgetPool>>,
     ) {
@@ -939,6 +1013,10 @@ impl SessionBreakerState {
         g.inflight_cost_micro_usd = g
             .inflight_cost_micro_usd
             .saturating_sub(reserved_cost_micro_usd);
+        if had_loop_update && g.tripped.is_none() {
+            g.last_tool_turn = prev_last_tool_turn;
+            g.loop_streak = prev_loop_streak;
+        }
         drop(g);
 
         if let (Some(ref pool), Some(pool_res)) = (pool, pool_reservation) {
@@ -965,6 +1043,10 @@ impl SessionBreakerState {
 /// Automatically injects `stream_options.include_usage = true` for streaming OpenAI Chat
 /// Completions calls when budget accounting is enabled so upstream reports final token usage.
 pub fn maybe_inject_openai_include_usage(domain: &str, path: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let lower_domain = domain.trim().to_ascii_lowercase();
+    if lower_domain == "api.mistral.ai" || lower_domain.ends_with(".mistral.ai") {
+        return None;
+    }
     let clean_path = path.split(['?', '#']).next().unwrap_or(path).trim_end_matches('/');
     let is_openai_chat = (domain.eq_ignore_ascii_case("api.openai.com")
         && clean_path.contains("/chat/completions"))
@@ -1341,6 +1423,7 @@ fn extract_latest_tool_turn_fingerprint(req: &Value) -> Option<ToolTurnFingerpri
 #[derive(Debug, Default)]
 pub struct UsageAccumulator {
     report: UsageReport,
+    observed_bytes: u64,
     inclusive_input_max: u64,
     inclusive_cached_max: u64,
     anthropic_input_max: u64,
@@ -1357,6 +1440,10 @@ impl UsageAccumulator {
 
     pub fn into_report(self) -> UsageReport {
         self.report
+    }
+
+    pub(crate) fn into_report_with_bytes(self) -> (UsageReport, u64) {
+        (self.report, self.observed_bytes)
     }
 
     fn refresh_input_totals(&mut self) {
@@ -1495,6 +1582,7 @@ impl UsageAccumulator {
         if body.is_empty() {
             return;
         }
+        self.observed_bytes = self.observed_bytes.saturating_add(body.len() as u64);
         if let Ok(val) = serde_json::from_slice::<Value>(body) {
             self.observe_json(&val);
             return;
@@ -1667,6 +1755,7 @@ pub struct StreamingUsageTap {
     line_buf: Vec<u8>,
     discard_until_newline: bool,
     json_buf: Vec<u8>,
+    observed_bytes: u64,
     accumulator: UsageAccumulator,
 }
 
@@ -1682,6 +1771,7 @@ impl StreamingUsageTap {
             line_buf: Vec::new(),
             discard_until_newline: false,
             json_buf: Vec::new(),
+            observed_bytes: 0,
             accumulator: UsageAccumulator::new(),
         }
     }
@@ -1698,6 +1788,7 @@ impl StreamingUsageTap {
         if decoded.is_empty() {
             return;
         }
+        self.observed_bytes = self.observed_bytes.saturating_add(decoded.len() as u64);
         if self.is_sse {
             let mut slice = decoded.as_slice();
             if self.discard_until_newline {
@@ -1732,7 +1823,11 @@ impl StreamingUsageTap {
         }
     }
 
-    pub fn finish(mut self) -> UsageReport {
+    pub fn finish(self) -> UsageReport {
+        self.finish_with_bytes().0
+    }
+
+    pub(crate) fn finish_with_bytes(mut self) -> (UsageReport, u64) {
         if self.is_sse && !self.line_buf.is_empty() {
             let s = String::from_utf8_lossy(&self.line_buf);
             if let Some(rest) = s.trim_end_matches(['\r', '\n']).strip_prefix("data:") {
@@ -1746,7 +1841,7 @@ impl StreamingUsageTap {
         } else if !self.is_sse && !self.json_buf.is_empty() {
             self.accumulator.observe_body_bytes(&self.json_buf);
         }
-        self.accumulator.into_report()
+        (self.accumulator.into_report(), self.observed_bytes)
     }
 }
 
@@ -2080,7 +2175,16 @@ mod tests {
         .unwrap();
         for _ in 0..2 {
             let res = breaker.pre_flight_check_and_reserve(&same_body, &pricing).unwrap();
-            breaker.cancel_reservation(res);
+            breaker.settle_reservation(
+                res,
+                &UsageReport {
+                    model: "claude-sonnet-4-5".to_string(),
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    cached_input_tokens: 0,
+                },
+                &pricing,
+            );
         }
         let err = breaker
             .pre_flight_check_and_reserve(&same_body, &pricing)
@@ -2149,5 +2253,122 @@ mod tests {
         let out = dec_ok.push(b"5\r\nhello\r\n0\r\nX-Ok: 1\r\n\r\n").unwrap();
         assert_eq!(out, b"hello");
         assert!(dec_ok.is_done());
+    }
+
+    #[test]
+    fn p1_17_cancel_reservation_restores_loop_streak_skips_mistral_and_image_tokens() {
+        let pricing = ModelPricingTable::new();
+        let breaker = Arc::new(SessionBreakerState::new(
+            "org_502",
+            "agent_502",
+            BudgetPolicy {
+                max_tokens: None,
+                max_cost_micro_usd: None,
+                max_requests: None,
+                max_identical_loop_streak: 4,
+            },
+            None,
+            None,
+        ));
+        let failing_turn = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{ "type": "tool_use", "id": "tu_1", "name": "bash", "input": {"cmd":"x"} }]
+                },
+                {
+                    "role": "user",
+                    "content": [{ "type": "tool_result", "tool_use_id": "tu_1", "is_error": true, "content": "error: timeout" }]
+                }
+            ]
+        }))
+        .unwrap();
+
+        // 5 transient 502 cancellations must NOT trip LoopDetected.
+        for i in 0..5 {
+            let res = breaker
+                .pre_flight_check_and_reserve(&failing_turn, &pricing)
+                .unwrap_or_else(|e| panic!("transient 502 retry {i} should not trip: {e:?}"));
+            breaker.cancel_reservation(res);
+        }
+        assert!(breaker.snapshot(0, 0).tripped.is_none());
+
+        // 3 settled turns + 4th attempt DO trip LoopDetected.
+        for _ in 0..3 {
+            let res = breaker
+                .pre_flight_check_and_reserve(&failing_turn, &pricing)
+                .unwrap();
+            breaker.settle_reservation(res, &UsageReport::default(), &pricing);
+        }
+        let tripped = breaker
+            .pre_flight_check_and_reserve(&failing_turn, &pricing)
+            .unwrap_err();
+        assert!(matches!(tripped.0, CircuitTripReason::LoopDetected { streak: 4, .. }));
+
+        // Mistral endpoints must skip stream_options.include_usage injection.
+        assert!(maybe_inject_openai_include_usage(
+            "api.mistral.ai",
+            "/v1/chat/completions",
+            br#"{"model":"mistral-large-latest","stream":true}"#,
+        )
+        .is_none());
+
+        // Pre-flight image token estimation must not charge raw base64 byte length / 4.
+        let big_b64 = "A".repeat(400_000);
+        let img_req = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Describe" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": big_b64 } }
+                ]
+            }]
+        }))
+        .unwrap();
+        let img_breaker = Arc::new(SessionBreakerState::new(
+            "org_img",
+            "agent_img",
+            BudgetPolicy::default(),
+            None,
+            None,
+        ));
+        let img_res = img_breaker
+            .pre_flight_check_and_reserve(&img_req, &pricing)
+            .unwrap();
+        assert!(
+            img_res.reserved_tokens < 5_000,
+            "expected ~1500 image tokens, got {}",
+            img_res.reserved_tokens
+        );
+        img_breaker.cancel_reservation(img_res);
+
+        // Conservative byte-based fallback settles > $0 when 200 OK stream omits usage.
+        let fb_breaker = Arc::new(SessionBreakerState::new(
+            "org_fb",
+            "agent_fb",
+            BudgetPolicy::default(),
+            None,
+            None,
+        ));
+        let fb_res = fb_breaker
+            .pre_flight_check_and_reserve(
+                br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+                &pricing,
+            )
+            .unwrap();
+        fb_breaker.settle_reservation_with_stream_bytes(
+            fb_res,
+            &UsageReport::default(),
+            &pricing,
+            true,
+            20_000,
+        );
+        let snap = fb_breaker.snapshot(0, 0);
+        assert!(
+            snap.cost_micro_usd > 0 && snap.output_tokens >= 5_000,
+            "{snap:?}"
+        );
     }
 }

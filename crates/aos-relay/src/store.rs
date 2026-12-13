@@ -18,6 +18,10 @@ use uuid::Uuid;
 
 const WS_TICKET_TTL_MS: i64 = 30_000;
 const DEFAULT_PAIR_TTL_SECS: i64 = 300;
+const MAX_PENDING_PAIRINGS_PER_ORG: usize = 64;
+const MAX_PENDING_PAIRINGS_TOTAL: usize = 1024;
+const MAX_WS_TICKETS_PER_ORG: usize = 512;
+const MAX_WS_TICKETS_TOTAL: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedDeviceRecord {
@@ -355,6 +359,37 @@ impl RelayStore {
 
         self.with_state_mut(|state| {
             state.pending_pairings.retain(|p| p.expires_at_ms > now);
+            while state
+                .pending_pairings
+                .iter()
+                .filter(|p| p.org_id == org_id)
+                .count()
+                >= MAX_PENDING_PAIRINGS_PER_ORG
+            {
+                if let Some((idx, _)) = state
+                    .pending_pairings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.org_id == org_id)
+                    .min_by_key(|(_, p)| p.created_at_ms)
+                {
+                    state.pending_pairings.remove(idx);
+                } else {
+                    break;
+                }
+            }
+            while state.pending_pairings.len() >= MAX_PENDING_PAIRINGS_TOTAL {
+                if let Some((idx, _)) = state
+                    .pending_pairings
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, p)| p.created_at_ms)
+                {
+                    state.pending_pairings.remove(idx);
+                } else {
+                    break;
+                }
+            }
             let host = state
                 .devices
                 .iter()
@@ -645,7 +680,20 @@ impl RelayStore {
                 .iter_mut()
                 .find(|s| s.org_id == org_id && s.session_id == session_id)
             {
-                existing.host_device_id = req.host_device_id;
+                if existing.status == SessionStatus::Ended {
+                    bail!(
+                        "SESSION_ENDED: session '{}' has already ended and cannot be resurrected",
+                        session_id
+                    );
+                }
+                if existing.host_device_id != req.host_device_id {
+                    bail!(
+                        "SESSION_HOST_MISMATCH: session '{}' is owned by host device '{}', refusing overwrite by '{}'",
+                        session_id,
+                        existing.host_device_id,
+                        req.host_device_id
+                    );
+                }
                 existing.host_name = req.host_name;
                 existing.agent_kind = req.agent_kind;
                 existing.project_name = req.project_name;
@@ -844,8 +892,52 @@ impl RelayStore {
         };
         let mut tickets = self.tickets.write().await;
         tickets.retain(|_, v| v.expires_at_ms > now);
+        while tickets.values().filter(|v| v.org_id == org_id).count() >= MAX_WS_TICKETS_PER_ORG {
+            let Some(evict_key) = tickets
+                .iter()
+                .filter(|(_, v)| v.org_id == org_id)
+                .min_by_key(|(_, v)| v.expires_at_ms)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            tickets.remove(&evict_key);
+        }
+        while tickets.len() >= MAX_WS_TICKETS_TOTAL {
+            let Some(evict_key) = tickets
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at_ms)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            tickets.remove(&evict_key);
+        }
         tickets.insert(rec.ticket.clone(), rec.clone());
         Ok(rec)
+    }
+
+    pub async fn purge_org(&self, org_id: &str) -> Result<(usize, usize, usize)> {
+        let counts = self
+            .with_state_mut(|state| {
+                let d_before = state.devices.len();
+                state.devices.retain(|d| d.org_id != org_id);
+                let p_before = state.pending_pairings.len();
+                state.pending_pairings.retain(|p| p.org_id != org_id);
+                let s_before = state.sessions.len();
+                state.sessions.retain(|s| s.org_id != org_id);
+                Ok((
+                    d_before - state.devices.len(),
+                    p_before - state.pending_pairings.len(),
+                    s_before - state.sessions.len(),
+                ))
+            })
+            .await?;
+        self.tickets
+            .write()
+            .await
+            .retain(|_, t| t.org_id != org_id);
+        Ok(counts)
     }
 
     pub async fn consume_ws_ticket(&self, ticket: &str) -> Option<WsTicketRecord> {
@@ -872,5 +964,182 @@ impl RelayStore {
                 && s.status != SessionStatus::Ended
         });
         (device_ok && session_ok).then_some(record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{device_register_pop_transcript, DeviceIdentityKey};
+
+    async fn register_test_device(store: &RelayStore, org: &str, name: &str) -> String {
+        let key = DeviceIdentityKey::generate().unwrap();
+        let dev_id = key.device_id();
+        let tr = device_register_pop_transcript(org, &dev_id, &key.public_key_sec1());
+        let sig = B64.encode(key.sign(&tr).unwrap());
+        let rec = store
+            .register_device_with_pop(
+                org,
+                RelayPlanTier::Pro,
+                name,
+                "linux",
+                &key.public_key_b64(),
+                None,
+                Some(&sig),
+                None,
+            )
+            .await
+            .unwrap();
+        rec.device_id
+    }
+
+    #[tokio::test]
+    async fn p1_15_upsert_session_blocks_host_hijack_and_ended_resurrection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RelayStore::new(tmp.path());
+        let d1 = register_test_device(&store, "org1", "host-1").await;
+
+        let d2_key = DeviceIdentityKey::generate().unwrap();
+        let d2_id = d2_key.device_id();
+        let root_key = DeviceIdentityKey::generate().unwrap();
+        let root_id = root_key.device_id();
+        let r_tr = device_register_pop_transcript("org1", &root_id, &root_key.public_key_sec1());
+        let r_sig = B64.encode(root_key.sign(&r_tr).unwrap());
+        // Register in a separate org or endorse d2 with d1? Let's test via store state or endorsement.
+        let _ = (d2_id, r_sig);
+
+        let sess = store
+            .upsert_session(
+                "org1",
+                RelayPlanTier::Pro,
+                UpsertSessionRequest {
+                    session_id: Some("sess-fixed".to_string()),
+                    host_device_id: d1.clone(),
+                    host_name: "h1".to_string(),
+                    agent_kind: "cli".to_string(),
+                    project_name: "proj".to_string(),
+                    git_branch: None,
+                    mode: SessionMode::Pty,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sess.host_device_id, d1);
+
+        // Add second active device directly to test host hijack rejection cleanly
+        let d2_cert_dummy = DeviceTrustCert::issue(
+            &root_key,
+            "org1",
+            "d2",
+            &d2_key.public_key_sec1(),
+        )
+        .unwrap();
+        let _ = d2_cert_dummy;
+        store
+            .with_state_mut(|st| {
+                st.devices.push(PairedDeviceRecord {
+                    org_id: "org1".to_string(),
+                    device_id: d2_key.device_id(),
+                    name: "host-2".to_string(),
+                    platform: "linux".to_string(),
+                    pubkey_sec1_b64: d2_key.public_key_b64(),
+                    fingerprint: "fp2".to_string(),
+                    trust_cert: None,
+                    is_root: false,
+                    created_at_ms: 1,
+                    last_seen_ms: 1,
+                    revoked_at_ms: None,
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let hijack_err = store
+            .upsert_session(
+                "org1",
+                RelayPlanTier::Pro,
+                UpsertSessionRequest {
+                    session_id: Some("sess-fixed".to_string()),
+                    host_device_id: d2_key.device_id(),
+                    host_name: "evil".to_string(),
+                    agent_kind: "cli".to_string(),
+                    project_name: "proj".to_string(),
+                    git_branch: None,
+                    mode: SessionMode::Pty,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            hijack_err.to_string().contains("SESSION_HOST_MISMATCH"),
+            "{hijack_err}"
+        );
+
+        assert!(store.end_session("org1", "sess-fixed").await.unwrap());
+        let res_err = store
+            .upsert_session(
+                "org1",
+                RelayPlanTier::Pro,
+                UpsertSessionRequest {
+                    session_id: Some("sess-fixed".to_string()),
+                    host_device_id: d1.clone(),
+                    host_name: "h1".to_string(),
+                    agent_kind: "cli".to_string(),
+                    project_name: "proj".to_string(),
+                    git_branch: None,
+                    mode: SessionMode::Pty,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(res_err.to_string().contains("SESSION_ENDED"), "{res_err}");
+    }
+
+    #[tokio::test]
+    async fn p1_15_caps_pending_pairings_and_ws_tickets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RelayStore::new(tmp.path());
+        let d1 = register_test_device(&store, "org-cap", "host").await;
+        let nonce_sha = hex::encode(Sha256::digest(b"nonce"));
+        for _ in 0..(MAX_PENDING_PAIRINGS_PER_ORG + 5) {
+            store
+                .start_pairing("org-cap", &d1, &nonce_sha, None)
+                .await
+                .unwrap();
+        }
+        let pairings_len = store.state.read().await.pending_pairings.len();
+        assert_eq!(pairings_len, MAX_PENDING_PAIRINGS_PER_ORG);
+
+        store
+            .upsert_session(
+                "org-cap",
+                RelayPlanTier::Pro,
+                UpsertSessionRequest {
+                    session_id: Some("s-cap".to_string()),
+                    host_device_id: d1.clone(),
+                    host_name: "h".to_string(),
+                    agent_kind: "cli".to_string(),
+                    project_name: "p".to_string(),
+                    git_branch: None,
+                    mode: SessionMode::Pty,
+                },
+            )
+            .await
+            .unwrap();
+        for _ in 0..(MAX_WS_TICKETS_PER_ORG + 5) {
+            store
+                .issue_ws_ticket(
+                    "org-cap",
+                    RelayPlanTier::Pro,
+                    "s-cap",
+                    &d1,
+                    RelayRole::Host,
+                    SessionAccessMode::Interact,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.tickets.read().await.len(), MAX_WS_TICKETS_PER_ORG);
     }
 }

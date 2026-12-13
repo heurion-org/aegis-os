@@ -78,6 +78,7 @@ pub const CREDENTIAL_MARKERS: &[&str] = &[
     "/.orbstack/",
     "/.colima/",
     "/.lima/",
+    "antigravity-oauth-token",
 ];
 
 pub const PROTECTED_CLIENT_CONFIG_MARKERS: &[&str] = &[
@@ -197,6 +198,12 @@ mod tests {
         assert!(contains_credential_marker("/Users/alice/.AWS/credentials"));
         assert!(contains_credential_marker("/Library/KEYCHAINS/login.keychain-db"));
         assert!(contains_credential_marker(r"C:\Users\alice\.ssh\id_ed25519"));
+        assert!(contains_credential_marker(
+            "/Users/alice/.gemini/antigravity-cli/antigravity-oauth-token"
+        ));
+        assert!(contains_credential_marker(
+            "~/.GEMINI/ANTIGRAVITY-OAUTH-TOKEN"
+        ));
 
         assert!(contains_protected_client_config_marker(
             "/Users/alice/.GEMINI/config/hooks.json"

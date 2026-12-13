@@ -469,6 +469,19 @@ impl AegisIpcBus {
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
+                    if let Some(ref pid) = parent_task_id {
+                        let tasks = self.tasks.read().await;
+                        let Some(parent) = tasks.get(pid) else {
+                            bail!("Parent A2A task '{}' not found", pid);
+                        };
+                        if parent.org_id != envelope.org_id {
+                            bail!(
+                                "Parent A2A task '{}' not found in organization '{}'",
+                                pid,
+                                envelope.org_id
+                            );
+                        }
+                    }
                     let depends_on = envelope
                         .payload
                         .get("depends_on")
@@ -848,6 +861,7 @@ impl AegisIpcBus {
                 timestamp_ms: now_ms,
             });
             let updated_root = t.clone();
+            let root_org_id = updated_root.org_id.clone();
 
             if state == A2ATaskState::Canceled {
                 let mut queue = vec![task_id.to_string()];
@@ -855,7 +869,8 @@ impl AegisIpcBus {
                     let child_ids: Vec<String> = tasks
                         .values()
                         .filter(|c| {
-                            c.parent_task_id.as_deref() == Some(parent_id.as_str())
+                            c.org_id == root_org_id
+                                && c.parent_task_id.as_deref() == Some(parent_id.as_str())
                                 && !c.state.is_terminal()
                         })
                         .map(|c| c.id.clone())
@@ -960,16 +975,48 @@ impl AegisIpcBus {
         Ok(changed)
     }
 
-    /// Returns all direct and transitive subtasks (`parent_task_id`) of `root_task_id`.
+    /// Returns all direct and transitive subtasks (`parent_task_id`) of `root_task_id`,
+    /// strictly scoped to `root_task_id`'s organization.
     pub async fn list_subtasks(&self, root_task_id: &str) -> anyhow::Result<Vec<A2ATask>> {
         let _state = self.state_guard().await;
         self.reload_from_disk().await;
         let tasks = self.tasks.read().await;
+        let Some(root_org_id) = tasks.get(root_task_id).map(|t| t.org_id.clone()) else {
+            return Ok(Vec::new());
+        };
+        Ok(Self::collect_subtasks_for_org(&tasks, &root_org_id, root_task_id))
+    }
+
+    /// Returns all direct and transitive subtasks (`parent_task_id`) of `root_task_id`
+    /// belonging to `org_id`. Returns an empty list if `root_task_id` does not exist in `org_id`.
+    pub async fn list_subtasks_for_org(
+        &self,
+        org_id: &str,
+        root_task_id: &str,
+    ) -> anyhow::Result<Vec<A2ATask>> {
+        let _state = self.state_guard().await;
+        self.reload_from_disk().await;
+        let tasks = self.tasks.read().await;
+        let Some(root) = tasks.get(root_task_id) else {
+            return Ok(Vec::new());
+        };
+        if root.org_id != org_id {
+            return Ok(Vec::new());
+        }
+        Ok(Self::collect_subtasks_for_org(&tasks, org_id, root_task_id))
+    }
+
+    fn collect_subtasks_for_org(
+        tasks: &HashMap<String, A2ATask>,
+        org_id: &str,
+        root_task_id: &str,
+    ) -> Vec<A2ATask> {
         let mut out = Vec::new();
         let mut queue = vec![root_task_id.to_string()];
         while let Some(pid) = queue.pop() {
             for t in tasks.values() {
-                if t.parent_task_id.as_deref() == Some(pid.as_str())
+                if t.org_id == org_id
+                    && t.parent_task_id.as_deref() == Some(pid.as_str())
                     && !out.iter().any(|existing: &A2ATask| existing.id == t.id)
                 {
                     queue.push(t.id.clone());
@@ -978,7 +1025,7 @@ impl AegisIpcBus {
             }
         }
         out.sort_by_key(|a| a.created_at_ms);
-        Ok(out)
+        out
     }
 
     /// Records or removes file claim globs on `task_id`.
@@ -3161,6 +3208,131 @@ mod tests {
         assert!(
             !bus.msg_index.read().await.contains_key("bcast-prune-me-bob"),
             "evicted fanout entry must be pruned from msg_index"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_org_parent_task_id_and_subtasks_are_isolated() {
+        let bus = AegisIpcBus::new();
+        let victim_a = AgentIdentity::new("org-victim", "lead", "Lead");
+        let victim_b = AgentIdentity::new("org-victim", "worker", "Worker");
+        let evil_a = AgentIdentity::new("org-evil", "lead", "Lead");
+        let evil_b = AgentIdentity::new("org-evil", "worker", "Worker");
+
+        for p in [&victim_a, &victim_b, &evil_a, &evil_b] {
+            bus.register_peer(p, vec!["*".to_string()]).await.unwrap();
+        }
+
+        let victim_root = bus
+            .send(IpcEnvelope {
+                msg_id: "task-victim-root".to_string(),
+                org_id: "org-victim".to_string(),
+                from_agent: "lead".to_string(),
+                to_target: "worker".to_string(),
+                kind: IpcKind::TaskRequest { timeout_secs: None },
+                subject: "Victim root".to_string(),
+                payload: json!({}),
+                attachments: vec![],
+                status: MessageDeliveryStatus::Unread,
+                created_at_ms: 0,
+            })
+            .await
+            .unwrap();
+
+        // Cross-org parent_task_id must be rejected on task creation.
+        let cross_err = bus
+            .send(IpcEnvelope {
+                msg_id: "task-evil-child".to_string(),
+                org_id: "org-evil".to_string(),
+                from_agent: "lead".to_string(),
+                to_target: "worker".to_string(),
+                kind: IpcKind::TaskRequest { timeout_secs: None },
+                subject: "Hijack parent".to_string(),
+                payload: json!({ "parent_task_id": victim_root.msg_id }),
+                attachments: vec![],
+                status: MessageDeliveryStatus::Unread,
+                created_at_ms: 0,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            cross_err.to_string().contains("not found"),
+            "expected cross-org parent denial, got: {cross_err}"
+        );
+
+        // Nonexistent parent_task_id must also be rejected.
+        let missing_err = bus
+            .send(IpcEnvelope {
+                msg_id: "task-evil-missing".to_string(),
+                org_id: "org-evil".to_string(),
+                from_agent: "lead".to_string(),
+                to_target: "worker".to_string(),
+                kind: IpcKind::TaskRequest { timeout_secs: None },
+                subject: "Missing parent".to_string(),
+                payload: json!({ "parent_task_id": "nonexistent-parent" }),
+                attachments: vec![],
+                status: MessageDeliveryStatus::Unread,
+                created_at_ms: 0,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            missing_err.to_string().contains("not found"),
+            "expected missing parent denial, got: {missing_err}"
+        );
+
+        // Even if a cross-org child somehow existed in persisted state, list_subtasks /
+        // list_subtasks_for_org / cancel cascade must strictly filter by org_id.
+        bus.tasks.write().await.insert(
+            "task-tampered-cross".to_string(),
+            A2ATask {
+                id: "task-tampered-cross".to_string(),
+                context_id: "ctx-tampered".to_string(),
+                org_id: "org-evil".to_string(),
+                from_agent: "org-evil/lead".to_string(),
+                to_agent: "org-evil/worker".to_string(),
+                subject: "Tampered".to_string(),
+                state: A2ATaskState::Submitted,
+                parts: vec![],
+                artifacts: vec![],
+                history: vec![],
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                failure_kind: None,
+                stale: false,
+                revision: 0,
+                parent_task_id: Some("task-victim-root".to_string()),
+                depends_on: vec![],
+                workspace_id: None,
+                claimed_paths: vec![],
+                lease_ids: vec![],
+            },
+        );
+        assert!(bus
+            .list_subtasks("task-victim-root")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(bus
+            .list_subtasks_for_org("org-evil", "task-victim-root")
+            .await
+            .unwrap()
+            .is_empty());
+
+        bus.update_task_state(
+            &victim_a,
+            "task-victim-root",
+            A2ATaskState::Canceled,
+            Some("abort".to_string()),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let cross_after = bus.get_task("task-tampered-cross").await.unwrap().unwrap();
+        assert_eq!(
+            cross_after.state,
+            A2ATaskState::Submitted,
+            "cancel cascade must never cross org boundaries"
         );
     }
 }

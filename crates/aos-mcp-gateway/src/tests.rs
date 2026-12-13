@@ -3064,7 +3064,9 @@ async fn test_fs_export_file_zero_copy_pdf_and_security_guards() {
         .unwrap();
 
     let pdf_bytes: Vec<u8> = b"%PDF-1.5\n%\x93\x8c\x8b\x9e\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n".to_vec();
-    let tmp_pdf = env.sandbox.config().agent_home_dir.join("main.pdf");
+    let tmp_dir = env.sandbox.config().agent_home_dir.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let tmp_pdf = tmp_dir.join("main.pdf");
     std::fs::write(&tmp_pdf, &pdf_bytes).unwrap();
     let dst_pdf = std::fs::canonicalize(&repo_b).unwrap().join("paper/main.pdf");
 
@@ -3702,8 +3704,9 @@ async fn test_binary_org_artifact_source_path_dest_path_and_base64_roundtrip() {
     // 2. Large (>32 KiB) binary PNG in $TMPDIR published via `source_path` and fetched via `dest_path`
     let mut large_png = b"\x89PNG\r\n\x1a\n".to_vec();
     large_png.extend(vec![0xffu8; 40_000]);
-    std::fs::write(pub_env.sandbox.config().agent_home_dir.join("chart.png"), &large_png)
-        .unwrap();
+    let pub_tmp = pub_env.sandbox.config().agent_home_dir.join("tmp");
+    std::fs::create_dir_all(&pub_tmp).unwrap();
+    std::fs::write(pub_tmp.join("chart.png"), &large_png).unwrap();
 
     let meta = kernel
         .call_tool(
@@ -4884,6 +4887,7 @@ Path("reports/out.json").write_text(json.dumps({"helper": "v1-ok", "leaked": lea
                 registry_mode: aos_egress::RegistryMode::Off,
                 registry_git_config: None,
                 registry_proxy_task: None,
+                bg_pids: tokio::sync::RwLock::new(std::collections::HashSet::new()),
             },
         )
         .await;
@@ -6439,6 +6443,7 @@ async fn mcp_ui_hub_and_registry_install_env_remove_routes_enforce_auth_and_work
     assert_eq!(reg_after["candidates"][0]["already_installed"], true);
 
     // 6. Stdio install with `env_vars` Vault-seals secret and `/v1/mcp/env` updates it without leaking value.
+    kernel.mcp_registry.set_disable_public_registry(false).await.unwrap();
     let (stdio_head, stdio_json) = raw_http(
         addr,
         "POST",

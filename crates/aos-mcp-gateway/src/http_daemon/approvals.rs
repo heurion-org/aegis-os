@@ -228,6 +228,20 @@ pub(super) async fn post_leases_revoke(
         .into_iter()
         .find(|l| l.lease_id == lease_id);
     if let Some(lease) = matching_lease {
+        let can_revoke_any_in_org = ctx.is_operator
+            || ctx.auth_mode == DaemonAuth::Disabled
+            || ctx.key_scope == Some(paas::TenantKeyScope::OrgAdmin);
+        if !can_revoke_any_in_org && lease.agent_id != ctx.agent_id {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({
+                    "error": format!(
+                        "Agent '{}' cannot revoke lease '{}' belonging to agent '{}'",
+                        ctx.agent_id, lease.lease_id, lease.agent_id
+                    )
+                }),
+            );
+        }
         let removed = k.policy.revoke_lease(lease_id).await.unwrap_or(false);
         let _ = k
             .recorder
@@ -620,5 +634,192 @@ pub(super) async fn post_approvals_simulate(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "error": e.to_string() }),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::DaemonAuth;
+    use crate::paas::TenantKeyScope;
+    use crate::AegisRuntimeKernel;
+    use aos_core::{AgentIdentity, LeaseGrant, LeaseKind};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn http_req(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let body_str = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut hdr_lines = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
+            addr.port()
+        );
+        for (k, v) in headers {
+            hdr_lines.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !body_str.is_empty() {
+            hdr_lines.push_str("Content-Type: application/json\r\n");
+            hdr_lines.push_str(&format!("Content-Length: {}\r\n", body_str.len()));
+        }
+        hdr_lines.push_str("\r\n");
+        hdr_lines.push_str(&body_str);
+        stream.write_all(hdr_lines.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed = serde_json::from_str(resp_body).unwrap_or(json!({ "raw": resp_body }));
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn p1_7_lease_revoke_enforces_agent_scope_and_allows_ui_cookie() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let kernel = Arc::new(
+            AegisRuntimeKernel::new(&tmp.path().join("rt"))
+                .await
+                .unwrap(),
+        );
+        let addr = kernel
+            .clone()
+            .start_http_daemon_with_auth("127.0.0.1:0", repo, DaemonAuth::Required)
+            .await
+            .unwrap();
+
+        let (k_agent_a, _) = kernel
+            .paas
+            .issue_api_key_with_scope_and_new_org_guard(
+                "org-lease",
+                "agent-a",
+                "Worker",
+                None,
+                TenantKeyScope::Agent,
+                "k-a",
+                false,
+            )
+            .await
+            .unwrap();
+        let (k_org_admin, _) = kernel
+            .paas
+            .issue_api_key_with_scope_and_new_org_guard(
+                "org-lease",
+                "admin-1",
+                "Admin",
+                None,
+                TenantKeyScope::OrgAdmin,
+                "k-admin",
+                false,
+            )
+            .await
+            .unwrap();
+
+        let make_lease = |id: &str, agent: &str| LeaseGrant {
+            lease_id: id.to_string(),
+            org_id: "org-lease".to_string(),
+            agent_id: agent.to_string(),
+            action_pattern: "workspace_commit".to_string(),
+            resource_pattern: "*".to_string(),
+            task_id: None,
+            kind: LeaseKind::Ttl,
+            created_at_ms: 1,
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + 600_000,
+            granted_by: "human".to_string(),
+        };
+        kernel
+            .policy
+            .grant_lease(make_lease("lease-b-1", "agent-b"))
+            .await
+            .unwrap();
+        kernel
+            .policy
+            .grant_lease(make_lease("lease-a-1", "agent-a"))
+            .await
+            .unwrap();
+        kernel
+            .policy
+            .grant_lease(make_lease("lease-b-2", "agent-b"))
+            .await
+            .unwrap();
+        kernel
+            .policy
+            .grant_lease(make_lease("lease-b-3", "agent-b"))
+            .await
+            .unwrap();
+
+        // 1. Agent key for agent-a cannot revoke agent-b's lease.
+        let auth_a = format!("Bearer {k_agent_a}");
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/v1/leases/revoke",
+            &[("Authorization", &auth_a)],
+            Some(json!({ "lease_id": "lease-b-1" })),
+        )
+        .await;
+        assert_eq!(st, 403, "{body}");
+
+        // 2. Agent key for agent-a CAN revoke its own lease.
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/v1/leases/revoke",
+            &[("Authorization", &auth_a)],
+            Some(json!({ "lease_id": "lease-a-1" })),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["status"], "revoked");
+
+        // 3. OrgAdmin key CAN revoke agent-b's lease in the same org.
+        let auth_admin = format!("Bearer {k_org_admin}");
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/v1/leases/revoke",
+            &[("Authorization", &auth_admin)],
+            Some(json!({ "lease_id": "lease-b-2" })),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+
+        // 4. Local UI cookie session can call GET /v1/approver and POST /v1/leases/revoke.
+        let boot = kernel.issue_mcp_ui_bootstrap_code(60).await;
+        let sid = kernel.redeem_mcp_ui_bootstrap_code(&boot).await.unwrap();
+        let cookie = format!("aegis_mcp_ui={sid}");
+        let (st, body) = http_req(
+            addr,
+            "GET",
+            "/v1/approver?org_id=org-lease",
+            &[("Cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/v1/leases/revoke",
+            &[("Cookie", &cookie)],
+            Some(json!({ "lease_id": "lease-b-3" })),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["status"], "revoked");
+        let _ = AgentIdentity::new("org-lease", "agent-a", "Worker");
     }
 }

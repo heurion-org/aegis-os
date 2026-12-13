@@ -128,9 +128,9 @@ pub(super) async fn resolve_http_target_and_headers(
         }
     }
 
-    // Always overwrite reserved `X-Aegis-*` provenance headers, and forward them only to internal/bundle servers (never `X-Aegis-Org-Id`).
+    // Always strip reserved `X-Aegis-*` provenance headers, and forward them only to TrustedInternal servers (never `X-Aegis-Org-Id`).
     headers.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("x-aegis-"));
-    if server.policy.trust_level == McpTrustLevel::TrustedInternal || server.bundle_id.is_some() {
+    if server.policy.trust_level == McpTrustLevel::TrustedInternal {
         if let Some(c) = ctx {
             if !c.agent_id.is_empty() {
                 crate::mcp_http::validate_header_kv("X-Aegis-Agent-Id", c.agent_id)?;

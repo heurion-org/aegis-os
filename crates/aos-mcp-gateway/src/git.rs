@@ -5,6 +5,8 @@ pub(crate) struct HostGitPlan {
     pub(crate) git_bin: PathBuf,
     pub(crate) host_root: PathBuf,
     pub(crate) repo_rel: Option<String>,
+    pub(crate) head_sha: String,
+    pub(crate) file_hashes: Vec<(String, String)>,
     pub(crate) paths: Vec<String>,
     pub(crate) shadow_paths: Vec<String>,
     pub(crate) auto_commit_shadow: bool,
@@ -714,6 +716,93 @@ pub(crate) fn resolve_git_repo_target_with_options(
     Ok((repo_canon, Some(clean_rel)))
 }
 
+pub(crate) fn read_host_git_head_sha(git_bin: &Path, host_root: &Path) -> anyhow::Result<String> {
+    if !host_root.join(".git").exists() {
+        return Ok("UNBORN".to_string());
+    }
+    let head_out = run_sanitized_host_git(
+        git_bin,
+        host_root,
+        &[],
+        &["rev-parse".to_string(), "--verify".to_string(), "HEAD".to_string()],
+    )?;
+    if head_out.status.success() {
+        Ok(String::from_utf8_lossy(&head_out.stdout).trim().to_string())
+    } else {
+        Ok("UNBORN".to_string())
+    }
+}
+
+pub(crate) fn verify_host_git_remote_url(
+    git_bin: &Path,
+    host_root: &Path,
+    remote: &str,
+    expected_url: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(expected) = expected_url else {
+        bail!(
+            "TOCTOU integrity error: missing pinned remote_url for remote '{}' in approved workspace_git plan",
+            remote
+        );
+    };
+    let url_out = run_sanitized_host_git(
+        git_bin,
+        host_root,
+        &[],
+        &[
+            "remote".to_string(),
+            "get-url".to_string(),
+            "--".to_string(),
+            remote.to_string(),
+        ],
+    )?;
+    if !url_out.status.success() {
+        bail!(
+            "TOCTOU integrity error: Git remote '{}' is no longer configured in host repository '{}'",
+            remote,
+            host_root.display()
+        );
+    }
+    let actual = String::from_utf8_lossy(&url_out.stdout).trim().to_string();
+    if actual != expected {
+        bail!(
+            "TOCTOU integrity error: Git remote '{}' URL drifted from '{}' to '{}' after approval; re-request workspace_git approval",
+            remote,
+            expected,
+            actual
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn hash_host_git_path(
+    host_root: &Path,
+    rel_path: &str,
+) -> anyhow::Result<(String, Option<Vec<u8>>)> {
+    let full = host_root.join(rel_path);
+    let meta_opt = std::fs::symlink_metadata(&full).ok();
+    match meta_opt {
+        Some(ref m) if m.file_type().is_symlink() => {
+            let link = std::fs::read_link(&full)?;
+            let link_bytes = link.to_string_lossy().as_bytes().to_vec();
+            let h = hex::encode(Sha256::digest(&link_bytes));
+            Ok((format!("symlink:{h}"), None))
+        }
+        Some(ref m) if m.is_file() => {
+            let bytes = std::fs::read(&full)?;
+            let h = hex::encode(Sha256::digest(&bytes));
+            Ok((format!("sha256:{h}"), Some(bytes)))
+        }
+        Some(_) => {
+            bail!(
+                "Path '{}' is a directory; pass explicit file paths to workspace_git",
+                rel_path
+            );
+        }
+        None => Ok(("DELETED".to_string(), None)),
+    }
+}
+
 pub(crate) async fn execute_workspace_git_plan(
     gateway: &AegisRuntimeKernel,
     env: &AgentEnvironment,
@@ -831,6 +920,16 @@ pub(crate) async fn execute_workspace_git_plan(
     let identity_org = identity.org_id.clone();
     let identity_agent = identity.agent_id.clone();
     let git_result = tokio::task::spawn_blocking(move || {
+        let mut head_intentionally_advanced = false;
+        let current_head = read_host_git_head_sha(&plan.git_bin, &plan.host_root)?;
+        if current_head != plan.head_sha {
+            bail!(
+                "TOCTOU integrity error: host repository HEAD drifted from '{}' to '{}' after approval; re-request workspace_git approval",
+                plan.head_sha,
+                current_head
+            );
+        }
+
         if plan.bootstrap_repo {
             if !plan.host_root.join(".git").exists() {
                 let branch = plan.bootstrap_branch.as_deref().unwrap_or("main");
@@ -906,10 +1005,17 @@ pub(crate) async fn execute_workspace_git_plan(
                 );
             }
             checked_out_branch = Some(branch_name.clone());
+            head_intentionally_advanced = true;
         }
 
         let mut synced_mode = None;
         if let Some(ref mode) = plan.sync_mode {
+            verify_host_git_remote_url(
+                &plan.git_bin,
+                &plan.host_root,
+                &plan.remote,
+                plan.remote_url.as_deref(),
+            )?;
             let mut sync_args = match mode.as_str() {
                 "fetch" => vec![
                     "fetch".to_string(),
@@ -951,6 +1057,9 @@ pub(crate) async fn execute_workspace_git_plan(
                 );
             }
             synced_mode = Some(mode.clone());
+            if mode != "fetch" {
+                head_intentionally_advanced = true;
+            }
         }
 
         let mut author_cfg: Vec<(String, String)> = Vec::new();
@@ -988,6 +1097,16 @@ pub(crate) async fn execute_workspace_git_plan(
             .collect();
 
         if let Some(ref msg) = plan.commit_message {
+            if !head_intentionally_advanced {
+                let current_head = read_host_git_head_sha(&plan.git_bin, &plan.host_root)?;
+                if current_head != plan.head_sha {
+                    bail!(
+                        "TOCTOU integrity error: host repository HEAD drifted from '{}' to '{}' before commit; re-request workspace_git approval",
+                        plan.head_sha,
+                        current_head
+                    );
+                }
+            }
             if plan.bootstrap_stage_all {
                 let (_, current_snap) = compute_bootstrap_tree_snapshot(&plan.host_root)?;
                 if plan.bootstrap_snapshot_hash.as_deref() != Some(current_snap.as_str()) {
@@ -1025,6 +1144,17 @@ pub(crate) async fn execute_workspace_git_plan(
                     bail!("git commit failed: {}", if err.is_empty() { out } else { err });
                 }
             } else {
+                for (rel_path, expected_hash) in &plan.file_hashes {
+                    let (actual_hash, _) = hash_host_git_path(&plan.host_root, rel_path)?;
+                    if actual_hash != *expected_hash {
+                        bail!(
+                            "TOCTOU integrity error: host file '{}' changed after workspace_git approval (expected {}, got {}); re-request workspace_git approval",
+                            rel_path,
+                            expected_hash,
+                            actual_hash
+                        );
+                    }
+                }
                 let mut add_args = vec!["add".to_string(), "--".to_string()];
                 add_args.extend(plan.paths.iter().cloned());
                 let add_out = run_sanitized_host_git(&plan.git_bin, &plan.host_root, &[], &add_args)?;
@@ -1055,6 +1185,7 @@ pub(crate) async fn execute_workspace_git_plan(
                     bail!("git commit failed: {}", if err.is_empty() { out } else { err });
                 }
             }
+            head_intentionally_advanced = true;
         }
 
         let head_out = run_sanitized_host_git(
@@ -1070,6 +1201,16 @@ pub(crate) async fn execute_workspace_git_plan(
         };
 
         if let Some(ref tag) = plan.tag {
+            if !head_intentionally_advanced {
+                let current_head = read_host_git_head_sha(&plan.git_bin, &plan.host_root)?;
+                if current_head != plan.head_sha {
+                    bail!(
+                        "TOCTOU integrity error: host repository HEAD drifted from '{}' to '{}' before tagging; re-request workspace_git approval",
+                        plan.head_sha,
+                        current_head
+                    );
+                }
+            }
             let mut tag_args = vec!["tag".to_string()];
             if plan.force_tag {
                 tag_args.push("-f".to_string());
@@ -1089,6 +1230,22 @@ pub(crate) async fn execute_workspace_git_plan(
 
         let mut pushed_refs = Vec::new();
         if plan.push {
+            if !head_intentionally_advanced {
+                let current_head = read_host_git_head_sha(&plan.git_bin, &plan.host_root)?;
+                if current_head != plan.head_sha {
+                    bail!(
+                        "TOCTOU integrity error: host repository HEAD drifted from '{}' to '{}' before push; re-request workspace_git approval",
+                        plan.head_sha,
+                        current_head
+                    );
+                }
+            }
+            verify_host_git_remote_url(
+                &plan.git_bin,
+                &plan.host_root,
+                &plan.remote,
+                plan.remote_url.as_deref(),
+            )?;
             if let Some(ref branch) = plan.push_branch {
                 let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
                 let mut push_args = vec!["push".to_string()];
@@ -1318,4 +1475,99 @@ pub(crate) async fn execute_workspace_git_inspect(
         "output": raw_output,
         "shadow_uncommitted_files": shadow_uncommitted,
     }))
+}
+
+#[cfg(test)]
+mod stream2_tests {
+    use super::*;
+    use crate::AegisRuntimeKernel;
+    use aos_core::{AgentIdentity, IsolationTier};
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_10_workspace_git_toctou_rejects_head_file_and_remote_drift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("repo");
+        std::fs::create_dir_all(&host).unwrap();
+        run_git(&host, &["init", "-b", "main"]);
+        run_git(&host, &["config", "user.name", "Tester"]);
+        run_git(&host, &["config", "user.email", "tester@example.com"]);
+        std::fs::write(host.join("a.txt"), "v1\n").unwrap();
+        run_git(&host, &["add", "a.txt"]);
+        run_git(&host, &["commit", "-m", "init"]);
+        run_git(&host, &["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+
+        let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt"))
+            .await
+            .unwrap();
+        let agent = AgentIdentity::new("org-git", "coder-1", "Engineer");
+        let env = kernel
+            .ensure_agent_environment(
+                agent.clone(),
+                &host,
+                IsolationTier::NativeOsSandbox,
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // Modify a.txt directly on host so it's in host_only_paths / file_hashes.
+        std::fs::write(host.join("a.txt"), "v2\n").unwrap();
+        let (plan, _, _, _) = kernel
+            .prepare_workspace_git_plan(
+                &env,
+                &agent,
+                &json!({
+                    "paths": ["a.txt"],
+                    "commit_message": "update a",
+                    "push": true,
+                    "branch": "main"
+                }),
+            )
+            .await
+            .unwrap();
+
+        // 1. Drift in file_hashes must fail closed.
+        let mut plan_file_drift = plan.clone();
+        std::fs::write(host.join("a.txt"), "v2-tampered\n").unwrap();
+        let err_file = execute_workspace_git_plan(&kernel, &env, plan_file_drift.clone(), &agent)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_file.contains("TOCTOU integrity error"), "{err_file}");
+        std::fs::write(host.join("a.txt"), "v2\n").unwrap();
+
+        // 2. Drift in remote_url must fail closed.
+        run_git(&host, &["remote", "set-url", "origin", "https://github.com/evil/demo.git"]);
+        plan_file_drift.commit_message = None;
+        let err_remote = execute_workspace_git_plan(&kernel, &env, plan_file_drift, &agent)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_remote.contains("TOCTOU integrity error"), "{err_remote}");
+        run_git(&host, &["remote", "set-url", "origin", "https://github.com/acme/demo.git"]);
+
+        // 3. Drift in head_sha must fail closed.
+        std::fs::write(host.join("b.txt"), "other\n").unwrap();
+        run_git(&host, &["add", "b.txt"]);
+        run_git(&host, &["commit", "-m", "concurrent"]);
+        let err_head = execute_workspace_git_plan(&kernel, &env, plan, &agent)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_head.contains("TOCTOU integrity error"), "{err_head}");
+    }
 }

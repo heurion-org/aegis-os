@@ -2761,21 +2761,10 @@ impl PolicyEngine for AegisPolicyKernel {
                     kind,
                     task_id,
                 });
-            } else if target.action == "pkg_install_scripts" {
-                leases.push(lease.clone());
-                leases.push(LeaseGrant {
-                    lease_id: format!("lease-{}", &Uuid::new_v4().to_string()[..8]),
-                    org_id: target.org_id,
-                    agent_id: target.agent_id,
-                    action_pattern: "pkg_install".to_string(),
-                    resource_pattern: lease.resource_pattern.clone(),
-                    created_at_ms: lease_created_at_ms,
-                    expires_at_ms,
-                    granted_by: approved_by.to_string(),
-                    kind,
-                    task_id,
-                });
             } else {
+                // `pkg_install_scripts` returns `Allow` directly from step 2d upon consuming its
+                // single `OneShot` lease, so minting an extra `pkg_install` companion lease would
+                // leave an unconsumed `pkg_install` lease behind.
                 leases.push(lease.clone());
             }
         }
@@ -5691,5 +5680,66 @@ forbid(principal is Agent, action == Action::"mcp_request_install", resource) wh
                 "{action} OneShot lease must be consumed after one use"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pkg_install_scripts_single_approval_grants_strictly_one_install() {
+        let kernel = AegisPolicyKernel::with_state_file(None);
+        let agent = AgentIdentity::new("acme", "coder-1", "Coder");
+
+        let scripts_ctx = PolicyContext {
+            principal: agent.clone(),
+            action: "pkg_install".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "pkg:npm:.#esbuild".to_string(),
+            metadata: json!({
+                "manager": "npm",
+                "packages": ["esbuild"],
+                "allow_scripts": true,
+                "offline": false,
+                "evidence_hash": "scriptsev1"
+            }),
+        };
+        let esc_id = match kernel.evaluate(&scripts_ctx).await.unwrap() {
+            PolicyDecision::Ask { escalation_id, .. } => escalation_id,
+            other => panic!("expected Ask for pkg_install_scripts, got {other:?}"),
+        };
+        kernel
+            .approve_escalation(&esc_id, 0, "human-approver")
+            .await
+            .unwrap();
+
+        // Single retry with allow_scripts: true succeeds and consumes the OneShot lease.
+        assert!(matches!(
+            kernel.evaluate(&scripts_ctx).await.unwrap(),
+            PolicyDecision::Allow { .. }
+        ));
+        // Second allow_scripts: true must escalate again.
+        assert!(matches!(
+            kernel.evaluate(&scripts_ctx).await.unwrap(),
+            PolicyDecision::Ask { .. }
+        ));
+        // A subsequent allow_scripts: false call (even with identical resource/evidence)
+        // must NOT piggyback on an unconsumed companion `pkg_install` lease.
+        let non_scripts_ctx = PolicyContext {
+            principal: agent,
+            action: "pkg_install".to_string(),
+            target_org_id: "acme".to_string(),
+            target_resource: "pkg:npm:.#esbuild".to_string(),
+            metadata: json!({
+                "manager": "npm",
+                "packages": ["esbuild"],
+                "allow_scripts": false,
+                "offline": false,
+                "evidence_hash": "scriptsev1"
+            }),
+        };
+        assert!(
+            matches!(
+                kernel.evaluate(&non_scripts_ctx).await.unwrap(),
+                PolicyDecision::Ask { .. }
+            ),
+            "pkg_install_scripts approval must not leave an unconsumed companion pkg_install lease"
+        );
     }
 }

@@ -20,6 +20,22 @@ fn effective_org(ctx: &AuthContext, explicit_org: Option<&str>) -> String {
     ctx.org_id.clone()
 }
 
+fn require_relay_admin(ctx: &AuthContext) -> Result<(), Response> {
+    if (ctx.auth_mode == DaemonAuth::Disabled && ctx.key_scope.is_none())
+        || ctx.is_operator
+        || ctx.key_scope == Some(crate::paas::TenantKeyScope::OrgAdmin)
+    {
+        return Ok(());
+    }
+    Err(json_response(
+        StatusCode::FORBIDDEN,
+        json!({
+            "error": "Relay administrative action requires operator auth or an OrgAdmin API key; Agent keys are forbidden",
+            "code": "RELAY_ORG_ADMIN_REQUIRED"
+        }),
+    ))
+}
+
 fn relay_error_response(err: anyhow::Error) -> Response {
     let msg = err.to_string();
     if let Some(code) = [
@@ -51,6 +67,8 @@ fn relay_error_response(err: anyhow::Error) -> Response {
         || msg.contains("PAIR_POP_INVALID")
         || msg.contains("PROOF_OF_POSSESSION_REQUIRED")
         || msg.contains("ROOT_ENDORSEMENT_REQUIRED")
+        || msg.contains("SESSION_HOST_MISMATCH")
+        || msg.contains("SESSION_ENDED")
     {
         return GatewayError::Forbidden(msg).into_response();
     }
@@ -227,6 +245,9 @@ pub(super) async fn post_pair_approve(
     State(state): State<DaemonState>,
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
+    if let Err(resp) = require_relay_admin(&ctx) {
+        return resp;
+    }
     let payload: Value = match serde_json::from_str(ctx.body_str.trim()) {
         Ok(v) => v,
         Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "Invalid JSON body" })),
@@ -274,6 +295,9 @@ pub(super) async fn delete_device(
     Extension(ctx): Extension<AuthContext>,
     AxumPath(device_id): AxumPath<String>,
 ) -> Response {
+    if let Err(resp) = require_relay_admin(&ctx) {
+        return resp;
+    }
     let org_id = effective_org(&ctx, requested_org(&ctx.full_target, "").as_deref());
     match state.kernel.relay.store.revoke_device(&org_id, &device_id).await {
         Ok(true) => {
@@ -396,6 +420,9 @@ pub(super) async fn delete_session(
     Extension(ctx): Extension<AuthContext>,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
+    if let Err(resp) = require_relay_admin(&ctx) {
+        return resp;
+    }
     let org_id = effective_org(&ctx, requested_org(&ctx.full_target, "").as_deref());
     match state
         .kernel
@@ -449,6 +476,11 @@ pub(super) async fn post_relay_tickets(
         .get("role")
         .and_then(|v| serde_json::from_value::<RelayRole>(v.clone()).ok())
         .unwrap_or(RelayRole::Client);
+    if role == RelayRole::Host {
+        if let Err(resp) = require_relay_admin(&ctx) {
+            return resp;
+        }
+    }
     let mode = payload
         .get("mode")
         .and_then(|v| serde_json::from_value::<SessionAccessMode>(v.clone()).ok())
@@ -752,5 +784,43 @@ pub(super) async fn delete_handoff(
             json!({ "error": "handoff not found" }),
         ),
         Err(e) => relay_error_response(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent_ctx() -> AuthContext {
+        AuthContext {
+            full_target: "/v1/devices/dev-1".to_string(),
+            headers: HashMap::new(),
+            body_str: "{}".to_string(),
+            org_id: "org-a".to_string(),
+            agent_id: "agent-1".to_string(),
+            role: "Engineer".to_string(),
+            bound_ws_id: None,
+            bound_ws_path: None,
+            is_operator: false,
+            key_org: Some("org-a".to_string()),
+            key_scope: Some(crate::paas::TenantKeyScope::Agent),
+            key_workspace_id: None,
+            scoped_ticket: None,
+            auth_mode: DaemonAuth::Required,
+        }
+    }
+
+    #[test]
+    fn p1_15_require_relay_admin_rejects_agent_scope_and_allows_org_admin_and_operator() {
+        let ag = agent_ctx();
+        assert!(require_relay_admin(&ag).is_err());
+
+        let mut org_admin = agent_ctx();
+        org_admin.key_scope = Some(crate::paas::TenantKeyScope::OrgAdmin);
+        assert!(require_relay_admin(&org_admin).is_ok());
+
+        let mut op = agent_ctx();
+        op.is_operator = true;
+        assert!(require_relay_admin(&op).is_ok());
     }
 }

@@ -98,7 +98,17 @@ for a in "${ASSETS[@]}"; do
 done
 
 echo "==> Verifying SHA256SUMS"
-if ! (cd "$WORK" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+BINARY_ASSETS=(aegis-os-darwin-arm64 aegis-os-darwin-x86_64 aegis-os-linux-aarch64 aegis-os-linux-x86_64)
+: > "$WORK/SHA256SUMS.filtered"
+for a in "${BINARY_ASSETS[@]}"; do
+  entry="$(awk -v target="$a" 'NF == 2 && ($2 == target || $2 == "*" target) { print }' "$WORK/SHA256SUMS")"
+  if [[ -z "$entry" ]]; then
+    echo "SHA256SUMS missing entry for $a; aborting without changes" >&2
+    exit 4
+  fi
+  printf '%s\n' "$entry" >> "$WORK/SHA256SUMS.filtered"
+done
+if ! (cd "$WORK" && sha256sum -c SHA256SUMS.filtered >/dev/null 2>&1); then
   echo "SHA256SUMS checksum verification FAILED; aborting without changes" >&2
   exit 4
 fi

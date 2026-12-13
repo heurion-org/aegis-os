@@ -127,26 +127,57 @@ pub(crate) fn strip_sandbox_agent_home_prefix(raw: &str) -> Option<&str> {
     raw.trim().strip_prefix(AGENT_SANDBOX_HOME_PREFIX)
 }
 
+fn is_blocked_brain_transcript_subpath(rest_comps: &[std::path::Component<'_>]) -> bool {
+    let joined = rest_comps
+        .iter()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_ascii_lowercase();
+    joined == ".system_generated/logs/transcript"
+        || joined.starts_with(".system_generated/logs/transcript")
+        || joined.contains("/.system_generated/logs/transcript")
+}
+
+fn check_forbidden_agent_home_rel(rel: &Path, display_prefix: &str) -> anyhow::Result<()> {
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    reject_secret_or_git_workspace_path(&rel_str)?;
+    let rooted = format!("/{rel_str}");
+    if AegisPolicyKernel::is_forbidden_import_source(&rel_str)
+        || AegisPolicyKernel::is_forbidden_import_source(&rooted)
+    {
+        bail!(
+            "Blocked by Aegis OS policy: reading protected path '{}{}' is forbidden",
+            display_prefix,
+            rel_str
+        );
+    }
+    Ok(())
+}
+
 /// Safe caller-owned artifact subpaths inside `agent_home_dir` that may be read/imported via
 /// `/run/aegis/agent/...` without exposing protected configs or tokens (`.run/`, `.claude/`,
 /// `.codex/`, `.config/`, `.opencode/`, `.hermes/`, `.ssh/`, `.env*`).
 pub(crate) fn safe_agent_home_artifact_root(rel: &Path) -> Option<PathBuf> {
-    let mut comps = rel.components();
-    let first = comps.next()?.as_os_str().to_str()?;
-    match first {
-        "tmp" => Some(PathBuf::from("tmp")),
-        "imports" => Some(PathBuf::from("imports")),
-        ".gemini" => {
-            let second = comps.next()?.as_os_str().to_str()?;
-            let third = comps.next()?.as_os_str().to_str()?;
-            if second == "antigravity-cli" && third == "brain" && comps.next().is_some() {
-                Some(PathBuf::from(".gemini/antigravity-cli/brain"))
-            } else {
-                None
-            }
-        }
-        _ => None,
+    let comps: Vec<_> = rel.components().collect();
+    let first = comps.first()?.as_os_str().to_str()?;
+    if first.eq_ignore_ascii_case("tmp") {
+        return Some(PathBuf::from("tmp"));
     }
+    if first.eq_ignore_ascii_case("imports") {
+        return Some(PathBuf::from("imports"));
+    }
+    if first.eq_ignore_ascii_case(".gemini") && comps.len() >= 4 {
+        let second = comps[1].as_os_str().to_str()?;
+        let third = comps[2].as_os_str().to_str()?;
+        if second.eq_ignore_ascii_case("antigravity-cli")
+            && third.eq_ignore_ascii_case("brain")
+            && !is_blocked_brain_transcript_subpath(&comps[3..])
+        {
+            return Some(PathBuf::from(".gemini/antigravity-cli/brain"));
+        }
+    }
+    None
 }
 
 pub(crate) fn resolve_agent_home_artifact_for_read(
@@ -159,13 +190,7 @@ pub(crate) fn resolve_agent_home_artifact_for_read(
             rel.display()
         );
     };
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
-    if AegisPolicyKernel::is_forbidden_import_source(&rel_str) {
-        bail!(
-            "Blocked by Aegis OS policy: reading protected path '/run/aegis/agent/{}' is forbidden",
-            rel_str
-        );
-    }
+    check_forbidden_agent_home_rel(rel, "/run/aegis/agent/")?;
     let full = agent_home_dir.join(rel);
     let real = std::fs::canonicalize(&full)
         .with_context(|| format!("File '/run/aegis/agent/{}' not found", rel.display()))?;
@@ -178,6 +203,16 @@ pub(crate) fn resolve_agent_home_artifact_for_read(
             rel.display()
         );
     }
+    let canon_rel = real
+        .strip_prefix(&canon_home)
+        .context("Canonical artifact path escaped agent_home_dir")?;
+    if safe_agent_home_artifact_root(canon_rel).is_none() {
+        bail!(
+            "Refusing to read '/run/aegis/agent/{}': canonical path is outside allowed sandbox artifact directories",
+            rel.display()
+        );
+    }
+    check_forbidden_agent_home_rel(canon_rel, "/run/aegis/agent/")?;
     Ok(real)
 }
 
@@ -266,17 +301,19 @@ pub(crate) fn resolve_fs_path_for_read(
         }
     };
     if let Some(rel_path) = tmp_rel {
+        check_forbidden_agent_home_rel(&rel_path, "$TMPDIR/")?;
         let tmp_root = ensure_agent_tmp_dir_no_symlink(agent_home_dir)?;
         let full = tmp_root.join(&rel_path);
         let real = std::fs::canonicalize(&full)
             .with_context(|| format!("File '$TMPDIR/{}' not found", rel_path.display()))?;
         let canon_tmp = std::fs::canonicalize(&tmp_root)?;
-        if !real.starts_with(&canon_tmp) {
+        let Ok(canon_rel) = real.strip_prefix(&canon_tmp) else {
             bail!(
                 "Refusing to read '$TMPDIR/{}': it resolves outside agent $TMPDIR",
                 rel_path.display()
             );
-        }
+        };
+        check_forbidden_agent_home_rel(canon_rel, "$TMPDIR/")?;
         return Ok((
             FsScope::TmpDir,
             format!("$TMPDIR/{}", rel_path.to_string_lossy()),
@@ -472,11 +509,9 @@ pub(crate) fn read_sandbox_file_bytes_no_symlink(
         .or_else(|| trimmed.strip_prefix("${TMPDIR}/"))
     {
         let rel = shadow_relative(rest)?;
-        let direct = open_and_read_no_symlink(agent_home_dir, &rel);
-        if direct.is_ok() {
-            return direct;
-        }
-        return open_and_read_no_symlink(&agent_home_dir.join("tmp"), &rel);
+        check_forbidden_agent_home_rel(&rel, "$TMPDIR/")?;
+        let tmp_root = ensure_agent_tmp_dir_no_symlink(agent_home_dir)?;
+        return open_and_read_no_symlink(&tmp_root, &rel);
     }
 
     let p = Path::new(trimmed);
@@ -487,11 +522,21 @@ pub(crate) fn read_sandbox_file_bytes_no_symlink(
     }
 
     if p.is_absolute() {
-        for root in [shadow_root, agent_home_dir, org_pub_dir] {
-            if let Some(rel) = strip_root_matching_macos_private(p, root) {
-                if !rel.as_os_str().is_empty() {
-                    return open_and_read_no_symlink(root, &rel);
-                }
+        if let Some(rel) = strip_root_matching_macos_private(p, shadow_root) {
+            if !rel.as_os_str().is_empty() {
+                return open_and_read_no_symlink(shadow_root, &rel);
+            }
+        }
+        if let Some(rel) = strip_root_matching_macos_private(p, agent_home_dir) {
+            if !rel.as_os_str().is_empty() {
+                reject_secret_or_git_workspace_path(&rel.to_string_lossy())?;
+                let _ = resolve_agent_home_artifact_for_read(agent_home_dir, &rel)?;
+                return open_and_read_no_symlink(agent_home_dir, &rel);
+            }
+        }
+        if let Some(rel) = strip_root_matching_macos_private(p, org_pub_dir) {
+            if !rel.as_os_str().is_empty() {
+                return open_and_read_no_symlink(org_pub_dir, &rel);
             }
         }
         bail!(
@@ -1002,5 +1047,132 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("overwrite=false"), "{err}");
         assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+    }
+
+    #[test]
+    fn p0_3_read_sandbox_file_bytes_blocks_tmpdir_agent_home_escape_and_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shadow = tmp.path().join("shadow");
+        let agent_home = tmp.path().join("agent_home");
+        let org_pub = tmp.path().join("org_pub");
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::create_dir_all(agent_home.join("tmp")).unwrap();
+        std::fs::create_dir_all(agent_home.join(".claude")).unwrap();
+        std::fs::create_dir_all(&org_pub).unwrap();
+
+        std::fs::write(agent_home.join(".claude/.credentials.json"), "secret-tok").unwrap();
+        std::fs::write(agent_home.join("tmp/ok.txt"), "hello-tmp").unwrap();
+
+        // $TMPDIR/.claude/.credentials.json must NEVER read agent_home/.claude/.credentials.json
+        for bad in [
+            "$TMPDIR/.claude/.credentials.json",
+            "${TMPDIR}/.claude/.credentials.json",
+        ] {
+            let err = read_sandbox_file_bytes_no_symlink(&shadow, &agent_home, &org_pub, bad)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.is_empty(), "expected error for {bad}");
+        }
+
+        // Absolute path into agent_home/.claude/.credentials.json must also be rejected.
+        let abs_cred = agent_home.join(".claude/.credentials.json");
+        assert!(
+            read_sandbox_file_bytes_no_symlink(
+                &shadow,
+                &agent_home,
+                &org_pub,
+                &abs_cred.display().to_string(),
+            )
+            .is_err()
+        );
+
+        // Legitimate file in agent_home/tmp/ succeeds via $TMPDIR and absolute path.
+        let (_, bytes_var) =
+            read_sandbox_file_bytes_no_symlink(&shadow, &agent_home, &org_pub, "$TMPDIR/ok.txt")
+                .unwrap();
+        assert_eq!(bytes_var, b"hello-tmp");
+        let (_, bytes_abs) = read_sandbox_file_bytes_no_symlink(
+            &shadow,
+            &agent_home,
+            &org_pub,
+            &agent_home.join("tmp/ok.txt").display().to_string(),
+        )
+        .unwrap();
+        assert_eq!(bytes_abs, b"hello-tmp");
+    }
+
+    #[test]
+    fn p1_9_blocks_brain_transcripts_case_variants_and_tmpdir_dotenv() {
+        assert!(safe_agent_home_artifact_root(Path::new("TMP/out.log")).is_some());
+        assert!(safe_agent_home_artifact_root(Path::new("Imports/report.pdf")).is_some());
+        assert!(safe_agent_home_artifact_root(Path::new(
+            ".GEMINI/Antigravity-CLI/Brain/conv1/notes.md"
+        ))
+        .is_some());
+
+        for bad_brain in [
+            ".gemini/antigravity-cli/brain/conv1/.system_generated/logs/transcript.jsonl",
+            ".gemini/antigravity-cli/brain/conv1/.system_generated/logs/transcript_full.jsonl",
+            ".GEMINI/antigravity-cli/BRAIN/conv1/.System_Generated/Logs/Transcript.jsonl",
+            ".gemini/antigravity-cli/brain/.system_generated/logs/transcript.jsonl",
+        ] {
+            assert!(
+                safe_agent_home_artifact_root(Path::new(bad_brain)).is_none(),
+                "expected block for {bad_brain}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shadow = tmp.path().join("shadow");
+        let host = tmp.path().join("host");
+        let agent_home = tmp.path().join("agent_home");
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::create_dir_all(agent_home.join("tmp")).unwrap();
+        std::fs::create_dir_all(agent_home.join(".gemini/antigravity-cli/brain/c1/.system_generated/logs")).unwrap();
+        std::fs::write(agent_home.join("tmp/.env"), "API_KEY=secret\n").unwrap();
+        std::fs::write(
+            agent_home.join(".gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+
+        // $TMPDIR/.env must be blocked by resolve_fs_path_for_read.
+        let env_err = resolve_fs_path_for_read(&shadow, &host, &agent_home, "$TMPDIR/.env")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            env_err.contains("dotenv") || env_err.contains("forbidden"),
+            "unexpected error: {env_err}"
+        );
+
+        // /run/aegis/agent/... transcript path must be blocked.
+        let tr_err = resolve_fs_path_for_read(
+            &shadow,
+            &host,
+            &agent_home,
+            "/run/aegis/agent/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(tr_err.contains("outside allowed"), "unexpected error: {tr_err}");
+
+        // Post-canonicalization symlink inside tmp pointing to brain transcript or .env must be blocked.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                agent_home.join(".gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl"),
+                agent_home.join("tmp/sneaky.txt"),
+            )
+            .unwrap();
+            assert!(resolve_agent_home_artifact_for_read(&agent_home, Path::new("tmp/sneaky.txt")).is_err());
+
+            std::os::unix::fs::symlink(
+                agent_home.join("tmp/.env"),
+                agent_home.join("tmp/env_link.txt"),
+            )
+            .unwrap();
+            assert!(resolve_fs_path_for_read(&shadow, &host, &agent_home, "$TMPDIR/env_link.txt").is_err());
+        }
     }
 }

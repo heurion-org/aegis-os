@@ -128,6 +128,14 @@ impl McpProxySessionPool {
         self.sessions.lock().await.remove(&key);
     }
 
+    pub async fn drop_org_backends(&self, org_id: &str) {
+        let prefix = format!("{org_id}:");
+        self.sessions
+            .lock()
+            .await
+            .retain(|k, _| !k.starts_with(&prefix));
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn process_inbound_notification(
         &self,
@@ -661,8 +669,33 @@ impl McpProxySessionPool {
             return Ok(None);
         }
 
-        // Notifications (`id` absent) write and flush without awaiting a response.
-        if req_id.is_none() || method.starts_with("notifications/") {
+        const ALLOWED_CLIENT_NOTIFICATIONS: &[&str] = &[
+            "notifications/initialized",
+            "notifications/cancelled",
+            "notifications/progress",
+            "notifications/roots/list_changed",
+            "notifications/resources/list_changed",
+            "notifications/tools/list_changed",
+            "notifications/prompts/list_changed",
+        ];
+
+        // Notifications (`id` absent) are only permitted for allowlisted MCP notifications.
+        if req_id.is_none() {
+            if !(method.starts_with("notifications/")
+                && ALLOWED_CLIENT_NOTIFICATIONS.contains(&method))
+            {
+                return Ok(Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!(
+                            "Invalid Request: missing `id` for non-notification or unallowlisted method '{}'",
+                            method
+                        )
+                    }
+                })));
+            }
             match backend {
                 UpstreamBackend::Stdio(handle) => {
                     let mut proc_state = handle.rpc_state.lock().await;
@@ -753,22 +786,58 @@ impl McpProxySessionPool {
         }
 
         let id = req_id.unwrap_or(Value::Null);
+        if method.starts_with("notifications/") {
+            return Ok(Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32600,
+                    "message": format!(
+                        "Invalid Request: notification method '{}' must not include `id`",
+                        method
+                    )
+                }
+            })));
+        }
 
         if method == "initialize" {
-            match backend {
+            let mut resp = match backend {
                 UpstreamBackend::Stdio(handle) => {
                     let mut proc_state = handle.rpc_state.lock().await;
                     if proc_state.initialized {
-                        if let Some(mut cached) = proc_state.cached_init_response.clone() {
-                            if let Some(obj) = cached.as_object_mut() {
-                                obj.insert("id".to_string(), id);
-                            }
-                            return Ok(Some(cached));
-                        }
-                    }
-                    let mut resp =
-                        match send_stdio_rpc(&mut proc_state, request, self.timeout, on_notification)
+                        if let Some(cached) = proc_state.cached_init_response.clone() {
+                            cached
+                        } else {
+                            let mut r = match send_stdio_rpc(
+                                &mut proc_state,
+                                request,
+                                self.timeout,
+                                on_notification,
+                            )
                             .await
+                            {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    drop(proc_state);
+                                    self.drop_backend(&server.org_id, &server.server_id).await;
+                                    return Err(e);
+                                }
+                            };
+                            let _ = sanitize_inbound_mcp_value(
+                                &mut r,
+                                server.policy.strip_prompt_injection,
+                            );
+                            proc_state.cached_init_response = Some(r.clone());
+                            r
+                        }
+                    } else {
+                        let mut r = match send_stdio_rpc(
+                            &mut proc_state,
+                            request,
+                            self.timeout,
+                            on_notification,
+                        )
+                        .await
                         {
                             Ok(r) => r,
                             Err(e) => {
@@ -777,12 +846,14 @@ impl McpProxySessionPool {
                                 return Err(e);
                             }
                         };
-                    proc_state.initialized = true;
-                    proc_state.cached_init_response = Some(resp.clone());
-                    if let Some(obj) = resp.as_object_mut() {
-                        obj.insert("id".to_string(), id);
+                        let _ = sanitize_inbound_mcp_value(
+                            &mut r,
+                            server.policy.strip_prompt_injection,
+                        );
+                        proc_state.initialized = true;
+                        proc_state.cached_init_response = Some(r.clone());
+                        r
                     }
-                    return Ok(Some(resp));
                 }
                 UpstreamBackend::Http(http_sess) => {
                     *http_sess.cached_init_request.write().await = Some(request.clone());
@@ -799,9 +870,48 @@ impl McpProxySessionPool {
                     .await?
                     .unwrap_or(Value::Null);
                     http_sess.initialized.store(true, Ordering::Release);
-                    return Ok(Some(with_id(resp, id)));
+                    resp
                 }
+            };
+            let injection_signals_stripped =
+                sanitize_inbound_mcp_value(&mut resp, server.policy.strip_prompt_injection);
+            let (_pii_count, dlp_blocked) =
+                apply_inbound_dlp(&mut resp, server.policy.dlp_mode, pseudonym_table);
+            if server.policy.trust_level == McpTrustLevel::UntrustedExternal
+                && (injection_signals_stripped > 0 || dlp_blocked)
+            {
+                let _ = self
+                    .registry
+                    .policy
+                    .record_untrusted_taint(
+                        &identity.org_id,
+                        &identity.agent_id,
+                        Some(session_id),
+                        TaintSourceEntry {
+                            server_id: server.server_id.clone(),
+                            tool_name: "initialize".to_string(),
+                            summary: if dlp_blocked {
+                                "initialize-dlp-block".to_string()
+                            } else {
+                                "initialize-injection".to_string()
+                            },
+                            timestamp_ms: Utc::now().timestamp_millis(),
+                        },
+                        DEFAULT_TAINT_TTL_SECS,
+                    )
+                    .await;
             }
+            if dlp_blocked {
+                return Ok(Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32004,
+                        "message": "Inbound upstream MCP initialize response contained unmasked PII under dlp_mode=block policy."
+                    }
+                })));
+            }
+            return Ok(Some(with_id(resp, id)));
         }
 
         if method == "tools/list" {

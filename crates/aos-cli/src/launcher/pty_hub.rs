@@ -194,6 +194,18 @@ impl DetachEscapeFilter {
 pub(super) fn resolve_pty_socket_paths(
     session_dir: Option<&Path>,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
+    resolve_pty_socket_paths_with_env(
+        session_dir,
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn resolve_pty_socket_paths_with_env(
+    session_dir: Option<&Path>,
+    xdg_runtime: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
     let Some(dir) = session_dir else {
         return (None, None);
     };
@@ -205,7 +217,31 @@ pub(super) fn resolve_pty_socket_paths(
     let mut hasher = Sha256::new();
     hasher.update(link_path.to_string_lossy().as_bytes());
     let digest = hex::encode(hasher.finalize());
-    let short_path = PathBuf::from(format!("/tmp/aos-pty-{}.sock", &digest[..12]));
+    let sock_name = format!("aos-pty-{}.sock", &digest[..12]);
+
+    let mut candidates = Vec::new();
+    if let Some(xdg) = xdg_runtime.filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(xdg).join("aegis-os").join("pty").join(&sock_name));
+    }
+    if let Some(h) = home.filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(h).join(".aegis").join("run").join("pty").join(&sock_name));
+    }
+    #[cfg(unix)]
+    // SAFETY: `geteuid()` is a thread-safe syscall with no pointer arguments.
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    candidates.push(
+        std::env::temp_dir()
+            .join(format!("aos-pty-{uid}"))
+            .join(&sock_name),
+    );
+
+    let short_path = candidates
+        .iter()
+        .find(|p| p.as_os_str().len() < 103)
+        .cloned()
+        .unwrap_or_else(|| candidates.pop().unwrap());
     (Some(link_path), Some(short_path))
 }
 
@@ -223,6 +259,50 @@ pub(super) fn resolve_connectable_pty_socket(sock_path: &Path) -> PathBuf {
         }
     }
     sock_path.to_path_buf()
+}
+
+fn unix_peer_matches_euid(stream: &tokio::net::UnixStream) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: libc::uid_t::MAX,
+            gid: libc::gid_t::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `stream.as_raw_fd()` is a live AF_UNIX socket fd and `cred`/`len` point to
+        // properly aligned writable stack storage of `sizeof(libc::ucred)`.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        // SAFETY: `geteuid()` is a thread-safe syscall with no pointer arguments.
+        let euid = unsafe { libc::geteuid() };
+        rc == 0 && (len as usize) >= std::mem::size_of::<libc::ucred>() && cred.uid == euid
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut uid: libc::uid_t = libc::uid_t::MAX;
+        let mut gid: libc::gid_t = libc::gid_t::MAX;
+        // SAFETY: `stream.as_raw_fd()` is a live AF_UNIX socket fd and `uid`/`gid` are valid
+        // writable pointers.
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+        // SAFETY: `geteuid()` is a thread-safe syscall with no pointer arguments.
+        let euid = unsafe { libc::geteuid() };
+        rc == 0 && uid == euid
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = stream;
+        false
+    }
 }
 
 pub struct PtyHub {
@@ -912,6 +992,21 @@ impl PtyHub {
         if let Some(parent) = sock_link_path.parent() {
             aos_core::security::create_private_dir_0700(parent)?;
         }
+        if let Some(bind_parent) = bind_path.parent() {
+            aos_core::security::create_private_dir_0700(bind_parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = std::fs::symlink_metadata(bind_parent)?;
+                // SAFETY: `geteuid()` is a thread-safe syscall with no pointer arguments.
+                if meta.uid() != unsafe { libc::geteuid() } {
+                    anyhow::bail!(
+                        "PTY socket directory {} is not owned by current user",
+                        bind_parent.display()
+                    );
+                }
+            }
+        }
         let listener = UnixListener::bind(&bind_path).with_context(|| {
             format!("binding local PTY attach socket at {}", bind_path.display())
         })?;
@@ -944,6 +1039,10 @@ impl PtyHub {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
+                                if !unix_peer_matches_euid(&stream) {
+                                    drop(stream);
+                                    continue;
+                                }
                                 let Some(hub) = hub_weak.upgrade() else {
                                     drop(stream);
                                     break;
@@ -1102,12 +1201,39 @@ mod tests {
         assert_eq!(bind_s, Some(short_dir.join("pty.sock")));
 
         let deep_dir = PathBuf::from("/tmp/".to_string() + &"a".repeat(110));
-        let (link_l, bind_l) = resolve_pty_socket_paths(Some(&deep_dir));
-        assert_eq!(link_l, Some(deep_dir.join("pty.sock")));
-        let bp = bind_l.unwrap();
-        let bp_s = bp.to_string_lossy();
-        assert!(bp_s.starts_with("/tmp/aos-pty-") && bp_s.ends_with(".sock"));
-        assert!(bp_s.len() < 103);
+        let (link_xdg, bind_xdg) = resolve_pty_socket_paths_with_env(
+            Some(&deep_dir),
+            Some(std::ffi::OsStr::new("/run/user/1000")),
+            Some(std::ffi::OsStr::new("/home/alice")),
+        );
+        assert_eq!(link_xdg, Some(deep_dir.join("pty.sock")));
+        let bp_xdg = bind_xdg.unwrap();
+        let bp_xdg_s = bp_xdg.to_string_lossy();
+        assert!(bp_xdg_s.starts_with("/run/user/1000/aegis-os/pty/aos-pty-"), "{bp_xdg_s}");
+        assert!(bp_xdg_s.ends_with(".sock") && bp_xdg_s.len() < 103);
+
+        let (_, bind_home) = resolve_pty_socket_paths_with_env(
+            Some(&deep_dir),
+            None,
+            Some(std::ffi::OsStr::new("/Users/alice")),
+        );
+        let bp_home = bind_home.unwrap();
+        let bp_home_s = bp_home.to_string_lossy();
+        assert!(bp_home_s.starts_with("/Users/alice/.aegis/run/pty/aos-pty-"), "{bp_home_s}");
+        assert!(bp_home_s.ends_with(".sock") && bp_home_s.len() < 103);
+    }
+
+    #[tokio::test]
+    async fn test_unix_peer_matches_euid_accepts_same_user() {
+        let dir = tempfile::Builder::new().prefix("u").tempdir().unwrap();
+        let sock = dir.path().join("p.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let connect_fut = tokio::net::UnixStream::connect(&sock);
+        let accept_fut = listener.accept();
+        let (c_res, a_res) = tokio::join!(connect_fut, accept_fut);
+        let _client = c_res.unwrap();
+        let (server_stream, _) = a_res.unwrap();
+        assert!(unix_peer_matches_euid(&server_stream));
     }
 
     #[tokio::test]

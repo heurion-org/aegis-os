@@ -553,12 +553,24 @@ fn match_bearer_at(
     }
 }
 
+fn slice_up_to_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn match_dlp_at<'a>(
     text: &'a str,
     bytes: &[u8],
     i: usize,
     min_boundary_idx: usize,
     build_repl: bool,
+    pem_end_absent_from: &mut usize,
 ) -> Option<(usize, usize, Cow<'a, str>, &'static str)> {
     let b = bytes[i];
     match b {
@@ -575,31 +587,38 @@ fn match_dlp_at<'a>(
         b'-' if bytes[i..].starts_with(b"-----BEGIN ") => {
             let label_start = i + "-----BEGIN ".len();
             let rest = &text[label_start..];
-            if let Some(close_rel) = rest.find("-----").filter(|&p| p <= 96) {
+            if let Some(close_rel) = slice_up_to_bytes(rest, 96 + 5).find("-----").filter(|&p| p <= 96) {
                 let label = &rest[..close_rel];
                 if !label.chars().any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
                     && label.contains("PRIVATE KEY")
                 {
                     let min_end = label_start + close_rel + "-----".len();
                     let mut end_marker_end: Option<usize> = None;
-                    let mut end_search = min_end;
-                    while let Some(end_rel) = text[end_search..].find("-----END ") {
-                        let end_start = end_search + end_rel;
-                        let end_label_start = end_start + "-----END ".len();
-                        let end_rest = &text[end_label_start..];
-                        if let Some(end_close_rel) = end_rest.find("-----").filter(|&p| p <= 96) {
-                            let end_label = &end_rest[..end_close_rel];
-                            if !end_label
-                                .chars()
-                                .any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
-                                && end_label.contains("PRIVATE KEY")
+                    if min_end < *pem_end_absent_from {
+                        let mut end_search = min_end;
+                        while let Some(end_rel) = text[end_search..].find("-----END ") {
+                            let end_start = end_search + end_rel;
+                            let end_label_start = end_start + "-----END ".len();
+                            let end_rest = &text[end_label_start..];
+                            if let Some(end_close_rel) =
+                                slice_up_to_bytes(end_rest, 96 + 5).find("-----").filter(|&p| p <= 96)
                             {
-                                end_marker_end =
-                                    Some(end_label_start + end_close_rel + "-----".len());
-                                break;
+                                let end_label = &end_rest[..end_close_rel];
+                                if !end_label
+                                    .chars()
+                                    .any(|c| matches!(c, '\r' | '\n' | '"' | '\\'))
+                                    && end_label.contains("PRIVATE KEY")
+                                {
+                                    end_marker_end =
+                                        Some(end_label_start + end_close_rel + "-----".len());
+                                    break;
+                                }
                             }
+                            end_search = end_label_start;
                         }
-                        end_search = end_label_start;
+                        if end_marker_end.is_none() {
+                            *pem_end_absent_from = (*pem_end_absent_from).min(min_end);
+                        }
                     }
                     let full_end =
                         end_marker_end.unwrap_or_else(|| bounded_unterminated_pem_end(text, min_end));
@@ -769,13 +788,14 @@ fn scan_dlp_single_pass(text: &str, hits: &mut Vec<&'static str>, mut out: Optio
     let bytes = text.as_bytes();
     let mut i = 0usize;
     let mut last_end = 0usize;
+    let mut pem_end_absent_from = usize::MAX;
     while i < bytes.len() {
         if bytes[i] >= 0x80 {
             i += 1;
             continue;
         }
         if let Some((start, end, repl, label)) =
-            match_dlp_at(text, bytes, i, last_end, out.is_some())
+            match_dlp_at(text, bytes, i, last_end, out.is_some(), &mut pem_end_absent_from)
         {
             if let Some(buf) = out.as_deref_mut() {
                 buf.push_str(&text[last_end..start]);
@@ -796,7 +816,15 @@ fn scan_dlp_single_pass(text: &str, hits: &mut Vec<&'static str>, mut out: Optio
 }
 
 pub(crate) fn percent_decode_lossy(input: &str) -> Cow<'_, str> {
-    if !input.contains('%') {
+    percent_decode_impl(input, false)
+}
+
+pub(crate) fn percent_decode_form_lossy(input: &str) -> Cow<'_, str> {
+    percent_decode_impl(input, true)
+}
+
+fn percent_decode_impl(input: &str, plus_as_space: bool) -> Cow<'_, str> {
+    if !input.contains('%') && (!plus_as_space || !input.contains('+')) {
         return Cow::Borrowed(input);
     }
     let bytes = input.as_bytes();
@@ -804,6 +832,12 @@ pub(crate) fn percent_decode_lossy(input: &str) -> Cow<'_, str> {
     let mut i = 0usize;
     let mut changed = false;
     while i < bytes.len() {
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            changed = true;
+            continue;
+        }
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
                 out.push((hi << 4) | lo);
@@ -1230,6 +1264,11 @@ pub fn detect_dlp_patterns(text: &str) -> Vec<&'static str> {
             scan_dlp_single_pass(&decoded, &mut hits, None);
         }
     }
+    if text.contains('+') {
+        if let Cow::Owned(form_decoded) = percent_decode_form_lossy(text) {
+            scan_dlp_single_pass(&form_decoded, &mut hits, None);
+        }
+    }
     hits
 }
 
@@ -1294,6 +1333,87 @@ fn scrub_json_string_leaf(
     }
 }
 
+pub(crate) fn is_base64_image_data_uri(s: &str) -> bool {
+    if s.len() < 18 {
+        return false;
+    }
+    let head = slice_up_to_bytes(s, 128);
+    let Some(comma_pos) = head.find(',') else {
+        return false;
+    };
+    let meta = head[..comma_pos].to_ascii_lowercase();
+    meta.starts_with("data:image/") && meta.ends_with(";base64")
+}
+
+pub(crate) fn count_non_image_bytes_and_images(
+    val: &serde_json::Value,
+    non_image_bytes: &mut usize,
+    image_blocks: &mut u64,
+) {
+    use serde_json::Value;
+    match val {
+        Value::Null => *non_image_bytes += 4,
+        Value::Bool(b) => *non_image_bytes += if *b { 4 } else { 5 },
+        Value::Number(n) => *non_image_bytes += n.to_string().len(),
+        Value::String(s) => {
+            if is_base64_image_data_uri(s) {
+                *image_blocks = image_blocks.saturating_add(1);
+            } else {
+                *non_image_bytes += s.len() + 2;
+            }
+        }
+        Value::Array(arr) => {
+            *non_image_bytes += 2;
+            for item in arr {
+                count_non_image_bytes_and_images(item, non_image_bytes, image_blocks);
+            }
+        }
+        Value::Object(map) => {
+            let block_type = map.get("type").and_then(Value::as_str);
+            if matches!(block_type, Some("image" | "image_url" | "input_image")) {
+                *image_blocks = image_blocks.saturating_add(1);
+                return;
+            }
+            if block_type == Some("base64") && map.contains_key("data") {
+                if map
+                    .get("media_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.to_ascii_lowercase().starts_with("image/"))
+                {
+                    *image_blocks = image_blocks.saturating_add(1);
+                }
+                return;
+            }
+            if map.contains_key("data")
+                && map
+                    .get("mimeType")
+                    .or_else(|| map.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.to_ascii_lowercase().starts_with("image/"))
+            {
+                *image_blocks = image_blocks.saturating_add(1);
+                return;
+            }
+            *non_image_bytes += 2;
+            for (k, v) in map {
+                *non_image_bytes += k.len() + 4;
+                count_non_image_bytes_and_images(v, non_image_bytes, image_blocks);
+            }
+        }
+    }
+}
+
+pub(crate) fn estimate_json_tokens_excluding_images(val: &serde_json::Value) -> u64 {
+    const IMAGE_BLOCK_TOKEN_ESTIMATE: u64 = 1500;
+    let mut non_image_bytes = 0usize;
+    let mut image_blocks = 0u64;
+    count_non_image_bytes_and_images(val, &mut non_image_bytes, &mut image_blocks);
+    let text_est = (non_image_bytes as u64) / 4;
+    text_est
+        .saturating_add(image_blocks.saturating_mul(IMAGE_BLOCK_TOKEN_ESTIMATE))
+        .max(1)
+}
+
 fn scrub_json_strings_recursive(
     val: &mut serde_json::Value,
     vault_secrets: &[(&str, &str)],
@@ -1302,7 +1422,10 @@ fn scrub_json_strings_recursive(
     labels: &mut Vec<String>,
 ) {
     match val {
-        serde_json::Value::String(_) => {
+        serde_json::Value::String(s) => {
+            if is_base64_image_data_uri(s) {
+                return;
+            }
             scrub_json_string_leaf(val, vault_secrets, redacted_fields, labels);
         }
         serde_json::Value::Array(items) => {
@@ -1311,8 +1434,23 @@ fn scrub_json_strings_recursive(
             }
         }
         serde_json::Value::Object(map) => {
+            let is_base64_image_source = map
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                == Some("base64")
+                && map
+                    .get("media_type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|m| m.to_ascii_lowercase().starts_with("image/"));
+            let is_inline_image_data = map
+                .get("mimeType")
+                .or_else(|| map.get("mime_type"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|m| m.to_ascii_lowercase().starts_with("image/"));
             for (k, v) in map.iter_mut() {
-                if skip_keys.contains(&k.as_str()) {
+                if skip_keys.contains(&k.as_str())
+                    || (k == "data" && (is_base64_image_source || is_inline_image_data))
+                {
                     continue;
                 }
                 scrub_json_strings_recursive(v, vault_secrets, skip_keys, redacted_fields, labels);

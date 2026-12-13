@@ -965,11 +965,19 @@ pub(crate) fn bridge_settings() -> anyhow::Result<Option<BridgeSettings>> {
     Ok(None)
 }
 
-pub(crate) fn verify_mcp_token(token: &str, jwk: &str) -> anyhow::Result<RemoteTokenClaims> {
+pub(crate) fn verify_mcp_token(
+    token: &str,
+    jwk: &str,
+    expected_audience: Option<&str>,
+) -> anyhow::Result<RemoteTokenClaims> {
+    let expected = expected_audience
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
     let config = GatewayConfig::from_jwk(
         RemoteProfile {
             gateway_id: "local-mcp".to_string(),
-            audience: "local".to_string(),
+            audience: expected.to_string(),
             allowed_endpoints: vec![],
             max_token_ttl_secs: 86_400,
         },
@@ -979,7 +987,7 @@ pub(crate) fn verify_mcp_token(token: &str, jwk: &str) -> anyhow::Result<RemoteT
     if claims.profile != "local" {
         anyhow::bail!("unexpected memory token profile '{}'", claims.profile);
     }
-    if claims.audience != config.profile.audience {
+    if claims.audience.trim_end_matches('/') != expected {
         anyhow::bail!("unexpected memory token audience '{}'", claims.audience);
     }
     Ok(claims)
@@ -1194,7 +1202,7 @@ fn ensure_mcp_claims_with_auth_db(
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("cannot request consent without a memory scope"))?;
     let token = request_bridge_consent(bridge, &scopes)?;
-    let claims = verify_mcp_token(&token, &auth.jwk)?;
+    let claims = verify_mcp_token(&token, &auth.jwk, Some(&bridge.url))?;
     auth.token = Some(token);
     auth.claims = Some(claims.clone());
     Ok(claims)
@@ -1290,7 +1298,7 @@ pub(crate) fn run_memory_mcp(
                 .and_then(|env| env.get("UOMP_TOKEN").cloned())
         });
     let claims = match &static_token {
-        Some(token) => Some(verify_mcp_token(token, &jwk)?),
+        Some(token) => Some(verify_mcp_token(token, &jwk, base_url.as_deref())?),
         None => None,
     };
     if static_token.is_none() && bridge.is_none() {
@@ -1766,7 +1774,24 @@ mod tests {
                 audience: "local".to_string(),
             })
             .unwrap();
-        assert!(verify_mcp_token(&valid_tok, &jwk).is_ok());
+        assert!(verify_mcp_token(&valid_tok, &jwk, None).is_ok());
+
+        let server_url_tok = issuer
+            .issue(&aos_memory_server::IssueClaims {
+                session_id: "sess-bridge".to_string(),
+                agent_id: "claude".to_string(),
+                expires_at_ms,
+                scopes: MemoryScopes::default(),
+                profile: "local".to_string(),
+                audience: "http://127.0.0.1:9374".to_string(),
+            })
+            .unwrap();
+        assert!(verify_mcp_token(&server_url_tok, &jwk, Some("http://127.0.0.1:9374")).is_ok());
+        assert!(verify_mcp_token(&server_url_tok, &jwk, Some("http://127.0.0.1:9374/")).is_ok());
+        assert!(verify_mcp_token(&server_url_tok, &jwk, None)
+            .unwrap_err()
+            .to_string()
+            .contains("audience"));
 
         let wrong_profile = issuer
             .issue(&aos_memory_server::IssueClaims {
@@ -1778,7 +1803,7 @@ mod tests {
                 audience: "local".to_string(),
             })
             .unwrap();
-        assert!(verify_mcp_token(&wrong_profile, &jwk)
+        assert!(verify_mcp_token(&wrong_profile, &jwk, None)
             .unwrap_err()
             .to_string()
             .contains("profile"));
@@ -1793,7 +1818,7 @@ mod tests {
                 audience: "https://gateway.example.com".to_string(),
             })
             .unwrap();
-        assert!(verify_mcp_token(&wrong_audience, &jwk)
+        assert!(verify_mcp_token(&wrong_audience, &jwk, None)
             .unwrap_err()
             .to_string()
             .contains("audience"));
@@ -1837,7 +1862,7 @@ mod tests {
             .grant_session(&session.session_id, &scopes, &token_hash)
             .unwrap());
 
-        let claims = verify_mcp_token(&token, &jwk).unwrap();
+        let claims = verify_mcp_token(&token, &jwk, None).unwrap();
         let mut auth = McpAuth {
             bridge: None,
             base_url: None,

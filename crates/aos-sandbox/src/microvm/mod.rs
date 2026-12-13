@@ -65,6 +65,29 @@ fn allocate_vsock_cid() -> u32 {
     }
 }
 
+/// Redacts sensitive kernel command-line bootstrap tokens (`aegis.auth=<token>`,
+/// `aegis.bridge=<token>`) before surfacing VMM logs or error messages.
+pub(crate) fn redact_kernel_cmdline_secrets(input: &str) -> String {
+    let mut out = input.to_string();
+    for key in ["aegis.auth=", "aegis.bridge="] {
+        let mut replaced = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(idx) = rest.find(key) {
+            replaced.push_str(&rest[..idx]);
+            replaced.push_str(key);
+            replaced.push_str("[REDACTED]");
+            let after_key = &rest[idx + key.len()..];
+            let end = after_key
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | '"' | '\'' | ';' | ')'))
+                .unwrap_or(after_key.len());
+            rest = &after_key[end..];
+        }
+        replaced.push_str(rest);
+        out = replaced;
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmmBackendKind {
@@ -568,6 +591,8 @@ impl MicroVmSandboxInstance {
                             shared_dir: config.agent_home_dir.clone(),
                             mount_tag: "aegis_home".to_string(),
                         },
+                        // `vfkit` CLI does not accept a `readonly` flag on `--device virtio-fs`;
+                        // `aos-guest-init` mounts `aegis_ro` with `MS_RDONLY` in guest PID 1.
                         VfkitMountSpec {
                             shared_dir: config.org_shared_ro_dir.clone(),
                             mount_tag: "aegis_ro".to_string(),
@@ -670,7 +695,7 @@ impl MicroVmSandboxInstance {
         };
 
         let read_vmm_logs = || -> String {
-            let s_tail: String = std::fs::read_to_string(&serial_log)
+            let s_raw: String = std::fs::read_to_string(&serial_log)
                 .unwrap_or_default()
                 .chars()
                 .rev()
@@ -679,7 +704,7 @@ impl MicroVmSandboxInstance {
                 .into_iter()
                 .rev()
                 .collect();
-            let e_tail: String = std::fs::read_to_string(&vmm_stderr_log)
+            let e_raw: String = std::fs::read_to_string(&vmm_stderr_log)
                 .unwrap_or_default()
                 .chars()
                 .rev()
@@ -688,6 +713,8 @@ impl MicroVmSandboxInstance {
                 .into_iter()
                 .rev()
                 .collect();
+            let s_tail = redact_kernel_cmdline_secrets(&s_raw);
+            let e_tail = redact_kernel_cmdline_secrets(&e_raw);
             format!("--- serial ---\n{s_tail}\n--- vmm stderr ---\n{e_tail}")
         };
 
@@ -1781,6 +1808,20 @@ mod tests {
                 let _ = s.write_all(&spam).await;
             }
         });
-        cloud_hv_api_put(&ch_sock, "/api/v1/vm.pause").await.unwrap();
+        cloud_hv_api_put(&ch_sock, "/api/v1/vm.pause")
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn redacts_aegis_auth_and_bridge_tokens_from_vmm_logs() {
+        let raw = "Command line: console=hvc0 aegis.auth=supersecret123 aegis.bridge=bridgetok456 quiet\nerror: aegis.auth=tok2,aegis.bridge=tok3";
+        let sanitized = redact_kernel_cmdline_secrets(raw);
+        assert!(!sanitized.contains("supersecret123"), "{sanitized}");
+        assert!(!sanitized.contains("bridgetok456"), "{sanitized}");
+        assert!(!sanitized.contains("tok2"), "{sanitized}");
+        assert!(!sanitized.contains("tok3"), "{sanitized}");
+        assert!(sanitized.contains("aegis.auth=[REDACTED]"), "{sanitized}");
+        assert!(sanitized.contains("aegis.bridge=[REDACTED]"), "{sanitized}");
     }
 }

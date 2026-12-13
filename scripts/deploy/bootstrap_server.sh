@@ -47,7 +47,12 @@ ED25519_RE='^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA[A-Za-z0-9+/]{44}([[:space:]]+[
 [[ "$SIGNER_LINE" =~ $SIGNER_RE ]] || { echo "bad release signer line" >&2; exit 1; }
 [[ "$DEPLOY_PUBKEY" =~ $ED25519_RE ]] || { echo "deploy key must be valid ssh-ed25519" >&2; exit 1; }
 
+id -u aegis >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin aegis
+
 install -d -m 0755 "$CONF_DIR"
+install -d -m 0750 -o aegis -g aegis "$DATA_ROOT" "$DATA_ROOT/default_workspace"
+chown -R aegis:aegis "$DATA_ROOT"
+chmod 0750 "$DATA_ROOT"
 install -m 0755 "$HERE/aegis-upgrade" /usr/local/sbin/aegis-upgrade
 printf '%s\n' "$SIGNER_LINE" > "$CONF_DIR/release_signer"
 chmod 0644 "$CONF_DIR/release_signer"
@@ -62,9 +67,10 @@ if [[ ! -f "$CONF_DIR/env" ]]; then
     echo "AOS_ADMIN_SECRET=$(openssl rand -hex 32)"
   } > "$CONF_DIR/env"
   umask 022
-  echo "created $CONF_DIR/env (0600); operator token = AOS_ADMIN_SECRET in that file"
+  echo "created $CONF_DIR/env (0640); operator token = AOS_ADMIN_SECRET in that file"
 fi
-chmod 0600 "$CONF_DIR/env"
+chown root:aegis "$CONF_DIR/env"
+chmod 0640 "$CONF_DIR/env"
 
 cat > "$UNIT" <<EOF
 [Unit]
@@ -73,6 +79,8 @@ After=network.target
 
 [Service]
 Type=simple
+User=aegis
+Group=aegis
 WorkingDirectory=${DATA_ROOT}
 EnvironmentFile=${CONF_DIR}/env
 ExecStart=/usr/local/bin/aegis-os --runtime-dir ${DATA_ROOT} --workspace ${DATA_ROOT}/default_workspace daemon --listen ${LISTEN}

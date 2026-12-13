@@ -647,49 +647,28 @@ impl AegisRuntimeKernel {
         diffs.extend(shadow_diffs);
 
         for p in &host_only_paths {
-            let full = host_root.join(p);
-            let full_c = full.clone();
             let git_bin_c = git_bin.clone();
             let host_root_c = host_root.clone();
             let head_sha_c = head_sha.clone();
             let p_c = p.clone();
             let (hash_str, change_type, new_size, preview) =
                 tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                    let meta_opt = std::fs::symlink_metadata(&full_c).ok();
-                    let (hash_str, change_type, new_size, cached_bytes) = match meta_opt {
-                        Some(ref m) if m.file_type().is_symlink() => {
-                            let link = std::fs::read_link(&full_c)?;
-                            let link_bytes = link.to_string_lossy().as_bytes().to_vec();
-                            let h = hex::encode(Sha256::digest(&link_bytes));
-                            (
-                                format!("symlink:{h}"),
-                                DiffChangeType::Modified,
-                                Some(link_bytes.len() as u64),
-                                None,
-                            )
-                        }
-                        Some(ref m) if m.is_file() => {
-                            let bytes = std::fs::read(&full_c)?;
-                            let h = hex::encode(Sha256::digest(&bytes));
-                            let ct = if head_sha_c == "UNBORN" {
-                                DiffChangeType::Added
-                            } else {
-                                DiffChangeType::Modified
-                            };
-                            (
-                                format!("sha256:{h}"),
-                                ct,
-                                Some(bytes.len() as u64),
-                                Some(bytes),
-                            )
-                        }
-                        Some(_) => {
-                            bail!(
-                                "Path '{}' is a directory; pass explicit file paths to workspace_git",
-                                p_c
-                            );
-                        }
-                        None => ("DELETED".to_string(), DiffChangeType::Deleted, Some(0), None),
+                    let (hash_str, cached_bytes) = hash_host_git_path(&host_root_c, &p_c)?;
+                    let (change_type, new_size) = if hash_str.starts_with("symlink:") {
+                        let len = std::fs::read_link(host_root_c.join(&p_c))
+                            .map(|l| l.to_string_lossy().len() as u64)
+                            .unwrap_or(0);
+                        (DiffChangeType::Modified, Some(len))
+                    } else if hash_str == "DELETED" {
+                        (DiffChangeType::Deleted, Some(0))
+                    } else {
+                        let ct = if head_sha_c == "UNBORN" {
+                            DiffChangeType::Added
+                        } else {
+                            DiffChangeType::Modified
+                        };
+                        let len = cached_bytes.as_ref().map(|b| b.len() as u64);
+                        (ct, len)
                     };
 
                     let mut preview: Option<String> = None;
@@ -885,6 +864,8 @@ impl AegisRuntimeKernel {
             git_bin,
             host_root,
             repo_rel,
+            head_sha,
+            file_hashes,
             paths,
             shadow_paths,
             auto_commit_shadow,
@@ -1731,7 +1712,9 @@ impl AegisRuntimeKernel {
             bail!("Too many package specs ({}); maximum is 64 per call", raw_packages.len());
         }
         for spec in &raw_packages {
-            if !is_safe_package_spec(spec) {
+            if !is_safe_package_spec(spec)
+                || (manager != "go" && spec.contains('/') && !spec.starts_with('@'))
+            {
                 bail!(
                     "Invalid or unsafe package specifier '{}': flags, shell metacharacters, path traversal, and custom URLs are forbidden",
                     spec

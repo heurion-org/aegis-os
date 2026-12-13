@@ -1444,9 +1444,9 @@
     #[test]
     fn opencode_and_hermes_oauth_and_configs_roundtrip_cleanly() {
         assert!(
-            !PROTECTED_AGENT_CONFIGS.contains(&".config/opencode/opencode.json")
-                && !PROTECTED_AGENT_CONFIGS.contains(&".config/opencode/opencode.jsonc"),
-            "opencode primary config files must remain writable in agent_home for atomic rename"
+            PROTECTED_AGENT_CONFIGS.contains(&".config/opencode/opencode.json")
+                && PROTECTED_AGENT_CONFIGS.contains(&".config/opencode/opencode.jsonc"),
+            "opencode primary config files must be protected in agent_home"
         );
         assert!(
             PROTECTED_AGENT_CONFIGS.contains(&".hermes/config.yaml")
@@ -3880,6 +3880,143 @@ env = { SECRET_KEY = "tok_inline_secret" }
         assert!(
             !cow.shadow_root().join("Cargo.lock").exists(),
             "verify_cmd artifact must not mutate live shadow"
+        );
+    }
+
+    #[test]
+    fn macos_seatbelt_protects_opencode_and_parent_dir_unlinks_and_skips_aegis_shim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_home = tmp.path().join("agent_home");
+        let shadow = tmp.path().join("shadow");
+        std::fs::create_dir_all(&agent_home).unwrap();
+        std::fs::create_dir_all(&shadow).unwrap();
+
+        let sbpl = macos_protected_config_seatbelt_rules(
+            &agent_home,
+            &shadow,
+            &["opencode".to_string()],
+        );
+        let agent_home_canon = canonicalize_allowing_missing(&agent_home);
+        let shadow_canon = canonicalize_allowing_missing(&shadow);
+
+        for rel in [
+            ".config/opencode/opencode.json",
+            ".config/opencode/opencode.jsonc",
+        ] {
+            let expected = format!(
+                "(deny file-write* (literal \"{}\"))",
+                agent_home_canon.join(rel).display()
+            );
+            assert!(sbpl.contains(&expected), "missing {expected} in:\n{sbpl}");
+        }
+
+        for parent_rel in [
+            ".claude",
+            ".gemini",
+            ".gemini/config",
+            ".codex",
+            ".config",
+            ".config/opencode",
+        ] {
+            let expected_agent = format!(
+                "(deny file-write-unlink (literal \"{}\"))",
+                agent_home_canon.join(parent_rel).display()
+            );
+            assert!(
+                sbpl.contains(&expected_agent),
+                "missing agent parent dir unlink deny {expected_agent} in:\n{sbpl}"
+            );
+            let expected_shadow = format!(
+                "(deny file-write-unlink (literal \"{}\"))",
+                shadow_canon.join(parent_rel).display()
+            );
+            assert!(
+                sbpl.contains(&expected_shadow),
+                "missing shadow parent dir unlink deny {expected_shadow} in:\n{sbpl}"
+            );
+        }
+
+        // resolve_macos_opencode_binary skips ~/.aegis/bin shims.
+        let shim_dir = tmp.path().join(".aegis/bin");
+        let real_dir = tmp.path().join("homebrew/bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let shim_oc = shim_dir.join("opencode");
+        let real_oc = real_dir.join("opencode");
+        std::fs::write(&shim_oc, "#!/bin/sh\n").unwrap();
+        std::fs::write(&real_oc, "#!/bin/sh\n").unwrap();
+        let host_path = format!("{}:{}", shim_dir.display(), real_dir.display());
+        assert_eq!(resolve_macos_opencode_binary("opencode", &host_path), real_oc);
+        assert_eq!(
+            resolve_macos_opencode_binary(&shim_oc.display().to_string(), &host_path),
+            real_oc
+        );
+    }
+
+    #[test]
+    fn credential_scrubbing_drops_opencode_hermes_env_keys_and_unrecognized_auth_secrets() {
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let _g1 = EnvGuard("OPENCODE_API_KEY", std::env::var_os("OPENCODE_API_KEY"));
+        let _g2 = EnvGuard("HERMES_API_KEY", std::env::var_os("HERMES_API_KEY"));
+        std::env::set_var("OPENCODE_API_KEY", "sk-opencode-raw-secret");
+        std::env::set_var("HERMES_API_KEY", "sk-hermes-raw-secret");
+
+        let mut env_vec = Vec::new();
+        append_credential_and_tls_envs(
+            &mut env_vec,
+            Some("127.0.0.1:41234"),
+            &std::collections::HashMap::new(),
+            &["opencode".to_string()],
+            None,
+        );
+        let env_map: std::collections::HashMap<_, _> = env_vec.into_iter().collect();
+        assert!(!env_map.contains_key("OPENCODE_API_KEY"));
+        assert!(!env_map.contains_key("HERMES_API_KEY"));
+
+        // Unrecognized provider secrets in opencode/auth.json must not be restored into agent_home.
+        let tmp = tempfile::tempdir().unwrap();
+        let host_home = tmp.path().join("host");
+        let agent_home = tmp.path().join("agent");
+        std::fs::create_dir_all(host_home.join(".local/share/opencode")).unwrap();
+        std::fs::write(
+            host_home.join(".local/share/opencode/auth.json"),
+            r#"{
+                "anthropic": {"type": "api", "key": "sk-ant-real"},
+                "custom-unrecognized": {"type": "api", "key": "sk-unrecognized-secret"},
+                "opencode-wellknown": {"type": "wellknown", "token": "wk-secret"},
+                "oauth-with-key": {"type": "oauth", "key": "sk-smuggled"},
+                "github-copilot": {"type": "oauth", "refresh": "ghr_1", "access": "ghu_1", "expires": 999}
+            }"#,
+        )
+        .unwrap();
+
+        let cmd = vec!["opencode".to_string()];
+        let harvested = harvest_host_secrets(&host_home, &cmd);
+        seed_agent_home(&host_home, &agent_home).unwrap();
+        restore_native_oauth_store_for_agent(&host_home, &agent_home, &cmd, &harvested);
+
+        let auth: Value = serde_json::from_str(
+            &std::fs::read_to_string(agent_home.join(".local/share/opencode/auth.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            auth.pointer("/anthropic/key").and_then(|v| v.as_str()),
+            Some("$AOS_SECRET_ANTHROPIC_API_KEY")
+        );
+        assert!(auth.get("custom-unrecognized").is_none(), "{auth}");
+        assert!(auth.get("opencode-wellknown").is_none(), "{auth}");
+        assert!(auth.get("oauth-with-key").is_none(), "{auth}");
+        assert_eq!(
+            auth.pointer("/github-copilot/access").and_then(|v| v.as_str()),
+            Some("ghu_1")
         );
     }
 }

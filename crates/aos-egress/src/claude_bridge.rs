@@ -151,13 +151,33 @@ pub(crate) fn is_safe_http_header_value(val: &str) -> bool {
 }
 
 pub(crate) fn is_safe_http_path(path: &str) -> bool {
-    !path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+    !path
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+        && !crate::http_proto::has_unsafe_scoped_path(path)
 }
 
 pub(crate) fn sanitize_http_path(path: &str) -> String {
     path.chars()
         .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
         .collect()
+}
+
+pub(crate) fn join_anthropic_path_checked(
+    base_path: &str,
+    incoming_subpath: &str,
+) -> anyhow::Result<String> {
+    if !is_safe_http_path(base_path) {
+        anyhow::bail!("unsafe Anthropic upstream base_path");
+    }
+    if !is_safe_http_path(incoming_subpath) {
+        anyhow::bail!("unsafe Anthropic request subpath");
+    }
+    let joined = join_anthropic_path(base_path, incoming_subpath);
+    if !is_safe_http_path(&joined) {
+        anyhow::bail!("unsafe joined Anthropic upstream path");
+    }
+    Ok(joined)
 }
 
 /// Cleanly joins an upstream `base_path` and incoming Anthropic `subpath`, deduplicating `/v1` when
@@ -558,59 +578,21 @@ pub fn rewrite_anthropic_model_in_body(body: &[u8], model_override: Option<&str>
     serde_json::to_vec(&val).ok()
 }
 
-const IMAGE_BLOCK_TOKEN_ESTIMATE: u64 = 1500;
-
-fn count_non_image_bytes_and_images(val: &Value, non_image_bytes: &mut usize, image_blocks: &mut u64) {
-    match val {
-        Value::Null => *non_image_bytes += 4,
-        Value::Bool(b) => *non_image_bytes += if *b { 4 } else { 5 },
-        Value::Number(n) => *non_image_bytes += n.to_string().len(),
-        Value::String(s) => *non_image_bytes += s.len() + 2,
-        Value::Array(arr) => {
-            *non_image_bytes += 2;
-            for item in arr {
-                count_non_image_bytes_and_images(item, non_image_bytes, image_blocks);
-            }
-        }
-        Value::Object(map) => {
-            let block_type = map.get("type").and_then(Value::as_str);
-            if matches!(block_type, Some("image" | "image_url")) {
-                *image_blocks = image_blocks.saturating_add(1);
-                return;
-            }
-            if block_type == Some("base64") && map.contains_key("data") {
-                // Direct base64 source object if encountered standalone.
-                if map
-                    .get("media_type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|m| m.starts_with("image/"))
-                {
-                    *image_blocks = image_blocks.saturating_add(1);
-                }
-                return;
-            }
-            *non_image_bytes += 2;
-            for (k, v) in map {
-                *non_image_bytes += k.len() + 4;
-                count_non_image_bytes_and_images(v, non_image_bytes, image_blocks);
-            }
-        }
-    }
-}
-
-/// Estimates input tokens for `/v1/messages/count_tokens`, counting each image block as ~1500
-/// tokens instead of charging raw base64 byte length (`body.len() / 4`).
+/// Estimates input tokens for `/v1/messages/count_tokens`, decompressing gzip payloads if
+/// needed and counting each image block as ~1500 tokens instead of raw base64 byte length.
 pub fn estimate_anthropic_count_tokens(body: &[u8]) -> u64 {
-    if let Ok(val) = serde_json::from_slice::<Value>(body) {
-        let mut non_image_bytes = 0usize;
-        let mut image_blocks = 0u64;
-        count_non_image_bytes_and_images(&val, &mut non_image_bytes, &mut image_blocks);
-        let text_est = (non_image_bytes as u64) / 4;
-        return text_est
-            .saturating_add(image_blocks.saturating_mul(IMAGE_BLOCK_TOKEN_ESTIMATE))
-            .max(1);
+    let decoded_cow: std::borrow::Cow<'_, [u8]> = if body.starts_with(&[0x1f, 0x8b, 0x08]) {
+        match crate::dlp::gunzip_bounded(body, crate::http_proto::MAX_PROXY_BODY_BYTES) {
+            Ok(plain) => std::borrow::Cow::Owned(plain),
+            Err(_) => std::borrow::Cow::Borrowed(body),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    };
+    if let Ok(val) = serde_json::from_slice::<Value>(decoded_cow.as_ref()) {
+        return crate::dlp::estimate_json_tokens_excluding_images(&val);
     }
-    ((body.len() as u64) / 4).max(1)
+    ((decoded_cow.len() as u64) / 4).max(1)
 }
 
 /// Handles auxiliary Claude Code endpoints locally (`/api/event_logging`, `count_tokens`, and
@@ -1124,16 +1106,29 @@ fn restore_str(s: &str, pseudo_table: Option<&PseudonymSessionTable>) -> String 
 }
 
 fn parse_tool_arguments_value(raw: &str, pseudo_table: Option<&PseudonymSessionTable>) -> Value {
-    let restored = restore_str(raw, pseudo_table);
-    let trimmed = restored.trim();
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return json!({});
     }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Object(map)) => Value::Object(map),
-        Ok(other) => json!({ "value": other }),
-        Err(_) => json!({ "raw": restored }),
+    if let Ok(mut val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(tbl) = pseudo_table {
+            tbl.restore_json_value(&mut val);
+        }
+        return match val {
+            Value::Object(map) => Value::Object(map),
+            other => json!({ "value": other }),
+        };
     }
+    if let Some(tbl) = pseudo_table.filter(|t| t.active_count() > 0) {
+        let escaped = tbl.restore_all_in_str(trimmed, true);
+        if let Ok(val) = serde_json::from_str::<Value>(&escaped) {
+            return match val {
+                Value::Object(map) => Value::Object(map),
+                other => json!({ "value": other }),
+            };
+        }
+    }
+    json!({ "raw": restore_str(raw, pseudo_table) })
 }
 
 /// Translates a non-streaming OpenAI `/v1/chat/completions` JSON response into an Anthropic
@@ -2879,6 +2874,21 @@ impl<'a> CodexResponsesToAnthropicSseTranslator<'a> {
                             }
                             self.close_active_block(out);
                             self.drain_buffered_tools(out, false);
+                        } else {
+                            self.emitter.saw_tool_calls = true;
+                            self.buffered_tool_order.push_back(item_id.to_string());
+                            self.buffered_tools.insert(
+                                item_id.to_string(),
+                                BufferedCodexTool {
+                                    item_key: item_id.to_string(),
+                                    call_id: call_id.to_string(),
+                                    name: name.to_string(),
+                                    raw_args: String::new(),
+                                    saw_delta: false,
+                                    done: true,
+                                    done_fallback_args: full_args.map(str::to_string),
+                                },
+                            );
                         }
                     } else if item.get("type").and_then(Value::as_str) == Some("message")
                         && matches!(
@@ -4015,6 +4025,67 @@ mod tests {
         assert_eq!(
             input[2]["content"][1]["image_url"],
             "data:image/webp;base64,UklGRg=="
+        );
+    }
+
+    #[test]
+    fn p1_18_parallel_codex_done_buffering_arg_escaping_and_path_traversal() {
+        // 1. Parallel Codex function_call arriving as output_item.done while another ToolUse is active
+        //    must be buffered and emitted rather than silently dropped.
+        let mut tx = CodexResponsesToAnthropicSseTranslator::new("gpt-5.1-codex".to_string(), None);
+        let events = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_par\",\"model\":\"gpt-5.1-codex\"}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"tool_a\",\"arguments\":\"\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"a\\\":1}\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"tool_b\",\"arguments\":\"{\\\"b\\\":2}\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"tool_a\",\"arguments\":\"{\\\"a\\\":1}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":10}}}\n\n",
+        );
+        let mut sse_out = tx.push_bytes(events.as_bytes());
+        sse_out.extend_from_slice(&tx.finish());
+        let sse_str = String::from_utf8_lossy(&sse_out);
+        assert!(sse_str.contains("\"name\":\"tool_a\""), "{sse_str}");
+        assert!(sse_str.contains("\"name\":\"tool_b\""), "{sse_str}");
+        assert!(sse_str.contains("\"call_2\""), "{sse_str}");
+
+        // 2. Non-streaming OpenAI tool arguments restore pseudonyms containing quotes/newlines safely.
+        let tbl = PseudonymSessionTable::new();
+        let secret_val = "line1\"quoted\nline2";
+        let pseudo = tbl.get_or_insert("custom", secret_val);
+        let oa_resp = serde_json::to_vec(&json!({
+            "id": "chatcmpl_1",
+            "model": "gpt-4o",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_esc",
+                        "type": "function",
+                        "function": {
+                            "name": "write_note",
+                            "arguments": format!("{{\"text\":\"{pseudo}\"}}")
+                        }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 5 }
+        }))
+        .unwrap();
+        let (ant_bytes, _) =
+            translate_openai_response_to_anthropic(&oa_resp, "gpt-4o", Some(&tbl)).unwrap();
+        let ant_val: Value = serde_json::from_slice(&ant_bytes).unwrap();
+        assert_eq!(ant_val["content"][0]["type"], "tool_use");
+        assert_eq!(ant_val["content"][0]["input"]["text"], secret_val);
+
+        // 3. AnthropicNative base_path / subpath rejects `..` traversal and control chars.
+        assert!(join_anthropic_path_checked("/api/../secret", "/v1/messages").is_err());
+        assert!(join_anthropic_path_checked("/api/%2e%2e/secret", "/v1/messages").is_err());
+        assert!(join_anthropic_path_checked("/anthropic", "/v1/../admin").is_err());
+        assert!(join_anthropic_path_checked("/api\r\nEvil: 1", "/v1/messages").is_err());
+        assert_eq!(
+            join_anthropic_path_checked("/anthropic", "/v1/messages").unwrap(),
+            "/anthropic/v1/messages"
         );
     }
 }

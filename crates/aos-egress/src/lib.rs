@@ -399,6 +399,35 @@ impl AegisEgressGateway {
         }
     }
 
+    /// Removes all in-memory per-org allowlists, vault entries, scopes, DLP configs, pseudonym
+    /// tables, and circuit breakers for `org_id` so deleting and re-creating an org never
+    /// inherits stale state.
+    pub async fn purge_org(&self, org_id: &str) {
+        self.org_allowed_domains.write().await.remove(org_id);
+        let vault_prefix = format!("{org_id}::");
+        self.vault
+            .write()
+            .await
+            .retain(|k, e| e.org_id != org_id && !k.starts_with(&vault_prefix));
+        self.scopes
+            .write()
+            .await
+            .retain(|k, _| !k.starts_with(&vault_prefix));
+        let fqn_prefix = format!("org:{org_id}/");
+        self.dlp_configs
+            .write()
+            .await
+            .retain(|k, _| !k.starts_with(&fqn_prefix));
+        self.pseudonym_tables
+            .write()
+            .await
+            .retain(|k, _| !k.starts_with(&fqn_prefix));
+        self.breakers
+            .write()
+            .await
+            .retain(|k, _| !k.starts_with(&fqn_prefix));
+    }
+
     pub async fn register_secret(&self, entry: SecretVaultEntry) {
         vault::register_secret_entry(&self.vault, entry).await;
     }

@@ -14,7 +14,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
@@ -194,16 +194,20 @@ impl PseudonymSessionTable {
         // unchanged so secret injection stays intact while surrounding PII is still pseudonymized.
         let mut preserved = find_existing_pseudonym_spans(text);
         preserved.extend(find_aos_secret_placeholder_spans(text));
-
-        let is_free = |spans: &[(usize, usize, String)], start: usize, end: usize| -> bool {
-            start < end
-                && !preserved
-                    .iter()
-                    .any(|&(ps, pe)| start < pe && ps < end)
-                && !spans
-                    .iter()
-                    .any(|&(s, e, _)| start < e && s < end)
-        };
+        preserved.sort_unstable_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
+        let mut occupied: BTreeMap<usize, usize> = BTreeMap::new();
+        for (ps, pe) in preserved {
+            if ps >= pe {
+                continue;
+            }
+            if let Some((_, prev_e)) = occupied.range_mut(..=ps).next_back() {
+                if *prev_e >= ps {
+                    *prev_e = (*prev_e).max(pe);
+                    continue;
+                }
+            }
+            occupied.insert(ps, pe);
+        }
 
         // 1. Custom literals (longest match first).
         let mut rules: Vec<&CustomRedactionRule> = custom_rules
@@ -215,9 +219,10 @@ impl PseudonymSessionTable {
             let pat = rule.literal.as_str();
             for (start, _) in text.match_indices(pat) {
                 let end = start + pat.len();
-                if is_free(&spans, start, end) {
+                if interval_is_free(&occupied, start, end) {
                     let kind = rule.tag.as_deref().unwrap_or("custom");
                     let tok = self.get_or_insert(kind, pat);
+                    occupied.insert(start, end);
                     spans.push((start, end, tok));
                 }
             }
@@ -225,32 +230,36 @@ impl PseudonymSessionTable {
 
         // 2. Emails.
         for (start, end, raw) in find_email_spans(text) {
-            if is_free(&spans, start, end) {
+            if interval_is_free(&occupied, start, end) {
                 let tok = self.get_or_insert("email", &raw);
+                occupied.insert(start, end);
                 spans.push((start, end, tok));
             }
         }
 
         // 3. Private & CGNAT IPv4 addresses.
         for (start, end, raw) in find_private_ipv4_spans(text) {
-            if is_free(&spans, start, end) {
+            if interval_is_free(&occupied, start, end) {
                 let tok = self.get_or_insert("ipv4", &raw);
+                occupied.insert(start, end);
                 spans.push((start, end, tok));
             }
         }
 
         // 4. Internal hostnames (*.internal, *.corp, *.lan, *.intranet, *.private, *.svc.cluster.local).
         for (start, end, raw) in find_internal_host_spans(text) {
-            if is_free(&spans, start, end) {
+            if interval_is_free(&occupied, start, end) {
                 let tok = self.get_or_insert("host", &raw);
+                occupied.insert(start, end);
                 spans.push((start, end, tok));
             }
         }
 
         // 5. E.164 international & 11-digit mobile phone numbers.
         for (start, end, raw) in find_phone_spans(text) {
-            if is_free(&spans, start, end) {
+            if interval_is_free(&occupied, start, end) {
                 let tok = self.get_or_insert("phone", &raw);
+                occupied.insert(start, end);
                 spans.push((start, end, tok));
             }
         }
@@ -301,6 +310,9 @@ impl PseudonymSessionTable {
         }
         match val {
             Value::String(s) => {
+                if crate::dlp::is_base64_image_data_uri(s) {
+                    return;
+                }
                 if let Some(updated) = self.pseudonymize_text(s, custom_rules) {
                     *s = updated;
                     *changed = true;
@@ -321,6 +333,19 @@ impl PseudonymSessionTable {
                     return;
                 }
                 let has_thought_sig = map.contains_key("thoughtSignature");
+                let is_base64_image_source = map
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    == Some("base64")
+                    && map
+                        .get("media_type")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| m.to_ascii_lowercase().starts_with("image/"));
+                let is_inline_image_data = map
+                    .get("mimeType")
+                    .or_else(|| map.get("mime_type"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|m| m.to_ascii_lowercase().starts_with("image/"));
                 for (k, v) in map.iter_mut() {
                     let skip_key = matches!(
                         k.as_str(),
@@ -340,7 +365,8 @@ impl PseudonymSessionTable {
                             | "signature"
                             | "thought"
                             | "thoughtSignature"
-                    ) || (has_thought_sig && k == "text");
+                    ) || (has_thought_sig && k == "text")
+                        || (k == "data" && (is_base64_image_source || is_inline_image_data));
                     self.walk_json_outbound(v, custom_rules, skip_key, changed);
                 }
             }
@@ -348,7 +374,7 @@ impl PseudonymSessionTable {
         }
     }
 
-    /// Restores every registered pseudonym in `text`. When `escape_for_inner_json` is true
+    /// Restores every session pseudonym in `text`. When `escape_for_inner_json` is true
     /// (e.g. `input_json_delta.partial_json` or OpenAI `function.arguments`), restored values
     /// are JSON-string-escaped so characters like `"`, `\`, or `\n` inside custom literals keep
     /// the streamed JSON argument fragment syntactically valid.
@@ -367,37 +393,85 @@ impl PseudonymSessionTable {
             return text.to_string();
         }
 
-        let mut matches: Vec<(usize, usize, String)> = Vec::new();
-        for (pseudo, raw) in &guard.reverse {
-            if !text.contains(pseudo.as_str()) {
-                continue;
-            }
-            for (start, _) in text.match_indices(pseudo.as_str()) {
-                let end = start + pseudo.len();
-                let replacement = if escape_for_inner_json {
-                    escape_inner_json_string(raw)
-                } else {
-                    raw.clone()
-                };
-                matches.push((start, end, replacement));
-            }
-        }
-        if matches.is_empty() {
-            return text.to_string();
-        }
-        matches.sort_by_key(|(s, e, _)| (*s, std::cmp::Reverse(*e)));
-        let mut out = String::with_capacity(text.len());
+        let bytes = text.as_bytes();
+        let mut out: Option<String> = None;
+        let mut emit_from = 0usize;
         let mut cursor = 0usize;
-        for (start, end, repl) in matches {
-            if start < cursor {
-                continue;
+        while let Some(rel) = text[cursor..].find('_') {
+            let u_pos = cursor + rel;
+            let mut matched: Option<(usize, usize, &str)> = None;
+            if u_pos >= 1 && matches!(bytes[u_pos - 1], b'u' | b'h') {
+                let start = u_pos - 1;
+                let end = start + 31;
+                if end <= bytes.len() && text.is_char_boundary(end) {
+                    if let Some(raw) = guard.reverse.get(&text[start..end]) {
+                        matched = Some((start, end, raw.as_str()));
+                    }
+                }
             }
-            out.push_str(&text[cursor..start]);
-            out.push_str(&repl);
-            cursor = end;
+            if matched.is_none() && u_pos >= 2 && &bytes[u_pos - 2..u_pos] == b"ip" {
+                let start = u_pos - 2;
+                let end = start + 32;
+                if end <= bytes.len() && text.is_char_boundary(end) {
+                    if let Some(raw) = guard.reverse.get(&text[start..end]) {
+                        matched = Some((start, end, raw.as_str()));
+                    }
+                }
+            }
+            if matched.is_none() && u_pos >= 3 && &bytes[u_pos - 3..u_pos] == b"tel" {
+                let start = u_pos - 3;
+                let end = start + 12;
+                if end <= bytes.len() && text.is_char_boundary(end) {
+                    if let Some(raw) = guard.reverse.get(&text[start..end]) {
+                        matched = Some((start, end, raw.as_str()));
+                    }
+                }
+            }
+            if matched.is_none() && u_pos >= 3 && &bytes[u_pos - 3..u_pos] == b"cid" {
+                let start = u_pos - 3;
+                let mut hex_end = u_pos + 1;
+                let max_end = bytes.len().min(start + guard.max_pseudonym_len);
+                while hex_end < max_end && bytes[hex_end].is_ascii_hexdigit() {
+                    hex_end += 1;
+                }
+                if hex_end >= u_pos + 2 {
+                    let cand_end = if u_pos + 9 <= hex_end {
+                        u_pos + 9
+                    } else {
+                        hex_end
+                    };
+                    if let Some(raw) = guard.reverse.get(&text[start..cand_end]) {
+                        matched = Some((start, cand_end, raw.as_str()));
+                    } else if cand_end != hex_end {
+                        if let Some(raw) = guard.reverse.get(&text[start..hex_end]) {
+                            matched = Some((start, hex_end, raw.as_str()));
+                        }
+                    }
+                }
+            }
+
+            if let Some((start, end, raw)) = matched {
+                if start >= emit_from {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    buf.push_str(&text[emit_from..start]);
+                    if escape_for_inner_json {
+                        buf.push_str(&escape_inner_json_string(raw));
+                    } else {
+                        buf.push_str(raw);
+                    }
+                    emit_from = end;
+                    cursor = end;
+                    continue;
+                }
+            }
+            cursor = u_pos + 1;
         }
-        out.push_str(&text[cursor..]);
-        out
+        if let Some(mut buf) = out {
+            buf.push_str(&text[emit_from..]);
+            buf
+        } else {
+            text.to_string()
+        }
     }
 
     /// Restores pseudonyms across a buffered non-streaming JSON response body.
@@ -606,6 +680,23 @@ impl PseudonymSessionTable {
     }
 }
 
+fn interval_is_free(occupied: &BTreeMap<usize, usize>, start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    if let Some((_, &prev_end)) = occupied.range(..=start).next_back() {
+        if prev_end > start {
+            return false;
+        }
+    }
+    if let Some((&next_start, _)) = occupied.range(start..).next() {
+        if next_start < end {
+            return false;
+        }
+    }
+    true
+}
+
 fn escape_inner_json_string(raw: &str) -> String {
     match serde_json::to_string(raw) {
         Ok(quoted) if quoted.len() >= 2 && quoted.starts_with('"') && quoted.ends_with('"') => {
@@ -646,14 +737,19 @@ impl StreamingTextRestorer {
         // Check from the longest candidate suffix (bounded by max_pseudonym_len - 1) down to 1
         // on valid UTF-8 boundaries so split pseudonyms across arbitrary chunk boundaries stay held
         // until completing bytes arrive.
-        let min_start = self.pending.len().saturating_sub(max_len);
+        let mut min_start = self.pending.len().saturating_sub(max_len);
+        while min_start < self.pending.len() && !self.pending.is_char_boundary(min_start) {
+            min_start += 1;
+        }
         let mut hold_from: Option<usize> = None;
-        for (idx, _) in self.pending.char_indices() {
-            if idx < min_start {
-                continue;
-            }
+        for (rel_idx, _) in self.pending[min_start..].char_indices() {
+            let idx = min_start + rel_idx;
             let suffix = &self.pending[idx..];
-            if table.has_strict_prefix(suffix) {
+            if matches!(
+                suffix.as_bytes().first().copied(),
+                Some(b'u' | b'h' | b'i' | b't' | b'c')
+            ) && table.has_strict_prefix(suffix)
+            {
                 hold_from = Some(idx);
                 break;
             }

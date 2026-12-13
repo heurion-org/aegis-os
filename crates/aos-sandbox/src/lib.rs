@@ -570,6 +570,50 @@ impl NativeOsSandboxInstance {
         }
     }
 
+    /// Returns the host-only background job directory OUTSIDE `agent_home_dir`
+    /// (`<agent_home_parent>/.<agent_home_name>_bg_jobs`) so sandboxed processes
+    /// cannot create symlinks or forge PID markers.
+    pub fn bg_jobs_dir_for(agent_home_dir: &Path) -> PathBuf {
+        let name = agent_home_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agent");
+        agent_home_dir.with_file_name(format!(".{name}_bg_jobs"))
+    }
+
+    /// Returns the host-only background job directory for this sandbox instance.
+    pub fn bg_jobs_dir(&self) -> PathBuf {
+        Self::bg_jobs_dir_for(&self.config.agent_home_dir)
+    }
+
+    /// Validates that an optional `ExecSpec.cwd` resolves strictly inside `workspace_dir`
+    /// (rejecting `..` traversal or symlinks escaping the workspace).
+    fn validate_cwd_within_workspace(workspace_dir: &Path, cwd: &Path) -> anyhow::Result<PathBuf> {
+        let canon_ws = std::fs::canonicalize(workspace_dir).with_context(|| {
+            format!("canonicalizing workspace_dir '{}'", workspace_dir.display())
+        })?;
+        let candidate = if cwd.is_absolute() {
+            cwd.to_path_buf()
+        } else {
+            workspace_dir.join(cwd)
+        };
+        let canon_cwd = std::fs::canonicalize(&candidate)
+            .with_context(|| format!("canonicalizing exec cwd '{}'", candidate.display()))?;
+        let rel = canon_cwd.strip_prefix(&canon_ws).map_err(|_| {
+            anyhow::anyhow!(
+                "exec cwd '{}' escapes workspace '{}'",
+                cwd.display(),
+                workspace_dir.display()
+            )
+        })?;
+        if rel.as_os_str().is_empty() {
+            Ok(workspace_dir.to_path_buf())
+        } else {
+            Ok(workspace_dir.join(rel))
+        }
+    }
+
     /// Returns the `CARGO_TARGET_DIR` path for sandboxed commands (per-agent `<agent_home>/cargo_target`
     /// by default, or org-shared when `AOS_SHARED_ORG_CACHE=1`).
     pub fn effective_cargo_target_dir(&self) -> PathBuf {
@@ -724,6 +768,27 @@ impl NativeOsSandboxInstance {
         out
     }
 
+    fn sbpl_regex_escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() * 2);
+        for ch in s.chars() {
+            if matches!(
+                ch,
+                '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$'
+            ) {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    fn sbpl_anchored_ci_regex(base: &Path, suffix_regex: &str) -> String {
+        let base_str = Self::canonical_or_orig(base).replace('"', "\\\"");
+        let escaped_base = Self::sbpl_ci_regex_pattern(&Self::sbpl_regex_escape(&base_str));
+        let escaped_suffix = Self::sbpl_ci_regex_pattern(suffix_regex);
+        format!("^{escaped_base}{escaped_suffix}")
+    }
+
     /// Generates an Apple Seatbelt (`.sb`) profile that locks `file-write*` strictly to:
     /// - The Agent's CoW Shadow Workspace (`workspace_dir`)
     /// - The Agent's private persistent Home (`agent_home_dir`)
@@ -780,8 +845,15 @@ impl NativeOsSandboxInstance {
                     .iter()
                     .map(|port| format!(r#"(local ip "localhost:{port}")"#))
                     .collect();
+                let inbound_port_targets: Vec<String> = loopback_ports
+                    .iter()
+                    .map(|port| format!(r#"(local ip "*:{port}")"#))
+                    .collect();
                 let joined = local_targets.join("\n    ");
-                format!("\n(allow network-bind\n    {joined}\n)\n(allow network-inbound\n    {joined}\n)")
+                let joined_inbound_ports = inbound_port_targets.join("\n    ");
+                format!(
+                    "\n(allow network-bind\n    {joined}\n)\n(allow network-inbound\n    {joined}\n)\n(allow network-inbound\n    {joined_inbound_ports}\n)"
+                )
             };
             format!(
                 "\n(deny mach-lookup\n    (global-name-regex #\"^com\\.apple\\.(mDNSResponder|dnssd)\")\n)\n(deny network-bind (local ip))\n(deny network-inbound (local ip)){bind_inbound_allows}\n(deny network-outbound)\n(allow network-outbound\n    {}\n)",
@@ -879,6 +951,11 @@ impl NativeOsSandboxInstance {
                 r".*/\.git-credentials$",
                 r".*/\.vault-token$",
                 r".*/\.cargo/credentials(\.toml)?$",
+                r".*/\.claude/\.credentials\.json$",
+                r".*/\.codex/auth\.json$",
+                r".*/\.hermes/auth\.json$",
+                r".*/\.config/opencode/auth\.json$",
+                r".*/\.local/share/opencode/auth\.json$",
                 r".*/(custom_vault|\.secrets)(/.*)?$",
                 r".*/\.env(\.[^/]+)?$",
                 r".*/Library/Keychains(/.*)?$",
@@ -891,6 +968,19 @@ impl NativeOsSandboxInstance {
                 .map(|pat| format!("    (regex #\"{}\")", Self::sbpl_ci_regex_pattern(pat)))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let agent_run_regex =
+                Self::sbpl_anchored_ci_regex(&self.config.agent_home_dir, r"/\.run(/.*)?$");
+            let cred_write_regexes = [
+                r".*/\.claude/\.credentials\.json$",
+                r".*/\.codex/auth\.json$",
+                r".*/\.hermes/auth\.json$",
+                r".*/\.config/opencode/auth\.json$",
+                r".*/\.local/share/opencode/auth\.json$",
+            ]
+            .iter()
+            .map(|pat| format!("    (regex #\"{}\")", Self::sbpl_ci_regex_pattern(pat)))
+            .collect::<Vec<_>>()
+            .join("\n");
             format!(
                 r##"
 (deny process-exec (literal "/usr/bin/security"))
@@ -900,14 +990,44 @@ impl NativeOsSandboxInstance {
 )
 (deny file-read*
 {deny_read_regexes}
+    (regex #"{agent_run_regex}")
     (literal "/etc/shadow")
 )
 (deny file-write*
     (regex #".*/\.[eE][nN][vV](\.[^/]+)?$")
+)
+(deny file-write*
+    (regex #"{agent_run_regex}")
+{cred_write_regexes}
 ){env_allows}{env_write_allows}"##
             )
         } else {
             String::new()
+        };
+
+        let protected_config_write_rules = {
+            let mut rules = Vec::new();
+            for suffix in [
+                r"/\.aegis-bin(/.*)?$",
+                r"/\.claude/settings(\.local)?\.json$",
+                r"/\.gemini/config/hooks\.json$",
+                r"/\.gemini/settings\.json$",
+                r"/\.codex/config\.toml$",
+                r"/\.config/opencode/opencode\.jsonc?$",
+            ] {
+                rules.push(format!(
+                    "    (regex #\"{}\")",
+                    Self::sbpl_anchored_ci_regex(&self.config.agent_home_dir, suffix)
+                ));
+            }
+            rules.push(format!(
+                "    (regex #\"{}\")",
+                Self::sbpl_anchored_ci_regex(
+                    &self.config.workspace_dir,
+                    r"/\.claude/settings(\.local)?\.json$",
+                )
+            ));
+            format!("\n(deny file-write*\n{}\n)", rules.join("\n"))
         };
 
         // Runtime state lives under `<runtime>/` next to `orgs/`: policy/IPC/PaaS state (incl. unclaimed
@@ -1006,7 +1126,7 @@ impl NativeOsSandboxInstance {
     (literal "/dev/random")
     (literal "/dev/urandom")
     (literal "/dev/tty")
-){shared_cache_rw}{launch_rules}{home_rules}{tenant_rules}{cred_rules}{net_rules}
+){shared_cache_rw}{launch_rules}{home_rules}{tenant_rules}{cred_rules}{protected_config_write_rules}{net_rules}
 "#
         )
     }
@@ -1039,8 +1159,11 @@ impl NativeOsSandboxInstance {
         ".cargo/credentials",
         ".cargo/credentials.toml",
         ".credentials.json",
+        ".claude/.credentials.json",
         ".codex/auth.json",
         ".hermes/auth.json",
+        ".config/opencode/auth.json",
+        ".local/share/opencode/auth.json",
     ];
 
     fn is_masked_dotenv_filename(name: &str) -> bool {
@@ -1561,6 +1684,59 @@ impl NativeOsSandboxInstance {
             let shared_str = shared_cache.to_string_lossy().into_owned();
             args.extend(["--bind".to_string(), shared_str.clone(), shared_str]);
         }
+        let agent_run = self.config.agent_home_dir.join(".run");
+        if let Ok(meta) = std::fs::symlink_metadata(&agent_run) {
+            let home_run_str = agent_run.to_string_lossy().into_owned();
+            let alias_run_str = "/run/aegis/agent/.run".to_string();
+            if meta.is_dir() {
+                args.extend([
+                    "--tmpfs".to_string(),
+                    home_run_str,
+                    "--tmpfs".to_string(),
+                    alias_run_str,
+                ]);
+            } else {
+                args.extend([
+                    "--ro-bind".to_string(),
+                    "/dev/null".to_string(),
+                    home_run_str,
+                    "--ro-bind".to_string(),
+                    "/dev/null".to_string(),
+                    alias_run_str,
+                ]);
+            }
+        }
+        for rel in [
+            ".aegis-bin",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".gemini/config/hooks.json",
+            ".gemini/settings.json",
+            ".codex/config.toml",
+            ".config/opencode/opencode.json",
+            ".config/opencode/opencode.jsonc",
+        ] {
+            let src = self.config.agent_home_dir.join(rel);
+            if src.is_dir() || src.is_file() {
+                let src_str = src.to_string_lossy().into_owned();
+                let alias_dst = format!("/run/aegis/agent/{rel}");
+                args.extend([
+                    "--ro-bind".to_string(),
+                    src_str.clone(),
+                    src_str.clone(),
+                    "--ro-bind".to_string(),
+                    src_str,
+                    alias_dst,
+                ]);
+            }
+        }
+        for rel in [".claude/settings.json", ".claude/settings.local.json"] {
+            let src = self.config.workspace_dir.join(rel);
+            if src.is_dir() || src.is_file() {
+                let src_str = src.to_string_lossy().into_owned();
+                args.extend(["--ro-bind".to_string(), src_str.clone(), src_str]);
+            }
+        }
         if !aos_core::ablated("cred_mask") {
             for (path, is_file) in Self::credential_mask_targets() {
                 let p_ref = Path::new(&path);
@@ -1572,6 +1748,21 @@ impl NativeOsSandboxInstance {
                     args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), path]);
                 } else {
                     args.extend(["--tmpfs".to_string(), path]);
+                }
+            }
+            for sub in Self::CRED_FILES {
+                let p = self.config.agent_home_dir.join(sub);
+                if p.is_file() {
+                    let home_cred = p.to_string_lossy().into_owned();
+                    let alias_cred = format!("/run/aegis/agent/{sub}");
+                    args.extend([
+                        "--ro-bind".to_string(),
+                        "/dev/null".to_string(),
+                        home_cred,
+                        "--ro-bind".to_string(),
+                        "/dev/null".to_string(),
+                        alias_cred,
+                    ]);
                 }
             }
             // Mask existing `.env` / `.env.*` secret files (including nested subdirectories)
@@ -1593,7 +1784,18 @@ impl NativeOsSandboxInstance {
             root_envs.sort();
             root_envs.dedup();
             for env_path in root_envs {
-                args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), env_path]);
+                args.extend([
+                    "--ro-bind".to_string(),
+                    "/dev/null".to_string(),
+                    env_path.clone(),
+                ]);
+                if let Ok(rel) = Path::new(&env_path).strip_prefix(&self.config.agent_home_dir) {
+                    let alias = Path::new("/run/aegis/agent")
+                        .join(rel)
+                        .to_string_lossy()
+                        .into_owned();
+                    args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), alias]);
+                }
             }
         }
         if share_net {
@@ -1865,43 +2067,59 @@ struct PreparedBgJobLogs {
 
 impl PreparedBgJobLogs {
     #[cfg(unix)]
-    fn open_anchored(agent_home: &Path, tag: &str) -> anyhow::Result<Self> {
+    fn open_anchored(bg_dir: &Path, tag: &str) -> anyhow::Result<Self> {
         use std::ffi::CString;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::ffi::OsStrExt;
 
-        let bg_dir = agent_home.join("bg_jobs");
-        let c_home = CString::new(agent_home.as_os_str().as_bytes())
-            .map_err(|_| anyhow::anyhow!("agent_home_dir contains interior NUL byte"))?;
-        // SAFETY: `c_home` is a valid NUL-terminated path string.
-        let home_raw = unsafe {
+        let bg_dir = bg_dir.to_path_buf();
+        let parent = bg_dir.parent().ok_or_else(|| {
+            anyhow::anyhow!("bg_jobs_dir '{}' has no parent directory", bg_dir.display())
+        })?;
+        let dir_name = bg_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("bg_jobs_dir '{}' has invalid directory name", bg_dir.display())
+            })?;
+        std::fs::create_dir_all(parent)?;
+        let c_parent = CString::new(parent.as_os_str().as_bytes())
+            .map_err(|_| anyhow::anyhow!("bg_jobs_dir parent contains interior NUL byte"))?;
+        let c_dir_name = CString::new(dir_name.as_bytes())
+            .map_err(|_| anyhow::anyhow!("bg_jobs_dir name contains interior NUL byte"))?;
+        // SAFETY: `c_parent` is a valid NUL-terminated path string.
+        let parent_raw = unsafe {
             libc::open(
-                c_home.as_ptr(),
+                c_parent.as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
             )
         };
-        if home_raw < 0 {
+        if parent_raw < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        // SAFETY: `home_raw` is a newly opened valid directory fd.
-        let home_fd = unsafe { OwnedFd::from_raw_fd(home_raw) };
+        // SAFETY: `parent_raw` is a newly opened valid directory fd.
+        let parent_fd = unsafe { OwnedFd::from_raw_fd(parent_raw) };
 
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: `home_fd` is a valid directory fd and `c"bg_jobs"` is a NUL-terminated literal.
-        let mut bg_raw = unsafe { libc::openat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), flags) };
+        // SAFETY: `parent_fd` is a valid directory fd and `c_dir_name` is NUL-terminated.
+        let mut bg_raw =
+            unsafe { libc::openat(parent_fd.as_raw_fd(), c_dir_name.as_ptr(), flags) };
         if bg_raw < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ENOENT) {
-                // SAFETY: `home_fd` is a valid directory fd and `c"bg_jobs"` is a NUL-terminated literal.
-                let mk = unsafe { libc::mkdirat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), 0o700) };
+                // SAFETY: `parent_fd` is a valid directory fd and `c_dir_name` is NUL-terminated.
+                let mk =
+                    unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c_dir_name.as_ptr(), 0o700) };
                 if mk < 0 {
                     let mk_err = std::io::Error::last_os_error();
                     if mk_err.raw_os_error() != Some(libc::EEXIST) {
                         return Err(mk_err.into());
                     }
                 }
-                // SAFETY: `home_fd` is a valid directory fd and `c"bg_jobs"` is a NUL-terminated literal.
-                bg_raw = unsafe { libc::openat(home_fd.as_raw_fd(), c"bg_jobs".as_ptr(), flags) };
+                // SAFETY: `parent_fd` is a valid directory fd and `c_dir_name` is NUL-terminated.
+                bg_raw =
+                    unsafe { libc::openat(parent_fd.as_raw_fd(), c_dir_name.as_ptr(), flags) };
             }
         }
         if bg_raw < 0 {
@@ -1917,6 +2135,8 @@ impl PreparedBgJobLogs {
         }
         // SAFETY: `bg_raw` is a newly opened valid directory fd.
         let bg_dir_fd = unsafe { OwnedFd::from_raw_fd(bg_raw) };
+        // SAFETY: `bg_dir_fd` is a valid open directory descriptor.
+        let _ = unsafe { libc::fchmod(bg_dir_fd.as_raw_fd(), 0o700) };
 
         let tmp_out_name = format!("job-{tag}.stdout.log");
         let tmp_err_name = format!("job-{tag}.stderr.log");
@@ -1955,8 +2175,8 @@ impl PreparedBgJobLogs {
     }
 
     #[cfg(not(unix))]
-    fn open_anchored(agent_home: &Path, tag: &str) -> anyhow::Result<Self> {
-        let bg_dir = agent_home.join("bg_jobs");
+    fn open_anchored(bg_dir: &Path, tag: &str) -> anyhow::Result<Self> {
+        let bg_dir = bg_dir.to_path_buf();
         if let Ok(meta) = std::fs::symlink_metadata(&bg_dir) {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(std::io::Error::new(
@@ -2144,10 +2364,10 @@ impl SandboxInstance for NativeOsSandboxInstance {
             .map(|l| l.ports.clone())
             .unwrap_or_default();
 
-        let work_dir = spec
-            .cwd
-            .clone()
-            .unwrap_or_else(|| self.config.workspace_dir.clone());
+        let work_dir = match spec.cwd {
+            Some(ref cwd) => Self::validate_cwd_within_workspace(&self.config.workspace_dir, cwd)?,
+            None => self.config.workspace_dir.clone(),
+        };
 
         // Only ever true in `ablation` test builds. This used to be an unconditional
         // `AOS_DISABLE_KERNEL_SANDBOX` environment switch, which let anything able to set the
@@ -2349,6 +2569,9 @@ impl SandboxInstance for NativeOsSandboxInstance {
                     .arg(bridge::PREVIEW_TOKEN_ENV)
                     .arg(&pguard.token);
             }
+            if spec.cwd.is_some() {
+                c.arg("--chdir").arg(&work_dir);
+            }
             c.arg("--").args(shim_prefix);
             c.arg(&spec.command).args(&spec.args);
             (c, "linux-bwrap-namespace-enforced".to_string())
@@ -2375,7 +2598,8 @@ impl SandboxInstance for NativeOsSandboxInstance {
 
         if spec.background {
             let tag = uuid::Uuid::new_v4().to_string();
-            let bg_logs = PreparedBgJobLogs::open_anchored(&self.config.agent_home_dir, &tag)?;
+            let bg_dir = self.bg_jobs_dir();
+            let bg_logs = PreparedBgJobLogs::open_anchored(&bg_dir, &tag)?;
             let out_stdio = Stdio::from(
                 bg_logs
                     .out_file
@@ -2413,8 +2637,7 @@ impl SandboxInstance for NativeOsSandboxInstance {
             let (pid_out, pid_err) = bg_logs.finalize_for_pid(pid);
 
             let active_pgids = self.active_pgids.clone();
-            let agent_home_dir = self.config.agent_home_dir.clone();
-            let exit_rel = PathBuf::from(format!("bg_jobs/{pid}.exit"));
+            let exit_rel = PathBuf::from(format!("{pid}.exit"));
             tokio::spawn(async move {
                 let _keep_bridge = egress_bridge;
                 let _keep_preview = preview_bridge;
@@ -2422,7 +2645,7 @@ impl SandboxInstance for NativeOsSandboxInstance {
                 if let Ok(status) = child.wait().await {
                     let code = status.code().unwrap_or(-1);
                     let _ = aos_core::security::write_file_no_symlink_under_root(
-                        &agent_home_dir,
+                        &bg_dir,
                         &exit_rel,
                         code.to_string().as_bytes(),
                     );
@@ -3260,6 +3483,10 @@ mod tests {
             profile.contains("(allow network-inbound\n    (local ip \"localhost:51234\")\n    (local ip \"localhost:51235\")\n)"),
             "{profile}"
         );
+        assert!(
+            profile.contains("(allow network-inbound\n    (local ip \"*:51234\")\n    (local ip \"*:51235\")\n)"),
+            "{profile}"
+        );
         assert!(profile.contains("(deny network-outbound)"), "{profile}");
         assert!(
             profile.contains(r#"(remote ip "localhost:18080")"#),
@@ -3398,9 +3625,6 @@ mod tests {
         }
         let host_secret = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let secret_port = host_secret.local_addr().unwrap().port();
-        let ports = allocate_loopback_ports(1, &[secret_port]);
-        assert_eq!(ports.len(), 1);
-        let dev_port = ports[0];
         let _secret_srv = std::thread::spawn(move || {
             while let Ok((mut s, _)) = host_secret.accept() {
                 use std::io::Write;
@@ -3409,24 +3633,6 @@ mod tests {
         });
 
         let tmp = tempfile::tempdir().unwrap();
-        let sbx = NativeOsSandboxDriver
-            .create_sandbox(SandboxConfig {
-                identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
-                tier: IsolationTier::NativeOsSandbox,
-                limits: ResourceLimits::default(),
-                workspace_dir: tmp.path().join("ws"),
-                agent_home_dir: tmp.path().join("home"),
-                org_shared_ro_dir: tmp.path().join("ro"),
-                org_agent_pub_dir: tmp.path().join("pub"),
-                egress_proxy_addr: None,
-                host_source_dir: None,
-                tighten_home_read: true,
-                allowed_loopback_ports: vec![dev_port],
-                isolate_loopback_only: true,
-            })
-            .await
-            .unwrap();
-
         let py_roundtrip = r#"
 import os, socket, threading
 port = int(os.environ["AOS_DEV_PORT"])
@@ -3446,19 +3652,50 @@ print(cli.recv(64).decode())
 cli.close()
 t.join(timeout=2)
 "#;
-        let ok_out = sbx
-            .exec(ExecSpec {
-                command: "python3".to_string(),
-                args: vec!["-c".to_string(), py_roundtrip.to_string()],
-                cwd: None,
-                env: HashMap::new(),
-                timeout_ms: Some(10_000),
-                background: false,
-            })
-            .await
-            .unwrap();
-        assert_eq!(ok_out.exit_code, Some(0), "ok_out: {ok_out:?}");
-        assert_eq!(ok_out.stdout.trim(), "LOOPBACK_OK");
+        let mut sbx_opt = None;
+        for attempt in 0..4 {
+            let ports = allocate_loopback_ports(1, &[secret_port]);
+            assert_eq!(ports.len(), 1);
+            let dev_port = ports[0];
+            let candidate_sbx = NativeOsSandboxDriver
+                .create_sandbox(SandboxConfig {
+                    identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+                    tier: IsolationTier::NativeOsSandbox,
+                    limits: ResourceLimits::default(),
+                    workspace_dir: tmp.path().join("ws"),
+                    agent_home_dir: tmp.path().join("home"),
+                    org_shared_ro_dir: tmp.path().join("ro"),
+                    org_agent_pub_dir: tmp.path().join("pub"),
+                    egress_proxy_addr: None,
+                    host_source_dir: None,
+                    tighten_home_read: true,
+                    allowed_loopback_ports: vec![dev_port],
+                    isolate_loopback_only: true,
+                })
+                .await
+                .unwrap();
+            let ok_out = candidate_sbx
+                .exec(ExecSpec {
+                    command: "python3".to_string(),
+                    args: vec!["-c".to_string(), py_roundtrip.to_string()],
+                    cwd: None,
+                    env: HashMap::new(),
+                    timeout_ms: Some(10_000),
+                    background: false,
+                })
+                .await
+                .unwrap();
+            if ok_out.exit_code == Some(0) {
+                assert_eq!(ok_out.stdout.trim(), "LOOPBACK_OK");
+                sbx_opt = Some(candidate_sbx);
+                break;
+            }
+            if ok_out.stderr.contains("Address already in use") && attempt < 3 {
+                continue;
+            }
+            panic!("ok_out (attempt {attempt}): {ok_out:?}");
+        }
+        let sbx = sbx_opt.expect("expected loopback roundtrip to succeed");
 
         let blocked_out = sbx
             .exec(ExecSpec {
@@ -4222,9 +4459,15 @@ t.join(timeout=2)
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        symlink(&outside, home.join("bg_jobs")).unwrap();
+        let bg_dir = NativeOsSandboxInstance::bg_jobs_dir_for(&home);
+        assert!(
+            !bg_dir.starts_with(&home),
+            "bg_jobs_dir must be outside agent_home_dir: {}",
+            bg_dir.display()
+        );
+        symlink(&outside, &bg_dir).unwrap();
 
-        let err = match PreparedBgJobLogs::open_anchored(&home, "test-tag") {
+        let err = match PreparedBgJobLogs::open_anchored(&bg_dir, "test-tag") {
             Ok(_) => panic!("expected symlinked bg_jobs to be refused"),
             Err(e) => e,
         };
@@ -4262,6 +4505,214 @@ t.join(timeout=2)
             assert!(exec_err.to_string().contains("symlink"), "{exec_err}");
         }
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bg_jobs_dir_is_outside_agent_home_and_created_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let cfg = SandboxConfig {
+            identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+            tier: IsolationTier::NativeOsSandbox,
+            limits: ResourceLimits::default(),
+            workspace_dir: tmp.path().join("ws"),
+            agent_home_dir: home.clone(),
+            org_shared_ro_dir: tmp.path().join("ro"),
+            org_agent_pub_dir: tmp.path().join("pub"),
+            egress_proxy_addr: None,
+            host_source_dir: None,
+            tighten_home_read: true,
+            allowed_loopback_ports: Vec::new(),
+            isolate_loopback_only: true,
+        };
+        let sbx = NativeOsSandboxInstance::new(cfg);
+        let bg_dir = sbx.bg_jobs_dir();
+        assert!(!bg_dir.starts_with(&home));
+        assert_eq!(bg_dir.parent(), home.parent());
+
+        let logs = PreparedBgJobLogs::open_anchored(&bg_dir, "unit-tag").unwrap();
+        let mode = std::fs::metadata(&bg_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "expected 0700 mode on bg_jobs_dir");
+        logs.cleanup_tmp();
+    }
+
+    #[test]
+    fn bwrap_masks_run_cred_files_dotenv_and_protects_configs_on_both_mounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let agent_home = tmp.path().join("agent_home");
+        std::fs::create_dir_all(agent_home.join(".run")).unwrap();
+        std::fs::write(agent_home.join(".run/aegis-broker.json"), "{}").unwrap();
+        std::fs::create_dir_all(agent_home.join(".aegis-bin")).unwrap();
+        std::fs::write(agent_home.join(".aegis-bin/git"), "#!/bin/sh\n").unwrap();
+
+        for rel in [
+            ".claude/.credentials.json",
+            ".codex/auth.json",
+            ".hermes/auth.json",
+            ".config/opencode/auth.json",
+            ".local/share/opencode/auth.json",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".gemini/config/hooks.json",
+            ".gemini/settings.json",
+            ".codex/config.toml",
+            ".config/opencode/opencode.json",
+            ".config/opencode/opencode.jsonc",
+            ".env",
+            ".env.local",
+        ] {
+            let p = agent_home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "data").unwrap();
+        }
+        if !agent_home.join(".env").is_file() {
+            eprintln!("skipping: .env files are unreadable in this sandboxed environment");
+            return;
+        }
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+        std::fs::write(ws.join(".claude/settings.json"), "{}").unwrap();
+        std::fs::write(ws.join(".claude/settings.local.json"), "{}").unwrap();
+
+        let cfg = SandboxConfig {
+            identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+            tier: IsolationTier::NativeOsSandbox,
+            limits: ResourceLimits::default(),
+            workspace_dir: ws.clone(),
+            agent_home_dir: agent_home.clone(),
+            org_shared_ro_dir: tmp.path().join("ro"),
+            org_agent_pub_dir: tmp.path().join("pub"),
+            egress_proxy_addr: None,
+            host_source_dir: None,
+            tighten_home_read: true,
+            allowed_loopback_ports: Vec::new(),
+            isolate_loopback_only: true,
+        };
+        let args = NativeOsSandboxInstance::new(cfg).generate_linux_bwrap_args();
+        let has_pair = |a: &str, b: &str| args.windows(2).any(|w| w == [a, b]);
+        let has_triple = |a: &str, b: &str, c: &str| args.windows(3).any(|w| w == [a, b, c]);
+
+        let home_run = agent_home.join(".run").to_string_lossy().into_owned();
+        assert!(has_pair("--tmpfs", &home_run), "{args:?}");
+        assert!(has_pair("--tmpfs", "/run/aegis/agent/.run"), "{args:?}");
+
+        for cred in [
+            ".claude/.credentials.json",
+            ".codex/auth.json",
+            ".hermes/auth.json",
+            ".config/opencode/auth.json",
+            ".local/share/opencode/auth.json",
+            ".env",
+            ".env.local",
+        ] {
+            let hp = agent_home.join(cred).to_string_lossy().into_owned();
+            let ap = format!("/run/aegis/agent/{cred}");
+            assert!(has_triple("--ro-bind", "/dev/null", &hp), "missing {hp}: {args:?}");
+            assert!(has_triple("--ro-bind", "/dev/null", &ap), "missing {ap}: {args:?}");
+        }
+
+        for cfg_rel in [
+            ".aegis-bin",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".gemini/config/hooks.json",
+            ".gemini/settings.json",
+            ".codex/config.toml",
+            ".config/opencode/opencode.json",
+            ".config/opencode/opencode.jsonc",
+        ] {
+            let hp = agent_home.join(cfg_rel).to_string_lossy().into_owned();
+            let ap = format!("/run/aegis/agent/{cfg_rel}");
+            assert!(has_triple("--ro-bind", &hp, &hp), "missing ro {hp}: {args:?}");
+            assert!(has_triple("--ro-bind", &hp, &ap), "missing ro {ap}: {args:?}");
+        }
+
+        for ws_rel in [".claude/settings.json", ".claude/settings.local.json"] {
+            let wp = ws.join(ws_rel).to_string_lossy().into_owned();
+            assert!(has_triple("--ro-bind", &wp, &wp), "missing ws ro {wp}: {args:?}");
+        }
+    }
+
+    #[test]
+    fn seatbelt_profile_denies_run_new_creds_and_config_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cfg = SandboxConfig {
+            identity: AgentIdentity::new("acme", "coder-1", "Engineer"),
+            tier: IsolationTier::NativeOsSandbox,
+            limits: ResourceLimits::default(),
+            workspace_dir: ws,
+            agent_home_dir: home,
+            org_shared_ro_dir: tmp.path().join("ro"),
+            org_agent_pub_dir: tmp.path().join("pub"),
+            egress_proxy_addr: None,
+            host_source_dir: None,
+            tighten_home_read: true,
+            allowed_loopback_ports: Vec::new(),
+            isolate_loopback_only: true,
+        };
+        let profile = NativeOsSandboxInstance::new(cfg).generate_macos_seatbelt_profile();
+        for pat in [
+            r".*/\.[cC][lL][aA][uU][dD][eE]/\.[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]\.[jJ][sS][oO][nN]$",
+            r".*/\.[cC][oO][dD][eE][xX]/[aA][uU][tT][hH]\.[jJ][sS][oO][nN]$",
+            r".*/\.[hH][eE][rR][mM][eE][sS]/[aA][uU][tT][hH]\.[jJ][sS][oO][nN]$",
+            r".*/\.[cC][oO][nN][fF][iI][gG]/[oO][pP][eE][nN][cC][oO][dD][eE]/[aA][uU][tT][hH]\.[jJ][sS][oO][nN]$",
+            r".*/\.[lL][oO][cC][aA][lL]/[sS][hH][aA][rR][eE]/[oO][pP][eE][nN][cC][oO][dD][eE]/[aA][uU][tT][hH]\.[jJ][sS][oO][nN]$",
+            r"/\.[rR][uU][nN](/.*)?$",
+            r"/\.[aA][eE][gG][iI][sS]-[bB][iI][nN](/.*)?$",
+            r"/\.[cC][lL][aA][uU][dD][eE]/[sS][eE][tT][tT][iI][nN][gG][sS](\.[lL][oO][cC][aA][lL])?\.[jJ][sS][oO][nN]$",
+            r"/\.[gG][eE][mM][iI][nN][iI]/[cC][oO][nN][fF][iI][gG]/[hH][oO][oO][kK][sS]\.[jJ][sS][oO][nN]$",
+            r"/\.[gG][eE][mM][iI][nN][iI]/[sS][eE][tT][tT][iI][nN][gG][sS]\.[jJ][sS][oO][nN]$",
+            r"/\.[cC][oO][dD][eE][xX]/[cC][oO][nN][fF][iI][gG]\.[tT][oO][mM][lL]$",
+            r"/\.[cC][oO][nN][fF][iI][gG]/[oO][pP][eE][nN][cC][oO][dD][eE]/[oO][pP][eE][nN][cC][oO][dD][eE]\.[jJ][sS][oO][nN][cC]?$",
+        ] {
+            assert!(profile.contains(pat), "missing SBPL pattern {pat}:\n{profile}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_cwd_within_workspace_allows_subdir_and_blocks_escape() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let sub = ws.join("crates/app");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ok_abs = NativeOsSandboxInstance::validate_cwd_within_workspace(&ws, &sub).unwrap();
+        assert_eq!(ok_abs, sub);
+        let ok_rel = NativeOsSandboxInstance::validate_cwd_within_workspace(
+            &ws,
+            Path::new("crates/app"),
+        )
+        .unwrap();
+        assert_eq!(ok_rel, sub);
+
+        assert!(
+            NativeOsSandboxInstance::validate_cwd_within_workspace(&ws, &outside).is_err()
+        );
+        assert!(
+            NativeOsSandboxInstance::validate_cwd_within_workspace(
+                &ws,
+                Path::new("../outside")
+            )
+            .is_err()
+        );
+        let link = ws.join("escape_link");
+        symlink(&outside, &link).unwrap();
+        assert!(
+            NativeOsSandboxInstance::validate_cwd_within_workspace(&ws, &link).is_err()
+        );
     }
 
     #[tokio::test]

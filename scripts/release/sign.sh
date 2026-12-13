@@ -9,6 +9,8 @@ DIR="$2"
 VERSION="${3:-${AEGIS_RELEASE_VERSION:-$(basename "$DIR")}}"
 NAMESPACE="aegis-os-release"
 
+KEY="$(cd "$(dirname "$KEY")" && pwd)/$(basename "$KEY")"
+
 cd "$DIR"
 rm -f SHA256SUMS RELEASE_MANIFEST ./*.sig
 assets=()

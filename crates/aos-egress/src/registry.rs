@@ -1,10 +1,12 @@
 use crate::breaker::EgressGuardEvent;
 use crate::dlp::{
-    detect_dlp_patterns, gunzip_bounded, has_bound_secret_placeholder, percent_decode_lossy,
+    detect_dlp_patterns, gunzip_bounded, has_bound_secret_placeholder, percent_decode_form_lossy,
+    percent_decode_lossy,
 };
 use crate::http_proto::{
-    ContentEncodingKind, collect_connection_header_tokens, has_unsafe_scoped_path,
-    is_hop_by_hop_or_expect_header, parse_supported_content_encoding, write_and_flush_with_timeout,
+    ContentEncodingKind, MAX_PROXY_BODY_BYTES, collect_connection_header_tokens,
+    has_unsafe_scoped_path, is_hop_by_hop_or_expect_header, parse_supported_content_encoding,
+    write_and_flush_with_timeout,
 };
 use crate::lockfile::{LockfileAllowlist, normalize_git_repo_url};
 use crate::upstream_client::{UpstreamDialTarget, connect_upstream_stream};
@@ -368,6 +370,43 @@ impl RegistryProxyConfig {
                     bail!("Custom registry route '{route_key}' has invalid/forbidden auth_header '{hdr}'");
                 }
             }
+            if spec.auth_secret.is_some() {
+                bail!(
+                    "Project .aegis/registries.json route '{route_key}' cannot attach 'auth_secret' (vault secrets must only come from host-trusted config)"
+                );
+            }
+            let builtin_prefixes: Vec<String> = builtin_registry_routes()
+                .into_iter()
+                .filter(|r| r.upstream_host.eq_ignore_ascii_case(&host))
+                .filter_map(|r| r.required_path_prefix)
+                .collect();
+            let inherited_prefix = if !builtin_prefixes.is_empty() {
+                if !self.allow_project_custom_upstreams {
+                    bail!(
+                        "Project .aegis/registries.json cannot define custom route '{route_key}' aliasing restricted built-in host '{host}'"
+                    );
+                }
+                let matched_prefix = if let Some(ref bp) = base_path {
+                    builtin_prefixes
+                        .iter()
+                        .find(|p| *bp == p.trim_end_matches('/') || bp.starts_with(p.as_str()))
+                        .cloned()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Project .aegis/registries.json route '{route_key}' on built-in host '{host}' must preserve required path prefix ({builtin_prefixes:?})"
+                            )
+                        })?
+                } else {
+                    builtin_prefixes
+                        .iter()
+                        .min_by_key(|p| p.len())
+                        .cloned()
+                        .unwrap()
+                };
+                Some(matched_prefix)
+            } else {
+                None
+            };
             if !self.is_project_host_allowed(&host) {
                 self.record_project_warning(format!(
                     "Skipping .aegis/registries.json custom route '{route_key}' -> '{host}': upstream host is not in host-approved allowlist (set allow_project_custom_upstreams or allowed_project_hosts)"
@@ -385,9 +424,9 @@ impl RegistryProxyConfig {
                     lockfile_eco: spec.lockfile_eco.clone(),
                     rewrite: spec.rewrite,
                     cache_artifacts: spec.cache_artifacts,
-                    required_path_prefix: None,
+                    required_path_prefix: inherited_prefix,
                     auth_header: spec.auth_header.clone(),
-                    auth_secret_placeholder: spec.auth_secret.clone(),
+                    auth_secret_placeholder: None,
                     is_custom: true,
                 },
             );
@@ -549,6 +588,15 @@ impl RegistryProxyEngine {
         req: &RegistryRequestContext<'_>,
         vault_entries: &[(&String, &SecretVaultEntry)],
     ) -> Result<AuthorizedRegistryTarget, RegistryDenyReason> {
+        self.authorize_request_with_predecoded(req, vault_entries, None)
+    }
+
+    fn authorize_request_with_predecoded(
+        &self,
+        req: &RegistryRequestContext<'_>,
+        vault_entries: &[(&String, &SecretVaultEntry)],
+        predecoded_gzip: Option<&Result<Vec<u8>, &'static str>>,
+    ) -> Result<AuthorizedRegistryTarget, RegistryDenyReason> {
         let identity = req.identity;
         let eco = req.eco;
         let upstream_subpath = req.upstream_subpath;
@@ -592,12 +640,13 @@ impl RegistryProxyEngine {
         }
 
         if eco == "git-ro" {
-            return self.authorize_git_ro(
+            return self.authorize_git_ro_with_predecoded(
                 identity,
                 upstream_subpath,
                 method,
                 headers,
                 body,
+                predecoded_gzip,
                 vault_entries,
             );
         }
@@ -641,12 +690,13 @@ impl RegistryProxyEngine {
         }
 
         // DLP inspect URL query/path & incoming non-host headers
-        check_outbound_dlp(
+        check_outbound_dlp_with_predecoded(
             &identity.org_id,
             &route.upstream_host,
             &upstream_path,
             headers,
             body,
+            predecoded_gzip,
             vault_entries,
         )?;
 
@@ -664,13 +714,14 @@ impl RegistryProxyEngine {
         })
     }
 
-    fn authorize_git_ro(
+    fn authorize_git_ro_with_predecoded(
         &self,
         identity: &AgentIdentity,
         upstream_subpath: &str,
         method: &str,
         headers: &HashMap<String, String>,
         body: &[u8],
+        predecoded_gzip: Option<&Result<Vec<u8>, &'static str>>,
         vault_entries: &[(&String, &SecretVaultEntry)],
     ) -> Result<AuthorizedRegistryTarget, RegistryDenyReason> {
         // Expect `/{host}/{owner}/{repo}...`
@@ -765,14 +816,20 @@ impl RegistryProxyEngine {
                         )
                     })?;
                     let scan_body: std::borrow::Cow<'_, [u8]> = if encoding == ContentEncodingKind::Gzip {
-                        let plain = gunzip_bounded(body, MAX_BUFFERED_RESPONSE_BYTES).map_err(|err| {
+                        let plain_res: Result<std::borrow::Cow<'_, [u8]>, &'static str> =
+                            match predecoded_gzip {
+                                Some(Ok(plain)) => Ok(std::borrow::Cow::Borrowed(plain.as_slice())),
+                                Some(Err(e)) => Err(*e),
+                                None => gunzip_bounded(body, MAX_PROXY_BODY_BYTES)
+                                    .map(std::borrow::Cow::Owned),
+                            };
+                        plain_res.map_err(|err| {
                             RegistryDenyReason::denied(
                                 400,
                                 "git_ro_invalid_gzip_body",
                                 format!("Invalid gzip request body on git-upload-pack: {err}"),
                             )
-                        })?;
-                        std::borrow::Cow::Owned(plain)
+                        })?
                     } else {
                         let looks_compressed_magic = body.starts_with(&[0x1f, 0x8b])
                             || body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
@@ -836,12 +893,13 @@ impl RegistryProxyEngine {
             None => repo_tail_with_slash,
         };
 
-        check_outbound_dlp(
+        check_outbound_dlp_with_predecoded(
             &identity.org_id,
             &git_host,
             &full_upstream_path,
             headers,
             body,
+            predecoded_gzip,
             vault_entries,
         )?;
 
@@ -1073,12 +1131,38 @@ impl RegistryProxyEngine {
         let scopes = deps.scopes;
         let event_sink = deps.event_sink;
 
-        let vault_guard = vault.read().await;
-        let vault_entries: Vec<(&String, &SecretVaultEntry)> = vault_guard.iter().collect();
-        let authorized = match self.authorize_request(req, &vault_entries) {
+        let org_prefix = format!("{}::", identity.org_id);
+        let org_vault: HashMap<String, SecretVaultEntry> = {
+            let vault_guard = vault.read().await;
+            vault_guard
+                .iter()
+                .filter(|(k, _)| k.starts_with(&org_prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        let vault_entries: Vec<(&String, &SecretVaultEntry)> = org_vault.iter().collect();
+
+        let predecoded_gzip: Option<Result<Vec<u8>, &'static str>> = if !body.is_empty()
+            && (parse_supported_content_encoding(headers) == Ok(ContentEncodingKind::Gzip)
+                || (eco != "git-ro" && body.starts_with(&[0x1f, 0x8b, 0x08])))
+        {
+            let owned = body.to_vec();
+            Some(
+                tokio::task::spawn_blocking(move || gunzip_bounded(&owned, MAX_PROXY_BODY_BYTES))
+                    .await
+                    .unwrap_or(Err("gzip decompression task failed")),
+            )
+        } else {
+            None
+        };
+
+        let authorized = match self.authorize_request_with_predecoded(
+            req,
+            &vault_entries,
+            predecoded_gzip.as_ref(),
+        ) {
             Ok(target) => target,
             Err(deny) => {
-                drop(vault_guard);
                 self.record_blocked();
                 emit_event(
                     event_sink,
@@ -1120,13 +1204,12 @@ impl RegistryProxyEngine {
             }
         };
 
-        // Resolve optional boundary secret for private custom routes BEFORE dropping vault_guard.
+        // Resolve optional boundary secret for private custom routes from the org snapshot.
         let mut custom_auth: Option<(String, String)> = None;
         let mut allowed_scope_prefixes: Vec<String> = Vec::new();
         if let Some(ref placeholder) = authorized.route.auth_secret_placeholder {
-            let key = format!("{}::{}", identity.org_id, placeholder);
-            let Some(entry) = vault_guard.get(&key) else {
-                drop(vault_guard);
+            let key = format!("{}::{placeholder}", identity.org_id);
+            let Some(entry) = org_vault.get(&key) else {
                 self.record_blocked();
                 write_json_error(
                     stream,
@@ -1146,7 +1229,6 @@ impl RegistryProxyEngine {
                 .iter()
                 .any(|d| d.eq_ignore_ascii_case(&authorized.route.upstream_host))
             {
-                drop(vault_guard);
                 self.record_blocked();
                 write_json_error(
                     stream,
@@ -1162,7 +1244,6 @@ impl RegistryProxyEngine {
                 return;
             }
             let secret_val = entry.real_secret_value.clone();
-            drop(vault_guard);
 
             let scope_opt = {
                 let scopes_guard = scopes.read().await;
@@ -1242,8 +1323,6 @@ impl RegistryProxyEngine {
                 return;
             }
             custom_auth = Some((hdr_name, secret_val));
-        } else {
-            drop(vault_guard);
         }
 
         let local_proxy_base = build_local_proxy_base(headers, local_host_fallback);
@@ -1312,6 +1391,8 @@ impl RegistryProxyEngine {
         };
         match fetch_upstream_with_redirects(
             RedirectFetchRequest {
+                engine: self,
+                identity,
                 initial_route: &authorized.route,
                 initial_path: &authorized.upstream_path,
                 method,
@@ -1321,6 +1402,7 @@ impl RegistryProxyEngine {
                 is_cacheable,
                 allowed_scope_prefixes: &allowed_scope_prefixes,
                 body_permits: body_permits.take(),
+                predecoded_gzip: predecoded_gzip.as_ref(),
             },
             tls_config,
             upstream_overrides,
@@ -1818,6 +1900,8 @@ pub fn is_allowed_cdn_redirect(route_host: &str, target_host: &str) -> bool {
 }
 
 struct RedirectFetchRequest<'a> {
+    engine: &'a RegistryProxyEngine,
+    identity: &'a AgentIdentity,
     initial_route: &'a RegistryRouteSpec,
     initial_path: &'a str,
     method: &'a str,
@@ -1827,6 +1911,7 @@ struct RedirectFetchRequest<'a> {
     is_cacheable: bool,
     allowed_scope_prefixes: &'a [String],
     body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
+    predecoded_gzip: Option<&'a Result<Vec<u8>, &'static str>>,
 }
 
 async fn fetch_upstream_with_redirects(
@@ -1999,9 +2084,29 @@ async fn fetch_upstream_with_redirects(
                     "Redirect target path '{next_path}' failed DLP validation"
                 )));
             }
+            if resp.status == 303
+                || (matches!(resp.status, 301 | 302) && cur_method.eq_ignore_ascii_case("POST"))
+            {
+                cur_method = "GET".to_string();
+                cur_body = &[];
+            }
             let stays_on_initial_host = next_host.eq_ignore_ascii_case(&initial_route.upstream_host)
                 && next_port == initial_route.upstream_port;
             if stays_on_initial_host {
+                if initial_route.eco == "git-ro" {
+                    let git_subpath = format!("/{}{}", initial_route.upstream_host, next_path);
+                    req.engine
+                        .authorize_git_ro_with_predecoded(
+                            req.identity,
+                            &git_subpath,
+                            &cur_method,
+                            client_headers,
+                            cur_body,
+                            req.predecoded_gzip,
+                            &[],
+                        )
+                        .map_err(|deny| FetchError::BlockedRedirect(deny.reason))?;
+                }
                 if let Some(ref prefix) = initial_route.required_path_prefix {
                     if !next_path.starts_with(prefix) {
                         return Err(FetchError::BlockedRedirect(format!(
@@ -2029,12 +2134,21 @@ async fn fetch_upstream_with_redirects(
                     }
                 }
             } else {
+                if matches!(resp.status, 307 | 308)
+                    && cur_method.eq_ignore_ascii_case("POST")
+                    && !cur_body.is_empty()
+                {
+                    return Err(FetchError::BlockedRedirect(
+                        "Cross-host 307/308 redirect with non-empty POST body blocked".to_string(),
+                    ));
+                }
+                if initial_route.eco == "git-ro" && cur_method.eq_ignore_ascii_case("POST") {
+                    return Err(FetchError::BlockedRedirect(
+                        "Cross-host POST redirect blocked on git-ro".to_string(),
+                    ));
+                }
                 is_cross_host = true;
                 bearer_token_override = None;
-            }
-            if resp.status == 303 {
-                cur_method = "GET".to_string();
-                cur_body = &[];
             }
             cur_host = next_host;
             cur_port = next_port;
@@ -2141,6 +2255,22 @@ async fn send_single_http_request(
     client_stream: Option<&mut TcpStream>,
     body_permits: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> anyhow::Result<FetchOutcome> {
+    if req
+        .method
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+        || req
+            .path
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+        || req
+            .server_name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        bail!("Invalid control or whitespace characters in upstream HTTP request target");
+    }
+
     let target = UpstreamDialTarget {
         upstream_addr: req.dial_addr,
         allow_override_local: req.allow_override_local,
@@ -2497,12 +2627,13 @@ async fn emit_event(sink: &Arc<RwLock<Option<EgressEventSink>>>, ev: EgressGuard
     }
 }
 
-fn check_outbound_dlp(
+fn check_outbound_dlp_with_predecoded(
     org_id: &str,
     target_host: &str,
     path: &str,
     headers: &HashMap<String, String>,
     body: &[u8],
+    predecoded_gzip: Option<&Result<Vec<u8>, &'static str>>,
     vault_entries: &[(&String, &SecretVaultEntry)],
 ) -> Result<(), RegistryDenyReason> {
     let org_prefix = format!("{org_id}::");
@@ -2529,6 +2660,12 @@ fn check_outbound_dlp(
         }
         if text.contains('%') {
             let decoded = percent_decode_lossy(text);
+            if let Some(hit) = check_vault(&decoded) {
+                return Some(hit);
+            }
+        }
+        if text.contains('+') {
+            let decoded = percent_decode_form_lossy(text);
             if let Some(hit) = check_vault(&decoded) {
                 return Some(hit);
             }
@@ -2566,8 +2703,13 @@ fn check_outbound_dlp(
         let is_gzip = encoding == ContentEncodingKind::Gzip
             || body.starts_with(&[0x1f, 0x8b, 0x08]);
         let decoded_text = if is_gzip {
-            match gunzip_bounded(body, MAX_BUFFERED_RESPONSE_BYTES) {
-                Ok(plain) => String::from_utf8_lossy(&plain).into_owned(),
+            let plain_res: Result<std::borrow::Cow<'_, [u8]>, &'static str> = match predecoded_gzip {
+                Some(Ok(plain)) => Ok(std::borrow::Cow::Borrowed(plain.as_slice())),
+                Some(Err(e)) => Err(*e),
+                None => gunzip_bounded(body, MAX_PROXY_BODY_BYTES).map(std::borrow::Cow::Owned),
+            };
+            match plain_res {
+                Ok(plain) => String::from_utf8_lossy(plain.as_ref()).into_owned(),
                 Err(_) if encoding == ContentEncodingKind::Gzip => {
                     return Err(RegistryDenyReason::denied(
                         403,
@@ -2725,10 +2867,19 @@ fn extract_origin_path_and_query(raw_target: &str) -> String {
 }
 
 fn parse_https_upstream_url(raw: &str) -> anyhow::Result<(String, u16, Option<String>)> {
+    if raw
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\0') || c.is_control())
+    {
+        bail!("Control characters rejected in custom registry upstream URL");
+    }
     let trimmed = raw.trim().trim_end_matches('/');
     let rest = trimmed
         .strip_prefix("https://")
         .ok_or_else(|| anyhow::anyhow!("Custom registry upstream must use https://: {raw}"))?;
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\0') {
+        bail!("Whitespace or control characters rejected in custom registry upstream URL '{raw}'");
+    }
     let (authority, base_path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], Some(rest[idx..].to_string())),
         None => (rest, None),
@@ -2739,8 +2890,22 @@ fn parse_https_upstream_url(raw: &str) -> anyhow::Result<(String, u16, Option<St
     } else {
         (authority.to_string(), 443)
     };
-    if !is_safe_hostname(&host) {
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+        || !is_safe_hostname(&host)
+    {
         bail!("Unsafe custom registry hostname '{host}'");
+    }
+    if let Some(ref bp) = base_path {
+        if bp
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+            || has_path_traversal(bp)
+            || bp.contains("..")
+        {
+            bail!("Unsafe custom registry base_path '{bp}'");
+        }
     }
     Ok((host.to_ascii_lowercase(), port, base_path))
 }
@@ -3783,5 +3948,65 @@ mod tests {
             decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n").unwrap(),
             b"hello"
         );
+    }
+
+    #[tokio::test]
+    async fn p0_7_parse_https_upstream_url_and_request_reject_crlf_and_traversal() {
+        for bad in [
+            "https://reg.example/v1\r\nX-Injected: 1",
+            "https://reg.example/v1\nX-Injected: 1",
+            "https://reg.example/v1\0evil",
+            "https://reg.example/v1 bad",
+            "https://reg.example/v1/../escape",
+            "https://reg.example/%2e%2e/escape",
+            "https://bad host.example/v1",
+        ] {
+            assert!(
+                parse_https_upstream_url(bad).is_err(),
+                "expected parse_https_upstream_url to reject '{bad}'"
+            );
+        }
+        let (h, p, bp) = parse_https_upstream_url("https://reg.example:8443/v1/pkg").unwrap();
+        assert_eq!(h, "reg.example");
+        assert_eq!(p, 8443);
+        assert_eq!(bp.as_deref(), Some("/v1/pkg"));
+
+        let tls = crate::upstream_client::make_tls_client_config();
+        for bad_path in ["/v1\r\nEvil: 1", "/v1 bad", "/v1\0"] {
+            let err = send_single_http_request(
+                SingleUpstreamRequest {
+                    dial_addr: "127.0.0.1:1",
+                    allow_override_local: true,
+                    use_tls: false,
+                    server_name: "reg.example",
+                    method: "GET",
+                    path: bad_path,
+                    headers: &[],
+                    body: &[],
+                },
+                &tls,
+                None,
+                None,
+            )
+            .await;
+            assert!(err.is_err(), "expected error for bad path '{bad_path}'");
+        }
+        let err_host = send_single_http_request(
+            SingleUpstreamRequest {
+                dial_addr: "127.0.0.1:1",
+                allow_override_local: true,
+                use_tls: false,
+                server_name: "reg.example\r\nEvil: 1",
+                method: "GET",
+                path: "/ok",
+                headers: &[],
+                body: &[],
+            },
+            &tls,
+            None,
+            None,
+        )
+        .await;
+        assert!(err_host.is_err(), "expected error for CRLF in server_name");
     }
 }

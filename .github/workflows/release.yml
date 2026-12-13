@@ -125,7 +125,7 @@ jobs:
           trap 'rm -f "$keyfile"' EXIT
           chmod 600 "$keyfile"
           printf '%s\n' "$RELEASE_SIGNING_KEY" > "$keyfile"
-          scripts/release/sign.sh "$keyfile" dist
+          scripts/release/sign.sh "$keyfile" dist "$GITHUB_REF_NAME"
 
       - name: Verify against the key end users trust
         run: scripts/release/verify.sh dist

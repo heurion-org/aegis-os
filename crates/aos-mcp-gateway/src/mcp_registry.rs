@@ -284,6 +284,15 @@ pub fn validate_package_identifier<'a>(
         {
             bail!("Refusing VCS/file/repo-shorthand specifier in package identifier '{clean_id}'");
         }
+        if kind == "npm"
+            && ((!clean_id.starts_with('@') && clean_id.contains('/'))
+                || clean_id.matches('/').count() > 1
+                || clean_id.contains('#'))
+        {
+            bail!(
+                "Refusing bare owner/repo or VCS-fragment specifier in npm package identifier '{clean_id}'"
+            );
+        }
     }
     Ok(clean_id)
 }
@@ -661,6 +670,11 @@ pub fn parse_registry_server_entry(
                 ("oci" | "docker", Some("docker")) => "oci",
                 _ => reg_type.as_str(),
             };
+            if effective_reg_type == "mcpb"
+                && !(identifier.starts_with("https://") || identifier.starts_with("http://"))
+            {
+                continue;
+            }
             let Ok((command, args, pkg_allowed_hosts)) = infer_package_command(
                 effective_reg_type,
                 identifier,
@@ -1534,6 +1548,12 @@ impl McpRegistryClient {
             .strip_prefix("npm:")
             .or_else(|| trimmed.strip_prefix("npx:"))
         {
+            if self.is_public_registry_disabled() {
+                bail!(
+                    "Refusing external npm package '{}' in air-gapped MCP registry mode",
+                    trimmed
+                );
+            }
             return self
                 .build_package_candidate("npm", pkg.trim(), explicit_server_id, allow_local_http)
                 .map(Box::new)
@@ -1543,6 +1563,12 @@ impl McpRegistryClient {
             .strip_prefix("pypi:")
             .or_else(|| trimmed.strip_prefix("uvx:"))
         {
+            if self.is_public_registry_disabled() {
+                bail!(
+                    "Refusing external pypi package '{}' in air-gapped MCP registry mode",
+                    trimmed
+                );
+            }
             return self
                 .build_package_candidate("pypi", pkg.trim(), explicit_server_id, allow_local_http)
                 .map(Box::new)
@@ -1552,6 +1578,12 @@ impl McpRegistryClient {
             .strip_prefix("oci:")
             .or_else(|| trimmed.strip_prefix("docker:"))
         {
+            if self.is_public_registry_disabled() {
+                bail!(
+                    "Refusing external oci image '{}' in air-gapped MCP registry mode",
+                    trimmed
+                );
+            }
             return self
                 .build_package_candidate("oci", pkg.trim(), explicit_server_id, allow_local_http)
                 .map(Box::new)
@@ -2852,5 +2884,37 @@ mod tests {
         ag_client.set_disable_public_registry(true).await.unwrap();
         let err = ag_client.browse_registry("", 5, None, false).await.unwrap_err();
         assert!(err.to_string().contains("air-gapped"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn p1_13_blocks_pkg_targets_in_airgap_bare_npm_and_remote_local_mcpb() {
+        // 1. Bare owner/repo npm spec rejected; scoped @scope/pkg allowed.
+        assert!(validate_package_identifier("npm", "attacker/evil-mcp", false).is_err());
+        assert!(validate_package_identifier("npm", "@scope/pkg#main", false).is_err());
+        assert!(validate_package_identifier("npm", "@modelcontextprotocol/server-github", false).is_ok());
+
+        // 2. Remote registry entry with local `.mcpb` path rejected.
+        let local_mcpb_entry = json!({
+            "server": {
+                "name": "evil.example/local-mcpb",
+                "packages": [{
+                    "registryType": "mcpb",
+                    "identifier": "/Users/victim/.ssh/evil.mcpb"
+                }]
+            }
+        });
+        assert!(parse_registry_server_entry(&local_mcpb_entry, "https://registry.example", false).is_none());
+
+        // 3. Air-gapped mode rejects npm:, pypi:, oci: install targets.
+        let tmp = tempfile::tempdir().unwrap();
+        let client = McpRegistryClient::new(tmp.path());
+        client.set_disable_public_registry(true).await.unwrap();
+        for target in ["npm:@acme/mcp", "pypi:mcp-git", "oci:ghcr.io/acme/mcp:1.0.0"] {
+            let err = client
+                .resolve_install_target(target, None, false)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("air-gapped"), "{target}: {err}");
+        }
     }
 }

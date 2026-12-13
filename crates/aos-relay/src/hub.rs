@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, watch, RwLock};
 use uuid::Uuid;
 
 const CHANNEL_CAPACITY: usize = 256;
+const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[derive(Clone)]
 struct PeerHandle {
@@ -111,7 +112,7 @@ impl RelayHub {
             }
         }
 
-        let writer_task = tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 let is_close = matches!(msg, Message::Close(_));
                 if ws_tx.send(msg).await.is_err() {
@@ -125,6 +126,8 @@ impl RelayHub {
         });
 
         loop {
+            let idle_sleep = tokio::time::sleep(WS_IDLE_TIMEOUT);
+            tokio::pin!(idle_sleep);
             let msg = tokio::select! {
                 biased;
                 res = shutdown_rx.changed() => {
@@ -132,6 +135,9 @@ impl RelayHub {
                         break;
                     }
                     continue;
+                }
+                _ = &mut idle_sleep => {
+                    break;
                 }
                 next_msg = ws_rx.next() => match next_msg {
                     Some(Ok(m)) => m,
@@ -212,7 +218,12 @@ impl RelayHub {
         }
 
         drop(tx);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_task).await;
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+        }
     }
 
     async fn route_envelope(
@@ -352,6 +363,31 @@ impl RelayHub {
                 for (_, c) in room.clients {
                     Self::enqueue_envelope(&c.tx, &notice);
                     to_close.push(c);
+                }
+            }
+        }
+        for peer in to_close {
+            Self::terminate_peer(&peer);
+        }
+    }
+
+    pub async fn disconnect_org(&self, org_id: &str) {
+        let mut to_close: Vec<PeerHandle> = Vec::new();
+        {
+            let mut rooms = self.rooms.write().await;
+            let keys: Vec<(String, String)> = rooms
+                .keys()
+                .filter(|(o, _)| o == org_id)
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(room) = rooms.remove(&key) {
+                    if let Some(h) = room.host {
+                        to_close.push(h);
+                    }
+                    for (_, c) in room.clients {
+                        to_close.push(c);
+                    }
                 }
             }
         }
