@@ -204,15 +204,11 @@ pub(super) fn is_valid_forwarded_prefix(raw: &str) -> bool {
         return false;
     }
     let low = trimmed.to_ascii_lowercase();
-    if low.contains("%2e")
+    !(low.contains("%2e")
         || low.contains("%2f")
         || low.contains("%5c")
         || low.contains("%0d")
-        || low.contains("%0a")
-    {
-        return false;
-    }
-    true
+        || low.contains("%0a"))
 }
 
 pub(super) fn is_trusted_forwarded_prefix_source(

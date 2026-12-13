@@ -57,27 +57,18 @@ pub(super) fn is_homebrew_managed_path(path: &Path) -> bool {
             || s.contains("/opt/homebrew/opt/aegis-os")
             || s.contains("/linuxbrew/")
     };
-    if matches_homebrew(path) {
+    if matches_homebrew(path)
+        || std::fs::canonicalize(path).is_ok_and(|canon| matches_homebrew(&canon))
+    {
         return true;
     }
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        if matches_homebrew(&canon) {
-            return true;
-        }
-    }
-    if let Ok(target) = std::fs::read_link(path) {
-        if matches_homebrew(&target) {
-            return true;
-        }
-        if !target.is_absolute() {
-            if let Some(parent) = path.parent() {
-                if matches_homebrew(&parent.join(&target)) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    std::fs::read_link(path).is_ok_and(|target| {
+        matches_homebrew(&target)
+            || (!target.is_absolute()
+                && path
+                    .parent()
+                    .is_some_and(|parent| matches_homebrew(&parent.join(&target))))
+    })
 }
 
 pub(crate) fn detect_install_method(

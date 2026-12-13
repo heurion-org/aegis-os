@@ -4473,11 +4473,11 @@ print("BROKER_PROBE_DONE")
             &identity.org_id,
             &esc_id,
             20,
-            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(25),
         )
         .await;
         assert_eq!(outcome, EscalationWaitOutcome::NotApproved);
-        // Must break on the first poll (~5ms), not spin all 20 polls.
-        assert!(started.elapsed() < std::time::Duration::from_millis(80));
+        // Must break on the first poll (~25ms), not spin all 20 polls (~500ms).
+        assert!(started.elapsed() < std::time::Duration::from_millis(300));
     }
 }

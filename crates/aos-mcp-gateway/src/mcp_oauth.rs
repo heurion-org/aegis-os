@@ -413,10 +413,7 @@ impl McpOAuthManager {
         hasher.update(b"\0");
         hasher.update(realm_id.as_bytes());
         let digest = hasher.finalize();
-        let mut hex = String::with_capacity(24);
-        for b in &digest[..12] {
-            hex.push_str(&format!("{:02x}", b));
-        }
+        let hex = hex::encode(&digest[..12]);
         let parent = self
             .state_file
             .parent()

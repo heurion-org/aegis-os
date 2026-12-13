@@ -4219,7 +4219,7 @@ mod fs_search {
                     } => {
                         let class_matches = |c: char| -> bool {
                             singles.contains(&c)
-                                || ranges.iter().any(|&(lo, hi)| c >= lo && c <= hi)
+                                || ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
                                 || kinds.iter().any(|k| k.matches(c))
                         };
                         let hit = if case_insensitive {
