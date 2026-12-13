@@ -573,6 +573,7 @@ pub(super) async fn workspace_cloud_status_handler(
 pub(super) async fn workspace_cloud_sync_handler(
     State(state): State<DesktopDaemonState>,
     AxumPath(ws_id): AxumPath<String>,
+    _body: axum::body::Bytes,
 ) -> impl IntoResponse {
     let ws = {
         let guard = state.workspaces.read().await;

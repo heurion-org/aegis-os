@@ -198,6 +198,7 @@ async fn desktop_daemon_serves_three_layer_workspaces_repo_git_ops_approvals_and
         let base = format!("http://127.0.0.1:{port}");
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
+            .max_idle_connections_per_host(0)
             .build();
 
         // 1. Missing token must return 401
@@ -952,6 +953,7 @@ async fn desktop_daemon_disk_endpoints_require_auth_and_enforce_safe_gc_defaults
         let base = format!("http://127.0.0.1:{port}");
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
+            .max_idle_connections_per_host(0)
             .build();
         let auth_hdr = "Bearer aht_disk_token_123";
 
@@ -1137,6 +1139,7 @@ async fn phase3_desktop_daemon_blocks_nested_symlink_escape_dotenv_git_and_non_l
         let base = format!("http://127.0.0.1:{port}");
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
+            .max_idle_connections_per_host(0)
             .build();
         let auth = "Bearer aht_phase3_token";
 
@@ -1402,6 +1405,7 @@ async fn desktop_daemon_cloud_status_and_sync_respect_auth_binding_and_sync_poli
         let base = format!("http://127.0.0.1:{port}");
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
+            .max_idle_connections_per_host(0)
             .build();
         let auth = "Bearer aht_cloud_test_token";
 
@@ -1962,6 +1966,7 @@ async fn desktop_daemon_supports_one_shot_ttl_zero_tasks_list_cancel_inventory_a
         let base = format!("http://127.0.0.1:{port}");
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
+            .max_idle_connections_per_host(0)
             .build();
         let auth_hdr = "Bearer aht_batch5b3_token";
 
