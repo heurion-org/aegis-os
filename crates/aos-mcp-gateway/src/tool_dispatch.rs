@@ -2064,32 +2064,62 @@ impl AegisRuntimeKernel {
                 } else {
                     Vec::new()
                 };
+                const MAX_COMMITTED_SOURCE_FILES_TOTAL_BYTES: usize = 2 * 1024 * 1024;
                 let include_source_files = args
                     .get("include_source_files")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let host_root = env.workspace.host_source_root();
                 let mut committed_source_files = Vec::new();
+                let mut total_source_bytes: usize = 0;
+                let mut source_files_truncated = false;
+                let mut source_files_redacted = false;
                 if include_source_files {
                     for rel in &committed {
                         let clean = rel.trim_start_matches('/').to_string();
                         let full = host_root.join(&clean);
-                        if !full.exists() {
-                            committed_source_files.push(paas::SourceFileEntry {
-                                path: clean,
-                                content: String::new(),
-                                deleted: true,
-                            });
-                        } else if let Ok(raw) = tokio::fs::read(&full).await {
-                            if !raw.iter().take(8000).any(|&b| b == 0) {
-                                if let Ok(content) = String::from_utf8(raw) {
-                                    committed_source_files.push(paas::SourceFileEntry {
-                                        path: clean,
-                                        content,
-                                        deleted: false,
-                                    });
+                        match tokio::fs::symlink_metadata(&full).await {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                committed_source_files.push(paas::SourceFileEntry {
+                                    path: clean,
+                                    content: String::new(),
+                                    deleted: true,
+                                });
+                            }
+                            Ok(meta) if meta.file_type().is_file() => {
+                                let remaining = MAX_COMMITTED_SOURCE_FILES_TOTAL_BYTES
+                                    .saturating_sub(total_source_bytes);
+                                if meta.len() > remaining as u64 {
+                                    source_files_truncated = true;
+                                    continue;
+                                }
+                                if let Ok(raw) = tokio::fs::read(&full).await {
+                                    if raw.len() > remaining {
+                                        source_files_truncated = true;
+                                        continue;
+                                    }
+                                    if !raw.iter().take(8000).any(|&b| b == 0) {
+                                        if let Ok(content) = String::from_utf8(raw) {
+                                            let (redacted, hits) = redact_dlp_secrets(&content);
+                                            if !hits.is_empty() {
+                                                source_files_redacted = true;
+                                            }
+                                            if redacted.len() > remaining {
+                                                source_files_truncated = true;
+                                                continue;
+                                            }
+                                            total_source_bytes =
+                                                total_source_bytes.saturating_add(redacted.len());
+                                            committed_source_files.push(paas::SourceFileEntry {
+                                                path: clean,
+                                                content: redacted,
+                                                deleted: false,
+                                            });
+                                        }
+                                    }
                                 }
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -2136,6 +2166,18 @@ impl AegisRuntimeKernel {
                             "committed_source_files".to_string(),
                             json!(committed_source_files),
                         );
+                        if source_files_truncated {
+                            obj.insert(
+                                "committed_source_files_truncated".to_string(),
+                                json!(true),
+                            );
+                        }
+                        if source_files_redacted {
+                            obj.insert(
+                                "committed_source_files_redacted".to_string(),
+                                json!(true),
+                            );
+                        }
                     }
                 }
                 Ok(payload)
@@ -4049,20 +4091,6 @@ mod fs_search {
                     singles.push(c);
                 }
             }
-            if self.case_insensitive {
-                let mut ci_singles = Vec::with_capacity(singles.len() * 2);
-                for ch in singles {
-                    ci_singles.push(ch.to_ascii_lowercase());
-                    ci_singles.push(ch.to_ascii_uppercase());
-                }
-                singles = ci_singles;
-                let mut ci_ranges = Vec::with_capacity(ranges.len() * 2);
-                for (lo, hi) in ranges {
-                    ci_ranges.push((lo.to_ascii_lowercase(), hi.to_ascii_lowercase()));
-                    ci_ranges.push((lo.to_ascii_uppercase(), hi.to_ascii_uppercase()));
-                }
-                ranges = ci_ranges;
-            }
             self.emit_single(
                 b,
                 Inst::Class {
@@ -4189,9 +4217,18 @@ mod fs_search {
                         ranges,
                         kinds,
                     } => {
-                        let hit = singles.contains(&ch)
-                            || ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi)
-                            || kinds.iter().any(|k| k.matches(ch));
+                        let class_matches = |c: char| -> bool {
+                            singles.contains(&c)
+                                || ranges.iter().any(|&(lo, hi)| c >= lo && c <= hi)
+                                || kinds.iter().any(|k| k.matches(c))
+                        };
+                        let hit = if case_insensitive {
+                            class_matches(ch)
+                                || class_matches(ch.to_ascii_lowercase())
+                                || class_matches(ch.to_ascii_uppercase())
+                        } else {
+                            class_matches(ch)
+                        };
                         if *negated { !hit } else { hit }
                     }
                     _ => false,
@@ -4244,7 +4281,7 @@ mod fs_search {
             }
         }
 
-        fn is_match(&self, line: &str) -> bool {
+        pub(super) fn is_match(&self, line: &str) -> bool {
             match self {
                 Self::Literal {
                     pattern,
@@ -4552,5 +4589,86 @@ mod stream2_bg_tests {
             );
             assert!(has_bg_job_marker_no_symlink(&bg_dir, 125).is_err());
         }
+    }
+
+    #[test]
+    fn fs_grep_case_insensitive_char_classes_handle_mixed_ascii_ranges() {
+        let m_za = fs_search::GrepMatcher::compile("[Z-a]", true, true).unwrap();
+        assert!(m_za.is_match("z"));
+        assert!(m_za.is_match("Z"));
+        assert!(m_za.is_match("a"));
+        assert!(m_za.is_match("A"));
+        assert!(m_za.is_match("["));
+        assert!(!m_za.is_match("b"));
+        assert!(!m_za.is_match("B"));
+
+        let m_az = fs_search::GrepMatcher::compile("[A-z]", true, true).unwrap();
+        assert!(m_az.is_match("m"));
+        assert!(m_az.is_match("M"));
+        assert!(m_az.is_match("_"));
+        assert!(!m_az.is_match("5"));
+
+        let m_0z = fs_search::GrepMatcher::compile("[0-Z]", true, true).unwrap();
+        assert!(m_0z.is_match("a"));
+        assert!(m_0z.is_match("5"));
+        assert!(!m_0z.is_match("_"));
+
+        let m_neg = fs_search::GrepMatcher::compile("[^a-z]", true, true).unwrap();
+        assert!(!m_neg.is_match("A"));
+        assert!(!m_neg.is_match("a"));
+        assert!(m_neg.is_match("5"));
+    }
+
+    #[tokio::test]
+    async fn workspace_commit_include_source_files_redacts_secrets_and_caps_total_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt"))
+            .await
+            .unwrap();
+        let agent = AgentIdentity::new("org-c2-wc", "agent-1", "Engineer");
+        let env = kernel
+            .ensure_agent_environment(
+                agent.clone(),
+                &host,
+                IsolationTier::NativeOsSandbox,
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+
+        let fake_tok = "sk-ant-api03-1234567890abcdefghijklmnopqrstuvwxyzABCDEFGH";
+        std::fs::write(
+            env.workspace.shadow_root().join("config.txt"),
+            format!("api={fake_tok}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            env.workspace.shadow_root().join("huge.txt"),
+            "A".repeat(2 * 1024 * 1024 + 1024),
+        )
+        .unwrap();
+
+        let ask = kernel
+            .call_tool(&agent, "workspace_commit", json!({ "include_source_files": true }))
+            .await
+            .unwrap();
+        let esc = ask["escalation_id"].as_str().unwrap().to_string();
+        kernel.policy.approve_escalation(&esc, 600, "user").await.unwrap();
+
+        let res = kernel
+            .call_tool(&agent, "workspace_commit", json!({ "include_source_files": true }))
+            .await
+            .unwrap();
+        assert_eq!(res["status"], "committed_to_host");
+        assert_eq!(res["committed_source_files_redacted"], true);
+        assert_eq!(res["committed_source_files_truncated"], true);
+        let srcs = res["committed_source_files"].as_array().unwrap();
+        let cfg = srcs.iter().find(|s| s["path"] == "config.txt").unwrap();
+        let cfg_content = cfg["content"].as_str().unwrap();
+        assert!(!cfg_content.contains(fake_tok), "{cfg_content}");
+        assert!(cfg_content.contains("REDACTED"), "{cfg_content}");
+        assert!(srcs.iter().all(|s| s["path"] != "huge.txt"));
     }
 }

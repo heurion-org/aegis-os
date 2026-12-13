@@ -684,12 +684,11 @@ pub const APPROVE_PAGE_HTML: &str = r##"<!doctype html>
   function updateNavLinks() {
     const orgQuery = targetOrg ? '?org=' + encodeURIComponent(targetOrg) + '&mode=' + encodeURIComponent(mode) : '?mode=' + encodeURIComponent(mode);
     const dashOrg = targetOrg ? '?org=' + encodeURIComponent(targetOrg) : '';
-    const frag = authKey ? '#key=' + encodeURIComponent(authKey) : '';
-    if (navDashEl) navDashEl.href = apiBase + '/dashboard' + dashOrg + frag;
-    if (dashCtaEl) dashCtaEl.href = apiBase + '/dashboard' + dashOrg + frag;
-    if (footDashEl) footDashEl.href = apiBase + '/dashboard' + dashOrg + frag;
-    if (navApproveEl) navApproveEl.href = apiBase + '/approve' + orgQuery + frag;
-    if (navMcpEl) navMcpEl.href = apiBase + '/mcp-ui' + orgQuery + frag;
+    if (navDashEl) navDashEl.href = apiBase + '/dashboard' + dashOrg;
+    if (dashCtaEl) dashCtaEl.href = apiBase + '/dashboard' + dashOrg;
+    if (footDashEl) footDashEl.href = apiBase + '/dashboard' + dashOrg;
+    if (navApproveEl) navApproveEl.href = apiBase + '/approve' + orgQuery;
+    if (navMcpEl) navMcpEl.href = apiBase + '/mcp-ui' + orgQuery;
     if (navDevicesEl) {
       navDevicesEl.href = apiBase + '/dashboard?tab=devices' + (targetOrg ? '&org=' + encodeURIComponent(targetOrg) : '') + '#devices';
     }

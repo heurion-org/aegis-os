@@ -16,7 +16,7 @@ pub const TOOL_ANNOTATIONS: &[(&str, bool, bool, bool, bool)] = &[
     ("fs_glob", true, false, true, false),
     ("fs_grep", true, false, true, false),
     ("fs_export_file", false, true, true, false),
-    ("fs_import_file", false, false, true, false),
+    ("fs_import_file", false, true, true, false),
     // Auto-rebases the shadow onto the host before reporting.
     ("workspace_status", false, false, true, false),
     ("workspace_sync", false, false, true, false),
@@ -29,16 +29,16 @@ pub const TOOL_ANNOTATIONS: &[(&str, bool, bool, bool, bool)] = &[
     ("github_mutate", false, true, false, true),
     // Arbitrary sandboxed commands; network policy depends on the sandbox profile.
     ("proc_exec", false, true, false, true),
-    ("pkg_install", false, false, false, true),
-    ("host_exec", false, false, false, true),
+    ("pkg_install", false, true, false, true),
+    ("host_exec", false, true, false, true),
     ("org_artifact", false, false, true, false),
     ("org_kv", false, false, false, false),
     ("ipc_list_peers", true, false, true, false),
     ("ipc_task", false, false, false, false),
     ("ipc_send", false, false, false, false),
     ("ipc_inbox", false, false, true, false),
-    // Inspects and rewrites the request at the boundary; it does not forward it (yet).
-    ("egress_http_request", false, false, false, true),
+    // Forwards approved HTTP/HTTPS requests upstream and may persist response files locally.
+    ("egress_http_request", false, true, false, true),
     ("coord_lock", false, false, true, false),
     ("policy_list_escalations", true, false, true, false),
     ("memory_policy_evaluate", true, false, true, false),
@@ -47,7 +47,7 @@ pub const TOOL_ANNOTATIONS: &[(&str, bool, bool, bool, bool)] = &[
     ("mcp_discover", true, false, true, true),
     ("mcp_request_install", false, false, false, true),
     ("mcp_hot_list_tools", true, false, true, true),
-    ("mcp_hot_call_tool", false, false, false, true),
+    ("mcp_hot_call_tool", false, true, false, true),
 ];
 
 /// Runtime capability flags used for dynamic `tools/list` capability unlocking.
@@ -273,7 +273,7 @@ impl AegisRuntimeKernel {
                             "encoding": {
                                 "type": "string",
                                 "enum": ["auto", "utf8", "image", "base64"],
-                                "description": "Optional output encoding ('auto' default: returns native MCP image content for PNG/JPEG/GIF/WebP up to 8 MiB and UTF-8 text otherwise; 'utf8'; 'image'; or 'base64' JSON for small binary payloads)."
+                                "description": "Optional output encoding ('auto' default: returns native MCP image content for PNG/JPEG/GIF/WebP up to 8 MiB and UTF-8 text otherwise; 'utf8'; 'image' — cannot be combined with start_line/end_line; or 'base64' JSON for small binary payloads)."
                             }
                         },
                         "required": ["path"]
@@ -398,6 +398,10 @@ impl AegisRuntimeKernel {
                                 "type": "string",
                                 "description": "Absolute host file path (or ~/...) to import (for single-file import)."
                             },
+                            "host_path": {
+                                "type": "string",
+                                "description": "Alias for `src_host_path` (for single-file import)."
+                            },
                             "dst_path": {
                                 "type": "string",
                                 "description": "Optional relative filename/subpath at destination (defaults to source file basename)."
@@ -409,9 +413,9 @@ impl AegisRuntimeKernel {
                                     "type": "object",
                                     "properties": {
                                         "src_host_path": { "type": "string" },
+                                        "host_path": { "type": "string", "description": "Alias for `src_host_path`." },
                                         "dst_path": { "type": "string" }
-                                    },
-                                    "required": ["src_host_path"]
+                                    }
                                 }
                             },
                             "import_to": {

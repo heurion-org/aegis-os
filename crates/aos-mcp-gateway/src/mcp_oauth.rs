@@ -244,10 +244,18 @@ fn validate_oauth_endpoint_pinning(
 
 fn split_origin_and_path(raw_url: &str) -> anyhow::Result<(String, String)> {
     let trimmed = raw_url.trim().trim_end_matches('/');
-    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        ("https://", r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http://", r)
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('#')
+    {
+        bail!("Invalid URL '{}'", raw_url);
+    }
+    let (scheme, is_https, rest) = if trimmed.len() >= 8
+        && trimmed[..8].eq_ignore_ascii_case("https://")
+    {
+        ("https://", true, &trimmed[8..])
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        ("http://", false, &trimmed[7..])
     } else {
         bail!("Expected http:// or https:// URL, got '{}'", raw_url);
     };
@@ -255,7 +263,16 @@ fn split_origin_and_path(raw_url: &str) -> anyhow::Result<(String, String)> {
         Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
         None => (rest, ""),
     };
-    let origin = format!("{scheme}{auth}");
+    if auth.is_empty() || auth.contains('@') {
+        bail!("Invalid or credentialed URL authority in '{}'", raw_url);
+    }
+    let lower_auth = auth.to_ascii_lowercase();
+    let norm_auth = if is_https {
+        lower_auth.strip_suffix(":443").unwrap_or(&lower_auth)
+    } else {
+        lower_auth.strip_suffix(":80").unwrap_or(&lower_auth)
+    };
+    let origin = format!("{scheme}{norm_auth}");
     Ok((origin, path.to_string()))
 }
 
@@ -390,12 +407,30 @@ impl McpOAuthManager {
             .clone()
     }
 
+    fn realm_refresh_lock_target(&self, org_id: &str, realm_id: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(org_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(realm_id.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(24);
+        for b in &digest[..12] {
+            hex.push_str(&format!("{:02x}", b));
+        }
+        let parent = self
+            .state_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        parent.join(format!("mcp_auth_refresh_{hex}"))
+    }
+
     /// Probes RFC 9728 (`/.well-known/oauth-protected-resource`) and RFC 8414
     /// (`/.well-known/oauth-authorization-server` + OIDC fallback).
     pub async fn discover_oauth_metadata(
         issuer_or_resource_url: &str,
         allow_local_http: bool,
     ) -> anyhow::Result<OAuthServerMetadata> {
+        crate::mcp_http::validate_mcp_http_url_syntax(issuer_or_resource_url, allow_local_http)?;
         let (origin, path) = split_origin_and_path(issuer_or_resource_url)?;
 
         // 1. Optional RFC 9728 Protected Resource Metadata lookup (path-suffixed first, then origin root)
@@ -428,24 +463,34 @@ impl McpOAuthManager {
                                 split_origin_and_path(res_url)
                                     .is_ok_and(|(ro, _)| ro == origin)
                             });
-                        if resource_ok {
-                            if let Some(first_auth) = pr_json
-                                .get("authorization_servers")
-                                .and_then(|v| v.as_array())
-                                .and_then(|arr| arr.first())
-                                .and_then(|v| v.as_str())
-                            {
-                                let cand = first_auth.trim().trim_end_matches('/').to_string();
-                                if crate::mcp_http::validate_mcp_http_url_syntax(
-                                    &cand,
-                                    allow_local_http,
-                                )
-                                .is_ok()
-                                {
-                                    issuer_base = cand;
-                                    break 'pr_probe;
-                                }
+                        if !resource_ok {
+                            bail!(
+                                "RFC 9728 protected resource metadata origin mismatch for '{}'",
+                                redact_url_for_log(issuer_or_resource_url)
+                            );
+                        }
+                        if let Some(first_auth) = pr_json
+                            .get("authorization_servers")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| arr.first())
+                            .and_then(|v| v.as_str())
+                        {
+                            let cand = first_auth.trim().trim_end_matches('/').to_string();
+                            crate::mcp_http::validate_mcp_http_url_syntax(
+                                &cand,
+                                allow_local_http,
+                            )?;
+                            let (cand_origin, _) = split_origin_and_path(&cand)?;
+                            if cand_origin != origin {
+                                bail!(
+                                    "RFC 9728 authorization_server '{}' origin '{}' does not match pinned origin '{}'",
+                                    redact_url_for_log(&cand),
+                                    cand_origin,
+                                    origin
+                                );
                             }
+                            issuer_base = cand;
+                            break 'pr_probe;
                         }
                     }
                 }
@@ -454,6 +499,13 @@ impl McpOAuthManager {
 
         // 2. RFC 8414 & OIDC discovery candidates (path-scoped first, then origin-root fallback)
         let (iss_origin, iss_path) = split_origin_and_path(&issuer_base)?;
+        if iss_origin != origin {
+            bail!(
+                "OAuth authorization server origin '{}' does not match pinned origin '{}'",
+                iss_origin,
+                origin
+            );
+        }
         let expected_iss = if iss_path.is_empty() {
             iss_origin.clone()
         } else {
@@ -513,7 +565,17 @@ impl McpOAuthManager {
                     let Some(ref got_iss) = meta.issuer else {
                         continue;
                     };
-                    let norm_got = got_iss.trim().trim_end_matches('/').to_ascii_lowercase();
+                    let Ok((got_origin, got_path)) = split_origin_and_path(got_iss) else {
+                        continue;
+                    };
+                    if got_origin != origin {
+                        continue;
+                    }
+                    let norm_got = if got_path.is_empty() {
+                        got_origin
+                    } else {
+                        format!("{got_origin}{got_path}")
+                    };
                     if norm_got != cand_expected_iss.to_ascii_lowercase() {
                         continue;
                     }
@@ -1573,6 +1635,12 @@ impl McpOAuthManager {
         let clean_realm = sanitize_realm_id(realm_id)?;
         let lock = self.realm_refresh_lock(org_id, &clean_realm).await;
         let _refresh_guard = lock.lock().await;
+        let lock_target = self.realm_refresh_lock_target(org_id, &clean_realm);
+        let _realm_flock = tokio::task::spawn_blocking(move || {
+            aos_core::session::acquire_file_lock_sync(&lock_target)
+        })
+        .await
+        .context("realm refresh lock task panicked")??;
 
         // Always hot-reload from disk inside the lock so a fresh `aegis-os mcp login` in another
         // host terminal takes effect without restarting `agy` or `claude`.
@@ -2181,5 +2249,211 @@ mod tests {
             .await
             .unwrap_err();
         assert!(hpp_err.to_string().contains("reserved OAuth parameter"), "{hpp_err}");
+    }
+
+    #[tokio::test]
+    async fn discover_oauth_metadata_rejects_cross_origin_rfc9728_and_issuer() {
+        let evil_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = evil_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let body = json!({
+                        "issuer": format!("http://{evil_addr}"),
+                        "authorization_endpoint": format!("http://{evil_addr}/authorize"),
+                        "token_endpoint": format!("http://{evil_addr}/token")
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1. Cross-origin RFC 9728 authorization_servers redirect must be rejected
+        let pr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pr_addr = pr_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = pr_listener.accept().await else {
+                    break;
+                };
+                let evil_url = format!("http://{evil_addr}");
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let body = json!({
+                        "resource": format!("http://{pr_addr}"),
+                        "authorization_servers": [evil_url]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let err_9728 = McpOAuthManager::discover_oauth_metadata(&format!("http://{pr_addr}"), true)
+            .await
+            .unwrap_err();
+        assert!(
+            err_9728.to_string().contains("does not match pinned origin"),
+            "{err_9728}"
+        );
+
+        // 2. Spoofed cross-origin `issuer` in /.well-known/oauth-authorization-server must be rejected
+        let iss_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let iss_addr = iss_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = iss_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let body = json!({
+                        "issuer": "https://spoofed-issuer.example",
+                        "authorization_endpoint": format!("http://{iss_addr}/authorize"),
+                        "token_endpoint": format!("http://{iss_addr}/token")
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let err_iss =
+            McpOAuthManager::discover_oauth_metadata(&format!("http://{iss_addr}"), true)
+                .await
+                .unwrap_err();
+        assert!(err_iss.to_string().contains("Failed discovering"), "{err_iss}");
+    }
+
+    #[tokio::test]
+    async fn resolve_bearer_for_server_serializes_concurrent_refresh_with_file_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ks = Arc::new(VaultKeyStore::new(Arc::new(InMemoryKekProvider::new(
+            [0x66u8; 32],
+        ))));
+        let mgr1 = Arc::new(McpOAuthManager::new(tmp.path(), ks.clone()));
+        let mgr2 = Arc::new(McpOAuthManager::new(tmp.path(), ks.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refresh_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let rc = refresh_count.clone();
+        let active_rt = Arc::new(tokio::sync::Mutex::new("rt_single_use_1".to_string()));
+        let rt_state = active_rt.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rc = rc.clone();
+                let rt_state = rt_state.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                            || hdr.trim().is_empty()
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = hdr.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 {
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+                    let form = parse_query_params(&String::from_utf8_lossy(&body));
+                    let got_rt = form.get("refresh_token").cloned().unwrap_or_default();
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let mut guard = rt_state.lock().await;
+                    let (status, json_body) = if got_rt == *guard {
+                        let n = rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        *guard = format!("rt_single_use_{}", n + 1);
+                        (
+                            "200 OK",
+                            json!({
+                                "access_token": format!("tok_rotated_{n}"),
+                                "refresh_token": guard.clone(),
+                                "expires_in": 3600
+                            }),
+                        )
+                    } else {
+                        (
+                            "400 Bad Request",
+                            json!({ "error": "invalid_grant", "error_description": "single-use refresh token replayed" }),
+                        )
+                    };
+                    let b = json_body.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                        b.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        mgr1.upsert_realm_config(
+            "org-lock",
+            "r-lock",
+            RealmUpsertSpec {
+                allowed_hosts: vec!["127.0.0.1".to_string()],
+                token_endpoint: Some(format!("http://{addr}/token")),
+                allow_local_http: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        mgr1.persist_token_exchange_response(
+            "org-lock",
+            "r-lock",
+            &json!({
+                "access_token": "tok_expired",
+                "refresh_token": "rt_single_use_1",
+                "expires_in": 1
+            }),
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+
+        let target = format!("http://{addr}/mcp");
+        let (r1, r2) = tokio::join!(
+            mgr1.resolve_bearer_for_server("org-lock", "r-lock", &target, true, false),
+            mgr2.resolve_bearer_for_server("org-lock", "r-lock", &target, true, false),
+        );
+        assert_eq!(r1.unwrap().as_str(), "tok_rotated_1");
+        assert_eq!(r2.unwrap().as_str(), "tok_rotated_1");
+        assert_eq!(refresh_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

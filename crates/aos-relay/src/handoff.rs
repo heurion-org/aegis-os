@@ -1,3 +1,4 @@
+use crate::crypto::validate_relay_identifier;
 use crate::RelayPlanTier;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -77,13 +78,12 @@ impl LocalFsBlobStore {
     }
 
     fn validate_org(org_id: &str) -> Result<&str> {
+        validate_relay_identifier("org_id", org_id)?;
         let trimmed = org_id.trim();
-        if trimmed.is_empty()
-            || trimmed == "."
+        if trimmed == "."
             || trimmed == ".."
             || trimmed.contains('/')
             || trimmed.contains('\\')
-            || trimmed.contains('\0')
         {
             bail!("invalid org_id '{}'", org_id);
         }
@@ -377,8 +377,41 @@ impl HandoffStore {
         self.blobs.put_chunk(org_id, &clean_sha, data).await
     }
 
+    pub async fn put_chunk_for_session(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        plan: impl Into<RelayPlanTier>,
+        sha256: &str,
+        data: &[u8],
+    ) -> Result<u64> {
+        validate_relay_identifier("session_id", session_id)?;
+        if session_id.contains('/') || session_id.contains('\\') || session_id.contains("..") {
+            bail!("invalid session_id '{}'", session_id);
+        }
+        self.put_chunk(org_id, plan, sha256, data).await
+    }
+
     pub async fn get_chunk(&self, org_id: &str, sha256: &str) -> Result<Option<Vec<u8>>> {
         self.blobs.get_chunk(org_id, sha256).await
+    }
+
+    pub async fn commit_manifest_for_session(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        plan: impl Into<RelayPlanTier>,
+        req: CommitHandoffRequest,
+    ) -> Result<HandoffManifestRecord> {
+        validate_relay_identifier("session_id", session_id)?;
+        if req.session_id.trim() != session_id.trim() {
+            bail!(
+                "HANDOFF_SESSION_MISMATCH: request session_id '{}' does not match target session '{}'",
+                req.session_id,
+                session_id
+            );
+        }
+        self.commit_manifest(org_id, plan, req).await
     }
 
     pub async fn commit_manifest(
@@ -387,6 +420,12 @@ impl HandoffStore {
         plan: impl Into<RelayPlanTier>,
         req: CommitHandoffRequest,
     ) -> Result<HandoffManifestRecord> {
+        validate_relay_identifier("org_id", org_id)?;
+        validate_relay_identifier("session_id", &req.session_id)?;
+        if req.session_id.contains('/') || req.session_id.contains('\\') || req.session_id.contains("..") {
+            bail!("invalid session_id '{}'", req.session_id);
+        }
+        validate_relay_identifier("source_device_id", &req.source_device_id)?;
         let plan = plan.into();
         if plan.max_handoff_total_bytes() == 0 {
             bail!("PAYWALL_RELAY_UPGRADE_REQUIRED: Offline encrypted handoff requires Pro plan or higher");
@@ -430,6 +469,7 @@ impl HandoffStore {
             .handoff_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("hnd_{}", &Uuid::new_v4().simple().to_string()[..16]));
+        validate_relay_identifier("handoff_id", &handoff_id)?;
         if handoff_id.contains('/') || handoff_id.contains('\\') || handoff_id.contains("..") {
             bail!("invalid handoff_id '{}'", handoff_id);
         }
@@ -467,6 +507,20 @@ impl HandoffStore {
         let total_limit = plan.max_handoff_total_bytes();
         let rec = {
             let mut idx = self.index.write().await;
+            if let Some(existing) = idx
+                .manifests
+                .iter()
+                .find(|m| m.org_id == org_id && m.handoff_id == handoff_id)
+            {
+                if existing.session_id != req.session_id {
+                    bail!(
+                        "HANDOFF_SESSION_MISMATCH: handoff_id '{}' already belongs to session '{}', not '{}'",
+                        handoff_id,
+                        existing.session_id,
+                        req.session_id
+                    );
+                }
+            }
             let existing_core: u64 = idx
                 .manifests
                 .iter()
@@ -841,5 +895,93 @@ mod tests {
             .unwrap();
         assert_eq!(swept_late, 1);
         assert!(store.get_chunk("org1", &stale_sha).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_handoff_validates_session_id_and_rejects_delimiter_injection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HandoffStore::new(dir.path());
+        let key_b64 = generate_sync_key_b64().unwrap();
+        let sync_key = decode_sync_key_b64(&key_b64).unwrap();
+        let (ct_sha, _, ct_bytes) = encrypt_handoff_chunk(&sync_key, "org1", b"chunk-ok").unwrap();
+
+        assert!(store
+            .put_chunk("org|bad", PlanTier::Pro, &ct_sha, &ct_bytes)
+            .await
+            .is_err());
+        assert!(store
+            .put_chunk_for_session("org1", "sess|bad", PlanTier::Pro, &ct_sha, &ct_bytes)
+            .await
+            .is_err());
+
+        store
+            .put_chunk_for_session("org1", "sess-a", PlanTier::Pro, &ct_sha, &ct_bytes)
+            .await
+            .unwrap();
+        let (n1, c1) = encrypt_handoff_core(&sync_key, "org1", "sess-a", "h-shared", b"core").unwrap();
+
+        // Session mismatch on commit_manifest_for_session must be rejected
+        let mismatch = store
+            .commit_manifest_for_session(
+                "org1",
+                "sess-b",
+                PlanTier::Pro,
+                CommitHandoffRequest {
+                    handoff_id: Some("h-shared".to_string()),
+                    session_id: "sess-a".to_string(),
+                    source_device_id: "dev_1".to_string(),
+                    pinned: false,
+                    core_bytes: 16,
+                    total_bytes: 16 + ct_bytes.len() as u64,
+                    chunk_hashes: vec![ct_sha.clone()],
+                    core_nonce_b64: n1.clone(),
+                    encrypted_core_b64: c1.clone(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(mismatch.to_string().contains("HANDOFF_SESSION_MISMATCH"), "{mismatch}");
+
+        // Valid commit succeeds, then reusing same handoff_id on a different session fails
+        store
+            .commit_manifest_for_session(
+                "org1",
+                "sess-a",
+                PlanTier::Pro,
+                CommitHandoffRequest {
+                    handoff_id: Some("h-shared".to_string()),
+                    session_id: "sess-a".to_string(),
+                    source_device_id: "dev_1".to_string(),
+                    pinned: false,
+                    core_bytes: 16,
+                    total_bytes: 16 + ct_bytes.len() as u64,
+                    chunk_hashes: vec![ct_sha.clone()],
+                    core_nonce_b64: n1.clone(),
+                    encrypted_core_b64: c1.clone(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let reuse_err = store
+            .commit_manifest_for_session(
+                "org1",
+                "sess-b",
+                PlanTier::Pro,
+                CommitHandoffRequest {
+                    handoff_id: Some("h-shared".to_string()),
+                    session_id: "sess-b".to_string(),
+                    source_device_id: "dev_1".to_string(),
+                    pinned: false,
+                    core_bytes: 16,
+                    total_bytes: 16 + ct_bytes.len() as u64,
+                    chunk_hashes: vec![ct_sha],
+                    core_nonce_b64: n1,
+                    encrypted_core_b64: c1,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(reuse_err.to_string().contains("HANDOFF_SESSION_MISMATCH"), "{reuse_err}");
     }
 }

@@ -1,6 +1,6 @@
 use super::crypto::{
     derive_device_id_from_sec1, device_register_pop_transcript, fingerprint_from_sec1,
-    pair_claim_transcript, verify_p256_signature,
+    pair_claim_transcript, validate_relay_identifier, verify_p256_signature,
 };
 use super::protocol::{
     DeviceTrustCert, RelayRole, SessionAccessMode, SessionMode, SessionStatus,
@@ -214,6 +214,7 @@ impl RelayStore {
         pop_sig_b64: Option<&str>,
         requested_is_root: Option<bool>,
     ) -> Result<PairedDeviceRecord> {
+        validate_relay_identifier("org_id", org_id)?;
         let plan = plan.into();
         let (pub_bytes, device_id, fingerprint) = Self::decode_and_derive_device(pubkey_sec1_b64)?;
         let clean_name = device_name.trim();
@@ -350,6 +351,8 @@ impl RelayStore {
         pair_nonce_sha256: &str,
         ttl_secs: Option<i64>,
     ) -> Result<PendingPairingRecord> {
+        validate_relay_identifier("org_id", org_id)?;
+        validate_relay_identifier("host_device_id", host_device_id)?;
         let ttl = ttl_secs.unwrap_or(DEFAULT_PAIR_TTL_SECS).clamp(30, 900);
         let nonce_hash = pair_nonce_sha256.trim().to_ascii_lowercase();
         if nonce_hash.len() != 64 || !nonce_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -645,6 +648,8 @@ impl RelayStore {
         plan: impl Into<RelayPlanTier>,
         req: UpsertSessionRequest,
     ) -> Result<SharedSessionRecord> {
+        validate_relay_identifier("org_id", org_id)?;
+        validate_relay_identifier("host_device_id", &req.host_device_id)?;
         let plan = plan.into();
         let limit = plan.max_shared_sessions();
         if limit == 0 {
@@ -656,7 +661,8 @@ impl RelayStore {
             .session_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("sess_{}", &Uuid::new_v4().simple().to_string()[..16]));
-        if session_id.contains('/') || session_id.contains("..") {
+        validate_relay_identifier("session_id", &session_id)?;
+        if session_id.contains('/') || session_id.contains('\\') || session_id.contains("..") {
             bail!("invalid session_id '{}'", session_id);
         }
         let now = Utc::now().timestamp_millis();
@@ -846,6 +852,9 @@ impl RelayStore {
         role: RelayRole,
         mode: SessionAccessMode,
     ) -> Result<WsTicketRecord> {
+        validate_relay_identifier("org_id", org_id)?;
+        validate_relay_identifier("session_id", session_id)?;
+        validate_relay_identifier("device_id", device_id)?;
         let plan = plan.into();
         if plan.max_shared_sessions() == 0 {
             bail!(
@@ -1141,5 +1150,60 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store.tickets.read().await.len(), MAX_WS_TICKETS_PER_ORG);
+    }
+
+    #[tokio::test]
+    async fn rejects_pipe_and_control_chars_in_relay_store_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RelayStore::new(tmp.path());
+        let key = DeviceIdentityKey::generate().unwrap();
+        let pop_bad_org = B64.encode(
+            key.sign(&device_register_pop_transcript("org|bad", &key.device_id(), &key.public_key_sec1()))
+                .unwrap(),
+        );
+        assert!(store
+            .register_device_with_pop(
+                "org|bad",
+                RelayPlanTier::Pro,
+                "host",
+                "linux",
+                &key.public_key_b64(),
+                None,
+                Some(&pop_bad_org),
+                Some(true),
+            )
+            .await
+            .is_err());
+
+        let d1 = register_test_device(&store, "org-clean", "host").await;
+        for bad_sid in ["sess|bad", "sess\nid", "sess\rid", "sess\0id"] {
+            assert!(store
+                .upsert_session(
+                    "org-clean",
+                    RelayPlanTier::Pro,
+                    UpsertSessionRequest {
+                        session_id: Some(bad_sid.to_string()),
+                        host_device_id: d1.clone(),
+                        host_name: "h".to_string(),
+                        agent_kind: "cli".to_string(),
+                        project_name: "p".to_string(),
+                        git_branch: None,
+                        mode: SessionMode::Pty,
+                    },
+                )
+                .await
+                .is_err());
+        }
+        assert!(store
+            .issue_ws_ticket(
+                "org-clean",
+                RelayPlanTier::Pro,
+                "sess|bad",
+                &d1,
+                RelayRole::Host,
+                SessionAccessMode::Interact,
+            )
+            .await
+            .is_err());
     }
 }

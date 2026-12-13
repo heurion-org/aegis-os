@@ -164,7 +164,7 @@ impl AegisIpcBus {
         self.state_mutex.lock().await
     }
 
-    async fn reload_from_disk(&self) {
+    async fn reload_from_disk(&self) -> anyhow::Result<()> {
         if let Some(ref path) = self.state_file {
             match tokio::fs::read(path).await {
                 Ok(bytes) => match serde_json::from_slice::<PersistedIpcState>(&bytes) {
@@ -176,23 +176,37 @@ impl AegisIpcBus {
                         *self.state_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     }
                     Err(error) => {
-                        *self.state_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                        let msg = format!(
                             "failed to parse IPC state '{}': {error}",
                             path.display()
-                        ));
+                        );
+                        *self.state_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(msg.clone());
+                        anyhow::bail!("corrupt IPC state: {msg}");
                     }
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     *self.state_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 Err(error) => {
-                    *self.state_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                    let msg = format!(
                         "failed to read IPC state '{}': {error}",
                         path.display()
-                    ));
+                    );
+                    *self.state_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                    anyhow::bail!("corrupt IPC state: {msg}");
                 }
             }
         }
+        if let Some(error) = self
+            .state_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            anyhow::bail!("corrupt IPC state: {error}");
+        }
+        Ok(())
     }
 
     async fn flush_to_disk(&self) -> anyhow::Result<()> {
@@ -743,7 +757,7 @@ impl AegisIpcBus {
     ) -> anyhow::Result<Vec<PeerInfo>> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let mut dirty = false;
         let mut list = Vec::new();
@@ -792,7 +806,7 @@ impl AegisIpcBus {
     ) -> anyhow::Result<A2ATask> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let actor_addr = format!("{}/{}", actor.org_id, actor.agent_id);
         let task = {
@@ -944,7 +958,7 @@ impl AegisIpcBus {
     pub async fn request_task_input(&self, task_id: &str, reason: &str) -> anyhow::Result<bool> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let changed = {
             let mut tasks = self.tasks.write().await;
@@ -979,7 +993,7 @@ impl AegisIpcBus {
     /// strictly scoped to `root_task_id`'s organization.
     pub async fn list_subtasks(&self, root_task_id: &str) -> anyhow::Result<Vec<A2ATask>> {
         let _state = self.state_guard().await;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let tasks = self.tasks.read().await;
         let Some(root_org_id) = tasks.get(root_task_id).map(|t| t.org_id.clone()) else {
             return Ok(Vec::new());
@@ -995,7 +1009,7 @@ impl AegisIpcBus {
         root_task_id: &str,
     ) -> anyhow::Result<Vec<A2ATask>> {
         let _state = self.state_guard().await;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let tasks = self.tasks.read().await;
         let Some(root) = tasks.get(root_task_id) else {
             return Ok(Vec::new());
@@ -1040,7 +1054,7 @@ impl AegisIpcBus {
         }
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let mut changed = false;
         {
             let mut tasks = self.tasks.write().await;
@@ -1069,7 +1083,7 @@ impl AegisIpcBus {
     pub async fn record_task_lease(&self, task_id: &str, lease_id: &str) -> anyhow::Result<()> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let mut changed = false;
         {
             let mut tasks = self.tasks.write().await;
@@ -1131,7 +1145,7 @@ impl AegisIpcBus {
     ) -> anyhow::Result<usize> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let count = self.sweep_stale_tasks_unlocked(now_ms, threshold_ms).await;
         let pruned = self.prune_state_unlocked(now_ms).await;
         if count > 0 || pruned {
@@ -1151,7 +1165,7 @@ impl IpcBus for AegisIpcBus {
     ) -> anyhow::Result<PeerInfo> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let existing = self
             .peers
@@ -1224,7 +1238,7 @@ impl IpcBus for AegisIpcBus {
     ) -> anyhow::Result<()> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         {
             let mut peers = self.peers.write().await;
@@ -1275,7 +1289,7 @@ impl IpcBus for AegisIpcBus {
     ) -> anyhow::Result<PeerInfo> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let updated = {
             let mut peers = self.peers.write().await;
@@ -1341,7 +1355,7 @@ impl IpcBus for AegisIpcBus {
 
     async fn get_task(&self, task_id: &str) -> anyhow::Result<Option<A2ATask>> {
         let _state = self.state_guard().await;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         Ok(self.tasks.read().await.get(task_id).cloned())
     }
 
@@ -1352,7 +1366,7 @@ impl IpcBus for AegisIpcBus {
     ) -> anyhow::Result<Vec<A2ATask>> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let swept = self.sweep_stale_tasks_unlocked(now_ms, 5 * 60 * 1000).await;
         let pruned = self.prune_state_unlocked(now_ms).await;
@@ -1408,7 +1422,7 @@ impl IpcBus for AegisIpcBus {
     async fn send(&self, envelope: IpcEnvelope) -> anyhow::Result<IpcEnvelope> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let sent = self.send_unlocked(envelope).await?;
         self.flush_to_disk().await?;
         Ok(sent)
@@ -1423,7 +1437,7 @@ impl IpcBus for AegisIpcBus {
     ) -> anyhow::Result<Vec<IpcEnvelope>> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let key = Self::mailbox_key(org_id, agent_id)?;
         let mut results = Vec::new();
         {
@@ -1458,7 +1472,7 @@ impl IpcBus for AegisIpcBus {
     async fn ack(&self, org_id: &str, agent_id: &str, msg_id: &str) -> anyhow::Result<()> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let key = Self::mailbox_key(org_id, agent_id)?;
         {
             let mut mailboxes = self.mailboxes.write().await;
@@ -1502,7 +1516,7 @@ impl IpcBus for AegisIpcBus {
     ) -> anyhow::Result<IpcEnvelope> {
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
 
         let original = if !aos_core::ablated("tenant_gate") {
             let fanout_id = format!("{}-{}", original_msg_id, responder.agent_id);
@@ -1555,78 +1569,79 @@ impl IpcBus for AegisIpcBus {
                 )
             };
 
-        // Validate the response envelope before mutating task/mailbox state. A rejected reply must
-        // leave both the task and the original message untouched so it can be retried.
+        // Validate the response envelope and prepare the task transition on a clone before
+        // mutating any in-memory task or mailbox state. A rejected reply (including a failed
+        // `send_unlocked`) must leave both the task and the original message untouched.
         Self::validate_attachments(&reply_target_org, &reply_from_agent, &attachments)?;
-
-        if let Some(task) = self.tasks.write().await.get_mut(original_msg_id) {
-            let now_ms = Utc::now().timestamp_millis();
-            let next_state = if success {
-                A2ATaskState::Completed
-            } else {
-                A2ATaskState::Failed
-            };
-            if task.state.is_terminal() {
-                bail!(
-                    "A2A task '{}' is already terminal ({:?}); reply is not allowed",
-                    original_msg_id,
-                    task.state
-                );
-            }
-            if !task.state.can_transition_to(next_state) {
-                bail!(
-                    "Illegal A2A task transition for '{}': {:?} -> {:?}",
-                    original_msg_id,
-                    task.state,
-                    next_state
-                );
-            }
-            task.state = next_state;
-            task.stale = false;
-            task.revision = task.revision.saturating_add(1);
-            if !success {
-                task.failure_kind = Some("agent_error".to_string());
-            }
-            task.updated_at_ms = now_ms;
-            let mut artifact_parts = Vec::new();
-            if !payload.is_null() {
-                artifact_parts.push(A2APart::Data {
-                    data: payload.clone(),
-                });
-            }
-            for uri in &attachments {
-                artifact_parts.push(A2APart::File {
-                    uri: uri.clone(),
-                    mime_type: Some("application/octet-stream".to_string()),
-                    name: None,
-                });
-            }
-            if !artifact_parts.is_empty() {
-                task.artifacts.push(A2AArtifact {
-                    name: format!("reply-{}", original_msg_id),
-                    description: Some(format!("Task output from {}/{}", responder.org_id, responder.agent_id)),
-                    parts: artifact_parts,
-                });
-            }
-            task.history.push(A2ATaskStatusUpdate {
-                state: next_state,
-                actor: format!("{}/{}", responder.org_id, responder.agent_id),
-                message: Some(format!("Re: {}", original.subject)),
-                timestamp_ms: now_ms,
-            });
-        }
-
-        // Only consume the original message after the task transition has passed validation.
-        let fanout_id = format!("{}-{}", original_msg_id, responder.agent_id);
         let key = Self::mailbox_key(&responder.org_id, &responder.agent_id)?;
-        if let Some(inbox) = self.mailboxes.write().await.get_mut(&key) {
-            if let Some(m) = inbox
-                .iter_mut()
-                .find(|m| m.msg_id == original_msg_id || m.msg_id == fanout_id)
-            {
-                m.status = MessageDeliveryStatus::Replied;
+        let fanout_id = format!("{}-{}", original_msg_id, responder.agent_id);
+
+        let now_ms = Utc::now().timestamp_millis();
+        let next_state = if success {
+            A2ATaskState::Completed
+        } else {
+            A2ATaskState::Failed
+        };
+        let prepared_task: Option<A2ATask> = {
+            let tasks = self.tasks.read().await;
+            if let Some(existing) = tasks.get(original_msg_id) {
+                if existing.state.is_terminal() {
+                    bail!(
+                        "A2A task '{}' is already terminal ({:?}); reply is not allowed",
+                        original_msg_id,
+                        existing.state
+                    );
+                }
+                if !existing.state.can_transition_to(next_state) {
+                    bail!(
+                        "Illegal A2A task transition for '{}': {:?} -> {:?}",
+                        original_msg_id,
+                        existing.state,
+                        next_state
+                    );
+                }
+                let mut task = existing.clone();
+                task.state = next_state;
+                task.stale = false;
+                task.revision = task.revision.saturating_add(1);
+                if !success {
+                    task.failure_kind = Some("agent_error".to_string());
+                }
+                task.updated_at_ms = now_ms;
+                let mut artifact_parts = Vec::new();
+                if !payload.is_null() {
+                    artifact_parts.push(A2APart::Data {
+                        data: payload.clone(),
+                    });
+                }
+                for uri in &attachments {
+                    artifact_parts.push(A2APart::File {
+                        uri: uri.clone(),
+                        mime_type: Some("application/octet-stream".to_string()),
+                        name: None,
+                    });
+                }
+                if !artifact_parts.is_empty() {
+                    task.artifacts.push(A2AArtifact {
+                        name: format!("reply-{}", original_msg_id),
+                        description: Some(format!(
+                            "Task output from {}/{}",
+                            responder.org_id, responder.agent_id
+                        )),
+                        parts: artifact_parts,
+                    });
+                }
+                task.history.push(A2ATaskStatusUpdate {
+                    state: next_state,
+                    actor: format!("{}/{}", responder.org_id, responder.agent_id),
+                    message: Some(format!("Re: {}", original.subject)),
+                    timestamp_ms: now_ms,
+                });
+                Some(task)
+            } else {
+                None
             }
-        }
+        };
 
         let response_env = IpcEnvelope {
             msg_id: format!("reply-{}", Uuid::new_v4().simple()),
@@ -1644,10 +1659,28 @@ impl IpcBus for AegisIpcBus {
             created_at_ms: Utc::now().timestamp_millis(),
         };
 
-        // Enqueue the response under the same `_state` + `_lock` transaction and flush once so
-        // task completion and reply delivery succeed or fail atomically.
+        // Deliver the response first; only commit the task state transition and consume the
+        // original message once `send_unlocked` succeeds.
         let sent = self.send_unlocked(response_env).await?;
-        self.flush_to_disk().await?;
+
+        if let Some(task) = prepared_task {
+            self.tasks
+                .write()
+                .await
+                .insert(original_msg_id.to_string(), task);
+        }
+        if let Some(inbox) = self.mailboxes.write().await.get_mut(&key) {
+            if let Some(m) = inbox
+                .iter_mut()
+                .find(|m| m.msg_id == original_msg_id || m.msg_id == fanout_id)
+            {
+                m.status = MessageDeliveryStatus::Replied;
+            }
+        }
+        if let Err(err) = self.flush_to_disk().await {
+            let _ = self.reload_from_disk().await;
+            return Err(err);
+        }
         Ok(sent)
     }
 
@@ -1672,7 +1705,7 @@ impl IpcBus for AegisIpcBus {
         limit: usize,
     ) -> anyhow::Result<Vec<IpcEnvelope>> {
         let _state = self.state_guard().await;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let key = Self::mailbox_key(org_id, agent_id)?;
         let mailboxes = self.mailboxes.read().await;
         Ok(mailboxes
@@ -1704,7 +1737,7 @@ impl IpcBus for AegisIpcBus {
         }
         let _state = self.state_guard().await;
         let _lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let key = Self::mailbox_key(org_id, agent_id)?;
         {
             let mut mailboxes = self.mailboxes.write().await;
@@ -1722,7 +1755,7 @@ impl IpcBus for AegisIpcBus {
     async fn touch_peer(&self, identity: &AgentIdentity) -> anyhow::Result<()> {
         let _state = self.state_guard().await;
         let lock = self.state_lock().await?;
-        self.reload_from_disk().await;
+        self.reload_from_disk().await?;
         let now_ms = Utc::now().timestamp_millis();
         let known = {
             let mut peers = self.peers.write().await;
@@ -3334,5 +3367,135 @@ mod tests {
             A2ATaskState::Submitted,
             "cancel cascade must never cross org boundaries"
         );
+    }
+
+    #[tokio::test]
+    async fn reply_send_unlocked_failure_does_not_mutate_task_or_mailbox() {
+        let bus = AegisIpcBus::new();
+        let requester = AgentIdentity::new("repo", "planner", "Planner");
+        let worker = AgentIdentity::new("repo", "worker", "Worker");
+        bus.register_peer(&requester, vec!["*".to_string()])
+            .await
+            .unwrap();
+        bus.register_peer(&worker, vec!["*".to_string()])
+            .await
+            .unwrap();
+
+        let task = bus
+            .send(IpcEnvelope {
+                msg_id: String::new(),
+                org_id: "repo".to_string(),
+                from_agent: "planner".to_string(),
+                to_target: "worker".to_string(),
+                kind: IpcKind::TaskRequest {
+                    timeout_secs: Some(60),
+                },
+                subject: "Atomic reply".to_string(),
+                payload: json!({}),
+                attachments: vec![],
+                status: MessageDeliveryStatus::Unread,
+                created_at_ms: 0,
+            })
+            .await
+            .unwrap();
+        bus.ack("repo", "worker", &task.msg_id).await.unwrap();
+
+        // Remove responder peer so `send_unlocked` rejects the reply via tenant guard.
+        bus.peers.write().await.get_mut("repo").unwrap().remove("worker");
+
+        let err = bus
+            .reply(
+                &worker,
+                &task.msg_id,
+                true,
+                json!({"result": "should-not-persist"}),
+                vec![],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("tenant guard"),
+            "unexpected reply error: {err}"
+        );
+
+        let unchanged_task = bus.get_task(&task.msg_id).await.unwrap().unwrap();
+        assert_eq!(unchanged_task.state, A2ATaskState::Working);
+        assert_eq!(unchanged_task.revision, 1);
+        assert!(unchanged_task.artifacts.is_empty());
+
+        let inbox = bus.recv_inbox("repo", "worker", false, 10).await.unwrap();
+        let original = inbox.iter().find(|m| m.msg_id == task.msg_id).unwrap();
+        assert_eq!(original.status, MessageDeliveryStatus::Acked);
+    }
+
+    #[tokio::test]
+    async fn corrupt_state_file_fails_loudly_on_all_read_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("ipc_state.json");
+        std::fs::write(&state, b"{corrupt json").unwrap();
+        let bus = AegisIpcBus::with_state_file(Some(state.clone()));
+
+        for (label, res) in [
+            (
+                "recv_inbox",
+                bus.recv_inbox("repo", "agent", true, 10)
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+            ),
+            (
+                "peek_inbox",
+                bus.peek_inbox("repo", "agent", 10)
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+            ),
+            (
+                "get_task",
+                bus.get_task("task-1")
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+            ),
+            (
+                "list_tasks",
+                bus.list_tasks(Some("repo"), None)
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+            ),
+            (
+                "list_subtasks",
+                bus.list_subtasks("task-1")
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+            ),
+            (
+                "list_subtasks_for_org",
+                bus.list_subtasks_for_org("repo", "task-1")
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+            ),
+            (
+                "list_peers",
+                bus.list_peers("repo")
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+            ),
+            (
+                "list_all_peers",
+                bus.list_all_peers()
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+            ),
+        ] {
+            let msg = res.unwrap_or_else(|| panic!("{label} must fail on corrupt state file"));
+            assert!(msg.contains("corrupt"), "{label} error missing 'corrupt': {msg}");
+        }
+        assert_eq!(std::fs::read(&state).unwrap(), b"{corrupt json");
     }
 }

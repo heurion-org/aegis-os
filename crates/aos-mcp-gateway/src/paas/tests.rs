@@ -174,6 +174,7 @@ async fn billing_webhook_ignores_checkout_expired_and_requires_matching_sub_id()
                 "type": "subscription.created",
                 "data": {
                     "id": "sub_real_42",
+                    "product": { "name": "Aegis Pro" },
                     "metadata": { "org_id": "paid-org", "plan_tier": "pro" }
                 }
             }),
@@ -951,8 +952,11 @@ async fn billing_webhook_rejects_cross_org_tampering_and_enterprise_tier_spoofin
         )
         .await
         .unwrap();
-    assert_eq!(spoof_meta_only_resp["plan_tier"], "pro");
-    assert_eq!(kernel.paas.get_tenant_plan("spoof-meta-org").await, PlanTier::Pro);
+    assert_eq!(spoof_meta_only_resp["plan_tier"], "community");
+    assert_eq!(
+        kernel.paas.get_tenant_plan("spoof-meta-org").await,
+        PlanTier::Community
+    );
 
     // 4. Configured Team/Enterprise product ID resolves authoritatively even without metadata.plan_tier
     kernel
@@ -1005,4 +1009,151 @@ async fn billing_webhook_rejects_cross_org_tampering_and_enterprise_tier_spoofin
         .await
         .unwrap();
     assert!(kernel.paas.claim_subscription_key(&claim_tok2).await.is_err());
+}
+
+#[test]
+fn webhook_timestamp_replay_handles_extreme_i64_without_overflow() {
+    use base64::engine::general_purpose::STANDARD;
+    let raw_key = b"extreme-ts-test-key-32bytes-1234";
+    let secret = format!("whsec_{}", STANDARD.encode(raw_key));
+    let body = r#"{"type":"subscription.created"}"#;
+    let wh_id = "msg_extreme_1";
+    let ts = i64::MIN;
+    let signed = format!("{wh_id}.{ts}.{body}");
+    let mac = PaasControlPlane::hmac_sha256_bytes(raw_key, signed.as_bytes());
+    let mut hdrs = HashMap::new();
+    hdrs.insert("webhook-id".to_string(), wh_id.to_string());
+    hdrs.insert("webhook-timestamp".to_string(), ts.to_string());
+    hdrs.insert("webhook-signature".to_string(), format!("v1,{}", STANDARD.encode(mac)));
+    assert!(!PaasControlPlane::verify_webhook_signature_at(&secret, &hdrs, body, i64::MAX));
+    assert!(!PaasControlPlane::verify_webhook_signature_at(&secret, &hdrs, body, 100));
+}
+
+#[tokio::test]
+async fn billing_rejects_unrecognized_product_upgrade_and_delays_dedup_on_invalid_payload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap();
+
+    // Unrecognized product name defaults fail-closed to Community; explicit "pro" resolves to Pro.
+    let unknown_resp = kernel
+        .paas
+        .handle_billing_webhook(
+            &kernel,
+            &json!({
+                "type": "subscription.created",
+                "data": {
+                    "id": "sub_unknown_1",
+                    "product": { "name": "Mystery Starter" },
+                    "metadata": { "org_id": "unknown-tier-org" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_resp["plan_tier"], "community");
+    assert_eq!(kernel.paas.get_tenant_plan("unknown-tier-org").await, PlanTier::Community);
+
+    let pro_resp = kernel
+        .paas
+        .handle_billing_webhook(
+            &kernel,
+            &json!({
+                "type": "subscription.created",
+                "data": {
+                    "id": "sub_pro_1",
+                    "product": { "name": "Aegis Pro Monthly" },
+                    "metadata": { "org_id": "explicit-pro-org" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pro_resp["plan_tier"], "pro");
+    assert_eq!(kernel.paas.get_tenant_plan("explicit-pro-org").await, PlanTier::Pro);
+
+    // Failed validation must NOT record replay dedup IDs.
+    let mut hdrs = HashMap::new();
+    hdrs.insert("webhook-id".to_string(), "wh_retry_after_err".to_string());
+    let bad_body = json!({
+        "type": "subscription.created",
+        "data": {
+            "id": "sub_bad_org",
+            "product": { "name": "Aegis Pro" },
+            "metadata": { "org_id": "../bad" }
+        }
+    });
+    assert!(kernel
+        .paas
+        .handle_billing_webhook_with_headers(&kernel, &hdrs, &bad_body.to_string(), &bad_body)
+        .await
+        .is_err());
+
+    let good_body = json!({
+        "type": "subscription.created",
+        "data": {
+            "id": "sub_good_retry",
+            "product": { "name": "Aegis Pro" },
+            "metadata": { "org_id": "retry-ok-org" }
+        }
+    });
+    let ok_resp = kernel
+        .paas
+        .handle_billing_webhook_with_headers(&kernel, &hdrs, &good_body.to_string(), &good_body)
+        .await
+        .unwrap();
+    assert_eq!(ok_resp["status"], "subscription_activated");
+}
+
+#[tokio::test]
+async fn friction_by_os_caps_cardinality_and_folds_overflow_into_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paas = PaasControlPlane::new(tmp.path());
+    for i in 0..70usize {
+        paas.record_friction_report(&FrictionReportPayload {
+            schema_version: 1,
+            device_token: "anon-os-cap-test".to_string(),
+            version: "0.5.0".to_string(),
+            os: format!("os{i}"),
+            arch: "x64".to_string(),
+            client: "agy".to_string(),
+            window_days: 7,
+            total_events: 1,
+            recovered_events: 1,
+            max_streak_seen: 1,
+            by_category: Default::default(),
+            by_cmd_bucket: Default::default(),
+        })
+        .await
+        .unwrap();
+    }
+    let stats = paas.get_friction_stats().await;
+    let by_os = stats["by_os"].as_object().unwrap();
+    assert_eq!(by_os.len(), MAX_TELEMETRY_OS_KEYS);
+    assert_eq!(by_os["other"], 7);
+}
+
+#[test]
+fn workspace_sanitize_source_url_strips_embedded_credentials() {
+    assert_eq!(
+        PaasControlPlane::sanitize_source_url_credentials(
+            "https://alice:ghp_supersecret@github.com/heurion/aegis.git"
+        ),
+        "https://github.com/heurion/aegis.git"
+    );
+    assert_eq!(
+        PaasControlPlane::sanitize_source_url_credentials(
+            "https://x-access-token@github.com/heurion/aegis.git?foo=1"
+        ),
+        "https://github.com/heurion/aegis.git?foo=1"
+    );
+    assert_eq!(
+        PaasControlPlane::sanitize_source_url_credentials(
+            "https://github.com/@heurion/aegis.git"
+        ),
+        "https://github.com/@heurion/aegis.git"
+    );
+    assert_eq!(
+        PaasControlPlane::sanitize_source_url_credentials("cloud-sync"),
+        "cloud-sync"
+    );
 }

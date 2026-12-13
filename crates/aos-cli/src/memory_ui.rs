@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderName, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -41,8 +41,23 @@ struct UiState {
 type ApiError = (StatusCode, Json<Value>);
 
 const ACTIVE_TAB_POLL_GRACE: Duration = Duration::from_secs(5);
+const UI_TOKEN_HEADER: &str = "x-aegis-ui-token";
+
+fn is_loopback_listen_addr(listen: &str) -> bool {
+    let trimmed = listen.trim();
+    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    aos_core::security::is_loopback_host_header(trimmed)
+}
 
 pub async fn run(config: UiConfig) -> anyhow::Result<()> {
+    if !is_loopback_listen_addr(&config.listen) {
+        anyhow::bail!(
+            "refusing non-loopback memory UI listen address '{}'; bind to 127.0.0.1, [::1], or localhost",
+            config.listen
+        );
+    }
     let listener = match tokio::net::TcpListener::bind(&config.listen).await {
         Ok(listener) => listener,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
@@ -74,7 +89,7 @@ pub async fn run(config: UiConfig) -> anyhow::Result<()> {
         last_ui_poll: Mutex::new(None),
         headless_fallback_printed: Mutex::new(false),
     });
-    let url = format!("http://{addr}/?token={}", state.ui_token);
+    let url = format!("http://{addr}/#token={}", state.ui_token);
 
     write_private(&config.pid_file, &std::process::id().to_string())?;
     write_private(&config.url_file, &url)?;
@@ -121,6 +136,19 @@ async fn health() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "aegis-memory-ui" }))
 }
 
+fn consent_html() -> String {
+    const TOKEN_INIT_OLD: &str =
+        "const token = new URLSearchParams(location.search).get('token') || '';";
+    const TOKEN_INIT_NEW: &str = "const hashParams = new URLSearchParams(location.hash.startsWith('#') ? location.hash.slice(1) : location.hash);\nconst searchParams = new URLSearchParams(location.search);\nconst token = hashParams.get('token') || searchParams.get('token') || '';\nif (location.hash) { try { history.replaceState(null, '', location.pathname + location.search); } catch (_) {} }";
+    const API_OLD: &str = "function api(path, options = {}) {\n  const separator = path.includes('?') ? '&' : '?';\n  return fetch(path + separator + 'token=' + encodeURIComponent(token), {\n    cache: 'no-store',\n    ...options,\n    headers: { 'content-type': 'application/json', ...(options.headers || {}) }\n  })";
+    const API_NEW: &str = "function api(path, options = {}) {\n  return fetch(path, {\n    cache: 'no-store',\n    ...options,\n    headers: { 'content-type': 'application/json', 'X-Aegis-UI-Token': token, ...(options.headers || {}) }\n  })";
+    debug_assert!(INDEX_HTML.contains(TOKEN_INIT_OLD));
+    debug_assert!(INDEX_HTML.contains(API_OLD));
+    INDEX_HTML
+        .replace(TOKEN_INIT_OLD, TOKEN_INIT_NEW)
+        .replace(API_OLD, API_NEW)
+}
+
 async fn index() -> impl IntoResponse {
     let csp = HeaderName::from_static("content-security-policy");
     (
@@ -134,7 +162,7 @@ async fn index() -> impl IntoResponse {
                 "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             ),
         ],
-        Html(INDEX_HTML),
+        Html(consent_html()),
     )
 }
 
@@ -158,11 +186,16 @@ async fn loopback_only(request: Request, next: Next) -> Response {
     }
 }
 
-fn check_token(state: &UiState, query: &HashMap<String, String>) -> Result<(), ApiError> {
-    if query
-        .get("token")
-        .is_some_and(|t| aos_core::security::ct_eq_str(t, &state.ui_token))
-    {
+fn check_token(
+    state: &UiState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<(), ApiError> {
+    let provided = match headers.get(UI_TOKEN_HEADER) {
+        Some(value) => value.to_str().ok(),
+        None => query.get("token").map(String::as_str),
+    };
+    if provided.is_some_and(|t| aos_core::security::ct_eq_str(t, &state.ui_token)) {
         Ok(())
     } else {
         Err((
@@ -335,9 +368,10 @@ fn open_browser(url: &str) -> bool {
 
 async fn pending(
     State(state): State<Arc<UiState>>,
+    headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
-    check_token(&state, &query)?;
+    check_token(&state, &headers, &query)?;
     {
         let mut guard = state
             .last_ui_poll
@@ -370,10 +404,11 @@ async fn pending(
 async fn approve(
     State(state): State<Arc<UiState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    check_token(&state, &query)?;
+    check_token(&state, &headers, &query)?;
     validate_consent_id(&id)?;
     let st = Arc::clone(&state);
     let response = tokio::task::spawn_blocking(move || {
@@ -403,9 +438,10 @@ async fn approve(
 async fn deny(
     State(state): State<Arc<UiState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
-    check_token(&state, &query)?;
+    check_token(&state, &headers, &query)?;
     validate_consent_id(&id)?;
     let st = Arc::clone(&state);
     let response = tokio::task::spawn_blocking(move || {
@@ -452,12 +488,61 @@ mod tests {
     #[test]
     fn ui_token_is_required() {
         let state = state();
+        let empty_headers = HeaderMap::new();
         let mut query = HashMap::new();
-        assert!(check_token(&state, &query).is_err());
+        assert!(check_token(&state, &empty_headers, &query).is_err());
         query.insert("token".to_string(), "wrong".to_string());
-        assert!(check_token(&state, &query).is_err());
+        assert!(check_token(&state, &empty_headers, &query).is_err());
         query.insert("token".to_string(), "ui-token".to_string());
-        assert!(check_token(&state, &query).is_ok());
+        assert!(check_token(&state, &empty_headers, &query).is_ok());
+
+        // `X-Aegis-UI-Token` header is accepted without query parameter.
+        let mut good_headers = HeaderMap::new();
+        good_headers.insert(UI_TOKEN_HEADER, "ui-token".parse().unwrap());
+        assert!(check_token(&state, &good_headers, &HashMap::new()).is_ok());
+
+        // Invalid header must fail even if query token is present.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(UI_TOKEN_HEADER, "wrong".parse().unwrap());
+        assert!(check_token(&state, &bad_headers, &query).is_err());
+    }
+
+    #[tokio::test]
+    async fn non_loopback_listen_is_rejected_before_bind() {
+        assert!(is_loopback_listen_addr("127.0.0.1:9375"));
+        assert!(is_loopback_listen_addr("[::1]:9375"));
+        assert!(is_loopback_listen_addr("localhost:9375"));
+        assert!(!is_loopback_listen_addr("0.0.0.0:9375"));
+        assert!(!is_loopback_listen_addr("[::]:9375"));
+        assert!(!is_loopback_listen_addr("192.168.1.50:9375"));
+        assert!(!is_loopback_listen_addr("evil.example:9375"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        for bad in ["0.0.0.0:9375", "[::]:9375", "192.168.1.50:9375"] {
+            let err = run(UiConfig {
+                listen: bad.to_string(),
+                memory_url: "http://127.0.0.1:9374".to_string(),
+                admin_token: "admin".to_string(),
+                pid_file: tmp.path().join("ui.pid"),
+                url_file: tmp.path().join("ui.url"),
+                open_on_start: false,
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("refusing non-loopback"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn consent_html_uses_fragment_replaces_history_and_sends_header() {
+        let html = consent_html();
+        assert!(html.contains("location.hash"), "{html}");
+        assert!(html.contains("history.replaceState"), "{html}");
+        assert!(html.contains("'X-Aegis-UI-Token': token"), "{html}");
+        assert!(!html.contains("'token=' + encodeURIComponent(token)"), "{html}");
     }
 
     #[test]

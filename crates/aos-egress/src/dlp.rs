@@ -278,9 +278,20 @@ fn is_high_entropy_prefixed_tail(prefix: &str, tail: &str) -> bool {
     let has_lower = tail.bytes().any(|b| b.is_ascii_lowercase());
     match prefix {
         "npm_" | "hf_" => {
-            !tail.contains('_')
-                && !tail.contains('-')
-                && ((has_digit && (has_lower || has_upper)) || (has_upper && has_lower))
+            if tail.contains('_') || tail.contains('-') {
+                return false;
+            }
+            let upper_count = tail.bytes().filter(|b| b.is_ascii_uppercase()).count();
+            let lower_count = tail.bytes().filter(|b| b.is_ascii_lowercase()).count();
+            let digit_count = tail.bytes().filter(|b| b.is_ascii_digit()).count();
+            let has_consecutive_upper = tail
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase());
+            (digit_count >= 2 && (upper_count >= 1 || lower_count >= 1))
+                || (upper_count >= 4
+                    && lower_count >= 4
+                    && (upper_count * 4 >= tail.len() || has_consecutive_upper))
         }
         "pypi-" => {
             (has_upper && has_lower) || (has_digit && (has_upper || (has_lower && !tail.contains('-'))))
@@ -633,34 +644,41 @@ fn match_dlp_at<'a>(
         }
         b'A' => {
             if bytes[i..].starts_with(b"AKIA") || bytes[i..].starts_with(b"ASIA") {
-                let is_sts = bytes[i..].starts_with(b"ASIA");
-                let tail = &text[i + 4..];
-                let mut ext = 0usize;
-                let mut count = 0usize;
-                for (off, ch) in tail.char_indices() {
-                    if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
-                        ext = off + ch.len_utf8();
-                        count += 1;
-                    } else {
-                        break;
+                let left_boundary_ok = i == min_boundary_idx
+                    || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+                if left_boundary_ok {
+                    let is_sts = bytes[i..].starts_with(b"ASIA");
+                    let tail = &text[i + 4..];
+                    let mut ext = 0usize;
+                    let mut count = 0usize;
+                    for (off, ch) in tail.char_indices() {
+                        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+                            ext = off + ch.len_utf8();
+                            count += 1;
+                        } else {
+                            break;
+                        }
                     }
-                }
-                if count >= 12 {
-                    let full_key = &text[i..i + 4 + ext];
-                    if full_key == "AKIAIOSFODNN7EXAMPLE" {
-                        return None;
+                    let end = i + 4 + ext;
+                    let right_boundary_ok = end == bytes.len()
+                        || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+                    if count == 16 && right_boundary_ok {
+                        let full_key = &text[i..end];
+                        if full_key == "AKIAIOSFODNN7EXAMPLE" {
+                            return None;
+                        }
+                        let label = if is_sts {
+                            "DLP:AWS_STS_KEY"
+                        } else {
+                            "DLP:AWS_ACCESS_KEY"
+                        };
+                        return Some((
+                            i,
+                            end,
+                            Cow::Borrowed("[REDACTED_BY_AEGIS_DLP]"),
+                            label,
+                        ));
                     }
-                    let label = if is_sts {
-                        "DLP:AWS_STS_KEY"
-                    } else {
-                        "DLP:AWS_ACCESS_KEY"
-                    };
-                    return Some((
-                        i,
-                        i + 4 + ext,
-                        Cow::Borrowed("[REDACTED_BY_AEGIS_DLP]"),
-                        label,
-                    ));
                 }
             }
             if bytes[i..].starts_with(b"AIzaSy") {

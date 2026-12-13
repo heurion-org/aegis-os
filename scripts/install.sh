@@ -133,6 +133,15 @@ cp "$WORK/$BIN_NAME" "$TMP_TARGET"
 chmod +x "$TMP_TARGET"
 mv -f "$TMP_TARGET" "$TARGET_BIN"
 
+AOS_LINK="${INSTALL_DIR}/aos"
+if [ -w "$INSTALL_DIR" ] && { [ -L "$AOS_LINK" ] || [ ! -e "$AOS_LINK" ]; } && [ ! -d "$AOS_LINK" ]; then
+  TMP_AOS_LINK="${INSTALL_DIR}/.aos.link.$$"
+  rm -f "$TMP_AOS_LINK"
+  if ln -s "$TARGET_BIN" "$TMP_AOS_LINK" 2>/dev/null; then
+    mv -f "$TMP_AOS_LINK" "$AOS_LINK" 2>/dev/null || rm -f "$TMP_AOS_LINK" 2>/dev/null || true
+  fi
+fi
+
 # When running a standard install (no custom AEGIS_INSTALL_DIR), also refresh any other writable
 # `aegis-os` binary already present on PATH (e.g. /opt/homebrew/bin/aegis-os or ~/.cargo/bin/aegis-os)
 # so an older binary earlier in PATH never shadows the newly installed release.
@@ -175,9 +184,12 @@ case "$INSTALL_DIR" in
       *":${INSTALL_DIR}:"*) ;;
       *)
         INSTALL_DIR_SQ="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
+        if [ "$OS" = "darwin" ] && [ ! -e "${HOME}/.zshrc" ] && [ ! -L "${HOME}/.zshrc" ] && [ -w "${HOME}" ]; then
+          : > "${HOME}/.zshrc" 2>/dev/null || true
+        fi
         for rc in "${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile"; do
-          if [ -f "$rc" ] && ! grep -Fq -- "# >>> aegis-os install PATH >>>" "$rc" 2>/dev/null && ! grep -Fq -- "$INSTALL_DIR" "$rc" 2>/dev/null; then
-            printf "\n# >>> aegis-os install PATH >>>\nexport PATH='%s':\"\$PATH\"\n# <<< aegis-os install PATH <<<\n" "$INSTALL_DIR_SQ" >> "$rc"
+          if [ -f "$rc" ] && [ -w "$rc" ] && ! grep -Fq -- "# >>> aegis-os install PATH >>>" "$rc" 2>/dev/null && ! grep -Fq -- "$INSTALL_DIR" "$rc" 2>/dev/null; then
+            printf "\n# >>> aegis-os install PATH >>>\nexport PATH='%s':\"\$PATH\"\n# <<< aegis-os install PATH <<<\n" "$INSTALL_DIR_SQ" >> "$rc" 2>/dev/null || true
           fi
         done
         ;;

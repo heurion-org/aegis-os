@@ -1271,21 +1271,40 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       msg.textContent = `Claimed pairing! Waiting for workstation approval... (${remSec}s left)`;
       try {
         const devs = await apiJson("GET", "/v1/devices");
-        const me = (devs.devices || []).find((d) => d.device_id === localState.deviceId);
+        const devList = devs.devices || [];
+        const me = devList.find((d) => d.device_id === localState.deviceId);
         if (me && me.trust_cert) {
+          const expectedOrgId = localState.orgId || me.org_id;
+          const issuerPubB64 = localState.trustedPeers[me.trust_cert.issuer_device_id];
+          if (!issuerPubB64) {
+            throw new Error("TRUST_CERT_UNTRUSTED_ISSUER: issuer is not a trusted peer");
+          }
+          if (me.trust_cert.device_id !== localState.deviceId) {
+            throw new Error("TRUST_CERT_DEVICE_MISMATCH: cert device_id does not match local identity");
+          }
+          await AegisE2ee.verifyTrustCert({
+            cert: me.trust_cert,
+            issuerRawPub: AegisE2ee.b64Decode(issuerPubB64),
+            expectedOrgId,
+          });
           localState.trustCert = me.trust_cert;
           await persistProfile();
-          msg.textContent = "Paired & DeviceTrustCert cached!";
-          showToast("Device paired successfully.", "ok");
+          msg.textContent = "Paired & DeviceTrustCert verified!";
+          showToast("Device paired and trust certificate verified.", "ok");
           updatePairedChrome();
           if (retryRow) retryRow.classList.add("hidden");
           return;
         }
       } catch (pollErr) {
         const errText = pollErr && pollErr.message ? pollErr.message : String(pollErr);
-        if (errText.includes("401") || errText.includes("403")) {
-          msg.textContent = "Pairing approval check failed (" + errText + "). Verify your API key and retry.";
-          showToast("Pairing check unauthorized: " + errText, "err");
+        if (
+          errText.includes("401")
+          || errText.includes("403")
+          || errText.includes("TRUST_CERT_")
+          || errText.includes("DeviceTrustCert")
+        ) {
+          msg.textContent = "Pairing verification failed (" + errText + "). Verify pairing and retry.";
+          showToast("Pairing verification failed: " + errText, "err");
           if (retryRow) retryRow.classList.remove("hidden");
           return;
         }
@@ -1299,6 +1318,35 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     }
   }
 
+  async function resolveVerifiedPeerPubKey(deviceId, expectedOrgId) {
+    if (localState.trustedPeers[deviceId]) {
+      return localState.trustedPeers[deviceId];
+    }
+    if (!localState.apiKey || !localState.trustCert) {
+      return null;
+    }
+    const devs = await apiJson("GET", "/v1/devices");
+    const peer = (devs.devices || []).find((d) => d.device_id === deviceId && !d.revoked_at_ms);
+    if (!peer || !peer.trust_cert) {
+      return null;
+    }
+    const issuerPubB64 = localState.trustedPeers[peer.trust_cert.issuer_device_id];
+    if (!issuerPubB64) {
+      throw new Error("PEER_CERT_UNTRUSTED_ISSUER: peer DeviceTrustCert issuer is not pinned");
+    }
+    if (peer.trust_cert.device_id !== deviceId || peer.pubkey_sec1_b64 !== peer.trust_cert.pubkey_sec1_b64) {
+      throw new Error("PEER_CERT_IDENTITY_MISMATCH: peer DeviceTrustCert key mismatch");
+    }
+    await AegisE2ee.verifyTrustCert({
+      cert: peer.trust_cert,
+      issuerRawPub: AegisE2ee.b64Decode(issuerPubB64),
+      expectedOrgId,
+    });
+    localState.trustedPeers[deviceId] = peer.trust_cert.pubkey_sec1_b64;
+    await persistProfile();
+    return localState.trustedPeers[deviceId];
+  }
+
   async function connectSession(sess, mode) {
     if (activeWs) activeWs.close();
     activeSession = sess;
@@ -1309,7 +1357,16 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     document.getElementById("terminal-log").textContent = "";
     document.getElementById("diff-log").textContent = "";
 
-    const hostPubB64 = localState.trustedPeers[sess.host_device_id];
+    const orgId = localState.orgId || sess.org_id;
+    let hostPubB64 = null;
+    try {
+      hostPubB64 = await resolveVerifiedPeerPubKey(sess.host_device_id, orgId);
+    } catch (peerErr) {
+      const m = "Peer verification failed: " + (peerErr && peerErr.message ? peerErr.message : peerErr);
+      appendLog("timeline-log", m + "\n");
+      showToast(m, "err");
+      return;
+    }
     if (!hostPubB64 || !localState.trustCert) {
       const m = "Pair this browser with the workstation first.";
       appendLog("timeline-log", m + "\n");
@@ -1317,7 +1374,14 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       return;
     }
     try {
-      const orgId = localState.orgId || sess.org_id;
+      const ownIssuerPubB64 = localState.trustedPeers[localState.trustCert.issuer_device_id];
+      if (ownIssuerPubB64) {
+        await AegisE2ee.verifyTrustCert({
+          cert: localState.trustCert,
+          issuerRawPub: AegisE2ee.b64Decode(ownIssuerPubB64),
+          expectedOrgId: orgId,
+        });
+      }
       const tk = await apiJson("POST", "/v1/relay/tickets", {
         org_id: orgId,
         session_id: sess.session_id,
@@ -1747,4 +1811,18 @@ pub const MOBILE_APP_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
 pub fn render_mobile_app_html() -> String {
     MOBILE_APP_HTML_TEMPLATE.replace("__AEGIS_WEBCRYPTO_JS__", WEBCRYPTO_E2EE_JS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_app_wires_verify_trust_cert_into_pairing_and_peer_resolution() {
+        let html = render_mobile_app_html();
+        assert!(html.contains("AegisE2ee.verifyTrustCert("));
+        assert!(html.contains("TRUST_CERT_UNTRUSTED_ISSUER"));
+        assert!(html.contains("PEER_CERT_UNTRUSTED_ISSUER"));
+        assert!(html.contains("resolveVerifiedPeerPubKey"));
+    }
 }

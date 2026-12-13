@@ -237,6 +237,12 @@ mod tests {
             "/Users/alice/repo/.git/hooks",
             "/Users/alice/repo/.agents/plugins.json",
             ".agents/mcp_config.json",
+            "/Users/alice/.config/opencode/opencode.json",
+            "/Users/alice/.config/opencode/opencode.jsonc",
+            "/Users/alice/.gemini/settings.json",
+            ".config/opencode/opencode.json",
+            ".config/opencode/opencode.jsonc",
+            ".gemini/settings.json",
         ] {
             assert!(
                 contains_protected_client_config_marker(blocked),

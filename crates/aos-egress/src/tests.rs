@@ -4228,6 +4228,12 @@ async fn phase5a4_dlp_exemptions_false_positives_pem_bounding_and_provider_envel
         "npm_package_dependencies_react=18.2.0",
         "my_npm_1a2B3c4D5e6F7g8H9i0J",
         "hf_hub_download_file",
+        "hf_modelWeights",
+        "hf_getModelWeightsForEval",
+        "ASIANPOPULATION1",
+        "ASIANPOPULATION123456",
+        "MY_ASIANPOPULATION12",
+        "ASIANPOPULATION12_ID",
         "pypi-simple-index",
         "pypi-v2-simple-index",
         "aws_access_key_id=AKIAIOSFODNN7EXAMPLE",
@@ -4244,9 +4250,15 @@ async fn phase5a4_dlp_exemptions_false_positives_pem_bounding_and_provider_envel
     }
 
     // Real high-entropy tokens and non-local DB credentials still trigger DLP.
+    // Construct synthetic high-entropy test fixtures at runtime so secret scanners
+    // (e.g. GitHub Push Protection) do not false-positive on test literals.
+    let hf_long = ["token=hf_", "qWzXpLmNkJhGfDsA", "qWzXpLmNkJhGfDsAbC"].concat();
+    let aws_sts = ["aws_sts=AS", "IAQ7X9K2M4P8R6T1VW"].concat();
     for real_secret in [
         "token=npm_1a2B3c4D5e6F7g8H9i0J1k2L",
         "token=hf_AbCdEfGhIjKlMnOpQrStUv",
+        hf_long.as_str(),
+        aws_sts.as_str(),
         "token=pypi-AgEIcHlwaS5vcmcCJD12345678",
         "postgres://admin:S3cr3tPr0d!@prod.db.internal:5432/app",
     ] {

@@ -2458,6 +2458,7 @@ impl PolicyEngine for AegisPolicyKernel {
             "workspace_commit_sensitive",
             "workspace_git_sensitive",
             "pkg_install_scripts",
+            "github_pr_merge",
             "policy_grant_lease",
             "policy_approve_escalation",
         ];
@@ -5741,5 +5742,33 @@ forbid(principal is Agent, action == Action::"mcp_request_install", resource) wh
             ),
             "pkg_install_scripts approval must not leave an unconsumed companion pkg_install lease"
         );
+    }
+
+    #[tokio::test]
+    async fn grant_lease_rejects_github_pr_merge_direct_lease() {
+        let kernel = AegisPolicyKernel::new();
+        let future_ms = Utc::now().timestamp_millis() + 60_000;
+        for pat in ["github_pr_merge", "github_pr_*", "*"] {
+            let err = kernel
+                .grant_lease(LeaseGrant {
+                    lease_id: format!("lease-{pat}"),
+                    org_id: "acme".to_string(),
+                    agent_id: "coder-1".to_string(),
+                    action_pattern: pat.to_string(),
+                    resource_pattern: "*".to_string(),
+                    created_at_ms: 0,
+                    expires_at_ms: future_ms,
+                    granted_by: "user".to_string(),
+                    kind: LeaseKind::Ttl,
+                    task_id: None,
+                })
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("restricted action"),
+                "expected restricted action rejection for '{pat}', got: {err}"
+            );
+        }
     }
 }

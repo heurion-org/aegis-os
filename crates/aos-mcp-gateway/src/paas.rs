@@ -224,7 +224,7 @@ impl PaasControlPlane {
         raw_body: &str,
         now_unix_secs: i64,
     ) -> bool {
-        const TOLERANCE_SECS: i64 = 300;
+        const TOLERANCE_SECS: u64 = 300;
         let secret = secret.trim();
         if secret.is_empty() {
             return false;
@@ -239,7 +239,7 @@ impl PaasControlPlane {
             let Ok(ts_val) = ts_str.parse::<i64>() else {
                 return false;
             };
-            if (now_unix_secs - ts_val).abs() > TOLERANCE_SECS {
+            if now_unix_secs.abs_diff(ts_val) > TOLERANCE_SECS {
                 return false;
             }
         }
@@ -316,7 +316,7 @@ impl PaasControlPlane {
             }
             if !ts.is_empty() && !v1.is_empty() {
                 if let Ok(ts_val) = ts.parse::<i64>() {
-                    if (now_unix_secs - ts_val).abs() <= TOLERANCE_SECS {
+                    if now_unix_secs.abs_diff(ts_val) <= TOLERANCE_SECS {
                         let signed_payload = format!("{}.{}", ts, raw_body);
                         let stripe_expected =
                             Self::hmac_sha256_hex(secret.as_bytes(), signed_payload.as_bytes());

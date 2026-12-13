@@ -38,6 +38,17 @@ pub fn encode_transcript(parts: &[&[u8]]) -> Vec<u8> {
     out
 }
 
+/// Rejects empty identifiers as well as `|` (HKDF/AAD delimiter) and control characters (`\r`, `\n`, `\0`, etc.).
+pub fn validate_relay_identifier(kind: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("{kind} must not be empty");
+    }
+    if value.contains('|') || value.chars().any(|c| c.is_control()) {
+        bail!("{kind} contains forbidden delimiter or control characters");
+    }
+    Ok(())
+}
+
 pub fn validate_p256_sec1_uncompressed(pubkey_sec1: &[u8]) -> Result<()> {
     if pubkey_sec1.len() != 65 || pubkey_sec1[0] != 0x04 {
         bail!("invalid P-256 SEC1 uncompressed public key (expected 65 bytes starting with 0x04)");
@@ -192,9 +203,7 @@ impl DeviceTrustCert {
         subject_pubkey_sec1: &[u8],
         is_root: bool,
     ) -> Result<Self> {
-        if org_id.trim().is_empty() {
-            bail!("org_id must not be empty when issuing DeviceTrustCert");
-        }
+        validate_relay_identifier("org_id", org_id)?;
         let device_id = derive_device_id_from_sec1(subject_pubkey_sec1)?;
         let issuer_device_id = issuer.device_id();
         let issued_at_ms = Utc::now().timestamp_millis();
@@ -229,6 +238,10 @@ impl DeviceTrustCert {
     }
 
     pub fn verify(&self, issuer_pubkey_sec1: &[u8], expected_org_id: &str) -> Result<()> {
+        validate_relay_identifier("org_id", expected_org_id)?;
+        validate_relay_identifier("org_id", &self.org_id)?;
+        validate_relay_identifier("device_id", &self.device_id)?;
+        validate_relay_identifier("issuer_device_id", &self.issuer_device_id)?;
         if self.org_id != expected_org_id {
             bail!(
                 "DeviceTrustCert org_id mismatch: expected '{}', got '{}'",
@@ -330,6 +343,8 @@ fn derive_directional_keys(
     session_id: &str,
     epoch: u32,
 ) -> Result<DirectionalKeys> {
+    validate_relay_identifier("org_id", org_id)?;
+    validate_relay_identifier("session_id", session_id)?;
     let mut salt_input = Vec::with_capacity(client_nonce.len() + host_nonce.len());
     salt_input.extend_from_slice(client_nonce);
     salt_input.extend_from_slice(host_nonce);
@@ -381,6 +396,9 @@ impl ClientHandshakeState {
         host_device_id: &str,
         requested_mode: SessionAccessMode,
     ) -> Result<(Self, HandshakeInit)> {
+        validate_relay_identifier("org_id", org_id)?;
+        validate_relay_identifier("session_id", session_id)?;
+        validate_relay_identifier("host_device_id", host_device_id)?;
         let client_device_id = client_key.device_id();
         if trust_cert.device_id != client_device_id {
             bail!("DeviceTrustCert does not belong to client identity key");
@@ -521,6 +539,10 @@ pub fn host_accept_handshake(
     epoch: u32,
     granted_mode: SessionAccessMode,
 ) -> Result<(HandshakeAccept, SessionCipher)> {
+    validate_relay_identifier("org_id", org_id)?;
+    validate_relay_identifier("session_id", &init.session_id)?;
+    validate_relay_identifier("from_device_id", &init.from_device_id)?;
+    validate_relay_identifier("to_device_id", &init.to_device_id)?;
     let host_device_id = host_key.device_id();
     if init.to_device_id != host_device_id {
         bail!("ClientHello to_device_id mismatch");
@@ -670,6 +692,10 @@ impl SessionCipher {
         tx_key_bytes: Zeroizing<[u8; KEY_BYTES]>,
         rx_key_bytes: Zeroizing<[u8; KEY_BYTES]>,
     ) -> Result<Self> {
+        validate_relay_identifier("org_id", &org_id)?;
+        validate_relay_identifier("session_id", &session_id)?;
+        validate_relay_identifier("local_device_id", &local_device_id)?;
+        validate_relay_identifier("peer_device_id", &peer_device_id)?;
         if epoch >= (1 << 24) {
             bail!("epoch {} exceeds 24-bit deterministic nonce space", epoch);
         }
@@ -744,6 +770,7 @@ impl SessionCipher {
     }
 
     pub fn encrypt_frame(&mut self, kind: &str, plaintext: &[u8]) -> Result<EncryptedFrame> {
+        validate_relay_identifier("frame_kind", kind)?;
         let next_seq = self
             .tx_seq
             .checked_add(1)
@@ -812,6 +839,7 @@ impl SessionCipher {
         if frame.from != self.peer_device_id || frame.to != self.local_device_id {
             bail!("encrypted frame peer routing mismatch");
         }
+        validate_relay_identifier("frame_kind", &frame.kind)?;
         if frame.seq <= self.last_rx_seq {
             bail!(
                 "REPLAY_DETECTED: non-monotonic frame seq {} (last_rx_seq={})",
@@ -883,6 +911,9 @@ fn derive_handoff_core_key(
     session_id: &str,
     handoff_id: &str,
 ) -> Result<Zeroizing<[u8; KEY_BYTES]>> {
+    validate_relay_identifier("org_id", org_id)?;
+    validate_relay_identifier("session_id", session_id)?;
+    validate_relay_identifier("handoff_id", handoff_id)?;
     let context = format!("aegis-handoff-core-v1|{}|{}|{}", org_id, session_id, handoff_id);
     let prk = Salt::new(HKDF_SHA256, context.as_bytes()).extract(sync_key);
     let mut key = Zeroizing::new([0u8; KEY_BYTES]);
@@ -963,7 +994,9 @@ fn derive_chunk_key_and_nonce(
     org_id: &str,
     plaintext_sha256: &str,
 ) -> Result<(Zeroizing<[u8; KEY_BYTES]>, [u8; 12])> {
+    validate_relay_identifier("org_id", org_id)?;
     let clean_pt_sha = plaintext_sha256.trim().to_ascii_lowercase();
+    validate_relay_identifier("plaintext_sha256", &clean_pt_sha)?;
     let context = format!("aegis-handoff-chunk-v1|{}|{}", org_id, clean_pt_sha);
     let prk = Salt::new(HKDF_SHA256, context.as_bytes()).extract(sync_key);
     let mut okm_buf = Zeroizing::new([0u8; KEY_BYTES + 12]);
@@ -1035,4 +1068,36 @@ pub fn decrypt_handoff_chunk(
         );
     }
     Ok(pt.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_pipe_and_control_chars_in_relay_identifiers() {
+        for bad in ["org|evil", "org\nid", "org\rid", "org\0id", "  "] {
+            assert!(validate_relay_identifier("org_id", bad).is_err(), "expected err for {bad:?}");
+        }
+        assert!(validate_relay_identifier("org_id", "org_ok-1").is_ok());
+
+        let issuer = DeviceIdentityKey::generate().unwrap();
+        let leaf = DeviceIdentityKey::generate().unwrap();
+        assert!(DeviceTrustCert::issue(&issuer, "org|evil", "leaf", &leaf.public_key_sec1()).is_err());
+        let valid_cert =
+            DeviceTrustCert::issue(&issuer, "org-ok", "leaf", &leaf.public_key_sec1()).unwrap();
+        assert!(ClientHandshakeState::initiate(
+            &leaf,
+            valid_cert,
+            "org-ok",
+            "sess|evil",
+            &issuer.device_id(),
+            SessionAccessMode::Interact
+        )
+        .is_err());
+
+        let sync_key = decode_sync_key_b64(&generate_sync_key_b64().unwrap()).unwrap();
+        assert!(encrypt_handoff_core(&sync_key, "org-ok", "sess\nid", "h1", b"hi").is_err());
+        assert!(encrypt_handoff_core(&sync_key, "org-ok", "sess-ok", "h|1", b"hi").is_err());
+    }
 }

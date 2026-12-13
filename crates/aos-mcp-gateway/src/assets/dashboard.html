@@ -877,9 +877,8 @@
     const apiBase = location.pathname.startsWith('/aegis-cloud') ? '/aegis-cloud' : '';
     const qs = new URLSearchParams(location.search);
     const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
-    const k = hashParams.get('key') || sessionStorage.getItem('aegis_approve_key') || '';
     const mobileAppEl = document.getElementById('nav-app-mobile');
-    if (mobileAppEl) mobileAppEl.href = apiBase + '/app' + (k ? '#key=' + encodeURIComponent(k) : '');
+    if (mobileAppEl) mobileAppEl.href = apiBase + '/app';
     for (const [id, path] of [['nav-approve-link', '/approve'], ['foot-approve-link', '/approve'], ['nav-mcp-link', '/mcp-ui'], ['nav-dash-link', '/dashboard'], ['foot-dash-link', '/dashboard'], ['nav-devices-link', '/dashboard?tab=devices#devices']]) {
       const el = document.getElementById(id);
       if (el) el.href = apiBase + path;
@@ -1112,8 +1111,7 @@
       const ctaEl = document.getElementById('nav-cta-link');
       if (ctaEl) {
         if (isPaid) {
-          const curKey = sessionStorage.getItem('aegis_approve_key') || '';
-          ctaEl.href = apiBase + '/app' + (curKey ? '#key=' + encodeURIComponent(curKey) : '');
+          ctaEl.href = apiBase + '/app';
           ctaEl.innerHTML = '<span data-zh>远程终端 (/app) →</span><span data-en>Remote (/app) →</span>';
         } else {
           ctaEl.href = '/aegis-os/#pricing';
@@ -1203,7 +1201,7 @@
         authKey = ident;
         sessionStorage.setItem('aegis_approve_key', authKey);
         const mobEl = document.getElementById('nav-app-mobile');
-        if (mobEl) mobEl.href = apiBase + '/app#key=' + encodeURIComponent(authKey);
+        if (mobEl) mobEl.href = apiBase + '/app';
         msgEl.style.color = 'var(--accent)';
         msgEl.textContent = currentLang === 'zh' ? '已保存会话令牌，正在加载状态…' : 'Session token saved; loading status…';
         refreshAll();
@@ -1319,7 +1317,7 @@
       const totpEl = document.getElementById('totp-' + escId);
       const msgEl = document.getElementById('esc-msg-' + escId);
       const totp = totpEl ? totpEl.value.trim() : '';
-      if (requireTotp && !totp) {
+      if (requireTotp && decision !== 'deny' && !totp) {
         if (msgEl) {
           msgEl.style.color = 'var(--danger)';
           msgEl.textContent = currentLang === 'zh' ? '请输入手机验证器上的 6 位动态口令。' : 'Enter the 6-digit TOTP code from your authenticator app.';
@@ -1633,7 +1631,7 @@
         bOnce.onclick = () => decideEscalation(esc.escalation_id, 'approve', 0);
         actions.appendChild(bOnce);
 
-        if (!isHighRisk || esc.action === 'host_exec') {
+        if ((!isHighRisk && esc.action !== 'mcp_request_install') || esc.action === 'host_exec') {
           const b15m = document.createElement('button');
           b15m.className = 'btn btn-ghost';
           b15m.textContent = currentLang === 'zh' ? '批准 15 分钟' : 'Approve 15m';

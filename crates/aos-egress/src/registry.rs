@@ -36,6 +36,7 @@ const MISS_WINDOW: Duration = Duration::from_secs(60);
 const MISS_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 const UPSTREAM_IO_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_SEEN_TARGETS: usize = 4096;
 
 /// Request metadata passed to [`RegistryProxyEngine::authorize_request`] and
 /// [`RegistryProxyEngine::handle_http_request`].
@@ -511,15 +512,20 @@ impl RegistryProxyEngine {
             c.cache_hits += 1;
             c.bytes_saved_by_cache += bytes;
         }
-        let key = format!("{eco}:{target}");
-        if status == 200 && c.seen_targets.insert(key) && c.recent_fetches.len() < 200 {
-            c.recent_fetches.push(RegistryFetchRecord {
-                eco: eco.to_string(),
-                target: target.to_string(),
-                status,
-                cached,
-                bytes,
-            });
+        if status == 200
+            && c.recent_fetches.len() < 200
+            && c.seen_targets.len() < MAX_SEEN_TARGETS
+        {
+            let key = format!("{eco}:{target}");
+            if c.seen_targets.insert(key) {
+                c.recent_fetches.push(RegistryFetchRecord {
+                    eco: eco.to_string(),
+                    target: target.to_string(),
+                    status,
+                    cached,
+                    bytes,
+                });
+            }
         }
     }
 
@@ -942,6 +948,15 @@ impl RegistryProxyEngine {
         route: &RegistryRouteSpec,
         upstream_path: &str,
     ) -> Result<(), RegistryDenyReason> {
+        let path_no_q = upstream_path.split('?').next().unwrap_or(upstream_path);
+        let full_url_no_q = format!("https://{}{}", route.upstream_host, path_no_q);
+        let full_url_with_q = format!("https://{}{}", route.upstream_host, upstream_path);
+        if self.config.lockfiles.is_url_allowed(&full_url_with_q)
+            || self.config.lockfiles.is_url_allowed(&full_url_no_q)
+        {
+            return Ok(());
+        }
+
         let Some(ref lock_eco) = route.lockfile_eco else {
             return Err(RegistryDenyReason::denied(
                 403,
@@ -962,12 +977,6 @@ impl RegistryProxyEngine {
             ));
         }
 
-        let path_no_q = upstream_path.split('?').next().unwrap_or(upstream_path);
-        let full_url = format!("https://{}{}", route.upstream_host, path_no_q);
-        if self.config.lockfiles.is_url_allowed(&full_url) {
-            return Ok(());
-        }
-
         let allowed = match route.eco.as_str() {
             "cargo-index" => {
                 if path_no_q == "/config.json" {
@@ -985,11 +994,45 @@ impl RegistryProxyEngine {
                     false
                 }
             }
-            "npm" | "yarn" | "jsr-npm" => {
+            "npm" | "yarn" => {
                 if let Some((pkg, ver)) = parse_npm_tarball_pkg_ver(path_no_q) {
                     self.config.lockfiles.is_version_allowed("npm", &pkg, &ver)
                 } else if let Some(pkg) = parse_npm_metadata_pkg(path_no_q) {
                     self.config.lockfiles.is_package_allowed("npm", &pkg)
+                } else {
+                    false
+                }
+            }
+            "jsr-npm" => {
+                if let Some((pkg, ver)) = parse_npm_tarball_pkg_ver(path_no_q)
+                    .or_else(|| parse_jsr_npm_tarball_pkg_ver(path_no_q))
+                {
+                    self.config.lockfiles.is_version_allowed("npm", &pkg, &ver)
+                        || npm_compat_to_jsr_name(&pkg)
+                            .is_some_and(|j| self.config.lockfiles.is_version_allowed("npm", &j, &ver))
+                } else if let Some(pkg) = parse_npm_metadata_pkg(path_no_q) {
+                    self.config.lockfiles.is_package_allowed("npm", &pkg)
+                        || npm_compat_to_jsr_name(&pkg)
+                            .is_some_and(|j| self.config.lockfiles.is_package_allowed("npm", &j))
+                } else {
+                    false
+                }
+            }
+            "jsr" => {
+                if let Some((pkg, maybe_ver)) = parse_jsr_pkg_ver(path_no_q) {
+                    match maybe_ver {
+                        Some(ver) => {
+                            self.config.lockfiles.is_version_allowed("npm", &pkg, &ver)
+                                || jsr_to_npm_compat_name(&pkg).is_some_and(|n| {
+                                    self.config.lockfiles.is_version_allowed("npm", &n, &ver)
+                                })
+                        }
+                        None => {
+                            self.config.lockfiles.is_package_allowed("npm", &pkg)
+                                || jsr_to_npm_compat_name(&pkg)
+                                    .is_some_and(|n| self.config.lockfiles.is_package_allowed("npm", &n))
+                        }
+                    }
                 } else {
                     false
                 }
@@ -1050,10 +1093,18 @@ impl RegistryProxyEngine {
                 }
             }
             "composer" => {
-                if let Some(pkg) = path_no_q
+                if let Some(raw_pkg) = path_no_q
                     .strip_prefix("/p2/")
                     .and_then(|s| s.strip_suffix(".json"))
                 {
+                    let pkg = raw_pkg.strip_suffix("~dev").unwrap_or(raw_pkg);
+                    self.config.lockfiles.is_package_allowed("composer", pkg)
+                } else if let Some(raw_pkg) = path_no_q
+                    .strip_prefix("/p/")
+                    .and_then(|s| s.strip_suffix(".json"))
+                    .filter(|s| !s.starts_with("provider-"))
+                {
+                    let pkg = raw_pkg.split('$').next().unwrap_or(raw_pkg);
                     self.config.lockfiles.is_package_allowed("composer", pkg)
                 } else {
                     path_no_q == "/packages.json"
@@ -3287,6 +3338,65 @@ fn parse_npm_tarball_pkg_ver(path: &str) -> Option<(String, String)> {
     }
 }
 
+fn parse_jsr_npm_tarball_pkg_ver(path: &str) -> Option<(String, String)> {
+    // `/~/11/@jsr/std__path/1.0.8.tgz`
+    let trimmed = path.trim_start_matches('/');
+    let rest = trimmed.strip_prefix("~/")?;
+    let (_compat, tail) = rest.split_once('/')?;
+    let parts: Vec<&str> = tail.split('/').collect();
+    if parts.len() == 3 && parts[0] == "@jsr" && !parts[1].is_empty() {
+        if let Some(ver) = parts[2].strip_suffix(".tgz") {
+            if !ver.is_empty() {
+                return Some((format!("@jsr/{}", parts[1]), ver.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn parse_jsr_pkg_ver(path: &str) -> Option<(String, Option<String>)> {
+    // `/@scope/name/meta.json` | `/@scope/name/1.0.8_meta.json` | `/@scope/name/1.0.8/mod.ts`
+    let trimmed = path.trim_start_matches('/');
+    let mut parts = trimmed.splitn(4, '/');
+    let scope = parts.next()?;
+    let name = parts.next()?;
+    let third = parts.next()?;
+    if !scope.starts_with('@') || scope.len() < 2 || name.is_empty() || third.is_empty() {
+        return None;
+    }
+    let pkg = format!("{scope}/{name}");
+    if third == "meta.json" && parts.next().is_none() {
+        return Some((pkg, None));
+    }
+    if let Some(ver) = third.strip_suffix("_meta.json") {
+        if !ver.is_empty() && parts.next().is_none() {
+            return Some((pkg, Some(ver.to_string())));
+        }
+    }
+    if parts.next().is_some() {
+        return Some((pkg, Some(third.to_string())));
+    }
+    None
+}
+
+fn jsr_to_npm_compat_name(pkg: &str) -> Option<String> {
+    let rest = pkg.strip_prefix('@')?;
+    let (scope, name) = rest.split_once('/')?;
+    if scope.is_empty() || name.is_empty() || scope == "jsr" || name.contains('/') {
+        return None;
+    }
+    Some(format!("@jsr/{scope}__{name}"))
+}
+
+fn npm_compat_to_jsr_name(pkg: &str) -> Option<String> {
+    let rest = pkg.strip_prefix("@jsr/")?;
+    let (scope, name) = rest.split_once("__")?;
+    if scope.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some(format!("@{scope}/{name}"))
+}
+
 fn parse_pypi_pkg(path: &str) -> Option<String> {
     let trimmed = path.trim_matches('/');
     if let Some(pkg) = trimmed.strip_prefix("simple/") {
@@ -4009,5 +4119,88 @@ mod tests {
         )
         .await;
         assert!(err_host.is_err(), "expected error for CRLF in server_name");
+    }
+
+    #[test]
+    fn lockfile_mode_matches_composer_dev_dist_and_jsr_routes() {
+        let mut cfg = RegistryProxyConfig {
+            mode: RegistryMode::Lockfile,
+            ..Default::default()
+        };
+        let composer_lock = r#"{
+          "packages": [
+            {
+              "name": "monolog/monolog",
+              "version": "3.8.0",
+              "dist": { "url": "https://api.github.com/repos/Seldaek/monolog/zipball/abc123" }
+            }
+          ]
+        }"#;
+        cfg.lockfiles
+            .parse_file(Path::new("composer.lock"), composer_lock);
+
+        let pkg_lock = r#"{
+          "name": "app",
+          "lockfileVersion": 3,
+          "packages": {
+            "node_modules/@jsr/std__path": {
+              "version": "1.0.8",
+              "resolved": "https://npm.jsr.io/~/11/@jsr/std__path/1.0.8.tgz"
+            }
+          }
+        }"#;
+        cfg.lockfiles
+            .parse_file(Path::new("package-lock.json"), pkg_lock);
+        // Also pin a second JSR package using native @scope/name (as `jsr` ecosystem).
+        cfg.lockfiles.add_package("jsr", "@std/json", "1.0.2");
+
+        let engine = RegistryProxyEngine::new(cfg);
+        let id = AgentIdentity::new("org1", "agent1", "Engineer");
+        let empty_headers = HashMap::new();
+        let auth = |eco: &str, subpath: &str| {
+            engine.authorize_request(
+                &RegistryRequestContext {
+                    identity: &id,
+                    eco,
+                    upstream_subpath: subpath,
+                    method: "GET",
+                    headers: &empty_headers,
+                    body: &[],
+                },
+                &[],
+            )
+        };
+
+        // Composer: root index, p2 metadata, p2 ~dev metadata, and exact dist archive URL
+        assert!(auth("composer", "/packages.json").is_ok());
+        assert!(auth("composer", "/p2/monolog/monolog.json").is_ok());
+        assert!(auth("composer", "/p2/monolog/monolog~dev.json").is_ok());
+        assert!(auth("composer", "/p2/evil/other.json").is_err());
+        assert!(auth("github-zipball", "/repos/Seldaek/monolog/zipball/abc123").is_ok());
+        assert!(auth("github-zipball", "/repos/evil/other/zipball/deadbeef").is_err());
+
+        // JSR (`jsr` and `jsr-npm`) matching both @jsr/scope__pkg and @scope/pkg
+        assert!(auth("jsr-npm", "/@jsr/std__path").is_ok());
+        assert!(auth("jsr-npm", "/~/11/@jsr/std__path/1.0.8.tgz").is_ok());
+        assert!(auth("jsr-npm", "/~/11/@jsr/std__path/9.9.9.tgz").is_err());
+        assert!(auth("jsr", "/@std/path/meta.json").is_ok());
+        assert!(auth("jsr", "/@std/path/1.0.8_meta.json").is_ok());
+        assert!(auth("jsr", "/@std/path/1.0.8/mod.ts").is_ok());
+        assert!(auth("jsr", "/@std/path/9.9.9/mod.ts").is_err());
+        assert!(auth("jsr", "/@std/json/1.0.2/mod.ts").is_ok());
+        assert!(auth("jsr-npm", "/~/11/@jsr/std__json/1.0.2.tgz").is_ok());
+        assert!(auth("jsr", "/@evil/pkg/1.0.0/mod.ts").is_err());
+    }
+
+    #[test]
+    fn seen_targets_is_bounded_to_max_seen_targets() {
+        let engine = RegistryProxyEngine::new(RegistryProxyConfig::default());
+        for i in 0..5000 {
+            engine.record_success("npm", &format!("/pkg-{i}"), 200, false, 128);
+        }
+        let counters = engine.counters.lock().unwrap();
+        assert!(counters.seen_targets.len() <= MAX_SEEN_TARGETS);
+        assert_eq!(counters.recent_fetches.len(), 200);
+        assert_eq!(counters.requests_total, 5000);
     }
 }

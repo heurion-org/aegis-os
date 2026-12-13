@@ -519,6 +519,57 @@ pub struct FrictionReportPayload {
     pub by_cmd_bucket: std::collections::BTreeMap<String, u64>,
 }
 
+/// Maximum distinct `os-arch` keys retained in `FrictionAggregateState::by_os`.
+pub const MAX_TELEMETRY_OS_KEYS: usize = 64;
+
+/// Cardinality-bounded map for `by_os` telemetry counters, folding overflow keys into `"other"`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct BoundedOsMap(std::collections::BTreeMap<String, u64>);
+
+impl BoundedOsMap {
+    pub fn new() -> Self {
+        Self(std::collections::BTreeMap::new())
+    }
+
+    pub fn entry(&mut self, key: String) -> std::collections::btree_map::Entry<'_, String, u64> {
+        if self.0.contains_key(&key) {
+            return self.0.entry(key);
+        }
+        let can_insert_key = self.0.len() < MAX_TELEMETRY_OS_KEYS - 1
+            || (self.0.len() < MAX_TELEMETRY_OS_KEYS
+                && (key == "other" || self.0.contains_key("other")));
+        if can_insert_key {
+            self.0.entry(key)
+        } else {
+            self.0.entry("other".to_string())
+        }
+    }
+}
+
+impl std::ops::Deref for BoundedOsMap {
+    type Target = std::collections::BTreeMap<String, u64>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for BoundedOsMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = std::collections::BTreeMap::<String, u64>::deserialize(deserializer)?;
+        let mut bounded = Self::new();
+        for (k, v) in raw {
+            let slot = bounded.entry(k).or_insert(0);
+            *slot = slot.saturating_add(v);
+        }
+        Ok(bounded)
+    }
+}
+
 /// Persisted zero-PII aggregate friction counters (strictly bounded key sets).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FrictionAggregateState {
@@ -539,7 +590,7 @@ pub struct FrictionAggregateState {
     #[serde(default)]
     pub by_client: std::collections::BTreeMap<String, u64>,
     #[serde(default)]
-    pub by_os: std::collections::BTreeMap<String, u64>,
+    pub by_os: BoundedOsMap,
     #[serde(default)]
     pub by_version: std::collections::BTreeMap<String, u64>,
     #[serde(default)]

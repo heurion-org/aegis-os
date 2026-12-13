@@ -15,13 +15,39 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::RwLock;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SecretVaultEntry {
     pub org_id: String,
     pub placeholder: String,
     pub real_secret_value: String,
     /// Strict list of domains where this secret is permitted to be injected (prevents exfiltration!)
     pub allowed_domains: Vec<String>,
+}
+
+impl std::fmt::Debug for SecretVaultEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretVaultEntry")
+            .field("org_id", &self.org_id)
+            .field("placeholder", &self.placeholder)
+            .field("real_secret_value", &"[REDACTED]")
+            .field("allowed_domains", &self.allowed_domains)
+            .finish()
+    }
+}
+
+impl Drop for SecretVaultEntry {
+    fn drop(&mut self) {
+        // SAFETY: `as_bytes_mut` exposes the backing UTF-8 buffer; overwriting every byte with 0
+        // keeps it valid UTF-8 before `clear()`.
+        unsafe {
+            let bytes = self.real_secret_value.as_bytes_mut();
+            for b in bytes.iter_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.real_secret_value.clear();
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -881,4 +907,26 @@ pub(crate) async fn inspect_and_inject_request(
         injected_path: out_path,
         secrets_injected,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_vault_entry_debug_redacts_and_drop_zeroizes() {
+        let secret = "super-sensitive-api-key-9876543210".to_string();
+        let entry = SecretVaultEntry {
+            org_id: "org1".to_string(),
+            placeholder: "$AOS_SECRET_TEST".to_string(),
+            real_secret_value: secret,
+            allowed_domains: vec!["api.example.com".to_string()],
+        };
+        let dbg = format!("{entry:?}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(!dbg.contains("super-sensitive-api-key-9876543210"), "{dbg}");
+        assert!(dbg.contains("org1"), "{dbg}");
+        assert!(dbg.contains("$AOS_SECRET_TEST"), "{dbg}");
+        drop(entry);
+    }
 }

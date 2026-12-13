@@ -103,14 +103,7 @@ impl CoWWorkspace {
 
         tokio::fs::create_dir_all(&snapshots_root).await?;
 
-        let has_legacy_populated = shadow_root.exists()
-            && baseline_root.exists()
-            && std::fs::read_dir(&shadow_root)
-                .map(|mut d| d.next().is_some())
-                .unwrap_or(false)
-            && std::fs::read_dir(&baseline_root)
-                .map(|mut d| d.next().is_some())
-                .unwrap_or(false);
+        let has_legacy_populated = Self::has_legacy_populated_dirs(&shadow_root, &baseline_root);
         let is_existing =
             (init_marker.exists() && shadow_root.exists() && baseline_root.exists())
                 || has_legacy_populated;
@@ -188,6 +181,35 @@ impl CoWWorkspace {
             tokio::fs::write(&init_marker, Utc::now().to_rfc3339()).await?;
         }
         Ok(ws)
+    }
+
+    fn count_top_level_non_git_entries(dir: &Path) -> Option<usize> {
+        let rd = std::fs::read_dir(dir).ok()?;
+        let mut count = 0usize;
+        for entry in rd {
+            let entry = entry.ok()?;
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if entry.file_type().ok().is_some_and(|ft| ft.is_symlink()) {
+                continue;
+            }
+            count += 1;
+        }
+        Some(count)
+    }
+
+    fn has_legacy_populated_dirs(shadow_root: &Path, baseline_root: &Path) -> bool {
+        if !shadow_root.is_dir() || !baseline_root.is_dir() {
+            return false;
+        }
+        let (Some(shadow_count), Some(baseline_count)) = (
+            Self::count_top_level_non_git_entries(shadow_root),
+            Self::count_top_level_non_git_entries(baseline_root),
+        ) else {
+            return false;
+        };
+        shadow_count > 0 && baseline_count == shadow_count
     }
 
     fn host_commit_state_path(&self) -> PathBuf {
@@ -3596,5 +3618,45 @@ mod frozen_stage_tests {
         let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
         assert_eq!(rc, 0, "mkfifo failed");
         assert!(CoWWorkspace::contains_ignored_subdir(&with_fifo, &with_fifo));
+    }
+
+    #[tokio::test]
+    async fn test_legacy_populated_check_rejects_partial_baseline_and_accepts_complete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let rt = tmp.path().join("rt");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("a.txt"), "a\n").unwrap();
+        std::fs::write(host.join("b.txt"), "b\n").unwrap();
+
+        // Simulate interrupted init: shadow has both files, baseline has only 1, no .initialized.
+        let shadow = rt.join("upper_workspace");
+        let baseline = rt.join("baseline_snapshot");
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::create_dir_all(&baseline).unwrap();
+        std::fs::write(shadow.join("a.txt"), "a\n").unwrap();
+        std::fs::write(shadow.join("b.txt"), "b\n").unwrap();
+        std::fs::write(baseline.join("a.txt"), "a\n").unwrap();
+
+        assert!(!CoWWorkspace::has_legacy_populated_dirs(&shadow, &baseline));
+
+        // Re-running init must re-sync and complete baseline + write .initialized.
+        let ws = CoWWorkspace::init(&host, &rt).await.unwrap();
+        assert!(rt.join(".initialized").is_file());
+        assert!(ws.baseline_root.join("b.txt").is_file());
+
+        // Removing .initialized on a complete legacy workspace still resumes cleanly.
+        std::fs::remove_file(rt.join(".initialized")).unwrap();
+        std::fs::write(ws.shadow_root.join("a.txt"), "modified\n").unwrap();
+        assert!(CoWWorkspace::has_legacy_populated_dirs(
+            &ws.shadow_root,
+            &ws.baseline_root
+        ));
+        let resumed = CoWWorkspace::init(&host, &rt).await.unwrap();
+        assert!(rt.join(".initialized").is_file());
+        assert_eq!(
+            std::fs::read_to_string(resumed.shadow_root.join("a.txt")).unwrap(),
+            "modified\n"
+        );
     }
 }

@@ -532,7 +532,63 @@ impl AegisRuntimeKernel {
         )
     }
 
+    fn diagnose_fs_edit_miss(original: &str, target: &str) -> String {
+        let orig_lf = original.replace("\r\n", "\n");
+        let target_lf = target.replace("\r\n", "\n");
+        if let Some(byte_idx) = orig_lf.find(&target_lf) {
+            let line = orig_lf[..byte_idx].bytes().filter(|&b| b == b'\n').count() + 1;
+            return format!(
+                ". Hint: line-ending mismatch (CRLF vs LF) near line {line}; normalize '\\r\\n' vs '\\n' or re-read with fs_read."
+            );
+        }
+        let first_needle = target
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if !first_needle.is_empty() {
+            let truncate_preview = |s: &str| -> String {
+                let cleaned = s.trim();
+                let mut end = cleaned.len().min(80);
+                while end > 0 && !cleaned.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end < cleaned.len() {
+                    format!("{}...", &cleaned[..end])
+                } else {
+                    cleaned.to_string()
+                }
+            };
+            for (idx, line) in original.lines().enumerate() {
+                if line.trim() == first_needle {
+                    return format!(
+                        ". Hint: line {} matches after trimming whitespace (`{}`), check indentation or surrounding context.",
+                        idx + 1,
+                        truncate_preview(line)
+                    );
+                }
+            }
+            let needle_low = first_needle.to_ascii_lowercase();
+            if needle_low.len() >= 4 {
+                for (idx, line) in original.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(&needle_low) {
+                        return format!(
+                            ". Hint: closest match at line {} (`{}`).",
+                            idx + 1,
+                            truncate_preview(line)
+                        );
+                    }
+                }
+            }
+        }
+        let total_lines = original.lines().count();
+        format!(
+            ". Hint: file has {total_lines} line(s); re-read the file with fs_read before retrying."
+        )
+    }
+
     async fn execute_fs_edit(env: &AgentEnvironment, args: &Value) -> anyhow::Result<Value> {
+        const MAX_FS_EDIT_BYTES: usize = 4 * 1024 * 1024;
         let rel_path = args
             .get("path")
             .and_then(|v| v.as_str())
@@ -552,7 +608,7 @@ impl AegisRuntimeKernel {
             .get("replace_all")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let (scope, clean, _full_path) = resolve_fs_path_for_write(
+        let (scope, clean, full_path) = resolve_fs_path_for_write(
             env.workspace.shadow_root(),
             &env.sandbox.config().agent_home_dir,
             rel_path,
@@ -563,6 +619,16 @@ impl AegisRuntimeKernel {
             env.workspace.shadow_root(),
             &env.sandbox.config().agent_home_dir,
         )?;
+        if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
+            if meta.file_type().is_file() && meta.len() > MAX_FS_EDIT_BYTES as u64 {
+                bail!(
+                    "File '{}' ({} bytes) exceeds maximum fs_edit size limit ({} bytes); edit smaller files or use proc_exec",
+                    clean,
+                    meta.len(),
+                    MAX_FS_EDIT_BYTES
+                );
+            }
+        }
         let read_root = base_root.clone();
         let read_rel = rel_in_base.clone();
         let raw_bytes = tokio::task::spawn_blocking(move || {
@@ -577,6 +643,14 @@ impl AegisRuntimeKernel {
                 anyhow::Error::new(err)
             }
         })?;
+        if raw_bytes.len() > MAX_FS_EDIT_BYTES {
+            bail!(
+                "File '{}' ({} bytes) exceeds maximum fs_edit size limit ({} bytes); edit smaller files or use proc_exec",
+                clean,
+                raw_bytes.len(),
+                MAX_FS_EDIT_BYTES
+            );
+        }
         let original = String::from_utf8(raw_bytes)
             .with_context(|| format!("File '{}' is not valid UTF-8", clean))?;
         let match_offsets: Vec<usize> = original.match_indices(target).map(|(idx, _)| idx).collect();
@@ -586,10 +660,12 @@ impl AegisRuntimeKernel {
                 FsScope::TmpDir => "$TMPDIR",
                 FsScope::AgentArtifact => "agent artifact directory",
             };
+            let diag = Self::diagnose_fs_edit_miss(&original, target);
             bail!(
-                "Target snippet not found in '{}' inside {}",
+                "Target snippet not found in '{}' inside {}{}",
                 clean,
-                scope_label
+                scope_label,
+                diag
             );
         }
         let line_of = |byte_idx: usize| -> usize {
@@ -3122,12 +3198,19 @@ impl AegisRuntimeKernel {
                                 obj.insert("_aegis_inbox".to_string(), inbox);
                             }
                         }
-                        let skip_cap = name == "workspace_commit" && include_source_files;
                         const MCP_AUTO_SPILL_BYTES: usize = 40 * 1024;
                         const MCP_AUTO_SPILL_PREVIEW_BYTES: usize = 4 * 1024;
-                        if !skip_cap && name != "fs_read" {
+                        const MCP_SOURCE_FILES_HARD_CAP_BYTES: usize = 2 * 1024 * 1024 + 64 * 1024;
+                        let is_source_files_commit =
+                            name == "workspace_commit" && include_source_files;
+                        let spill_cap = if is_source_files_commit {
+                            MCP_SOURCE_FILES_HARD_CAP_BYTES
+                        } else {
+                            MCP_AUTO_SPILL_BYTES
+                        };
+                        if name != "fs_read" {
                             let compact = serde_json::to_string(&val)?;
-                            if compact.len() > MCP_AUTO_SPILL_BYTES {
+                            if compact.len() > spill_cap {
                                 let pretty = serde_json::to_string_pretty(&val)?;
                                 let key = Self::agent_key(&identity.org_id, &identity.agent_id);
                                 let agent_home_opt = self
@@ -3241,11 +3324,12 @@ impl AegisRuntimeKernel {
                                 }
                             })
                         } else {
-                            let text = format_capped_mcp_tool_text(
-                                val,
-                                MAX_MCP_TOOL_RESPONSE_BYTES,
-                                skip_cap,
-                            )?;
+                            let text_cap = if is_source_files_commit {
+                                MCP_SOURCE_FILES_HARD_CAP_BYTES
+                            } else {
+                                MAX_MCP_TOOL_RESPONSE_BYTES
+                            };
+                            let text = format_capped_mcp_tool_text(val, text_cap, false)?;
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -3986,5 +4070,95 @@ mod stream2_tests {
             err.contains("was not spawned by this gateway session"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn fs_edit_enforces_4mib_cap_and_reports_crlf_and_closest_line_diagnostics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        let kernel = AegisRuntimeKernel::new(&tmp.path().join("rt"))
+            .await
+            .unwrap();
+        let agent = AgentIdentity::new("org-c2-edit", "agent-1", "Engineer");
+        let env = kernel
+            .ensure_agent_environment(
+                agent.clone(),
+                &host,
+                IsolationTier::NativeOsSandbox,
+                vec!["*".to_string()],
+            )
+            .await
+            .unwrap();
+
+        std::fs::write(
+            env.workspace.shadow_root().join("big.txt"),
+            vec![b'x'; 4 * 1024 * 1024 + 1],
+        )
+        .unwrap();
+        let size_err = kernel
+            .call_tool(
+                &agent,
+                "fs_edit",
+                json!({ "path": "big.txt", "target": "x", "replacement": "y" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(size_err.contains("exceeds maximum fs_edit size limit"), "{size_err}");
+
+        std::fs::write(
+            env.workspace.shadow_root().join("crlf.txt"),
+            "line one\r\nline two\r\n",
+        )
+        .unwrap();
+        let crlf_err = kernel
+            .call_tool(
+                &agent,
+                "fs_edit",
+                json!({ "path": "crlf.txt", "target": "line one\nline two", "replacement": "ok" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(crlf_err.contains("CRLF vs LF"), "{crlf_err}");
+
+        std::fs::write(
+            env.workspace.shadow_root().join("indent.rs"),
+            "fn demo() {\n    let alpha_val = 42;\n}\n",
+        )
+        .unwrap();
+        let indent_err = kernel
+            .call_tool(
+                &agent,
+                "fs_edit",
+                json!({ "path": "indent.rs", "target": "let alpha_val = 42;\n    other();", "replacement": "ok" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(indent_err.contains("line 2 matches after trimming whitespace"), "{indent_err}");
+    }
+
+    #[test]
+    fn ui_templates_and_tool_schema_audit_invariants() {
+        let dash = include_str!("assets/dashboard.html");
+        assert!(dash.contains("decision !== 'deny'"));
+        assert!(dash.contains("esc.action !== 'mcp_request_install'"));
+        assert!(!dash.contains("#key="));
+        assert!(!approver::APPROVE_PAGE_HTML.contains("href = apiBase + '/dashboard' + dashOrg + frag"));
+        assert!(!approver::APPROVE_PAGE_HTML.contains("const frag = authKey"));
+
+        let schema = AegisRuntimeKernel::mcp_tools_schema();
+        let tools = schema["tools"].as_array().unwrap();
+        let import_tool = tools.iter().find(|t| t["name"] == "fs_import_file").unwrap();
+        assert!(import_tool["inputSchema"]["properties"]["host_path"].is_object());
+        assert!(import_tool["inputSchema"]["properties"]["files"]["items"]["properties"]["host_path"].is_object());
+        assert_eq!(import_tool["annotations"]["destructiveHint"], true);
+
+        for name in ["pkg_install", "host_exec", "egress_http_request", "mcp_hot_call_tool"] {
+            let t = tools.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(t["annotations"]["destructiveHint"], true, "{name}");
+        }
     }
 }

@@ -151,6 +151,23 @@ impl PaasControlPlane {
             .unwrap_or_else(|| org_id.to_string())
     }
 
+    pub(super) fn sanitize_source_url_credentials(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let Some(scheme_end) = trimmed.find("://") else {
+            return trimmed.to_string();
+        };
+        let scheme_and_sep = &trimmed[..scheme_end + 3];
+        let rest = &trimmed[scheme_end + 3..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let suffix = &rest[auth_end..];
+        if let Some((_, host_port)) = authority.rsplit_once('@') {
+            format!("{scheme_and_sep}{host_port}{suffix}")
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     pub async fn list_workspaces(&self, org_id: Option<&str>) -> Vec<CloudWorkspaceRecord> {
         self.reload().await;
         self.state
@@ -160,6 +177,10 @@ impl PaasControlPlane {
             .iter()
             .filter(|w| org_id.is_none_or(|o| o == "*" || w.org_id == o))
             .cloned()
+            .map(|mut w| {
+                w.source_url = Self::sanitize_source_url_credentials(&w.source_url);
+                w
+            })
             .collect()
     }
 
@@ -176,6 +197,10 @@ impl PaasControlPlane {
             .iter()
             .find(|w| (org_id == "*" || w.org_id == org_id) && w.workspace_id == workspace_id)
             .cloned()
+            .map(|mut w| {
+                w.source_url = Self::sanitize_source_url_credentials(&w.source_url);
+                w
+            })
     }
 
     pub(super) fn validate_identifier(kind: &str, value: &str) -> anyhow::Result<()> {
@@ -891,6 +916,7 @@ impl PaasControlPlane {
             tokio::fs::create_dir_all(parent).await?;
         }
 
+        let sanitized_source_url = Self::sanitize_source_url_credentials(source_url_or_path);
         let src_path = Path::new(source_url_or_path);
         if is_remote_git {
             let parent_dir = host_repo
@@ -957,7 +983,7 @@ impl PaasControlPlane {
                 cmd.output(),
             )
             .await
-            .map_err(|_| anyhow::anyhow!("git clone timed out after 120s for '{}'", source_url_or_path))?
+            .map_err(|_| anyhow::anyhow!("git clone timed out after 120s for '{}'", sanitized_source_url))?
             .context("git clone task failed")?;
             let proxy_pass = proxy_guard.as_ref().map(|(_, g)| g.password.clone());
             drop(proxy_guard);
@@ -966,12 +992,35 @@ impl PaasControlPlane {
                 if let Some(ref pw) = proxy_pass {
                     err_msg = err_msg.replace(pw, "[REDACTED]");
                 }
+                if sanitized_source_url != clone_url {
+                    err_msg = err_msg.replace(&clone_url, &sanitized_source_url);
+                }
                 bail!(
                     "git clone failed for '{}' (branch '{}'): {}",
-                    source_url_or_path,
+                    sanitized_source_url,
                     branch,
                     err_msg
                 );
+            }
+            if sanitized_source_url != clone_url {
+                let repo_clean = host_repo.clone();
+                let sanitized_remote = sanitized_source_url.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(git_bin) = crate::resolve_system_git_binary() {
+                        let _ = crate::run_sanitized_host_git(
+                            &git_bin,
+                            &repo_clean,
+                            &[],
+                            &[
+                                "remote".into(),
+                                "set-url".into(),
+                                "origin".into(),
+                                sanitized_remote,
+                            ],
+                        );
+                    }
+                })
+                .await;
             }
         } else if allow_local_source && !is_cloud_sync && src_path.exists() && src_path.is_dir() {
             let safe_src = self.validate_local_source_dir(src_path)?;
@@ -980,7 +1029,7 @@ impl PaasControlPlane {
             tokio::fs::create_dir_all(&host_repo).await?;
             tokio::fs::write(
                 host_repo.join("README.md"),
-                format!("# Cloud Workspace `{}` (`{}`)\n", ws_id, source_url_or_path),
+                format!("# Cloud Workspace `{}` (`{}`)\n", ws_id, sanitized_source_url),
             )
             .await?;
         }
@@ -1049,7 +1098,7 @@ impl PaasControlPlane {
         let record = CloudWorkspaceRecord {
             workspace_id: ws_id.clone(),
             org_id: org_id.to_string(),
-            source_url: source_url_or_path.to_string(),
+            source_url: sanitized_source_url,
             branch: branch.to_string(),
             host_repo_path: host_repo.clone(),
             agents: agent_list.clone(),

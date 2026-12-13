@@ -840,7 +840,7 @@ impl LockfileAllowlist {
 /// Canonicalizes ecosystem aliases onto the lockfile/proxy ecosystem family key.
 pub fn canonical_ecosystem(eco: &str) -> String {
     match eco.trim().to_ascii_lowercase().as_str() {
-        "npm" | "pnpm" | "yarn" | "bun" | "node" | "jsr" => "npm".to_string(),
+        "npm" | "pnpm" | "yarn" | "bun" | "node" | "jsr" | "jsr-npm" => "npm".to_string(),
         "pypi" | "pip" | "uv" | "poetry" | "python" | "pypi-files" => "pypi".to_string(),
         "cargo" | "cargo-index" | "cargo-dl" | "rust" | "crates" => "cargo".to_string(),
         "go" | "golang" | "goproxy" | "gosum" => "go".to_string(),
@@ -906,7 +906,7 @@ pub fn normalize_version(canonical_eco: &str, version: &str) -> String {
     let v = version.trim();
     match canonical_eco {
         "nuget" | "pypi" => v.to_ascii_lowercase(),
-        "composer" => v.strip_prefix('v').unwrap_or(v).to_string(),
+        "composer" => v.strip_prefix(['v', 'V']).unwrap_or(v).to_string(),
         _ => v.to_string(),
     }
 }

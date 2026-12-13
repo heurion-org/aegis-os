@@ -50,6 +50,36 @@ pub(super) fn find_aegis_repo_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
+pub(super) fn is_homebrew_managed_path(path: &Path) -> bool {
+    let matches_homebrew = |candidate: &Path| {
+        let s = candidate.to_string_lossy();
+        s.contains("/Cellar/aegis-os/")
+            || s.contains("/opt/homebrew/opt/aegis-os")
+            || s.contains("/linuxbrew/")
+    };
+    if matches_homebrew(path) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if matches_homebrew(&canon) {
+            return true;
+        }
+    }
+    if let Ok(target) = std::fs::read_link(path) {
+        if matches_homebrew(&target) {
+            return true;
+        }
+        if !target.is_absolute() {
+            if let Some(parent) = path.parent() {
+                if matches_homebrew(&parent.join(&target)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn detect_install_method(
     current_exe: &Path,
     workspace: &Path,
@@ -83,10 +113,7 @@ pub(crate) fn detect_install_method(
             if explicit_source_dir.is_some() {
                 return resolve_source();
             }
-            if canon_str.contains("/Cellar/aegis-os/")
-                || canon_str.contains("/opt/homebrew/opt/aegis-os")
-                || canon_str.contains("/linuxbrew/.linuxbrew/Cellar/aegis-os/")
-            {
+            if is_homebrew_managed_path(current_exe) || is_homebrew_managed_path(&canon) {
                 return Ok(InstallMethod::Homebrew { exe: canon });
             }
             if canon_str.contains("/target/release/") || canon_str.contains("/target/debug/") {
@@ -289,6 +316,12 @@ pub(super) fn release_asset_name() -> anyhow::Result<&'static str> {
 }
 
 pub(super) fn atomic_install_binary(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    if is_homebrew_managed_path(dst) {
+        anyhow::bail!(
+            "refusing to overwrite Homebrew-managed binary {} in place; upgrade via `brew upgrade aegis-os`",
+            dst.display()
+        );
+    }
     let parent = dst.parent().ok_or_else(|| {
         anyhow::anyhow!("destination binary path has no parent: {}", dst.display())
     })?;
@@ -566,6 +599,7 @@ pub(super) fn sync_secondary_path_binaries(source_bin: &Path, primary_target: &P
         let cand_s = cand.to_string_lossy();
         if cand == primary_target
             || is_volatile_tmp_path(&cand)
+            || is_homebrew_managed_path(&cand)
             || cand_s.contains("/target/release/")
             || cand_s.contains("/target/debug/")
             || !seen.insert(cand.clone())
@@ -600,8 +634,12 @@ pub(super) async fn perform_signed_release_upgrade(
     dry_run: bool,
     verbose: bool,
 ) -> anyhow::Result<(PathBuf, Option<String>, bool)> {
-    let asset = release_asset_name()?;
     let target_exe = resolve_signed_target_exe(exe);
+    if is_homebrew_managed_path(&target_exe) {
+        let (p, v) = perform_homebrew_upgrade(&target_exe, tag, dry_run, verbose)?;
+        return Ok((p, v, false));
+    }
+    let asset = release_asset_name()?;
     let bases = signed_release_base_candidates(tag);
 
     if dry_run {
@@ -879,6 +917,7 @@ pub(super) fn perform_source_upgrade(
         let exe_s = exe.to_string_lossy();
         if exe != cargo_bin
             && !is_volatile_tmp_path(exe)
+            && !is_homebrew_managed_path(exe)
             && !exe_s.contains("/target/release/")
             && !exe_s.contains("/target/debug/")
             && exe.is_file()
@@ -1150,12 +1189,10 @@ pub(crate) async fn run_upgrade(opts: UpgradeOptions<'_>) -> anyhow::Result<()> 
     }
 
     let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aegis-os"));
-    let exe_str = current_exe.to_string_lossy();
     let effective_method = if opts.method.trim().eq_ignore_ascii_case("auto")
         && opts.tag.is_some()
         && opts.source_dir.is_none()
-        && !exe_str.contains("/Cellar/aegis-os/")
-        && !exe_str.contains("/opt/homebrew/opt/aegis-os")
+        && !is_homebrew_managed_path(&current_exe)
     {
         "release"
     } else {
@@ -1376,5 +1413,58 @@ mod tests {
             signed_release_base_candidates(None)[0],
             "https://canonical-cloud.example.com/aegis-cloud/releases"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn homebrew_symlinks_are_detected_and_refuse_in_place_overwrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src-bin");
+        std::fs::write(&src, b"#!/bin/sh\necho new\n").unwrap();
+
+        let brew_targets = [
+            tmp.path().join("opt/homebrew/Cellar/aegis-os/0.4.6/bin/aegis-os"),
+            tmp.path().join("opt/homebrew/opt/aegis-os/bin/aegis-os"),
+            tmp.path().join("home/linuxbrew/.linuxbrew/Cellar/aegis-os/0.4.6/bin/aegis-os"),
+        ];
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        assert!(!is_homebrew_managed_path(&bin_dir.join("aegis-os")));
+
+        for (idx, target) in brew_targets.iter().enumerate() {
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, b"#!/bin/sh\necho brew\n").unwrap();
+
+            let link = bin_dir.join(format!("aegis-os-{idx}"));
+            std::os::unix::fs::symlink(target, &link).unwrap();
+
+            assert!(
+                is_homebrew_managed_path(&link),
+                "expected symlink {} -> {} to be detected as Homebrew",
+                link.display(),
+                target.display()
+            );
+            let method = detect_install_method(&link, tmp.path(), "auto", None).unwrap();
+            assert!(
+                matches!(method, InstallMethod::Homebrew { .. }),
+                "expected Homebrew install method for {}, got {method:?}",
+                link.display()
+            );
+
+            let err = atomic_install_binary(&src, &link).unwrap_err();
+            assert!(
+                err.to_string().contains("Homebrew-managed"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "symlink {} must remain intact",
+                link.display()
+            );
+        }
     }
 }

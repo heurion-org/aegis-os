@@ -2006,9 +2006,15 @@ fn is_reserved_sandbox_env_key(k: &str) -> bool {
     matches!(
         ku.as_str(),
         "HOME"
+            | "USERPROFILE"
+            | "PATH"
             | "TMPDIR"
             | "TMP"
             | "TEMP"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
             | "AOS_SANDBOX_ID"
             | "AOS_ORG_ID"
             | "AOS_AGENT_ID"
@@ -2017,6 +2023,8 @@ fn is_reserved_sandbox_env_key(k: &str) -> bool {
             | "AOS_ORG_SHARED_RO"
             | "AOS_ORG_AGENT_PUB"
             | "AOS_ADMIN_SECRET"
+            | "AOS_DEV_PORT"
+            | "AOS_LOOPBACK_PORTS"
             | "AOS_REQUEST_LOOPBACK_PORTS"
             | "AOS_BRIDGE_TOKEN"
             | "AOS_PREVIEW_TOKEN"
@@ -2028,6 +2036,10 @@ fn is_reserved_sandbox_env_key(k: &str) -> bool {
             | "GETCONF_DIR"
             | "NLSPATH"
             | "MALLOC_TRACE"
+            | "NODE_OPTIONS"
+            | "BASH_ENV"
+            | "ENV"
+            | "PYTHONPATH"
             | "PYTHONSTARTUP"
             | "PERL5OPT"
             | "RUBYOPT"
@@ -4425,6 +4437,46 @@ t.join(timeout=2)
         }
         assert!(!super::is_reserved_sandbox_env_key("MY_APP_CONFIG"));
         assert!(!super::is_reserved_sandbox_env_key("RUST_LOG"));
+        for sensitive in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "TMPDIR",
+            "AOS_DEV_PORT",
+            "AOS_LOOPBACK_PORTS",
+            "NODE_OPTIONS",
+            "BASH_ENV",
+            "ENV",
+            "PYTHONPATH",
+        ] {
+            assert!(
+                super::is_reserved_sandbox_env_key(sensitive),
+                "expected {sensitive} to be filtered from caller spec.env"
+            );
+        }
+        for allowed_gateway in [
+            "NPM_CONFIG_REGISTRY",
+            "npm_config_registry",
+            "PIP_INDEX_URL",
+            "CARGO_REGISTRIES_CRATES_IO_INDEX",
+            "CARGO_REGISTRIES_CRATES_IO_PROTOCOL",
+            "GIT_CONFIG_GLOBAL",
+            "AOS_REGISTRY_PROXY_URL",
+            "AOS_REGISTRY_MODE",
+        ] {
+            assert!(
+                !super::is_reserved_sandbox_env_key(allowed_gateway),
+                "expected gateway registry var {allowed_gateway} to remain intact"
+            );
+        }
     }
 
     #[test]

@@ -357,13 +357,22 @@ fn direct_child_pids() -> &'static Mutex<HashSet<u32>> {
     DIRECT_CHILD_PIDS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn register_direct_child(pid: u32) {
+/// Serializes `spawn()` + PID registration against `has_active_direct_children` /
+/// `is_direct_child_pid` so the PID 1 `SIGCHLD` reaper cannot observe or reap a fast-exiting
+/// direct child before its PID is registered.
+fn spawn_and_register_direct_child<T>(
+    spawn: impl FnOnce() -> std::io::Result<T>,
+    pid_of: impl FnOnce(&T) -> u32,
+) -> std::io::Result<(T, u32)> {
+    let mut guard = direct_child_pids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let child = spawn()?;
+    let pid = pid_of(&child);
     if pid > 0 {
-        direct_child_pids()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(pid);
+        guard.insert(pid);
     }
+    Ok((child, pid))
 }
 
 fn unregister_direct_child(pid: u32) {
@@ -999,8 +1008,11 @@ impl GuestRuntimeState {
                 .stdout(Stdio::from(out_f))
                 .stderr(Stdio::from(err_f))
                 .kill_on_drop(false);
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
+            let (mut child, pid) = match spawn_and_register_direct_child(
+                || cmd.spawn(),
+                |c| c.id().unwrap_or(0),
+            ) {
+                Ok(pair) => pair,
                 Err(err) => {
                     bg_logs.cleanup_tmp();
                     return GuestRpcResponse::Error {
@@ -1008,9 +1020,7 @@ impl GuestRuntimeState {
                     };
                 }
             };
-            let pid = child.id().unwrap_or(0);
             if pid > 0 {
-                register_direct_child(pid);
                 self.active_pgids
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1063,17 +1073,18 @@ impl GuestRuntimeState {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let start = Instant::now();
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
+        let (mut child, pid) = match spawn_and_register_direct_child(
+            || cmd.spawn(),
+            |c| c.id().unwrap_or(0),
+        ) {
+            Ok(pair) => pair,
             Err(err) => {
                 return GuestRpcResponse::Error {
                     message: format!("spawning '{command}': {err}"),
                 };
             }
         };
-        let pid = child.id().unwrap_or(0);
         if pid > 0 {
-            register_direct_child(pid);
             self.active_pgids
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1326,8 +1337,8 @@ async fn handle_exec_pty_session<R, W>(
         });
     }
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let (mut child, pid) = match spawn_and_register_direct_child(|| cmd.spawn(), |c| c.id()) {
+        Ok(pair) => pair,
         Err(err) => {
             let _ = write_json_line(
                 wr,
@@ -1341,9 +1352,7 @@ async fn handle_exec_pty_session<R, W>(
     };
     drop(cmd);
 
-    let pid = child.id();
     if pid > 0 {
-        register_direct_child(pid);
         state
             .active_pgids
             .lock()
@@ -2737,5 +2746,44 @@ mod tests {
             std::fs::read_to_string(home.join("bg_jobs/424243.exit")).unwrap(),
             "0"
         );
+    }
+
+    #[test]
+    fn spawn_and_register_serializes_with_reaper_queries() {
+        let synth_pid = u32::MAX - 7;
+        unregister_direct_child(synth_pid);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let spawn_thread = std::thread::spawn(move || {
+            spawn_and_register_direct_child(
+                || {
+                    entered_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                    Ok(())
+                },
+                |_| synth_pid,
+            )
+            .unwrap()
+        });
+
+        entered_rx.recv().unwrap();
+        assert!(
+            is_direct_child_pid(synth_pid),
+            "reaper query must block until spawn + registration completes"
+        );
+        assert!(has_active_direct_children());
+
+        let (_, registered_pid) = spawn_thread.join().unwrap();
+        assert_eq!(registered_pid, synth_pid);
+        unregister_direct_child(synth_pid);
+        assert!(!is_direct_child_pid(synth_pid));
+
+        let err = spawn_and_register_direct_child::<()>(
+            || Err(std::io::Error::other("boom")),
+            |_| synth_pid,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(!is_direct_child_pid(synth_pid));
     }
 }

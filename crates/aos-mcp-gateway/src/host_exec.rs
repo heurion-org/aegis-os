@@ -150,6 +150,8 @@ pub(crate) fn is_interpreter_program(resolved: &Path) -> bool {
                 | "nodejs"
                 | "deno"
                 | "bun"
+                | "tsx"
+                | "ts-node"
                 | "sh"
                 | "bash"
                 | "zsh"
@@ -159,6 +161,7 @@ pub(crate) fn is_interpreter_program(resolved: &Path) -> bool {
                 | "tcsh"
                 | "csh"
                 | "pwsh"
+                | "powershell"
                 | "ruby"
                 | "perl"
                 | "php"
@@ -167,6 +170,7 @@ pub(crate) fn is_interpreter_program(resolved: &Path) -> bool {
                 | "awk"
                 | "gawk"
                 | "nawk"
+                | "mawk"
                 | "osascript"
                 | "swift"
                 | "tclsh"
@@ -179,24 +183,73 @@ pub(crate) fn is_interpreter_program(resolved: &Path) -> bool {
 }
 
 pub(crate) fn has_disallowed_interpreter_flags(raw_args: &[String]) -> Option<String> {
+    const LONG_BLOCKED: &[&str] = &[
+        "--eval",
+        "--print",
+        "--command",
+        "--commandwithargs",
+        "--encodedcommand",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "--input-type",
+        "--exec",
+        "--source",
+    ];
+    const SHORT_EXACT_BLOCKED: &[&str] = &[
+        "-c",
+        "-e",
+        "-f",
+        "-m",
+        "-p",
+        "-r",
+        "-x",
+        "-ec",
+        "-enc",
+        "-encodedcommand",
+        "-command",
+        "-commandwithargs",
+        "-cwa",
+        "-file",
+    ];
+
     for arg in raw_args {
         if arg == "--" {
             break;
         }
-        if matches!(
-            arg.as_str(),
-            "-c" | "-e" | "-p" | "--eval" | "--print" | "--command" | "-Command" | "-m" | "-"
-        ) || arg.starts_with("--eval=")
-            || arg.starts_with("--print=")
-            || arg.starts_with("--command=")
-        {
+        let low = arg.to_ascii_lowercase();
+        if low == "-" {
             return Some(arg.clone());
         }
-        if arg.starts_with('-')
-            && !arg.starts_with("--")
-            && arg.chars().skip(1).any(|c| matches!(c, 'c' | 'e' | 'm' | 'p'))
-        {
-            return Some(arg.clone());
+        if low.starts_with("--") {
+            let flag_name = low.split('=').next().unwrap_or(&low);
+            if LONG_BLOCKED.contains(&flag_name) {
+                return Some(arg.clone());
+            }
+            continue;
+        }
+        if low.starts_with('-') {
+            let flag_name = low.split(['=', ':']).next().unwrap_or(&low);
+            if SHORT_EXACT_BLOCKED.contains(&flag_name) {
+                return Some(arg.clone());
+            }
+            // PowerShell accepts unambiguous parameter prefixes (e.g. -en, -enco, -co, -comm, -fi, -fil).
+            if flag_name.len() >= 3
+                && ("-encodedcommand".starts_with(flag_name)
+                    || "-commandwithargs".starts_with(flag_name)
+                    || "-file".starts_with(flag_name))
+            {
+                return Some(arg.clone());
+            }
+            // Bundled single-dash flags (e.g. -ce, -rf, -E, -R, -F).
+            if flag_name
+                .chars()
+                .skip(1)
+                .any(|c| matches!(c, 'c' | 'e' | 'f' | 'm' | 'p' | 'r'))
+            {
+                return Some(arg.clone());
+            }
         }
     }
     None
@@ -779,5 +832,49 @@ mod tests {
         }
         assert!(!is_protected_client_config_rel(".agents/skills/demo/SKILL.md"));
         assert!(!is_protected_client_config_rel("_agents/skills/demo/SKILL.md"));
+    }
+
+    #[test]
+    fn disallowed_interpreter_flags_block_preload_and_inline_exec_flags() {
+        for blocked in [
+            vec!["-r", "evil.js"],
+            vec!["--require", "evil.js"],
+            vec!["--require=evil.js"],
+            vec!["--import", "evil.mjs"],
+            vec!["--import=evil.mjs"],
+            vec!["--eval", "1+1"],
+            vec!["--eval=1+1"],
+            vec!["-e", "1+1"],
+            vec!["-E", "1+1"],
+            vec!["-c", "print(1)"],
+            vec!["-m", "http.server"],
+            vec!["-EncodedCommand", "SQBFAFgA"],
+            vec!["-enc", "SQBFAFgA"],
+            vec!["-Command", "Write-Host 1"],
+            vec!["-CommandWithArgs", "Write-Host 1"],
+            vec!["-f", "evil.awk"],
+            vec!["-File", "evil.ps1"],
+            vec!["--loader=evil.mjs"],
+        ] {
+            let owned: Vec<String> = blocked.into_iter().map(str::to_string).collect();
+            assert!(
+                has_disallowed_interpreter_flags(&owned).is_some(),
+                "expected blocked flag for {owned:?}"
+            );
+        }
+
+        for allowed in [
+            vec!["-v"],
+            vec!["--output=report.json"],
+            vec!["--", "-e", "literal-arg-after-double-dash"],
+            vec!["--", "-r", "script-arg"],
+        ] {
+            let owned: Vec<String> = allowed.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                has_disallowed_interpreter_flags(&owned),
+                None,
+                "expected allowed args for {owned:?}"
+            );
+        }
     }
 }

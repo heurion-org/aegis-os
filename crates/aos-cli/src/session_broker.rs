@@ -2002,6 +2002,44 @@ where
     write_json(stream, "200 OK", response).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscalationWaitOutcome {
+    StillPending,
+    Approved,
+    NotApproved,
+}
+
+fn classify_escalation_status(status: Option<&EscalationStatus>) -> EscalationWaitOutcome {
+    match status {
+        Some(EscalationStatus::Pending) => EscalationWaitOutcome::StillPending,
+        Some(EscalationStatus::Approved) => EscalationWaitOutcome::Approved,
+        Some(EscalationStatus::Denied | EscalationStatus::Expired) | None => {
+            EscalationWaitOutcome::NotApproved
+        }
+    }
+}
+
+async fn wait_for_escalation_decision(
+    policy: &dyn aos_core::PolicyEngine,
+    org_id: &str,
+    esc_id: &str,
+    max_polls: usize,
+    poll_interval: std::time::Duration,
+) -> EscalationWaitOutcome {
+    for _ in 0..max_polls {
+        tokio::time::sleep(poll_interval).await;
+        let list = policy.list_escalations(org_id).await.unwrap_or_default();
+        let esc = list.iter().find(|e| e.escalation_id == esc_id);
+        match classify_escalation_status(esc.map(|e| &e.status)) {
+            EscalationWaitOutcome::StillPending => continue,
+            outcome @ (EscalationWaitOutcome::Approved | EscalationWaitOutcome::NotApproved) => {
+                return outcome;
+            }
+        }
+    }
+    EscalationWaitOutcome::NotApproved
+}
+
 async fn maybe_handle_mcp_escalation(
     state: &Arc<BrokerState>,
     payload: &Value,
@@ -2064,48 +2102,35 @@ async fn maybe_handle_mcp_escalation(
         let wait_secs = crate::cloud::approval_wait_timeout_secs().min(45);
         let force_wait = std::env::var("AOS_FORCE_APPROVAL_WAIT").as_deref() == Ok("1");
         if (browser_opened || force_wait) && wait_secs > 0 {
-            for _ in 0..(wait_secs * 2) {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                let list = state
-                    .kernel
-                    .policy
-                    .list_escalations(&state.identity.org_id)
-                    .await
-                    .unwrap_or_default();
-                let esc = list.iter().find(|e| e.escalation_id == esc_id);
-                if !matches!(esc.map(|e| &e.status), Some(EscalationStatus::Pending)) {
-                    let is_approved = esc.is_some_and(|e| e.status == EscalationStatus::Approved)
-                        || !state
-                            .kernel
-                            .policy
-                            .list_leases(&state.identity.org_id, Some(&state.identity.agent_id))
-                            .await
-                            .unwrap_or_default()
-                            .is_empty();
-                    if is_approved {
-                        let retry = match delegated_bin {
-                            Some(bin) => {
-                                crate::cloud::delegate_mcp_rpc_to_binary(
-                                    bin,
-                                    &state.runtime_dir,
-                                    Path::new(&state.session.workspace),
-                                    &state.identity,
-                                    payload,
-                                )
-                                .await
-                            }
-                            None => {
-                                state
-                                    .kernel
-                                    .handle_jsonrpc_message(&state.identity, payload.clone())
-                                    .await
-                            }
-                        };
-                        if let Ok(retry_resp) = retry {
-                            return retry_resp;
-                        }
+            let outcome = wait_for_escalation_decision(
+                state.kernel.policy.as_ref(),
+                &state.identity.org_id,
+                &esc_id,
+                (wait_secs * 2) as usize,
+                std::time::Duration::from_millis(500),
+            )
+            .await;
+            if outcome == EscalationWaitOutcome::Approved {
+                let retry = match delegated_bin {
+                    Some(bin) => {
+                        crate::cloud::delegate_mcp_rpc_to_binary(
+                            bin,
+                            &state.runtime_dir,
+                            Path::new(&state.session.workspace),
+                            &state.identity,
+                            payload,
+                        )
+                        .await
                     }
-                    break;
+                    None => {
+                        state
+                            .kernel
+                            .handle_jsonrpc_message(&state.identity, payload.clone())
+                            .await
+                    }
+                };
+                if let Ok(retry_resp) = retry {
+                    return retry_resp;
                 }
             }
         }
@@ -4370,5 +4395,89 @@ print("BROKER_PROBE_DONE")
                 "delete of protected config {rel} must stay Credential-blocked"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn denied_or_expired_escalation_breaks_immediately_despite_unrelated_lease() {
+        assert_eq!(
+            classify_escalation_status(Some(&EscalationStatus::Pending)),
+            EscalationWaitOutcome::StillPending
+        );
+        assert_eq!(
+            classify_escalation_status(Some(&EscalationStatus::Approved)),
+            EscalationWaitOutcome::Approved
+        );
+        assert_eq!(
+            classify_escalation_status(Some(&EscalationStatus::Denied)),
+            EscalationWaitOutcome::NotApproved
+        );
+        assert_eq!(
+            classify_escalation_status(Some(&EscalationStatus::Expired)),
+            EscalationWaitOutcome::NotApproved
+        );
+        assert_eq!(
+            classify_escalation_status(None),
+            EscalationWaitOutcome::NotApproved
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let kernel = Arc::new(AegisRuntimeKernel::new(&runtime).await.unwrap());
+        let identity = AgentIdentity::new("org_esc_test", "agent_esc_test", "Engineer");
+
+        // Grant an unrelated active lease for this agent so `list_leases` is non-empty.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        kernel
+            .policy
+            .grant_lease(LeaseGrant {
+                lease_id: "unrelated-lease-1".to_string(),
+                org_id: identity.org_id.clone(),
+                agent_id: identity.agent_id.clone(),
+                action_pattern: "egress_connect:unrelated.example.com".to_string(),
+                resource_pattern: "unrelated.example.com".to_string(),
+                created_at_ms: now_ms,
+                expires_at_ms: now_ms + 3_600_000,
+                granted_by: "human".to_string(),
+                kind: LeaseKind::Ttl,
+                task_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Mint a pending escalation for a different action and immediately deny it.
+        let decision = kernel
+            .policy
+            .evaluate(&PolicyContext {
+                principal: identity.clone(),
+                action: "workspace_commit".to_string(),
+                target_org_id: identity.org_id.clone(),
+                target_resource: "/workspace".to_string(),
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+        let esc_id = match decision {
+            PolicyDecision::Ask { escalation_id, .. } => escalation_id,
+            other => panic!("expected Ask decision, got {other:?}"),
+        };
+        kernel
+            .policy
+            .deny_escalation(&esc_id, "human")
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let outcome = wait_for_escalation_decision(
+            kernel.policy.as_ref(),
+            &identity.org_id,
+            &esc_id,
+            20,
+            std::time::Duration::from_millis(5),
+        )
+        .await;
+        assert_eq!(outcome, EscalationWaitOutcome::NotApproved);
+        // Must break on the first poll (~5ms), not spin all 20 polls.
+        assert!(started.elapsed() < std::time::Duration::from_millis(80));
     }
 }

@@ -7,6 +7,7 @@ set -euo pipefail
 DOMAIN="${DOMAIN:-}"
 POLAR_WEBHOOK_SECRET="${POLAR_WEBHOOK_SECRET:-}"
 PORT="${PORT:-17080}"
+LISTEN="${LISTEN:-127.0.0.1:${PORT}}"
 BTRFS_SIZE_GB="${BTRFS_SIZE_GB:-40}"
 DATA_ROOT="/mnt/btrfs/aegis-cloud"
 
@@ -31,17 +32,15 @@ fi
 mkdir -p "${DATA_ROOT}/default_workspace"
 
 echo "==> [3/6] Installing Aegis OS binary (/usr/local/bin/aegis-os)..."
-if [[ -f "./target/release/aegis-os" ]]; then
-  cp ./target/release/aegis-os /usr/local/bin/aegis-os
-else
+if [[ ! -f "./target/release/aegis-os" ]]; then
   if ! command -v cargo >/dev/null 2>&1; then
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
     source "$HOME/.cargo/env"
   fi
   cargo build --release -p aos-cli
-  cp ./target/release/aegis-os /usr/local/bin/aegis-os
 fi
-chmod +x /usr/local/bin/aegis-os
+install -m 0755 ./target/release/aegis-os /usr/local/bin/aegis-os.new
+mv -f /usr/local/bin/aegis-os.new /usr/local/bin/aegis-os
 ln -sf /usr/local/bin/aegis-os /usr/local/bin/aos
 
 echo "==> [4/6] Configuring systemd service (aegis-cloud.service on port ${PORT})..."
@@ -61,8 +60,9 @@ EOF
   )
 fi
 chmod 0600 /etc/aegis-cloud/env
-# Listens on all interfaces so a containerized reverse proxy can reach it over the Docker bridge:
-# the firewall MUST restrict ${PORT} to the proxy (e.g. `ufw allow from 172.16.0.0/12 to any port ${PORT}`).
+# Defaults to loopback (${LISTEN}) because Caddy proxies locally on 127.0.0.1:${PORT}.
+# Override LISTEN="0.0.0.0:${PORT}" only if a containerized/remote reverse proxy requires it, and
+# restrict ${PORT} via firewall (e.g. `ufw allow from 172.16.0.0/12 to any port ${PORT}`).
 cat > /etc/systemd/system/aegis-cloud.service <<EOF
 [Unit]
 Description=Aegis OS Multi-Tenant Cloud Sandbox PaaS Daemon
@@ -74,7 +74,7 @@ User=aegis
 Group=aegis
 WorkingDirectory=${DATA_ROOT}
 EnvironmentFile=/etc/aegis-cloud/env
-ExecStart=/usr/local/bin/aegis-os --runtime-dir ${DATA_ROOT} --workspace ${DATA_ROOT}/default_workspace daemon --listen 0.0.0.0:${PORT}
+ExecStart=/usr/local/bin/aegis-os --runtime-dir ${DATA_ROOT} --workspace ${DATA_ROOT}/default_workspace daemon --listen ${LISTEN}
 Restart=always
 RestartSec=2
 LimitNOFILE=65535

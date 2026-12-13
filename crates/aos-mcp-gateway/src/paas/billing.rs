@@ -827,36 +827,20 @@ impl PaasControlPlane {
         }
 
         let dedup_keys_check = dedup_keys.clone();
-        let is_duplicate = self
-            .with_state_mut(move |state| {
-                if dedup_keys_check
-                    .iter()
-                    .any(|dk| state.processed_webhook_ids.contains(dk))
-                {
-                    return Ok(true);
-                }
-                for dk in dedup_keys_check {
-                    if !state.processed_webhook_ids.contains(&dk) {
-                        state.processed_webhook_ids.push(dk);
-                    }
-                }
-                if state.processed_webhook_ids.len() > Self::MAX_PROCESSED_WEBHOOK_IDS {
-                    let excess =
-                        state.processed_webhook_ids.len() - Self::MAX_PROCESSED_WEBHOOK_IDS;
-                    state.processed_webhook_ids.drain(0..excess);
-                }
-                Ok(false)
-            })
-            .await?;
-
-        if is_duplicate {
-            return Ok(json!({
-                "status": "duplicate",
-                "duplicate": true,
-                "provider": provider,
-                "event_type": event_type,
-                "reason": "webhook event already processed"
-            }));
+        {
+            let state = self.state.read().await;
+            if dedup_keys_check
+                .iter()
+                .any(|dk| state.processed_webhook_ids.contains(dk))
+            {
+                return Ok(json!({
+                    "status": "duplicate",
+                    "duplicate": true,
+                    "provider": provider,
+                    "event_type": event_type,
+                    "reason": "webhook event already processed"
+                }));
+            }
         }
 
         let metadata_node = data_node
@@ -945,8 +929,15 @@ impl PaasControlPlane {
                 }));
             };
             let req_sub_owned = req_sub_id.clone();
-            let (revoked_keys, target_orgs, ws_to_hibernate) = self
+            let dedup_for_cancel = dedup_keys.clone();
+            let (is_dup_cancel, revoked_keys, target_orgs, ws_to_hibernate) = self
                 .with_state_mut(move |state| {
+                    if dedup_for_cancel
+                        .iter()
+                        .any(|dk| state.processed_webhook_ids.contains(dk))
+                    {
+                        return Ok((true, Vec::new(), Vec::new(), Vec::new()));
+                    }
                     let mut revoked = Vec::new();
                     let mut orgs: Vec<String> = Vec::new();
                     for sub in state.subscriptions.iter_mut() {
@@ -975,9 +966,22 @@ impl PaasControlPlane {
                         })
                         .map(|w| (w.org_id.clone(), w.workspace_id.clone()))
                         .collect();
-                    Ok((revoked, orgs, ws))
+                    if !orgs.is_empty() {
+                        Self::record_processed_webhook_ids(state, dedup_for_cancel);
+                    }
+                    Ok((false, revoked, orgs, ws))
                 })
                 .await?;
+
+            if is_dup_cancel {
+                return Ok(json!({
+                    "status": "duplicate",
+                    "duplicate": true,
+                    "provider": provider,
+                    "event_type": event_type,
+                    "reason": "webhook event already processed"
+                }));
+            }
 
             if target_orgs.is_empty() {
                 return Ok(json!({
@@ -1113,14 +1117,33 @@ impl PaasControlPlane {
 
         let org_owned = org_id.clone();
         let sub_id_owned = sub_id.clone();
-        self.with_state_mut(move |state| {
-            state
-                .subscriptions
-                .retain(|s| !(s.org_id == org_owned && s.subscription_id == sub_id_owned));
-            state.subscriptions.push(sub_record);
-            Ok(())
-        })
-        .await?;
+        let dedup_for_activate = dedup_keys;
+        let is_dup_activate = self
+            .with_state_mut(move |state| {
+                if dedup_for_activate
+                    .iter()
+                    .any(|dk| state.processed_webhook_ids.contains(dk))
+                {
+                    return Ok(true);
+                }
+                state
+                    .subscriptions
+                    .retain(|s| !(s.org_id == org_owned && s.subscription_id == sub_id_owned));
+                state.subscriptions.push(sub_record);
+                Self::record_processed_webhook_ids(state, dedup_for_activate);
+                Ok(false)
+            })
+            .await?;
+
+        if is_dup_activate {
+            return Ok(json!({
+                "status": "duplicate",
+                "duplicate": true,
+                "provider": provider,
+                "event_type": event_type,
+                "reason": "webhook event already processed"
+            }));
+        }
 
         Ok(json!({
             "status": "subscription_activated",
@@ -1136,6 +1159,18 @@ impl PaasControlPlane {
             // their claim token.
             "key_id": issued_key_id
         }))
+    }
+
+    fn record_processed_webhook_ids(state: &mut PersistedPaasState, dedup_keys: Vec<String>) {
+        for dk in dedup_keys {
+            if !state.processed_webhook_ids.contains(&dk) {
+                state.processed_webhook_ids.push(dk);
+            }
+        }
+        if state.processed_webhook_ids.len() > Self::MAX_PROCESSED_WEBHOOK_IDS {
+            let excess = state.processed_webhook_ids.len() - Self::MAX_PROCESSED_WEBHOOK_IDS;
+            state.processed_webhook_ids.drain(0..excess);
+        }
     }
 
     pub(super) fn load_billing_product_tiers_from_env() -> std::collections::HashMap<String, PlanTier> {
@@ -1241,14 +1276,14 @@ impl PaasControlPlane {
             .unwrap_or("");
 
         let lower = product_name.to_ascii_lowercase();
-        if lower.contains("team") {
-            PlanTier::Team
-        } else if lower.contains("enterprise") {
+        if lower.contains("enterprise") {
             PlanTier::Enterprise
-        } else if lower.contains("community") || lower.contains("free") {
-            PlanTier::Community
-        } else {
+        } else if lower.contains("team") {
+            PlanTier::Team
+        } else if lower.contains("pro") {
             PlanTier::Pro
+        } else {
+            PlanTier::Community
         }
     }
 

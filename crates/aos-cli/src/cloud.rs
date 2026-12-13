@@ -1722,6 +1722,7 @@ mod tests {
             "data": {
                 "id": "sub_e2e_1",
                 "customer_email": "founder@acme.dev",
+                "product": { "name": "Aegis Cloud Pro" },
                 "metadata": {
                     "org_id": "cloud_e2e_org",
                     "plan_tier": "pro",

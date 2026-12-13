@@ -186,6 +186,72 @@ async fn not_found_handler() -> Response {
     GatewayError::NotFound("Not found".to_string()).into_response()
 }
 
+pub(super) fn is_valid_forwarded_prefix(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.len() > 256 || !trimmed.starts_with('/') {
+        return false;
+    }
+    if trimmed.contains("//") || trimmed.contains("..") {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '?' | '#'))
+    {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("%2e")
+        || low.contains("%2f")
+        || low.contains("%5c")
+        || low.contains("%0d")
+        || low.contains("%0a")
+    {
+        return false;
+    }
+    true
+}
+
+pub(super) fn is_trusted_forwarded_prefix_source(
+    trust_proxy_headers: bool,
+    peer_ip: Option<std::net::IpAddr>,
+) -> bool {
+    trust_proxy_headers || peer_ip.is_some_and(|ip| ip.is_loopback())
+}
+
+async fn guard_forwarded_prefix_middleware(
+    State(state): State<DaemonState>,
+    mut req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let values: Vec<_> = req.headers().get_all("x-forwarded-prefix").iter().collect();
+    if values.len() > 1 {
+        return GatewayError::BadRequest("Duplicate X-Forwarded-Prefix header".to_string())
+            .into_response();
+    }
+    if let Some(hdr) = values.first() {
+        let Ok(raw) = hdr.to_str() else {
+            return GatewayError::BadRequest("Invalid X-Forwarded-Prefix header".to_string())
+                .into_response();
+        };
+        if !is_valid_forwarded_prefix(raw) {
+            return GatewayError::BadRequest("Malformed X-Forwarded-Prefix header".to_string())
+                .into_response();
+        }
+        let peer_ip = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        if !is_trusted_forwarded_prefix_source(state.trust_proxy_headers, peer_ip) {
+            req.headers_mut().remove("x-forwarded-prefix");
+        }
+    }
+    next.run(req).await
+}
+
 pub(super) fn build_router(state: DaemonState) -> Router {
     Router::new()
         // Static / status / discovery / telemetry
@@ -311,6 +377,10 @@ pub(super) fn build_router(state: DaemonState) -> Router {
         .fallback(not_found_handler)
         .method_not_allowed_fallback(not_found_handler)
         .layer(DefaultBodyLimit::disable())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard_forwarded_prefix_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::guard_and_auth_middleware,
@@ -966,5 +1036,53 @@ mod tests {
             }
         }
         assert!(got_429, "expected 429 Too Many Requests on public checkout burst");
+    }
+
+    #[tokio::test]
+    async fn x_forwarded_prefix_validation_and_trust_boundaries() {
+        assert!(is_valid_forwarded_prefix("/aegis-cloud"));
+        assert!(is_valid_forwarded_prefix("/v1/proxy"));
+        assert!(!is_valid_forwarded_prefix("//evil.com"));
+        assert!(!is_valid_forwarded_prefix("/foo/../bar"));
+        assert!(!is_valid_forwarded_prefix("/foo\r\nbar"));
+        assert!(!is_valid_forwarded_prefix("relative/path"));
+        assert!(!is_valid_forwarded_prefix("/a?b=c"));
+        assert!(!is_valid_forwarded_prefix("/a/%2e%2e/b"));
+
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let remote: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        assert!(is_trusted_forwarded_prefix_source(false, Some(loopback)));
+        assert!(!is_trusted_forwarded_prefix_source(false, Some(remote)));
+        assert!(!is_trusted_forwarded_prefix_source(false, None));
+        assert!(is_trusted_forwarded_prefix_source(true, Some(remote)));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let kernel = Arc::new(AegisRuntimeKernel::new(&tmp.path().join("rt")).await.unwrap());
+        let addr = start_test_http_daemon(kernel, ws).await;
+
+        for bad in ["//evil.com", "/foo/../bar", "/a?q=1"] {
+            let (head, _) = http_req(
+                addr,
+                "GET",
+                "/app/manifest.json",
+                &[("X-Forwarded-Prefix", bad)],
+                None,
+            )
+            .await;
+            assert!(head.contains("400 Bad Request"), "expected 400 for {bad}, got {head}");
+        }
+
+        let (ok_head, ok_json) = http_req(
+            addr,
+            "GET",
+            "/app/manifest.json",
+            &[("X-Forwarded-Prefix", "/aegis-cloud")],
+            None,
+        )
+        .await;
+        assert!(ok_head.contains("200 OK"), "{ok_head}");
+        assert_eq!(ok_json["start_url"], "/aegis-cloud/app");
     }
 }
