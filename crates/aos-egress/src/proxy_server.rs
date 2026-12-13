@@ -733,8 +733,8 @@ async fn forward_claude_bridge_openai(
                         }
                     }
                     Ok(Err(e)) => {
-                        if !(e.kind() == std::io::ErrorKind::UnexpectedEof
-                            && !parsed_head.is_chunked)
+                        if (parsed_head.is_chunked
+                            || e.kind() != std::io::ErrorKind::UnexpectedEof)
                             && !sse_tx.is_stopped()
                         {
                             stream_io_err = true;
@@ -1060,8 +1060,8 @@ async fn forward_claude_bridge_codex_responses(
                         }
                     }
                     Ok(Err(e)) => {
-                        if !(e.kind() == std::io::ErrorKind::UnexpectedEof
-                            && !parsed_head.is_chunked)
+                        if (parsed_head.is_chunked
+                            || e.kind() != std::io::ErrorKind::UnexpectedEof)
                             && !sse_tx.is_stopped()
                         {
                             stream_io_err = true;
@@ -1487,6 +1487,7 @@ struct PreparedLlmRequest<'a> {
     pre_flight: Option<breaker::PreFlightReservation>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_and_authorize_llm_request<'a>(
     gw_conn: &AegisEgressGateway,
     stream: &mut TcpStream,

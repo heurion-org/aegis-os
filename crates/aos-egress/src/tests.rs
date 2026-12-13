@@ -4843,7 +4843,7 @@ async fn p1_16_17_18_linear_perf_multimodal_bridge_override_and_truncation_safet
     .unwrap();
     let ct_gz = gzip_compress_stored_for_test(&ct_json);
     let ct_est = crate::claude_bridge::estimate_anthropic_count_tokens(&ct_gz);
-    assert!(ct_est >= 1500 && ct_est < 2500, "unexpected gzip count_tokens: {ct_est}");
+    assert!((1500..2500).contains(&ct_est), "unexpected gzip count_tokens: {ct_est}");
 
     // 3. Upstream truncation on non-streaming JSON restore returns 502 (never 200 OK with raw pseudonyms),
     //    AND clean 200 OK SSE omitting usage settles conservative fallback cost, AND post-override model

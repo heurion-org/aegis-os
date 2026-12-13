@@ -20,6 +20,7 @@ fn effective_org(ctx: &AuthContext, explicit_org: Option<&str>) -> String {
     ctx.org_id.clone()
 }
 
+#[allow(clippy::result_large_err)]
 fn require_relay_admin(ctx: &AuthContext) -> Result<(), Response> {
     if (ctx.auth_mode == DaemonAuth::Disabled && ctx.key_scope.is_none())
         || ctx.is_operator

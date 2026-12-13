@@ -126,8 +126,8 @@ impl PaasControlPlane {
     fn org_op_lock(state_file: &Path, org_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         use std::collections::HashMap;
         use std::sync::{Mutex as StdMutex, OnceLock};
-        static LOCKS: OnceLock<StdMutex<HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>> =
-            OnceLock::new();
+        type OrgOpLockMap = HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>;
+        static LOCKS: OnceLock<StdMutex<OrgOpLockMap>> = OnceLock::new();
         let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
         guard

@@ -714,6 +714,7 @@ impl RegistryProxyEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn authorize_git_ro_with_predecoded(
         &self,
         identity: &AgentIdentity,
