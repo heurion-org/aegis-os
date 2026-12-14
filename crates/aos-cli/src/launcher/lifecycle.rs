@@ -563,6 +563,42 @@ pub(super) fn reserve_loopback_port() -> Option<u16> {
         .map(|a| a.port())
 }
 
+/// Antigravity (`agy` >= 1.5.30) starts an in-process language server on `127.0.0.1:0`
+/// and aborts with `listen tcp 127.0.0.1:0: bind: operation not permitted` when Seatbelt
+/// denies loopback binds. The port is ephemeral, so it cannot be pre-allocated like the
+/// hermes/opencode pinned ports. `network-outbound` stays restricted to the egress proxy and
+/// the explicitly allocated ports, so the agent still cannot reach other host loopback services.
+///
+/// CAVEAT (verified on macOS 27): Seatbelt's `(local ip "localhost:…")` filter also admits
+/// `INADDR_ANY` (`0.0.0.0`) binds, and accepted connections are not filtered by remote address.
+/// A listener the agent opens on `0.0.0.0` is therefore reachable from the LAN. This is the
+/// same exposure the allocated dev ports already have, widened here from 2 ports to any port.
+///
+/// Mitigations: (1) well-known service ports are denied in-kernel below (port squatting, e.g.
+/// capturing an OAuth loopback redirect); (2) the parent's `listen_guard` kills any session
+/// process listening on a non-loopback address or a non-ephemeral port.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn macos_agy_loopback_listen_rules(command: &[String]) -> String {
+    if !is_agy_command(command) || aos_core::ablated("net_isolation") {
+        return String::new();
+    }
+    let mut rules = String::from(
+        "\n(allow network-bind (local ip \"localhost:*\"))\n(allow network-inbound (local ip \"localhost:*\"))\n(deny network-bind",
+    );
+    for port in SQUAT_SENSITIVE_PORTS_EXTRA.iter().copied().chain(1..=1023) {
+        rules.push_str(&format!("\n    (local ip \"localhost:{port}\")"));
+    }
+    rules.push_str("\n)\n");
+    rules
+}
+
+/// Well-known local service / OAuth-callback ports above 1023 that an agent must never own.
+const SQUAT_SENSITIVE_PORTS_EXTRA: &[u16] = &[
+    1080, 1433, 1521, 2375, 2376, 3000, 3001, 3306, 4000, 4200, 5000, 5001, 5173, 5432, 5672, 5900,
+    6379, 6443, 7000, 7001, 8000, 8008, 8080, 8081, 8085, 8443, 8787, 8888, 9000, 9090, 9200, 9229,
+    9418, 11211, 11434, 15672, 27017,
+];
+
 #[cfg(target_os = "macos")]
 pub(super) struct ShortTempDir(pub(super) PathBuf);
 
@@ -582,5 +618,58 @@ impl ShortTempDir {
 impl Drop for ShortTempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod agy_loopback_tests {
+    use super::*;
+
+    fn cmd(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn agy_gets_loopback_only_listen_rules() {
+        for c in [cmd(&["agy"]), cmd(&["/Users/x/.local/bin/agy", "-c"])] {
+            let rules = macos_agy_loopback_listen_rules(&c);
+            assert!(
+                rules.contains("(allow network-bind (local ip \"localhost:*\"))"),
+                "{rules}"
+            );
+            assert!(
+                rules.contains("(allow network-inbound (local ip \"localhost:*\"))"),
+                "{rules}"
+            );
+            assert!(!rules.contains("network-outbound"), "{rules}");
+            assert!(
+                !rules.contains("\"*:"),
+                "must not allow non-loopback binds: {rules}"
+            );
+            let deny_at = rules.find("(deny network-bind").expect("deny block");
+            assert!(
+                deny_at > rules.find("(allow network-bind").unwrap(),
+                "deny must follow allow"
+            );
+            for p in [22, 80, 443, 1023, 3000, 5432, 8080, 8085, 11434] {
+                assert!(
+                    rules[deny_at..].contains(&format!("\"localhost:{p}\"")),
+                    "port {p} not denied"
+                );
+            }
+            assert!(!rules[deny_at..].contains("\"localhost:49152\""));
+        }
+    }
+
+    #[test]
+    fn other_agents_get_no_extra_listen_rules() {
+        for c in [
+            cmd(&["claude"]),
+            cmd(&["codex"]),
+            cmd(&["opencode"]),
+            cmd(&["hermes"]),
+        ] {
+            assert_eq!(macos_agy_loopback_listen_rules(&c), "");
+        }
     }
 }

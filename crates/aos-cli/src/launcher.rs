@@ -55,6 +55,8 @@ mod claude_via;
 mod credentials;
 mod egress;
 mod lifecycle;
+#[cfg(target_os = "macos")]
+mod listen_guard;
 pub(crate) mod pty;
 pub(crate) mod pty_hub;
 mod session_ops;
@@ -3112,11 +3114,12 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
             egress_proxy_addr: Some(proxy.clone()),
             host_source_dir: Some(project.to_path_buf()),
             tighten_home_read: true,
-            allowed_loopback_ports,
+            allowed_loopback_ports: allowed_loopback_ports.clone(),
             isolate_loopback_only: true,
         })
         .await?;
     let mut seatbelt = sandbox.confinement_profile();
+    let listen_guard_marker = listen_guard::create_marker(&session_dir)?;
     if !aos_core::ablated("git_guard") {
         seatbelt.push_str(&format!(
             "\n(deny file-write* (subpath \"{}\"))\n",
@@ -3150,6 +3153,7 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
             "(allow network-outbound (remote ip \"localhost:{pinned_port}\"))\n"
         ));
     }
+    seatbelt.push_str(&lifecycle::macos_agy_loopback_listen_rules(command));
     if let Some(ref exe_path) = current_exe {
         seatbelt.push_str(&format!(
             "\n(allow file-read* process-exec (literal \"{}\"))\n",
@@ -3328,6 +3332,23 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
     eprintln!("  broker:  {}", broker.control_endpoint());
     print_mcp_startup_banner(&broker.kernel, &identity.org_id, project).await;
     eprintln!("  warning: macOS v1 uses the shadow as cwd (no path remapping)");
+
+    // Last rule in the profile so no later allow can shadow it; it identifies this session's
+    // processes to the listen guard.
+    seatbelt.push_str(&listen_guard::marker_seatbelt_rule(&listen_guard_marker));
+    let _listen_guard = if aos_core::ablated("net_isolation") {
+        None
+    } else {
+        let mut guard_ports = allowed_loopback_ports.clone();
+        guard_ports.extend([hermes_pinned_port, opencode_pinned_port].into_iter().flatten());
+        Some(listen_guard::spawn(listen_guard::ListenGuardConfig {
+            member_probe: agent_home.clone(),
+            marker: listen_guard_marker.clone(),
+            allowed_ports: guard_ports,
+            audit_path: runtime_dir.join("audit").join("listen_guard.jsonl"),
+            session_id: session_id.clone(),
+        })?)
+    };
 
     let mut args = vec!["-p".to_string(), seatbelt];
     args.extend(exec_command);
