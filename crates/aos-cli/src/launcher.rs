@@ -292,6 +292,7 @@ pub(crate) struct RunEgressOptions {
     pub via: Option<String>,
     pub via_from_env: bool,
     pub model: Option<String>,
+    pub workspace_override: Option<PathBuf>,
 }
 
 pub(super) fn resolve_optional_claude_bridge(
@@ -883,6 +884,178 @@ pub(crate) fn validate_workspace_roots_inner(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InteractiveWorkspaceChoice {
+    UseCurrent(PathBuf),
+    Selected(PathBuf),
+    Cancelled,
+}
+
+fn format_workspace_validation_notice(err: &anyhow::Error) -> String {
+    let raw = err.to_string();
+    let msg = raw.strip_prefix("aos run: ").unwrap_or(&raw);
+    if let Some(trimmed) = msg.strip_suffix(" Choose a project directory.") {
+        return trimmed.to_string();
+    }
+    if let Some(trimmed) = msg.strip_suffix("; choose a project directory") {
+        return format!("{trimmed}.");
+    }
+    msg.to_string()
+}
+
+pub(super) fn resolve_user_workspace_input(
+    raw: &str,
+    base_dir: &Path,
+    host_home: &Path,
+) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unquoted = if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let unquoted = unquoted.trim();
+    if unquoted.is_empty() {
+        return None;
+    }
+    let expanded = if unquoted == "~" {
+        host_home.to_path_buf()
+    } else if let Some(rest) = unquoted
+        .strip_prefix("~/")
+        .or_else(|| cfg!(windows).then(|| unquoted.strip_prefix("~\\")).flatten())
+    {
+        host_home.join(rest)
+    } else {
+        PathBuf::from(unquoted)
+    };
+    if expanded.is_absolute() {
+        Some(expanded)
+    } else {
+        Some(base_dir.join(expanded))
+    }
+}
+
+pub(super) fn prompt_workspace_interactively_with_io<R: std::io::BufRead, W: std::io::Write>(
+    initial_workspace: &Path,
+    initial_reason: &str,
+    host_home: &Path,
+    runtime_dir: &Path,
+    allow_large: bool,
+    reader: &mut R,
+    writer: &mut W,
+) -> anyhow::Result<InteractiveWorkspaceChoice> {
+    writeln!(writer, "Notice: {initial_reason}")?;
+    let mut first_prompt = true;
+    loop {
+        if first_prompt {
+            write!(
+                writer,
+                "Enter a project directory (supports ~ and relative paths; leave blank to cancel): "
+            )?;
+            first_prompt = false;
+        } else {
+            write!(writer, "Project directory (leave blank to cancel): ")?;
+        }
+        writer.flush()?;
+
+        let mut line = String::new();
+        let bytes = reader.read_line(&mut line)?;
+        if bytes == 0 {
+            writeln!(writer)?;
+            writeln!(
+                writer,
+                "Cancelled. Run inside a project directory or pass `aegis-os --workspace <dir> run -- ...`."
+            )?;
+            return Ok(InteractiveWorkspaceChoice::Cancelled);
+        }
+        let Some(candidate) = resolve_user_workspace_input(&line, initial_workspace, host_home)
+        else {
+            writeln!(
+                writer,
+                "Cancelled. Run inside a project directory or pass `aegis-os --workspace <dir> run -- ...`."
+            )?;
+            return Ok(InteractiveWorkspaceChoice::Cancelled);
+        };
+        let canonical = match std::fs::canonicalize(&candidate) {
+            Ok(path) => path,
+            Err(e) => {
+                writeln!(writer, "  Cannot access '{}': {e}", candidate.display())?;
+                continue;
+            }
+        };
+        if !canonical.is_dir() {
+            writeln!(writer, "  '{}' is not a directory.", canonical.display())?;
+            continue;
+        }
+        if let Err(err) =
+            validate_workspace_roots_inner(&canonical, host_home, runtime_dir, allow_large)
+        {
+            writeln!(writer, "  {}", format_workspace_validation_notice(&err))?;
+            continue;
+        }
+        writeln!(writer, "Using workspace: {}", canonical.display())?;
+        return Ok(InteractiveWorkspaceChoice::Selected(canonical));
+    }
+}
+
+pub(crate) fn resolve_interactive_run_workspace(
+    workspace: &Path,
+    runtime_dir: &Path,
+    enforcement: &str,
+    detach: bool,
+    internal_detached_host: bool,
+    command: &[String],
+) -> anyhow::Result<InteractiveWorkspaceChoice> {
+    if internal_detached_host
+        || detach
+        || enforcement.eq_ignore_ascii_case("unsandboxed")
+        || command.is_empty()
+        || command[0].trim().is_empty()
+        || std::env::var_os("AOS_SESSION_ID").is_some()
+        || std::env::var("AOS_CONTROL_SOCKET").is_ok_and(|s| !s.trim().is_empty())
+        || classify_host_lifecycle_subcommand(command).is_some()
+        || classify_pure_info_subcommand(command).is_some()
+        || !std::io::stdin().is_terminal()
+        || !std::io::stderr().is_terminal()
+    {
+        return Ok(InteractiveWorkspaceChoice::UseCurrent(
+            workspace.to_path_buf(),
+        ));
+    }
+    let Ok(canonical) = std::fs::canonicalize(workspace) else {
+        return Ok(InteractiveWorkspaceChoice::UseCurrent(
+            workspace.to_path_buf(),
+        ));
+    };
+    if !canonical.is_dir() {
+        return Ok(InteractiveWorkspaceChoice::UseCurrent(
+            workspace.to_path_buf(),
+        ));
+    }
+    let host_home = host_home()?;
+    if let Err(err) = validate_workspace_roots(&canonical, &host_home, runtime_dir) {
+        let stdin = std::io::stdin();
+        let mut stdin_lock = stdin.lock();
+        let mut stderr = std::io::stderr();
+        return prompt_workspace_interactively_with_io(
+            &canonical,
+            &format_workspace_validation_notice(&err),
+            &host_home,
+            runtime_dir,
+            allow_large_workspace_override() || allow_umbrella_workspace_override(),
+            &mut stdin_lock,
+            &mut stderr,
+        );
+    }
+    Ok(InteractiveWorkspaceChoice::UseCurrent(canonical))
+}
+
 pub(crate) fn preflight_cow_workspace(project: &Path, runtime_dir: &Path) -> anyhow::Result<()> {
     preflight_cow_workspace_with_limits(
         project,
@@ -1313,7 +1486,8 @@ pub(crate) async fn run_with_options(
     egress_opts: &RunEgressOptions,
 ) -> anyhow::Result<i32> {
     if egress_opts.detach && !egress_opts.internal_detached_host {
-        return spawn_detached_run_host(runtime_dir).await;
+        return spawn_detached_run_host(runtime_dir, egress_opts.workspace_override.as_deref())
+            .await;
     }
     if !egress_opts.internal_detached_host
         && !egress_opts.isolated
@@ -1323,7 +1497,11 @@ pub(crate) async fn run_with_options(
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
     {
-        return run_interactive_pty_via_detached_host(runtime_dir).await;
+        return run_interactive_pty_via_detached_host(
+            runtime_dir,
+            egress_opts.workspace_override.as_deref(),
+        )
+        .await;
     }
     let host_home = host_home()?;
     run_inner(RunInnerParams {
@@ -1340,14 +1518,30 @@ pub(crate) async fn run_with_options(
     .await
 }
 
-fn build_detached_host_args(session_id: &str) -> Vec<std::ffi::OsString> {
+pub(super) fn build_detached_host_args_from_iter<I>(
+    args: I,
+    session_id: &str,
+    workspace_override: Option<&Path>,
+) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
     let mut child_args: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(ws) = workspace_override {
+        child_args.push("--workspace".into());
+        child_args.push(ws.as_os_str().to_os_string());
+    }
     let mut inserted_internal = false;
     let mut after_double_dash = false;
     let mut skip_next_session_id = false;
-    for arg in std::env::args_os().skip(1) {
+    let mut skip_next_workspace = false;
+    for arg in args {
         if skip_next_session_id {
             skip_next_session_id = false;
+            continue;
+        }
+        if skip_next_workspace {
+            skip_next_workspace = false;
             continue;
         }
         if !after_double_dash && arg == "--" {
@@ -1360,6 +1554,15 @@ fn build_detached_host_args(session_id: &str) -> Vec<std::ffi::OsString> {
             after_double_dash = true;
             child_args.push(arg);
             continue;
+        }
+        if !after_double_dash && workspace_override.is_some() {
+            if arg == "--workspace" {
+                skip_next_workspace = true;
+                continue;
+            }
+            if arg.as_encoded_bytes().starts_with(b"--workspace=") {
+                continue;
+            }
         }
         if !after_double_dash && arg == "--detach" {
             continue;
@@ -1381,12 +1584,20 @@ fn build_detached_host_args(session_id: &str) -> Vec<std::ffi::OsString> {
     child_args
 }
 
+fn build_detached_host_args(
+    session_id: &str,
+    workspace_override: Option<&Path>,
+) -> Vec<std::ffi::OsString> {
+    build_detached_host_args_from_iter(std::env::args_os().skip(1), session_id, workspace_override)
+}
+
 fn spawn_detached_host_process(
     runtime_dir: &Path,
     session_id: &str,
+    workspace_override: Option<&Path>,
 ) -> anyhow::Result<(std::process::Child, PathBuf)> {
     let exe = std::env::current_exe().context("locating current aegis-os executable")?;
-    let child_args = build_detached_host_args(session_id);
+    let child_args = build_detached_host_args(session_id, workspace_override);
 
     let logs_dir = runtime_dir.join("logs");
     std::fs::create_dir_all(&logs_dir)?;
@@ -1415,9 +1626,13 @@ fn spawn_detached_host_process(
     Ok((child, log_path))
 }
 
-async fn spawn_detached_run_host(runtime_dir: &Path) -> anyhow::Result<i32> {
+async fn spawn_detached_run_host(
+    runtime_dir: &Path,
+    workspace_override: Option<&Path>,
+) -> anyhow::Result<i32> {
     let session_id = format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let (mut child, log_path) = spawn_detached_host_process(runtime_dir, &session_id)?;
+    let (mut child, log_path) =
+        spawn_detached_host_process(runtime_dir, &session_id, workspace_override)?;
 
     if let Ok(Some(status)) = child.try_wait() {
         let log_tail = std::fs::read_to_string(&log_path).unwrap_or_default();
@@ -1462,9 +1677,13 @@ fn flush_log_tail_to_stderr(log_path: &Path, offset: &mut u64) {
     }
 }
 
-async fn run_interactive_pty_via_detached_host(runtime_dir: &Path) -> anyhow::Result<i32> {
+async fn run_interactive_pty_via_detached_host(
+    runtime_dir: &Path,
+    workspace_override: Option<&Path>,
+) -> anyhow::Result<i32> {
     let session_id = format!("ses_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let (mut child, log_path) = spawn_detached_host_process(runtime_dir, &session_id)?;
+    let (mut child, log_path) =
+        spawn_detached_host_process(runtime_dir, &session_id, workspace_override)?;
     let sock_path = runtime_dir.join("sessions").join(&session_id).join("pty.sock");
     let mut log_offset = 0u64;
 

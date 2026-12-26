@@ -3351,6 +3351,235 @@ env = { SECRET_KEY = "tok_inline_secret" }
     }
 
     #[test]
+    fn resolve_user_workspace_input_handles_tilde_relative_quotes_and_empty() {
+        let base = Path::new("/base/dir");
+        let home = Path::new("/home/alice");
+
+        assert_eq!(resolve_user_workspace_input("", base, home), None);
+        assert_eq!(resolve_user_workspace_input("   ", base, home), None);
+        assert_eq!(resolve_user_workspace_input("''", base, home), None);
+        assert_eq!(resolve_user_workspace_input("\"\"", base, home), None);
+        assert_eq!(
+            resolve_user_workspace_input("~", base, home),
+            Some(home.to_path_buf())
+        );
+        assert_eq!(
+            resolve_user_workspace_input("~/proj/app", base, home),
+            Some(home.join("proj/app"))
+        );
+        assert_eq!(
+            resolve_user_workspace_input("proj/app", base, home),
+            Some(base.join("proj/app"))
+        );
+        assert_eq!(
+            resolve_user_workspace_input("'/tmp/my app'", base, home),
+            Some(PathBuf::from("/tmp/my app"))
+        );
+        assert_eq!(
+            resolve_user_workspace_input("\"~/my app\"", base, home),
+            Some(home.join("my app"))
+        );
+    }
+
+    #[test]
+    fn prompt_workspace_interactively_retries_invalid_inputs_and_selects_valid_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let rt = tmp.path().join("rt");
+        let valid_app = home.join("work/app");
+        let note_file = home.join("note.txt");
+        let multi = home.join("multi");
+        std::fs::create_dir_all(&valid_app).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::write(&note_file, "hello").unwrap();
+        std::fs::create_dir_all(multi.join("repo-a/.git")).unwrap();
+        std::fs::create_dir_all(multi.join("repo-b/.git")).unwrap();
+        let canonical_app = std::fs::canonicalize(&valid_app).unwrap();
+        let canonical_home = std::fs::canonicalize(&home).unwrap();
+
+        let initial_err = validate_workspace_roots_inner(&canonical_home, &canonical_home, &rt, false)
+            .expect_err("home must fail validation");
+        let reason = format_workspace_validation_notice(&initial_err);
+
+        let scripted = "does-not-exist\nnote.txt\n~\nmulti\n~/work/app\n";
+        let mut reader = std::io::Cursor::new(scripted.as_bytes());
+        let mut out = Vec::new();
+        let choice = prompt_workspace_interactively_with_io(
+            &canonical_home,
+            &reason,
+            &canonical_home,
+            &rt,
+            false,
+            &mut reader,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(choice, InteractiveWorkspaceChoice::Selected(canonical_app.clone()));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Notice:"), "{text}");
+        assert!(!text.contains("Choose a project directory."), "{text}");
+        assert!(text.contains("Cannot access"), "{text}");
+        assert!(text.contains("is not a directory"), "{text}");
+        assert!(text.contains("is the user home or an ancestor of it"), "{text}");
+        assert!(text.contains("multi-repo"), "{text}");
+        assert!(text.contains("Using workspace:"), "{text}");
+
+        // Relative path selection from initial workspace.
+        let mut rel_reader = std::io::Cursor::new(b"work/app\n");
+        let mut rel_out = Vec::new();
+        let rel_choice = prompt_workspace_interactively_with_io(
+            &canonical_home,
+            &reason,
+            &canonical_home,
+            &rt,
+            false,
+            &mut rel_reader,
+            &mut rel_out,
+        )
+        .unwrap();
+        assert_eq!(rel_choice, InteractiveWorkspaceChoice::Selected(canonical_app));
+    }
+
+    #[test]
+    fn prompt_workspace_interactively_cancels_on_blank_line_and_eof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let rt = tmp.path().join("rt");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+
+        let mut blank_reader = std::io::Cursor::new(b"\n");
+        let mut blank_out = Vec::new();
+        let blank_choice = prompt_workspace_interactively_with_io(
+            &home,
+            "workspace is home",
+            &home,
+            &rt,
+            false,
+            &mut blank_reader,
+            &mut blank_out,
+        )
+        .unwrap();
+        assert_eq!(blank_choice, InteractiveWorkspaceChoice::Cancelled);
+        let blank_text = String::from_utf8(blank_out).unwrap();
+        assert!(blank_text.contains("Cancelled"), "{blank_text}");
+
+        let mut eof_reader = std::io::Cursor::new(b"");
+        let mut eof_out = Vec::new();
+        let eof_choice = prompt_workspace_interactively_with_io(
+            &home,
+            "workspace is home",
+            &home,
+            &rt,
+            false,
+            &mut eof_reader,
+            &mut eof_out,
+        )
+        .unwrap();
+        assert_eq!(eof_choice, InteractiveWorkspaceChoice::Cancelled);
+        let eof_text = String::from_utf8(eof_out).unwrap();
+        assert!(eof_text.contains("Cancelled"), "{eof_text}");
+    }
+
+    #[test]
+    fn build_detached_host_args_overrides_workspace_and_preserves_agent_args() {
+        let raw_args = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+
+        let unchanged = build_detached_host_args_from_iter(
+            raw_args(&["run", "--", "agy", "--workspace", "agent-flag"]),
+            "ses_1",
+            None,
+        );
+        assert_eq!(
+            unchanged,
+            raw_args(&[
+                "run",
+                "--internal-detached-host",
+                "--internal-session-id",
+                "ses_1",
+                "--",
+                "agy",
+                "--workspace",
+                "agent-flag",
+            ])
+        );
+
+        let overridden = build_detached_host_args_from_iter(
+            raw_args(&[
+                "--workspace",
+                "/home/jz",
+                "run",
+                "--workspace=/home/jz",
+                "--workspace",
+                "/home/jz",
+                "--detach",
+                "--",
+                "agy",
+                "--workspace",
+                "agent-flag",
+            ]),
+            "ses_1",
+            Some(Path::new("/proj/app")),
+        );
+        assert_eq!(
+            overridden,
+            raw_args(&[
+                "--workspace",
+                "/proj/app",
+                "run",
+                "--internal-detached-host",
+                "--internal-session-id",
+                "ses_1",
+                "--",
+                "agy",
+                "--workspace",
+                "agent-flag",
+            ])
+        );
+    }
+
+    #[test]
+    fn resolve_interactive_run_workspace_skips_prompt_for_non_interactive_and_bypass_cases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let rt = tmp.path().join("rt");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+
+        let cases = [
+            ("unsandboxed", false, false, vec!["agy".to_string()]),
+            ("enforced", true, false, vec!["agy".to_string()]),
+            ("enforced", false, true, vec!["agy".to_string()]),
+            (
+                "enforced",
+                false,
+                false,
+                vec!["agy".to_string(), "--version".to_string()],
+            ),
+            (
+                "enforced",
+                false,
+                false,
+                vec!["claude".to_string(), "update".to_string()],
+            ),
+        ];
+        for (enforcement, detach, internal_detached_host, cmd) in cases {
+            let res = resolve_interactive_run_workspace(
+                &home,
+                &rt,
+                enforcement,
+                detach,
+                internal_detached_host,
+                &cmd,
+            )
+            .unwrap();
+            assert_eq!(res, InteractiveWorkspaceChoice::UseCurrent(home.clone()));
+        }
+    }
+
+    #[test]
     fn preflight_cow_workspace_rejects_oversized_non_reflink_tree_and_allows_override() {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("proj");

@@ -785,6 +785,42 @@ async fn main() -> anyhow::Result<()> {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             });
+            let (run_workspace, run_identity, workspace_override) =
+                match launcher::resolve_interactive_run_workspace(
+                    &workspace,
+                    &runtime_dir,
+                    &enforcement,
+                    detach,
+                    internal_detached_host,
+                    &cmd,
+                )? {
+                    launcher::InteractiveWorkspaceChoice::Cancelled => {
+                        std::process::exit(130);
+                    }
+                    launcher::InteractiveWorkspaceChoice::UseCurrent(_) => {
+                        (workspace.clone(), identity.clone(), None)
+                    }
+                    launcher::InteractiveWorkspaceChoice::Selected(selected) => {
+                        let (re_identity, re_org_info) = resolve_identity_with_org_info(
+                            &cli.org,
+                            &cli.agent,
+                            &cli.client,
+                            &cli.role,
+                            &selected,
+                            &runtime_dir,
+                        );
+                        if let Some(ref info) = re_org_info {
+                            if let Some(ref untrusted_path) = info.untrusted_project_toml {
+                                eprintln!(
+                                    "aegis-os: ignoring untrusted {} (set `trust_project_org = true` in {} or `AOS_TRUST_PROJECT_ORG=1` to use repo org_id)",
+                                    untrusted_path.display(),
+                                    info.host_config_path.display()
+                                );
+                            }
+                        }
+                        (selected.clone(), re_identity, Some(selected))
+                    }
+                };
             let egress_opts = launcher::RunEgressOptions {
                 dlp_mode,
                 dlp_config,
@@ -808,10 +844,11 @@ async fn main() -> anyhow::Result<()> {
                 via,
                 via_from_env,
                 model,
+                workspace_override,
             };
             let code = launcher::run_with_options(
-                &workspace,
-                &identity,
+                &run_workspace,
+                &run_identity,
                 &runtime_dir,
                 &mode,
                 &profile,
