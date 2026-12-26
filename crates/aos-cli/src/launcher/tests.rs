@@ -3580,6 +3580,15 @@ env = { SECRET_KEY = "tok_inline_secret" }
     }
 
     #[test]
+    fn should_use_pty_runner_enables_pty_for_share_even_without_tty() {
+        assert!(!should_use_pty_runner(false, false, false, false));
+        assert!(!should_use_pty_runner(false, false, true, false));
+        assert!(should_use_pty_runner(false, false, true, true));
+        assert!(should_use_pty_runner(true, false, false, false));
+        assert!(should_use_pty_runner(false, true, false, false));
+    }
+
+    #[test]
     fn preflight_cow_workspace_rejects_oversized_non_reflink_tree_and_allows_override() {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("proj");

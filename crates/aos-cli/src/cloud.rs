@@ -61,7 +61,7 @@ pub async fn handle_cloud_command(
             let resolved_key = match api_key {
                 Some(k) if !k.trim().is_empty() => k.trim().to_string(),
                 _ => {
-                    let resp = cloud_http_json(
+                    let resp = cloud_http_json_checked(
                         "POST",
                         &clean_ep,
                         "/v1/tenants/keys",
@@ -147,7 +147,7 @@ pub async fn handle_cloud_command(
             let resolved_key = match api_key.or_else(|| store.auth.as_ref().map(|a| a.api_key.clone())) {
                 Some(k) if !k.trim().is_empty() => k,
                 _ => {
-                    let key_resp = cloud_http_json(
+                    let key_resp = cloud_http_json_checked(
                         "POST",
                         &clean_ep,
                         "/v1/tenants/keys",
@@ -332,7 +332,7 @@ pub async fn handle_cloud_command(
             let target_agent = agent
                 .filter(|a| a != "auto" && !a.trim().is_empty())
                 .unwrap_or_else(|| binding.default_agent_id.clone());
-            let resp = cloud_http_json(
+            let resp = cloud_http_json_checked(
                 "POST",
                 &binding.endpoint,
                 "/v1/workspaces/diff",
@@ -396,7 +396,7 @@ pub async fn handle_cloud_command(
             let target_agent = agent
                 .filter(|a| a != "auto" && !a.trim().is_empty())
                 .unwrap_or_else(|| binding.default_agent_id.clone());
-            let resp = cloud_http_json(
+            let resp = cloud_http_json_checked(
                 "POST",
                 &binding.endpoint,
                 "/v1/workspaces/diff",
@@ -444,7 +444,7 @@ pub async fn handle_cloud_command(
                 .map(|b| b.api_key.as_str())
                 .or_else(|| store.auth.as_ref().map(|a| a.api_key.as_str()));
 
-            let status = cloud_http_json(
+            let status = cloud_http_json_checked(
                 "GET",
                 &ep,
                 &format!("/v1/status?org_id={}", identity.org_id),
@@ -546,14 +546,14 @@ pub async fn handle_cloud_command(
             });
 
             let resp = if let Ok(operator_token) = operator_token_from(std::env::var("AOS_ADMIN_SECRET").ok()) {
-                cloud_http_json("POST", &ep, "/v1/approvals/decide", Some(&operator_token), &[], Some(&body)).await?
+                cloud_http_json_checked("POST", &ep, "/v1/approvals/decide", Some(&operator_token), &[], Some(&body)).await?
             } else {
                 let key = key.context("Not logged in to Aegis Cloud (`aegis-os cloud login`)")?;
                 // Show what is being approved before asking for the code.
                 let status = match status_opt {
                     Some(s) => s,
                     None => {
-                        cloud_http_json(
+                        cloud_http_json_checked(
                             "GET",
                             &ep,
                             &format!("/v1/status?org_id={}", identity.org_id),
@@ -580,7 +580,7 @@ pub async fn handle_cloud_command(
                     None => prompt_approver_code()?,
                 };
                 body["totp"] = json!(code);
-                cloud_http_json("POST", &ep, "/v1/approvals/decide", Some(&key), &[], Some(&body)).await?
+                cloud_http_json_checked("POST", &ep, "/v1/approvals/decide", Some(&key), &[], Some(&body)).await?
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -591,7 +591,7 @@ pub async fn handle_cloud_command(
                 .or_else(|| store.auth.as_ref().map(|a| a.endpoint.clone()))
                 .unwrap_or_else(|| "https://heurion.org".to_string());
             let path = if force { "/v1/orgs?force=true" } else { "/v1/orgs" };
-            let resp = cloud_http_json(
+            let resp = cloud_http_json_checked(
                 "DELETE",
                 &ep,
                 path,
@@ -616,9 +616,9 @@ pub async fn handle_cloud_command(
                 .or_else(|| store.auth.as_ref().map(|a| a.api_key.clone()))
                 .context("Not logged in to Aegis Cloud (`aegis-os cloud login`)")?;
             let resp = match action {
-                ApproverAction::Status => cloud_http_json("GET", &ep, "/v1/approver", Some(&key), &[], None).await?,
+                ApproverAction::Status => cloud_http_json_checked("GET", &ep, "/v1/approver", Some(&key), &[], None).await?,
                 ApproverAction::Enroll { email } => {
-                    let resp = cloud_http_json(
+                    let resp = cloud_http_json_checked(
                         "POST",
                         &ep,
                         "/v1/approver/email",
@@ -627,10 +627,8 @@ pub async fn handle_cloud_command(
                         Some(&json!({ "email": email })),
                     )
                     .await?;
-                    if resp.get("error").is_none() {
-                        eprintln!("Check {email}: open the link in a browser within 30 minutes to add your authenticator app.");
-                    }
-                                        resp
+                    eprintln!("Check {email}: open the link in a browser within 30 minutes to add your authenticator app.");
+                    resp
                 }
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -649,7 +647,7 @@ pub async fn handle_cloud_command(
                     binding.org_id, binding.workspace_id
                 )
             });
-            let resp = cloud_http_json(
+            let resp = cloud_http_json_checked(
                 "POST",
                 &binding.endpoint,
                 "/v1/workspaces/pr",
@@ -679,7 +677,7 @@ pub async fn handle_cloud_command(
                 .map(|b| b.api_key.as_str())
                 .or_else(|| store.auth.as_ref().map(|a| a.api_key.as_str()));
 
-            let resp = cloud_http_json(
+            let resp = cloud_http_json_checked(
                 "POST",
                 &ep,
                 "/v1/tenants/plan",
@@ -715,7 +713,7 @@ pub async fn handle_cloud_command(
                 let Some(token) = claim_token.or_else(|| store.pending_claim_token.clone()) else {
                     bail!("No claim token found: run `aegis-os cloud subscribe` to start the checkout (it saves the token), or pass --claim-token");
                 };
-                let resp = cloud_http_json(
+                let resp = cloud_http_json_checked(
                     "POST",
                     &ep,
                     "/v1/billing/claim",
@@ -866,7 +864,7 @@ pub async fn handle_cloud_command(
                 .or_else(|| store.auth.as_ref().map(|a| a.api_key.as_str()));
 
             if let Some(label) = create {
-                let resp = cloud_http_json(
+                let resp = cloud_http_json_checked(
                     "POST",
                     &ep,
                     "/v1/tenants/keys",
@@ -882,7 +880,7 @@ pub async fn handle_cloud_command(
                 .await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
-                let status = cloud_http_json(
+                let status = cloud_http_json_checked(
                     "GET",
                     &ep,
                     &format!("/v1/status?org_id={}", identity.org_id),
@@ -905,7 +903,7 @@ pub async fn handle_cloud_command(
             let binding = resolve_active_cloud_binding(runtime_dir, &canon).context(
                 "Current directory is not bound to Aegis Cloud (run `aegis-os cloud up` first)",
             )?;
-            let resp = cloud_http_json(
+            let resp = cloud_http_json_checked(
                 "POST",
                 &binding.endpoint,
                 "/v1/workspaces/hibernate",
@@ -924,7 +922,7 @@ pub async fn handle_cloud_command(
             let binding = resolve_active_cloud_binding(runtime_dir, &canon).context(
                 "Current directory is not bound to Aegis Cloud (run `aegis-os cloud up` first)",
             )?;
-            let resp = cloud_http_json(
+            let resp = cloud_http_json_checked(
                 "POST",
                 &binding.endpoint,
                 "/v1/workspaces/wake",
@@ -2451,6 +2449,111 @@ mod tests {
         assert_eq!(
             saved_after_force.files.get("conflict.rs").map(String::as_str),
             Some(compute_sha256_hex(b"pub fn x() -> i32 { 99 }\n").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_approve_returns_err_when_server_rejects_with_json_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let local_repo = temp.path().join("approve_err_repo");
+        let local_rt = temp.path().join("local_rt");
+        let cloud_rt = temp.path().join("cloud_rt");
+        let cloud_default_ws = temp.path().join("cloud_default_ws");
+
+        tokio::fs::create_dir_all(&local_repo).await.unwrap();
+        tokio::fs::create_dir_all(&cloud_default_ws).await.unwrap();
+        tokio::fs::write(local_repo.join("lib.rs"), "pub fn v() -> i32 { 1 }\n")
+            .await
+            .unwrap();
+
+        let cloud_kernel = Arc::new(AegisRuntimeKernel::new(&cloud_rt).await.unwrap());
+        let cloud_addr = start_test_cloud_daemon(cloud_kernel, cloud_default_ws).await;
+        let endpoint = format!("http://{cloud_addr}");
+        let identity = AgentIdentity::new("approve_err_org", "agy-agent", "Lead Agent");
+
+        handle_cloud_command(
+            CloudAction::Up {
+                endpoint: Some(endpoint),
+                api_key: None,
+                workspace_id: Some("ws-err-1".to_string()),
+                agents: "agy-agent".to_string(),
+            },
+            &identity,
+            &local_repo,
+            &local_rt,
+        )
+        .await
+        .unwrap();
+        let binding = resolve_active_cloud_binding(&local_rt, &local_repo).unwrap();
+
+        let rpc_edit = cloud_http_json_checked(
+            "POST",
+            &binding.endpoint,
+            "/v1/mcp",
+            Some(&binding.api_key),
+            &[
+                ("X-Aegis-Org", &binding.org_id),
+                ("X-Aegis-Agent", &identity.agent_id),
+                ("X-Aegis-Workspace", &binding.workspace_id),
+            ],
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "fs_edit",
+                    "arguments": {
+                        "path": "lib.rs",
+                        "target": "pub fn v() -> i32 { 1 }",
+                        "replacement": "pub fn v() -> i32 { 2 }"
+                    }
+                }
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rpc_edit["result"]["isError"], Value::Null);
+
+        let commit_ask = cloud_http_json_checked(
+            "POST",
+            &binding.endpoint,
+            "/v1/mcp",
+            Some(&binding.api_key),
+            &[
+                ("X-Aegis-Org", &binding.org_id),
+                ("X-Aegis-Agent", &identity.agent_id),
+                ("X-Aegis-Workspace", &binding.workspace_id),
+            ],
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "workspace_commit", "arguments": {} }
+            })),
+        )
+        .await
+        .unwrap();
+        let esc_id = extract_escalation_id_from_rpc(&commit_ask)
+            .expect("Expected approval_required with escalation_id");
+
+        let err = handle_cloud_command(
+            CloudAction::Approve {
+                escalation_id: Some(esc_id),
+                grant_lease: true,
+                ttl_secs: 60,
+                deny: false,
+                code: Some("000000".to_string()),
+                web: false,
+            },
+            &identity,
+            &local_repo,
+            &local_rt,
+        )
+        .await
+        .expect_err("Expected cloud approve to fail when no approver is enrolled");
+        assert!(
+            err.to_string().contains("No approver enrolled"),
+            "unexpected error: {err}"
         );
     }
 }

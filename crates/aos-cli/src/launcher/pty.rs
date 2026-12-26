@@ -406,7 +406,8 @@ pub(super) async fn run_pty_command(
     };
 
     let mut local_attached = !share_opts.headless_detached;
-    let mut raw_guard = if local_attached {
+    let stdin_is_tty = std::io::stdin().is_terminal();
+    let mut raw_guard = if local_attached && stdin_is_tty {
         Some(RawTerminalGuard::enter(libc::STDIN_FILENO))
     } else {
         None
@@ -421,10 +422,13 @@ pub(super) async fn run_pty_command(
     }
     let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
     let (detach_tx, mut detach_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut detach_enabled = local_attached && stdin_is_tty;
+    let mut stdin_open = local_attached && stdin_is_tty;
 
-    if local_attached {
+    if local_attached && stdin_is_tty {
         spawn_stdin_reader(in_tx, detach_tx);
     } else {
+        drop(in_tx);
         drop(detach_tx);
     }
 
@@ -439,13 +443,16 @@ pub(super) async fn run_pty_command(
             res = &mut wait_handle => {
                 break res??;
             }
-            _ = &mut detach_rx, if local_attached => {
-                local_attached = false;
-                drop(raw_guard.take());
-                eprintln!(
-                    "\r\n[Aegis local terminal detached; session '{}' continues running — reattach with `aegis-os attach {}`]",
-                    share_opts.session_id, share_opts.session_id
-                );
+            res = &mut detach_rx, if local_attached && detach_enabled => {
+                detach_enabled = false;
+                if res.is_ok() {
+                    local_attached = false;
+                    drop(raw_guard.take());
+                    eprintln!(
+                        "\r\n[Aegis local terminal detached; session '{}' continues running — reattach with `aegis-os attach {}`]",
+                        share_opts.session_id, share_opts.session_id
+                    );
+                }
             }
             chunk = out_rx.recv(), if local_attached => {
                 match chunk {
@@ -463,8 +470,15 @@ pub(super) async fn run_pty_command(
                     }
                 }
             }
-            Some(bytes) = in_rx.recv(), if local_attached => {
-                let _ = hub.send_input(bytes).await;
+            maybe_bytes = in_rx.recv(), if local_attached && stdin_open => {
+                match maybe_bytes {
+                    Some(bytes) => {
+                        let _ = hub.send_input(bytes).await;
+                    }
+                    None => {
+                        stdin_open = false;
+                    }
+                }
             }
             signal = tokio::signal::ctrl_c(), if local_attached => {
                 if signal.is_err() {
@@ -474,7 +488,7 @@ pub(super) async fn run_pty_command(
                 first_interrupt = false;
                 hub.signal_sync(sig);
             }
-            _ = sigwinch.recv(), if local_attached => {
+            _ = sigwinch.recv(), if local_attached && stdin_is_tty => {
                 hub.resize_sync(terminal_size());
             }
             _ = sigterm.recv() => {

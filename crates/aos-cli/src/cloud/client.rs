@@ -87,7 +87,6 @@ pub(crate) fn cloud_ws_url(endpoint: &str, ws_path: &str) -> anyhow::Result<Stri
     Ok(format!("{}{}", ws_base.trim_end_matches('/'), path))
 }
 
-#[cfg(any(feature = "desktop-daemon", feature = "relay"))]
 pub(crate) async fn cloud_http_json_checked(
     method: &str,
     endpoint: &str,

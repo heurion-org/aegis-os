@@ -2507,10 +2507,14 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
     }
 
     // Real terminals get a PTY so TUI clients keep raw mode, mouse input and window resizing.
-    // Pipes / CI keep the inherited-stdio path to avoid injecting terminal control sequences.
-    if egress_opts.internal_detached_host
-        || (std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
-    {
+    // `--share` also needs the PTY hub so remote E2EE relay clients can attach even when stdout/stdin are piped.
+    // Pipes / CI without `--share` keep the inherited-stdio path to avoid injecting terminal control sequences.
+    if should_use_pty_runner(
+        egress_opts.internal_detached_host,
+        egress_opts.share,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    ) {
         let mut args = plan.linux_args();
         // `run_pty_command` allocates a dedicated PTY pair (`openpty`) and calls `setsid()` +
         // `TIOCSCTTY` on the child's slave fd, which already isolates the host terminal from
@@ -3586,9 +3590,12 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
         telemetry: Some(&exit_telemetry),
         exit_code_on_changes: egress_opts.exit_code_on_changes,
     };
-    if egress_opts.internal_detached_host
-        || (std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
-    {
+    if should_use_pty_runner(
+        egress_opts.internal_detached_host,
+        egress_opts.share,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    ) {
         let project_name = project
             .file_name()
             .and_then(|s| s.to_str())
@@ -3607,6 +3614,15 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
     } else {
         run_plain_command(launch_ctx).await
     }
+}
+
+pub(super) fn should_use_pty_runner(
+    internal_detached_host: bool,
+    share: bool,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+) -> bool {
+    internal_detached_host || share || (stdin_is_tty && stdout_is_tty)
 }
 
 #[cfg(test)]
