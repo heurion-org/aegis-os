@@ -349,7 +349,12 @@ pub(crate) fn resolve_identity_with_org_info(
             if !env_agent.trim().is_empty() {
                 env_agent.trim().to_string()
             } else {
-                aos_core::session::resolve_session_agent_id(runtime_dir, client).unwrap_or_else(
+                aos_core::session::resolve_session_agent_id_for_workspace(
+                    runtime_dir,
+                    client,
+                    canonical_workspace,
+                )
+                .unwrap_or_else(
                     || match client {
                         "agy" => "agy-agent".to_string(),
                         "claude" => "claude-code".to_string(),
@@ -359,7 +364,12 @@ pub(crate) fn resolve_identity_with_org_info(
                 )
             }
         } else {
-            aos_core::session::resolve_session_agent_id(runtime_dir, client).unwrap_or_else(|| {
+            aos_core::session::resolve_session_agent_id_for_workspace(
+                runtime_dir,
+                client,
+                canonical_workspace,
+            )
+            .unwrap_or_else(|| {
                 match client {
                     "agy" => "agy-agent".to_string(),
                     "claude" => "claude-code".to_string(),

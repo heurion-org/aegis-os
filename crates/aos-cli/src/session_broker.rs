@@ -319,6 +319,27 @@ impl SessionBroker {
 
         let kernel = Arc::new(AegisRuntimeKernel::new(runtime_dir).await?);
 
+        // Register this live broker session on the workstation IPC bus with real PID and
+        // workspace_root so concurrent cross-repo sessions can discover and message each other.
+        {
+            let broker_pid = std::process::id();
+            let broker_start = aos_core::session::proc_info(broker_pid).map(|p| p.start_time);
+            let _ = kernel
+                .ipc
+                .register_peer(&identity, vec!["*".to_string()])
+                .await;
+            let _ = kernel
+                .ipc
+                .update_peer_metadata(
+                    &identity,
+                    Some(identity.role.clone()),
+                    Some(broker_pid),
+                    broker_start,
+                    Some(session.workspace.clone()),
+                )
+                .await;
+        }
+
         #[cfg(not(test))]
         crate::relay::host::spawn_mcp_session_registration(
             runtime_dir.to_path_buf(),

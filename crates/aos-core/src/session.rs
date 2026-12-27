@@ -179,6 +179,50 @@ pub fn derive_agent_id(client: &str, key: &SessionKey) -> String {
     format!("{}-{:06x}", client_prefix(client), h & 0xff_ffff)
 }
 
+fn workspace_slug(workspace: &Path) -> String {
+    let name = workspace
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if matches!(ch, '-' | '_' | '.' | ' ') {
+            if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Workspace-scoped principal for concurrent multi-repo sessions sharing the same client/terminal
+/// ancestor, e.g. `agy-aegis-os-3f1c8a` vs `agy-aegis-team-8d2e90`.
+pub fn derive_workspace_agent_id(client: &str, key: &SessionKey, workspace: &Path) -> String {
+    let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let h = fnv1a64(
+        format!(
+            "{}:{}:{}:{}",
+            client,
+            key.pid,
+            key.start_time,
+            ws_canon.display()
+        )
+        .as_bytes(),
+    );
+    let prefix = client_prefix(client);
+    let slug = workspace_slug(&ws_canon);
+    if slug.is_empty() {
+        format!("{prefix}-{:06x}", h & 0xff_ffff)
+    } else {
+        format!("{prefix}-{slug}-{:06x}", h & 0xff_ffff)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionBinding {
     pub client: String,
@@ -431,6 +475,28 @@ pub fn resolve_agent_id_for_key(runtime_dir: &Path, client: &str, key: &SessionK
 pub fn resolve_session_agent_id(runtime_dir: &Path, client: &str) -> Option<String> {
     let key = client_session_key()?;
     Some(resolve_agent_id_for_key(runtime_dir, client, &key))
+}
+
+/// Workspace-scoped variant of [`resolve_session_agent_id`]. Preserves an existing hook binding
+/// only when it targets the same canonical workspace; otherwise derives a distinct ID per repo so
+/// concurrent sessions under the same terminal/IDE process never overwrite each other's IPC slot.
+pub fn resolve_session_agent_id_for_workspace(
+    runtime_dir: &Path,
+    client: &str,
+    workspace: &Path,
+) -> Option<String> {
+    let key = client_session_key()?;
+    let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    if let Some(binding) = read_binding(&by_key_path(runtime_dir, &key)) {
+        if let Some(ref bound_ws) = binding.workspace_root {
+            let bound_canon =
+                std::fs::canonicalize(Path::new(bound_ws)).unwrap_or_else(|_| PathBuf::from(bound_ws));
+            if bound_canon == ws_canon {
+                return Some(binding.agent_id);
+            }
+        }
+    }
+    Some(derive_workspace_agent_id(client, &key, &ws_canon))
 }
 
 /// Hook side: bind `conversation_id` <-> session key <-> agent id. A resumed conversation (new client
@@ -1238,5 +1304,29 @@ mod tests {
         let _lb = acquire_file_lock_sync(&state_b).unwrap();
         assert!(tmp.path().join("state.json.lock").exists());
         assert!(tmp.path().join("state.toml.lock").exists());
+    }
+
+    #[test]
+    fn derive_workspace_agent_id_separates_concurrent_repos_under_same_terminal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_a = tmp.path().join("aegis-os");
+        let ws_b = tmp.path().join("aegis-team");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let key = SessionKey {
+            pid: 4242,
+            start_time: 99999,
+        };
+        let id_a = derive_workspace_agent_id("agy", &key, &ws_a);
+        let id_a_again = derive_workspace_agent_id("agy", &key, &ws_a);
+        let id_b = derive_workspace_agent_id("agy", &key, &ws_b);
+
+        assert!(id_a.starts_with("agy-"), "unexpected id_a: {id_a}");
+        assert!(id_b.starts_with("agy-"), "unexpected id_b: {id_b}");
+        assert!(id_a.contains("aegis-os"), "unexpected id_a: {id_a}");
+        assert!(id_b.contains("aegis-team"), "unexpected id_b: {id_b}");
+        assert_ne!(id_a, id_b);
+        assert_eq!(id_a, id_a_again);
     }
 }
