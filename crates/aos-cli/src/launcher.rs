@@ -84,7 +84,8 @@ pub(crate) use session_ops::{
     commit_with_expected_hash, commit_with_full_options, compact_session_dir,
     detect_profile, diff, discard, discard_with_options, find_in_path, inspect_session_disk, last,
     relax_session_readonly_shims, remove_session_vault_cow, resolved_verify_command,
-    sanitize_terminal_line, session_running_liveness, status, why, workspace_profile_name,
+    sanitize_terminal_line, session_cow_dir_for_diff, session_running_liveness, status, why,
+    workspace_profile_name,
     SessionDiskInfo,
 };
 #[cfg(feature = "desktop-daemon")]

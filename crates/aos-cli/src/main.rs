@@ -14,6 +14,7 @@
 mod adapter_manifest;
 mod cli_args;
 mod cloud;
+mod collab;
 mod coord;
 #[cfg(feature = "desktop-daemon")]
 mod desktop_daemon;
@@ -1275,6 +1276,10 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Team { action } => {
             team::handle_team_command(action, &workspace, &cli.runtime_dir).await?;
+        }
+
+        Commands::Collab { action } => {
+            collab::handle_collab_command(action, &identity, &workspace, &cli.runtime_dir).await?;
         }
 
         Commands::Explore { action } => {

@@ -416,6 +416,35 @@ async fn gateway_tool_profile_slims_schema_without_breaking_annotations() {
     assert!(res_uris.contains(&"aegis://mcp/installed"));
 }
 
+#[tokio::test]
+async fn cross_org_peer_and_task_unlock_collab_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    let kernel = AegisRuntimeKernel::new(&temp.path().join("rt")).await.unwrap();
+    let peer_a = AgentIdentity::new("aegis-os", "cli-1", "Client Lead");
+    let peer_b = AgentIdentity::new("aegis-team", "srv-1", "Gateway Lead");
+
+    kernel.ipc.register_peer(&peer_a, vec![]).await.unwrap();
+    kernel.ipc.register_peer(&peer_b, vec![]).await.unwrap();
+
+    let list = kernel
+        .handle_jsonrpc_message(
+            &peer_a,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        )
+        .await
+        .unwrap();
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"ipc_list_peers"), "{names:?}");
+    assert!(names.contains(&"ipc_send"), "{names:?}");
+    assert!(names.contains(&"ipc_inbox"), "{names:?}");
+    assert!(names.contains(&"ipc_task"), "{names:?}");
+}
+
 async fn raw_http(addr: std::net::SocketAddr, method: &str, path: &str, auth: Option<&str>, body: Option<Value>) -> (String, Value) {
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let body_str = body.map(|b| b.to_string()).unwrap_or_default();

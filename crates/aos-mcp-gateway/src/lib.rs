@@ -2674,17 +2674,9 @@ impl AegisRuntimeKernel {
             false
         } else {
             let all_peers = self.ipc.list_all_peers().await.unwrap_or_default();
-            let caller_is_workstation = all_peers.iter().any(|p| {
-                p.org_id == identity.org_id
-                    && p.agent_id == identity.agent_id
-                    && p.pid.is_some()
-            });
-            caller_is_workstation
-                && all_peers.iter().any(|p| {
-                    p.online
-                        && p.pid.is_some()
-                        && !(p.org_id == identity.org_id && p.agent_id == identity.agent_id)
-                })
+            all_peers.iter().any(|p| {
+                p.online && !(p.org_id == identity.org_id && p.agent_id == identity.agent_id)
+            })
         };
         let has_inbox = !self
             .ipc
@@ -2692,12 +2684,22 @@ impl AegisRuntimeKernel {
             .await
             .unwrap_or_default()
             .is_empty();
-        let has_tasks = !self
+        let caller_addr = format!("{}/{}", identity.org_id, identity.agent_id);
+        let has_tasks = self
             .ipc
-            .list_tasks(Some(&identity.org_id), None)
+            .list_tasks(None, None)
             .await
             .unwrap_or_default()
-            .is_empty();
+            .iter()
+            .any(|t| {
+                !t.state.is_terminal()
+                    && (t.org_id == identity.org_id
+                        || t.from_agent == identity.agent_id
+                        || t.from_agent == caller_addr
+                        || t.to_agent == identity.agent_id
+                        || t.to_agent == caller_addr)
+            });
+        let env_collab = std::env::var("AOS_COLLAB_ACTIVE").ok().as_deref() == Some("1");
 
         let host_exec_enabled = self.host_exec_config.read().await.is_some();
         let memory_enabled = self
@@ -2720,7 +2722,11 @@ impl AegisRuntimeKernel {
             .is_some_and(|set| !set.is_empty());
 
         DynamicToolCapabilities {
-            collab_active: same_org_other || workstation_other || has_inbox || has_tasks,
+            collab_active: same_org_other
+                || workstation_other
+                || has_inbox
+                || has_tasks
+                || env_collab,
             host_exec_enabled,
             memory_enabled,
             external_mcp_installed,

@@ -576,6 +576,13 @@ pub(crate) enum Commands {
         action: team::TeamAction,
     },
 
+    /// Coordinate multiple cross-repo sandboxed sessions (`status`/`send`/`spawn`/`diff`/`commit`)
+    #[command(next_help_heading = "Extensions & Cloud")]
+    Collab {
+        #[command(subcommand)]
+        action: collab::CollabAction,
+    },
+
     /// Monitor and interact with the Organization's Inter-Agent Communication (IPC) Bus
     #[command(hide = true)]
     Ipc {
@@ -1904,7 +1911,7 @@ mod tests {
             .spawn(|| {
                 use clap::CommandFactory;
 
-                // 1. Visible command counts: 22 top-level, 10 mcp, 10 memory.
+                // 1. Visible command counts: 23 top-level, 10 mcp, 10 memory.
                 let cmd = Cli::command();
                 let top_visible: Vec<&str> = cmd
                     .get_subcommands()
@@ -1913,11 +1920,77 @@ mod tests {
                     .collect();
                 assert_eq!(
                     top_visible.len(),
-                    22,
-                    "expected 22 visible top-level commands, got {:?} (len={})",
+                    23,
+                    "expected 23 visible top-level commands, got {:?} (len={})",
                     top_visible,
                     top_visible.len()
                 );
+
+                // Collab subcommand parsing checks.
+                assert!(matches!(
+                    Cli::try_parse_from(["aegis-os", "collab", "status", "--all", "--json"])
+                        .unwrap()
+                        .command,
+                    Commands::Collab {
+                        action: collab::CollabAction::Status { all: true, json: true }
+                    }
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from([
+                        "aegis-os",
+                        "collab",
+                        "send",
+                        "aegis-team/srv-1",
+                        "sync contract",
+                        "--task",
+                    ])
+                    .unwrap()
+                    .command,
+                    Commands::Collab {
+                        action: collab::CollabAction::Send { task: true, .. }
+                    }
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from([
+                        "aegis-os",
+                        "collab",
+                        "spawn",
+                        "--workspace",
+                        "/tmp/repo-b",
+                        "--task",
+                        "build server",
+                        "--dry-run",
+                        "--",
+                        "claude",
+                    ])
+                    .unwrap()
+                    .command,
+                    Commands::Collab {
+                        action: collab::CollabAction::Spawn { dry_run: true, .. }
+                    }
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from([
+                        "aegis-os",
+                        "collab",
+                        "diff",
+                        "--sessions",
+                        "ses_1,ses_2",
+                    ])
+                    .unwrap()
+                    .command,
+                    Commands::Collab {
+                        action: collab::CollabAction::Diff { ref sessions, .. }
+                    } if sessions.len() == 2
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from(["aegis-os", "collab", "commit", "-y"])
+                        .unwrap()
+                        .command,
+                    Commands::Collab {
+                        action: collab::CollabAction::Commit { yes: true, .. }
+                    }
+                ));
 
                 // Team subcommand parsing checks.
                 let team_join = Cli::try_parse_from([
