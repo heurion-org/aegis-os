@@ -87,6 +87,7 @@ mod relay {
 }
 mod routing;
 mod session_broker;
+mod team;
 mod telemetry;
 mod vm;
 
@@ -1270,6 +1271,10 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Cloud { action } => {
             cloud::handle_cloud_command(action, &identity, &workspace, &cli.runtime_dir).await?;
+        }
+
+        Commands::Team { action } => {
+            team::handle_team_command(action, &workspace, &cli.runtime_dir).await?;
         }
 
         Commands::Explore { action } => {

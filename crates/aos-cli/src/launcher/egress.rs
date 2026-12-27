@@ -717,6 +717,7 @@ pub(super) struct StartEgressRequest<'a> {
     pub registry_mode: aos_egress::RegistryMode,
     pub registry_allow: &'a [String],
     pub claude_bridge: Option<&'a aos_egress::ClaudeBridgeConfig>,
+    pub extra_allowed_domains: &'a [String],
 }
 
 pub(super) async fn start_egress(
@@ -765,6 +766,16 @@ pub(super) async fn start_egress(
         eprintln!("{hint}");
     }
     let mut allowed_domains = default_egress_allow_domains_with_registry(registry_enabled);
+    for domain in req.extra_allowed_domains {
+        let clean = domain.trim();
+        if !clean.is_empty()
+            && !allowed_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(clean))
+        {
+            allowed_domains.push(clean.to_ascii_lowercase());
+        }
+    }
     if let Some(bridge) = claude_bridge {
         if let Some(warn) = claude_via::warn_via_with_non_claude_command(command, bridge) {
             eprintln!("{warn}");

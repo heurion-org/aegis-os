@@ -569,6 +569,13 @@ pub(crate) enum Commands {
         action: cloud::CloudAction,
     },
 
+    /// Connect to an Aegis Team Gateway (`join`/`sync`/`status`/`leave`) for managed LLM keys & remote MCPs
+    #[command(next_help_heading = "Extensions & Cloud")]
+    Team {
+        #[command(subcommand)]
+        action: team::TeamAction,
+    },
+
     /// Monitor and interact with the Organization's Inter-Agent Communication (IPC) Bus
     #[command(hide = true)]
     Ipc {
@@ -1897,7 +1904,7 @@ mod tests {
             .spawn(|| {
                 use clap::CommandFactory;
 
-                // 1. Visible command counts: 21 top-level, 10 mcp, 10 memory.
+                // 1. Visible command counts: 22 top-level, 10 mcp, 10 memory.
                 let cmd = Cli::command();
                 let top_visible: Vec<&str> = cmd
                     .get_subcommands()
@@ -1906,11 +1913,44 @@ mod tests {
                     .collect();
                 assert_eq!(
                     top_visible.len(),
-                    21,
-                    "expected 21 visible top-level commands, got {:?} (len={})",
+                    22,
+                    "expected 22 visible top-level commands, got {:?} (len={})",
                     top_visible,
                     top_visible.len()
                 );
+
+                // Team subcommand parsing checks.
+                let team_join = Cli::try_parse_from([
+                    "aegis-os",
+                    "team",
+                    "join",
+                    "ati_live_123",
+                    "--gateway",
+                    "http://127.0.0.1:8080",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    team_join.command,
+                    Commands::Team {
+                        action: team::TeamAction::Join {
+                            ref invite_token,
+                            ref gateway,
+                            ..
+                        }
+                    } if invite_token == "ati_live_123" && gateway == "http://127.0.0.1:8080"
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from(["aegis-os", "team", "sync"]).unwrap().command,
+                    Commands::Team { action: team::TeamAction::Sync { json: false } }
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from(["aegis-os", "team", "status", "--json"]).unwrap().command,
+                    Commands::Team { action: team::TeamAction::Status { json: true } }
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from(["aegis-os", "team", "leave"]).unwrap().command,
+                    Commands::Team { action: team::TeamAction::Leave { json: false } }
+                ));
 
                 let mcp_cmd = cmd.find_subcommand("mcp").expect("mcp subcommand");
                 let mcp_visible: Vec<&str> = mcp_cmd

@@ -1288,6 +1288,7 @@ pub(super) struct RunRequest<'a> {
     pub dlp_cfg: &'a DlpGatewayConfig,
     pub pricing_overrides: &'a std::collections::HashMap<String, ModelRate>,
     pub egress_opts: &'a RunEgressOptions,
+    pub team_binding: Option<&'a crate::team::TeamBindingState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1424,6 +1425,10 @@ impl PreparedSession {
     }
 
     async fn start_egress(&self, req: &RunRequest<'_>) -> anyhow::Result<(EgressGuard, String, String)> {
+        let extra_allowed_domains = req
+            .team_binding
+            .map(crate::team::team_allowed_egress_domains)
+            .unwrap_or_default();
         start_egress(StartEgressRequest {
             identity: req.identity,
             workspace_root: req.project,
@@ -1438,6 +1443,7 @@ impl PreparedSession {
             registry_mode: req.egress_opts.registry_mode,
             registry_allow: &req.egress_opts.registry_allow,
             claude_bridge: self.claude_bridge.as_ref(),
+            extra_allowed_domains: &extra_allowed_domains,
         })
         .await
     }
@@ -1988,6 +1994,9 @@ pub(super) async fn run_inner(params: RunInnerParams<'_>) -> anyhow::Result<i32>
         );
     }
 
+    let team_binding =
+        crate::team::preflight_team_for_run(runtime_dir, &project, &enforcement).await?;
+
     if enforcement == "unsandboxed" {
         let audit_dir = runtime_dir.join("audit");
         let _ = std::fs::create_dir_all(&audit_dir);
@@ -2079,6 +2088,7 @@ pub(super) async fn run_inner(params: RunInnerParams<'_>) -> anyhow::Result<i32>
         dlp_cfg: &dlp_cfg,
         pricing_overrides: &pricing_overrides,
         egress_opts,
+        team_binding: team_binding.as_ref(),
     };
 
     if is_isolated {
@@ -2495,6 +2505,7 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
         req.command,
         prepared.claude_bridge.as_ref(),
     );
+    crate::team::apply_team_gateway_envs(&mut envs, req.team_binding);
     if let (Some(ref p), Some((reg_mode, _))) = (&proxy, &staged_reg) {
         let sandbox_git_cfg = PathBuf::from(format!("{AGENT_STAGE}/.aegis/git-ro.gitconfig"));
         envs.retain(|(k, _)| k != "GIT_CONFIG_GLOBAL");
@@ -2926,6 +2937,7 @@ pub(super) async fn run_isolated_inner(req: &RunRequest<'_>) -> anyhow::Result<i
         command,
         prepared.claude_bridge.as_ref(),
     );
+    crate::team::apply_team_gateway_envs(&mut cred_envs, req.team_binding);
     for (k, v) in cred_envs {
         env.insert(k, v);
     }
@@ -3483,6 +3495,7 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
         command,
         prepared.claude_bridge.as_ref(),
     );
+    crate::team::apply_team_gateway_envs(&mut envs, req.team_binding);
     if let Some((reg_mode, ref git_cfg)) = staged_reg {
         envs.retain(|(k, _)| k != "GIT_CONFIG_GLOBAL");
         for (k, v) in aos_egress::build_registry_proxy_envs(
