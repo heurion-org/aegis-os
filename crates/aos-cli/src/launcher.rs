@@ -185,6 +185,9 @@ pub(super) const SEEDED_AGENT_DIRS: &[&str] = &[
     ".claude",
     ".codex",
     ".gemini",
+    // `SEED_SKIP_NAMES` skips `"projects"` (bulk `.claude/projects` transcripts), so seed
+    // Gemini/Antigravity's tiny project registry (`default-cli-project.json`) explicitly.
+    ".gemini/config/projects",
     ".hermes",
     ".config/opencode",
 ];
@@ -219,6 +222,7 @@ pub(super) const PERSISTED_AGENT_STATE_DIRS: &[&str] = &[
     ".gemini/antigravity-cli/conversations",
     ".gemini/antigravity/conversations",
     ".gemini/antigravity-ide/conversations",
+    ".gemini/config/projects",
 ];
 
 /// Session databases, virtualenvs, and caches can be multi-GB; do not copy them into every session.

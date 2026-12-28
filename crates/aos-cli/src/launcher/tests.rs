@@ -4677,4 +4677,32 @@ env = { SECRET_KEY = "tok_inline_secret" }
         assert!(!agent_home.join(".local/share/opencode/auth.json").exists());
         assert!(!agent_home.join(".local/share/opencode/opencode.db").exists());
     }
+
+    #[test]
+    fn seed_agent_home_seeds_gemini_config_projects_while_still_skipping_claude_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_home = tmp.path().join("host");
+        let agent_home = tmp.path().join("agent");
+        let gemini_proj = host_home.join(".gemini/config/projects");
+        let claude_proj = host_home.join(".claude/projects/big-proj");
+        std::fs::create_dir_all(&gemini_proj).unwrap();
+        std::fs::create_dir_all(&claude_proj).unwrap();
+        std::fs::write(
+            gemini_proj.join("default-cli-project.json"),
+            r#"{"id":"default-cli-project"}"#,
+        )
+        .unwrap();
+        std::fs::write(claude_proj.join("transcript.jsonl"), "{}\n").unwrap();
+
+        seed_agent_home(&host_home, &agent_home).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(
+                agent_home.join(".gemini/config/projects/default-cli-project.json")
+            )
+            .unwrap(),
+            r#"{"id":"default-cli-project"}"#
+        );
+        assert!(!agent_home.join(".claude/projects").exists());
+    }
 }
