@@ -39,6 +39,7 @@ const MAX_MCP_SSE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MCP_CLIENT_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const MCP_CLIENT_SSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const MCP_SERVER_SSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MCP_SERVER_SSE_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn should_continue_after_accept_error(err: &std::io::Error) -> bool {
     if matches!(
@@ -1459,47 +1460,137 @@ where
             if payload.get("id").is_none() {
                 return write_empty_status(&mut stream, "202 Accepted").await;
             }
-            let mut notif_rx = state.kernel.subscribe_mcp_notifications();
-            let (response, delegated_bin) = crate::cloud::handle_jsonrpc_with_hot_reload(
-                &state.kernel,
-                &state.runtime_dir,
-                Path::new(&state.session.workspace),
-                &state.identity,
-                &payload,
-                state.startup_bin_mtime,
-                state.hot_reload_home_override.as_deref(),
-            )
-            .await?;
-            let response =
-                maybe_handle_mcp_escalation(&state, &payload, response, delegated_bin.as_deref())
-                    .await;
-            let mut notes = Vec::new();
-            while let Ok(n) = notif_rx.try_recv() {
-                if n.matches_identity(&state.identity.org_id, &state.identity.agent_id) {
-                    notes.push(n.payload);
-                }
-            }
             let accepts_sse = headers
                 .get("accept")
                 .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+            let mut notif_rx = state.kernel.subscribe_mcp_notifications();
             if accepts_sse {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                 tokio::time::timeout(MCP_SERVER_SSE_WRITE_TIMEOUT, async {
                     stream.write_all(head.as_bytes()).await?;
-                    for n in &notes {
-                        let frame = format!("data: {}\n\n", serde_json::to_string(n)?);
-                        stream.write_all(frame.as_bytes()).await?;
-                    }
-                    if !response.is_null() {
-                        let frame = format!("data: {}\n\n", serde_json::to_string(&response)?);
-                        stream.write_all(frame.as_bytes()).await?;
-                    }
                     stream.flush().await
                 })
                 .await
-                .map_err(|_| anyhow::anyhow!("timed out writing SSE response for /v1/mcp"))??;
+                .map_err(|_| anyhow::anyhow!("timed out writing SSE headers for /v1/mcp"))??;
+
+                let state_for_rpc = state.clone();
+                let payload_for_rpc = payload.clone();
+                let mut rpc_fut = std::pin::pin!(async move {
+                    let (resp, delegated_bin) = crate::cloud::handle_jsonrpc_with_hot_reload(
+                        &state_for_rpc.kernel,
+                        &state_for_rpc.runtime_dir,
+                        Path::new(&state_for_rpc.session.workspace),
+                        &state_for_rpc.identity,
+                        &payload_for_rpc,
+                        state_for_rpc.startup_bin_mtime,
+                        state_for_rpc.hot_reload_home_override.as_deref(),
+                    )
+                    .await?;
+                    let final_resp = maybe_handle_mcp_escalation(
+                        &state_for_rpc,
+                        &payload_for_rpc,
+                        resp,
+                        delegated_bin.as_deref(),
+                    )
+                    .await;
+                    Ok::<Value, anyhow::Error>(final_resp)
+                });
+
+                let mut keepalive = tokio::time::interval_at(
+                    tokio::time::Instant::now() + MCP_SERVER_SSE_KEEPALIVE_INTERVAL,
+                    MCP_SERVER_SSE_KEEPALIVE_INTERVAL,
+                );
+                keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut notif_closed = false;
+                let mut client_broken = false;
+
+                let outcome = loop {
+                    tokio::select! {
+                        res = &mut rpc_fut => break res,
+                        recv = notif_rx.recv(), if !notif_closed => {
+                            match recv {
+                                Ok(n) => {
+                                    if n.matches_identity(&state.identity.org_id, &state.identity.agent_id) {
+                                        let frame = format!("data: {}\n\n", serde_json::to_string(&n.payload)?);
+                                        let write_res = tokio::time::timeout(MCP_SERVER_SSE_WRITE_TIMEOUT, async {
+                                            stream.write_all(frame.as_bytes()).await?;
+                                            stream.flush().await
+                                        })
+                                        .await;
+                                        if !matches!(write_res, Ok(Ok(()))) {
+                                            client_broken = true;
+                                            break Ok(Value::Null);
+                                        }
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    notif_closed = true;
+                                }
+                            }
+                        }
+                        _ = keepalive.tick() => {
+                            let write_res = tokio::time::timeout(MCP_SERVER_SSE_WRITE_TIMEOUT, async {
+                                stream.write_all(b": keepalive\n\n").await?;
+                                stream.flush().await
+                            })
+                            .await;
+                            if !matches!(write_res, Ok(Ok(()))) {
+                                client_broken = true;
+                                break Ok(Value::Null);
+                            }
+                        }
+                    }
+                };
+                if client_broken {
+                    return Ok(());
+                }
+                while let Ok(n) = notif_rx.try_recv() {
+                    if n.matches_identity(&state.identity.org_id, &state.identity.agent_id) {
+                        let frame = format!("data: {}\n\n", serde_json::to_string(&n.payload)?);
+                        tokio::time::timeout(
+                            MCP_SERVER_SSE_WRITE_TIMEOUT,
+                            stream.write_all(frame.as_bytes()),
+                        )
+                        .await
+                        .map_err(|_| anyhow::anyhow!("timed out writing SSE notification for /v1/mcp"))??;
+                    }
+                }
+                let final_json = match outcome {
+                    Ok(resp) => resp,
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": payload.get("id").cloned().unwrap_or(Value::Null),
+                        "error": { "code": -32000, "message": err.to_string() }
+                    }),
+                };
+                if !final_json.is_null() {
+                    let frame = format!("data: {}\n\n", serde_json::to_string(&final_json)?);
+                    tokio::time::timeout(
+                        MCP_SERVER_SSE_WRITE_TIMEOUT,
+                        stream.write_all(frame.as_bytes()),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out writing SSE response for /v1/mcp"))??;
+                }
+                tokio::time::timeout(MCP_SERVER_SSE_WRITE_TIMEOUT, stream.flush())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out flushing SSE response for /v1/mcp"))??;
                 Ok(())
             } else {
+                let (response, delegated_bin) = crate::cloud::handle_jsonrpc_with_hot_reload(
+                    &state.kernel,
+                    &state.runtime_dir,
+                    Path::new(&state.session.workspace),
+                    &state.identity,
+                    &payload,
+                    state.startup_bin_mtime,
+                    state.hot_reload_home_override.as_deref(),
+                )
+                .await?;
+                let response =
+                    maybe_handle_mcp_escalation(&state, &payload, response, delegated_bin.as_deref())
+                        .await;
                 write_json(&mut stream, "200 OK", response).await
             }
         }
@@ -1708,22 +1799,44 @@ where
                     dry_run_only,
                     Some(tx),
                 ));
+                let mut keepalive = tokio::time::interval_at(
+                    tokio::time::Instant::now() + MCP_SERVER_SSE_KEEPALIVE_INTERVAL,
+                    MCP_SERVER_SSE_KEEPALIVE_INTERVAL,
+                );
+                keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut rx_closed = false;
                 let mut client_broken = false;
                 let outcome = loop {
                     tokio::select! {
                         res = &mut rpc_fut => break res,
-                        maybe_n = rx.recv() => {
-                            if let Some(n) = maybe_n {
-                                let frame = format!("data: {}\n\n", serde_json::to_string(&n)?);
-                                let write_res = tokio::time::timeout(MCP_SERVER_SSE_WRITE_TIMEOUT, async {
-                                    stream.write_all(frame.as_bytes()).await?;
-                                    stream.flush().await
-                                })
-                                .await;
-                                if !matches!(write_res, Ok(Ok(()))) {
-                                    client_broken = true;
-                                    break Err(anyhow::anyhow!("SSE client disconnected or write timed out"));
+                        maybe_n = rx.recv(), if !rx_closed => {
+                            match maybe_n {
+                                Some(n) => {
+                                    let frame = format!("data: {}\n\n", serde_json::to_string(&n)?);
+                                    let write_res = tokio::time::timeout(MCP_SERVER_SSE_WRITE_TIMEOUT, async {
+                                        stream.write_all(frame.as_bytes()).await?;
+                                        stream.flush().await
+                                    })
+                                    .await;
+                                    if !matches!(write_res, Ok(Ok(()))) {
+                                        client_broken = true;
+                                        break Err(anyhow::anyhow!("SSE client disconnected or write timed out"));
+                                    }
                                 }
+                                None => {
+                                    rx_closed = true;
+                                }
+                            }
+                        }
+                        _ = keepalive.tick() => {
+                            let write_res = tokio::time::timeout(MCP_SERVER_SSE_WRITE_TIMEOUT, async {
+                                stream.write_all(b": keepalive\n\n").await?;
+                                stream.flush().await
+                            })
+                            .await;
+                            if !matches!(write_res, Ok(Ok(()))) {
+                                client_broken = true;
+                                break Err(anyhow::anyhow!("SSE client disconnected or keepalive timed out"));
                             }
                         }
                     }
@@ -4525,5 +4638,136 @@ print("BROKER_PROBE_DONE")
         assert_eq!(outcome, EscalationWaitOutcome::NotApproved);
         // Must break on the first poll (~25ms), not spin all 20 polls (~500ms).
         assert!(started.elapsed() < std::time::Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn mcp_sse_flushes_headers_immediately_before_long_running_tool_finishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("rt");
+        let workspace = tmp.path().join("ws");
+        let shadow = tmp.path().join("shadow");
+        let agent_home = tmp.path().join("agent_home");
+        let session_dir = tmp.path().join("session");
+        for d in [&runtime, &workspace, &shadow, &agent_home, &session_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let identity = AgentIdentity::new("acme", "sse-keepalive-tester", "Engineer");
+        let broker = SessionBroker::start_with_egress(
+            &runtime,
+            &session_dir,
+            tmp.path().join("ctrl"),
+            BrokerSession {
+                session_id: "ses_sse_headers".to_string(),
+                mode: "implement".to_string(),
+                enforcement: "enforced".to_string(),
+                workspace: workspace.display().to_string(),
+                shadow: shadow.display().to_string(),
+                agent_home: agent_home.display().to_string(),
+            },
+            identity,
+            Some("127.0.0.1:18080".to_string()),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let rpc = json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "ipc_inbox",
+                "arguments": {
+                    "action": "wait",
+                    "wait_for_inbox": true,
+                    "timeout_ms": 1500
+                }
+            }
+        });
+        let body = serde_json::to_vec(&rpc).unwrap();
+        let ep = broker.control_endpoint();
+
+        async fn run_sse_check<S: AsyncRead + AsyncWrite + Unpin>(
+            mut stream: S,
+            host: &str,
+            path: &str,
+            token: &str,
+            body: &[u8],
+        ) {
+            let req_head = format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nX-Aegis-Token: {token}\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let started = std::time::Instant::now();
+            stream.write_all(req_head.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_millis(800),
+                reader.read_line(&mut status_line),
+            )
+            .await
+            .expect("SSE status line must flush immediately before 1500ms tool finishes")
+            .unwrap();
+            assert!(status_line.contains("200 OK"), "unexpected status: {status_line}");
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(800),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .expect("SSE headers must flush immediately")
+                .unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            assert!(
+                headers.to_ascii_lowercase().contains("text/event-stream"),
+                "expected text/event-stream header, got: {headers}"
+            );
+            let header_elapsed = started.elapsed();
+            assert!(
+                header_elapsed < std::time::Duration::from_millis(800),
+                "headers took too long ({header_elapsed:?}); expected immediate flush before 1500ms tool wait"
+            );
+
+            let mut rest = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_to_string(&mut rest),
+            )
+            .await
+            .expect("SSE body should complete cleanly")
+            .unwrap();
+            assert!(rest.contains("data:"), "expected SSE data frame, got: {rest}");
+            assert!(rest.contains("timeout"), "expected wait timeout payload, got: {rest}");
+        }
+
+        if ep.starts_with("http://") {
+            let (authority, mapped_path) = map_broker_path_for_http(&ep, "/v1/mcp");
+            let stream = tokio::net::TcpStream::connect(&authority).await.unwrap();
+            run_sse_check(stream, &authority, &mapped_path, &broker.agent_token, &body).await;
+        } else if let Some(addr) = ep.strip_prefix("tcp://") {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            run_sse_check(stream, addr, "/v1/mcp", &broker.agent_token, &body).await;
+        } else {
+            let stream = tokio::net::UnixStream::connect(&ep).await.unwrap();
+            run_sse_check(
+                stream,
+                "aegis-session-broker",
+                "/v1/mcp",
+                &broker.agent_token,
+                &body,
+            )
+            .await;
+        }
     }
 }
