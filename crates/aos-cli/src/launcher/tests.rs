@@ -4269,4 +4269,412 @@ env = { SECRET_KEY = "tok_inline_secret" }
             Some("ghu_1")
         );
     }
+
+    #[test]
+    fn resolve_resume_session_loads_cow_base_and_rejects_live_or_compacted_or_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let ws = tmp.path().join("repo");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // 1. Path traversal rejected.
+        let err = resolve_resume_session(&rt, "../evil").unwrap_err().to_string();
+        assert!(err.contains("invalid session_id"), "{err}");
+
+        // 2. Non-existent session rejected.
+        let err = resolve_resume_session(&rt, "ses_missing").unwrap_err().to_string();
+        assert!(err.contains("not found"), "{err}");
+
+        // 3. Running session (current PID) rejected with attach hint.
+        let live_dir = rt.join("sessions/ses_live");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::write(
+            live_dir.join("session.json"),
+            serde_json::to_string(&json!({
+                "session_id": "ses_live",
+                "status": "running",
+                "launcher_pid": std::process::id(),
+                "workspace": ws.display().to_string(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = resolve_resume_session(&rt, "ses_live").unwrap_err().to_string();
+        assert!(err.contains("aegis-os attach"), "{err}");
+
+        // 4. Compacted session rejected.
+        let compacted_dir = rt.join("sessions/ses_compact");
+        std::fs::create_dir_all(&compacted_dir).unwrap();
+        std::fs::write(
+            compacted_dir.join("session.json"),
+            serde_json::to_string(&json!({
+                "session_id": "ses_compact",
+                "status": "exited",
+                "compacted": true,
+                "workspace": ws.display().to_string(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = resolve_resume_session(&rt, "ses_compact").unwrap_err().to_string();
+        assert!(err.contains("compacted"), "{err}");
+
+        // 5. Valid exited session with upper_workspace + baseline_snapshot succeeds.
+        let ok_dir = rt.join("sessions/ses_ok");
+        let cow_dir = ok_dir.join("cow_workspace");
+        std::fs::create_dir_all(cow_dir.join("upper_workspace")).unwrap();
+        std::fs::create_dir_all(cow_dir.join("baseline_snapshot")).unwrap();
+        std::fs::write(
+            ok_dir.join("session.json"),
+            serde_json::to_string(&json!({
+                "session_id": "ses_ok",
+                "status": "exited",
+                "workspace": ws.display().to_string(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let seed = resolve_resume_session(&rt, "ses_ok").unwrap();
+        assert_eq!(seed.session_id, "ses_ok");
+        assert_eq!(seed.workspace, ws);
+        assert_eq!(seed.cow_base_dir, cow_dir);
+    }
+
+    #[test]
+    fn resolve_resume_session_cli_flag_parses_with_agy_conversation() {
+        use clap::Parser;
+        // Top-level `Cli` holds ~40 `Commands` variants; run on an 8 MiB stack matching macOS main().
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let cli = crate::Cli::try_parse_from([
+                    "aegis-os",
+                    "run",
+                    "--resume",
+                    "ses_1234567890ab",
+                    "--",
+                    "agy",
+                    "--conversation=53f48f50-7e8a-43a3-8b08-7e38635ae497",
+                ])
+                .unwrap();
+                match cli.command {
+                    crate::Commands::Run {
+                        resume_session,
+                        cmd,
+                        ..
+                    } => {
+                        assert_eq!(resume_session.as_deref(), Some("ses_1234567890ab"));
+                        assert_eq!(
+                            cmd,
+                            vec![
+                                "agy".to_string(),
+                                "--conversation=53f48f50-7e8a-43a3-8b08-7e38635ae497".to_string()
+                            ]
+                        );
+                    }
+                    _ => panic!("expected Commands::Run"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn extract_and_build_resume_command_supports_agy_claude_opencode_codex_hermes() {
+        let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+
+        // agy
+        assert_eq!(
+            extract_native_conversation_id(&s(&["agy", "--conversation=53f48f50-7e8a-43a3-8b08-7e38635ae497"])).as_deref(),
+            Some("53f48f50-7e8a-43a3-8b08-7e38635ae497")
+        );
+        assert_eq!(
+            extract_native_conversation_id(&s(&["agy", "--conversation", "abc_123"])).as_deref(),
+            Some("abc_123")
+        );
+        assert_eq!(
+            build_resume_command(&s(&["agy"]), Some("53f48f50-7e8a-43a3-8b08-7e38635ae497")),
+            s(&["agy", "--conversation=53f48f50-7e8a-43a3-8b08-7e38635ae497"])
+        );
+
+        // claude
+        assert_eq!(
+            extract_native_conversation_id(&s(&["claude", "--resume", "cl-111"])).as_deref(),
+            Some("cl-111")
+        );
+        assert_eq!(
+            extract_native_conversation_id(&s(&["claude", "--resume=cl-222"])).as_deref(),
+            Some("cl-222")
+        );
+        assert_eq!(
+            extract_native_conversation_id(&s(&["claude", "-r", "cl-333"])).as_deref(),
+            Some("cl-333")
+        );
+        assert_eq!(
+            extract_native_conversation_id(&s(&["claude", "--session-id", "cl-444"])).as_deref(),
+            Some("cl-444")
+        );
+        assert_eq!(
+            extract_native_conversation_id(&s(&["claude", "--resume"])),
+            None
+        );
+        assert_eq!(
+            build_resume_command(&s(&["claude"]), Some("cl-111")),
+            s(&["claude", "--resume", "cl-111"])
+        );
+
+        // opencode
+        assert_eq!(
+            extract_native_conversation_id(&s(&["opencode", "--session", "oc-1"])).as_deref(),
+            Some("oc-1")
+        );
+        assert_eq!(
+            extract_native_conversation_id(&s(&["opencode", "--session=oc-2"])).as_deref(),
+            Some("oc-2")
+        );
+        assert_eq!(
+            extract_native_conversation_id(&s(&["opencode", "-s", "oc-3"])).as_deref(),
+            Some("oc-3")
+        );
+        assert_eq!(
+            build_resume_command(&s(&["opencode"]), Some("oc-1")),
+            s(&["opencode", "--session", "oc-1"])
+        );
+
+        // codex
+        assert_eq!(
+            extract_native_conversation_id(&s(&["codex", "resume", "cx-99"])).as_deref(),
+            Some("cx-99")
+        );
+        assert_eq!(
+            build_resume_command(&s(&["codex"]), Some("cx-99")),
+            s(&["codex", "resume", "cx-99"])
+        );
+
+        // hermes
+        assert_eq!(
+            extract_native_conversation_id(&s(&["hermes", "--resume", "hm-1"])).as_deref(),
+            Some("hm-1")
+        );
+        assert_eq!(
+            extract_native_conversation_id(&s(&["hermes", "-r", "hm-2"])).as_deref(),
+            Some("hm-2")
+        );
+        assert_eq!(
+            extract_native_conversation_id(&s(&["hermes", "resume", "hm-3"])).as_deref(),
+            Some("hm-3")
+        );
+        assert_eq!(
+            build_resume_command(&s(&["hermes"]), Some("hm-1")),
+            s(&["hermes", "--resume", "hm-1"])
+        );
+
+        // rejects traversal / unsafe IDs
+        assert_eq!(
+            extract_native_conversation_id(&s(&["claude", "--resume", "../bad"])),
+            None
+        );
+        assert_eq!(
+            extract_native_conversation_id(&s(&["opencode", "--session=../bad"])),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_session_conversation_id_finds_newest_for_agy_claude_opencode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_home = tmp.path().join("agent");
+        let host_home = tmp.path().join("host");
+        std::fs::create_dir_all(&agent_home).unwrap();
+        std::fs::create_dir_all(&host_home).unwrap();
+
+        let started = chrono::Utc::now().timestamp_millis() - 5_000;
+
+        // agy
+        let agy_dir = host_home.join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        std::fs::write(agy_dir.join("agy-conv-123.db"), b"db").unwrap();
+        assert_eq!(
+            detect_session_conversation_id(&["agy".to_string()], &agent_home, &host_home, started)
+                .as_deref(),
+            Some("agy-conv-123")
+        );
+
+        // claude
+        let cl_dir = host_home.join(".claude/projects/my-proj");
+        std::fs::create_dir_all(&cl_dir).unwrap();
+        std::fs::write(cl_dir.join("claude-conv-456.jsonl"), b"{}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            cl_dir.join("claude-conv-456.jsonl"),
+            cl_dir.join("evil-symlink.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_session_conversation_id(&["claude".to_string()], &agent_home, &host_home, started)
+                .as_deref(),
+            Some("claude-conv-456")
+        );
+
+        // opencode
+        let oc_dir = host_home.join(".local/share/opencode/storage/session/proj1");
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        std::fs::write(oc_dir.join("ses_oc_789.json"), b"{}").unwrap();
+        assert_eq!(
+            detect_session_conversation_id(&["opencode".to_string()], &agent_home, &host_home, started)
+                .as_deref(),
+            Some("ses_oc_789")
+        );
+
+        // Future cutoff ignores older files
+        let future = chrono::Utc::now().timestamp_millis() + 60_000;
+        assert_eq!(
+            detect_session_conversation_id(&["claude".to_string()], &agent_home, &host_home, future),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_resume_session_matches_conversation_id_and_auto_resume_skips_committed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let ws_a = tmp.path().join("repo-a");
+        let ws_b = tmp.path().join("repo-b");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let make_ses = |sid: &str, status: &str, ws: &Path, conv: &str, ts: i64| {
+            let dir = rt.join("sessions").join(sid);
+            let cow = dir.join("cow_workspace");
+            std::fs::create_dir_all(cow.join("upper_workspace")).unwrap();
+            std::fs::create_dir_all(cow.join("baseline_snapshot")).unwrap();
+            std::fs::write(
+                dir.join("session.json"),
+                serde_json::to_string(&json!({
+                    "session_id": sid,
+                    "status": status,
+                    "workspace": ws.display().to_string(),
+                    "conversation_id": conv,
+                    "command": ["claude"],
+                    "updated_at_ms": ts,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        make_ses("ses_exited_a", "exited", &ws_a, "conv-shared", 1000);
+        make_ses("ses_committed_a", "committed", &ws_a, "conv-shared", 2000);
+        make_ses("ses_other_ws", "exited", &ws_b, "conv-only-b", 3000);
+
+        // resolve_resume_session matches conversation_id and prefers non-terminal session.
+        let seed = resolve_resume_session(&rt, "conv-shared").unwrap();
+        assert_eq!(seed.session_id, "ses_exited_a");
+        assert_eq!(seed.conversation_id.as_deref(), Some("conv-shared"));
+        assert_eq!(seed.saved_command, vec!["claude".to_string()]);
+
+        // Auto-resume matches exited session in same workspace, ignores committed and other ws.
+        let auto = find_auto_resume_session_by_conversation(&rt, &ws_a, "conv-shared").unwrap();
+        assert_eq!(auto.session_id, "ses_exited_a");
+        assert!(find_auto_resume_session_by_conversation(&rt, &ws_b, "conv-shared").is_none());
+        assert!(find_auto_resume_session_by_conversation(&rt, &ws_a, "conv-only-b").is_none());
+
+        // CLI allows `--resume <id>` without repeating `-- <cmd>`, while bare `run` still fails.
+        use clap::Parser;
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let parsed = crate::Cli::try_parse_from([
+                    "aegis-os",
+                    "run",
+                    "--resume",
+                    "53f48f50-7e8a-43a3-8b08-7e38635ae497",
+                ])
+                .unwrap();
+                match parsed.command {
+                    crate::Commands::Run {
+                        resume_session,
+                        cmd,
+                        ..
+                    } => {
+                        assert_eq!(
+                            resume_session.as_deref(),
+                            Some("53f48f50-7e8a-43a3-8b08-7e38635ae497")
+                        );
+                        assert!(cmd.is_empty());
+                    }
+                    _ => panic!("expected Commands::Run"),
+                }
+                assert!(crate::Cli::try_parse_from(["aegis-os", "run"]).is_err());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn stage_claude_and_opencode_conversation_for_resume_copies_safely_and_excludes_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let host_home = tmp.path().join("host");
+        let agent_home = tmp.path().join("agent");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&host_home).unwrap();
+        std::fs::create_dir_all(&agent_home).unwrap();
+
+        // claude staging copies `<id>.jsonl` and skips symlinks
+        let cl_proj = host_home.join(".claude/projects/slug-a");
+        std::fs::create_dir_all(&cl_proj).unwrap();
+        std::fs::write(cl_proj.join("cl-resume-1.jsonl"), b"{\"hi\":true}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            cl_proj.join("cl-resume-1.jsonl"),
+            cl_proj.join("cl-sym.jsonl"),
+        )
+        .unwrap();
+        stage_claude_conversation_for_resume(
+            &rt,
+            &host_home,
+            &agent_home,
+            &["claude".to_string(), "--resume".to_string(), "cl-resume-1".to_string()],
+        );
+        assert_eq!(
+            std::fs::read_to_string(agent_home.join(".claude/projects/slug-a/cl-resume-1.jsonl"))
+                .unwrap(),
+            "{\"hi\":true}\n"
+        );
+        stage_claude_conversation_for_resume(
+            &rt,
+            &host_home,
+            &agent_home,
+            &["claude".to_string(), "--resume".to_string(), "cl-sym".to_string()],
+        );
+        assert!(!agent_home.join(".claude/projects/slug-a/cl-sym.jsonl").exists());
+
+        // opencode staging copies `storage/` while NEVER copying `auth.json` or `opencode.db`
+        let oc_root = host_home.join(".local/share/opencode");
+        let oc_storage = oc_root.join("storage/session/proj-x");
+        std::fs::create_dir_all(&oc_storage).unwrap();
+        std::fs::write(oc_root.join("auth.json"), b"{\"secret\":\"nope\"}").unwrap();
+        std::fs::write(oc_root.join("opencode.db"), b"secret-db").unwrap();
+        std::fs::write(oc_storage.join("oc-1.json"), b"{\"id\":\"oc-1\"}").unwrap();
+        stage_opencode_conversation_for_resume(
+            &rt,
+            &host_home,
+            &agent_home,
+            &["opencode".to_string(), "--session".to_string(), "oc-1".to_string()],
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                agent_home.join(".local/share/opencode/storage/session/proj-x/oc-1.json")
+            )
+            .unwrap(),
+            "{\"id\":\"oc-1\"}"
+        );
+        assert!(!agent_home.join(".local/share/opencode/auth.json").exists());
+        assert!(!agent_home.join(".local/share/opencode/opencode.db").exists());
+    }
 }

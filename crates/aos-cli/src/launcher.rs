@@ -63,7 +63,11 @@ mod session_ops;
 mod staging;
 pub(crate) use approvals::{approval_decide, approval_show, approvals_list, approvals_serve};
 use credentials::*;
-pub(crate) use credentials::{backfill_host_agy_credentials_from_sessions, restore_native_oauth_store_for_agent, restore_or_seed_agy_oauth_cache, restore_or_seed_claude_oauth_cache, sync_credentials};
+pub(crate) use credentials::{
+    backfill_host_agy_credentials_from_sessions, build_resume_command,
+    extract_native_conversation_id, restore_native_oauth_store_for_agent,
+    restore_or_seed_agy_oauth_cache, restore_or_seed_claude_oauth_cache, sync_credentials,
+};
 #[cfg(test)]
 pub(crate) use credentials::extract_agy_conversation_id;
 use egress::*;
@@ -83,9 +87,10 @@ pub(crate) use session_ops::{
     agent_doctor, agent_list, approval_evidence, cmd_sessions_compact, cmd_sessions_rm,
     commit_with_expected_hash, commit_with_full_options, compact_session_dir,
     detect_profile, diff, discard, discard_with_options, find_in_path, inspect_session_disk, last,
-    relax_session_readonly_shims, remove_session_vault_cow, resolved_verify_command,
-    sanitize_terminal_line, session_cow_dir_for_diff, session_running_liveness, status, why,
-    workspace_profile_name,
+    relax_session_readonly_shims, remove_session_vault_cow, resolve_resume_session,
+    resolved_verify_command, sanitize_terminal_line, session_cow_dir_for_diff,
+    session_running_liveness, status, why, workspace_profile_name,
+    find_auto_resume_session_by_conversation,
     SessionDiskInfo,
 };
 #[cfg(feature = "desktop-daemon")]
@@ -198,14 +203,16 @@ pub(super) const SEEDED_AGENT_FILES: &[&str] = &[
 ];
 
 /// Runtime state that must survive across sessions (conversation history, todos).
-/// Note: `.local/share/opencode` is intentionally excluded because it stores plaintext API keys
-/// in `auth.json` and `opencode.db`; `seed_agent_home` seeds a placeholder-sanitized copy instead.
+/// Note: `.local/share/opencode` root is intentionally excluded because it stores plaintext API keys
+/// in `auth.json` and `opencode.db`; only the `storage/` subdirectory (session transcripts) is mounted.
+/// `seed_agent_home` seeds a placeholder-sanitized copy of `auth.json` instead.
 #[cfg(target_os = "linux")]
 pub(super) const PERSISTED_AGENT_STATE_DIRS: &[&str] = &[
     ".claude/projects",
     ".claude/todos",
     ".codex/sessions",
     ".codex/log",
+    ".local/share/opencode/storage",
     ".gemini/antigravity-cli/brain",
     ".gemini/antigravity/brain",
     ".gemini/antigravity-ide/brain",
@@ -1396,6 +1403,18 @@ impl PreparedSession {
                 &agent_home,
                 req.command,
             );
+            stage_claude_conversation_for_resume(
+                req.runtime_dir,
+                req.host_home,
+                &agent_home,
+                req.command,
+            );
+            stage_opencode_conversation_for_resume(
+                req.runtime_dir,
+                req.host_home,
+                &agent_home,
+                req.command,
+            );
         }
         let extra_dirs: &[&str] = match backend {
             Some(SandboxBackend::LinuxBwrap) => &[
@@ -2460,6 +2479,8 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
     let (launcher_pid, launcher_start_time) = current_launcher_process_info();
     let session_meta = json!({
         "session_id": prepared.session_id.clone(),
+        "command": req.command,
+        "agent_kind": detect_agent_kind(req.command),
         "mode": mode,
         "enforcement": "enforced",
         "enforcement_scope": "filesystem+egress+broker (commit + live policy)",
@@ -3087,6 +3108,8 @@ pub(super) async fn run_isolated_inner(req: &RunRequest<'_>) -> anyhow::Result<i
     let (launcher_pid, launcher_start_time) = current_launcher_process_info();
     let meta = json!({
         "session_id": session_id,
+        "command": command,
+        "agent_kind": detect_agent_kind(command),
         "mode": mode,
         "enforcement": "isolated",
         "enforcement_scope": "hardware-microvm (zero-nic + virtio-fs + virtio-vsock)",
@@ -3634,6 +3657,8 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
     let (launcher_pid, launcher_start_time) = current_launcher_process_info();
     let meta = json!({
         "session_id": session_id,
+        "command": command,
+        "agent_kind": detect_agent_kind(command),
         "mode": mode,
         "enforcement": "enforced",
         "enforcement_scope": "macos-seatbelt (shadow cwd; no path remapping)",

@@ -386,7 +386,26 @@ pub(crate) fn remove_session_by_id(
     })
 }
 
-pub(super) fn update_session_state(session_dir: &Path, status: &str, exit_code: Option<i32>) {
+pub(super) fn read_session_created_at_ms(session_dir: &Path) -> i64 {
+    let path = session_dir.join("session.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return 0;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return 0;
+    };
+    value
+        .get("created_at_ms")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+}
+
+pub(super) fn update_session_state_with_conversation(
+    session_dir: &Path,
+    status: &str,
+    exit_code: Option<i32>,
+    conversation_id: Option<&str>,
+) {
     let path = session_dir.join("session.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return;
@@ -396,10 +415,17 @@ pub(super) fn update_session_state(session_dir: &Path, status: &str, exit_code: 
     };
     value["status"] = json!(status);
     value["exit_code"] = json!(exit_code);
+    if let Some(cid) = conversation_id.filter(|s| !s.trim().is_empty()) {
+        value["conversation_id"] = json!(cid);
+    }
     value["updated_at_ms"] = json!(chrono::Utc::now().timestamp_millis());
     if let Ok(bytes) = serde_json::to_vec_pretty(&value) {
         let _ = aos_core::session::write_bytes_atomic_synced(&path, &bytes);
     }
+}
+
+pub(super) fn update_session_state(session_dir: &Path, status: &str, exit_code: Option<i32>) {
+    update_session_state_with_conversation(session_dir, status, exit_code, None);
 }
 
 pub(super) fn latest_session_for_dir(
@@ -660,6 +686,202 @@ pub(super) fn find_session(runtime_dir: &Path, session_id: Option<&str>) -> anyh
         unlock_session_vault_if_needed(runtime_dir, dir, value)?;
     }
     Ok(found)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResumeSessionSeed {
+    pub session_id: String,
+    pub workspace: PathBuf,
+    pub cow_base_dir: PathBuf,
+    pub saved_command: Vec<String>,
+    pub conversation_id: Option<String>,
+}
+
+fn extract_saved_command(value: &Value) -> Vec<String> {
+    value
+        .get("command")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_resume_seed_from_session(
+    runtime_dir: &Path,
+    dir: &Path,
+    value: &Value,
+    fallback_id: &str,
+) -> anyhow::Result<ResumeSessionSeed> {
+    let sid = value
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(fallback_id);
+    let (live_running, _) = session_running_liveness(value);
+    if live_running {
+        anyhow::bail!(
+            "aegis-os run --resume: session '{sid}' is still running (use 'aegis-os attach {sid}' instead)"
+        );
+    }
+    let compacted = value
+        .get("compacted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let Some(cow_base_dir) = (!compacted)
+        .then(|| session_cow_dir_for_diff(runtime_dir, dir))
+        .flatten()
+    else {
+        anyhow::bail!(
+            "aegis-os run --resume: session '{sid}' has been compacted or has no CoW shadow to resume"
+        );
+    };
+    if !cow_base_dir.join("upper_workspace").is_dir()
+        || !cow_base_dir.join("baseline_snapshot").is_dir()
+    {
+        anyhow::bail!(
+            "aegis-os run --resume: session '{sid}' is missing upper_workspace or baseline_snapshot in {}",
+            cow_base_dir.display()
+        );
+    }
+    let ws_str = value
+        .get("workspace")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .with_context(|| format!("aegis-os run --resume: session '{sid}' is missing workspace"))?;
+    let workspace = PathBuf::from(ws_str);
+    if !workspace.is_dir() {
+        anyhow::bail!(
+            "aegis-os run --resume: session '{sid}' workspace '{}' does not exist",
+            workspace.display()
+        );
+    }
+    let saved_command = extract_saved_command(value);
+    let conversation_id = value
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    Ok(ResumeSessionSeed {
+        session_id: sid.to_string(),
+        workspace,
+        cow_base_dir,
+        saved_command,
+        conversation_id,
+    })
+}
+
+fn find_matching_session_id_by_conversation(
+    runtime_dir: &Path,
+    conversation_id: &str,
+    workspace_filter: Option<&Path>,
+    skip_terminal_status: bool,
+) -> Option<String> {
+    let sessions_dir = runtime_dir.join("sessions");
+    let entries = std::fs::read_dir(&sessions_dir).ok()?;
+    let target_ws_canon = workspace_filter
+        .map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| w.to_path_buf()));
+    let mut best: Option<(bool, i64, String)> = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(raw) = std::fs::read_to_string(dir.join("session.json")) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if value.get("conversation_id").and_then(|v| v.as_str()) != Some(conversation_id) {
+            continue;
+        }
+        let status = value
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_ascii_lowercase();
+        let is_terminal = matches!(status.as_str(), "committed" | "discarded");
+        if skip_terminal_status && is_terminal {
+            continue;
+        }
+        let compacted = value
+            .get("compacted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if compacted {
+            continue;
+        }
+        if let Some(ref want_ws) = target_ws_canon {
+            let Some(ws_str) = value.get("workspace").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let got_ws =
+                std::fs::canonicalize(Path::new(ws_str)).unwrap_or_else(|_| PathBuf::from(ws_str));
+            if &got_ws != want_ws {
+                continue;
+            }
+        }
+        let (live_running, _) = session_running_liveness(&value);
+        if skip_terminal_status && live_running {
+            continue;
+        }
+        let sid = value
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
+        let ts = value
+            .get("updated_at_ms")
+            .or_else(|| value.get("created_at_ms"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let prefer_active = !is_terminal;
+        let key = (prefer_active, ts);
+        if best
+            .as_ref()
+            .is_none_or(|(b_pref, b_ts, _)| key > (*b_pref, *b_ts))
+        {
+            best = Some((prefer_active, ts, sid));
+        }
+    }
+    best.map(|(_, _, sid)| sid)
+}
+
+pub(crate) fn resolve_resume_session(
+    runtime_dir: &Path,
+    session_id: &str,
+) -> anyhow::Result<ResumeSessionSeed> {
+    let clean = session_id.trim();
+    if !is_safe_conversation_id(clean) {
+        anyhow::bail!("aegis-os run --resume: invalid session_id '{session_id}'");
+    }
+    let session_file = runtime_dir.join("sessions").join(clean).join("session.json");
+    let resolved_id = if session_file.is_file() {
+        clean.to_string()
+    } else if let Some(matched) =
+        find_matching_session_id_by_conversation(runtime_dir, clean, None, false)
+    {
+        matched
+    } else {
+        anyhow::bail!("aegis-os run --resume: session '{clean}' not found");
+    };
+    let Some((dir, value)) = find_session(runtime_dir, Some(&resolved_id))? else {
+        anyhow::bail!("aegis-os run --resume: session '{resolved_id}' not found");
+    };
+    build_resume_seed_from_session(runtime_dir, &dir, &value, &resolved_id)
+}
+
+pub(crate) fn find_auto_resume_session_by_conversation(
+    runtime_dir: &Path,
+    workspace: &Path,
+    conversation_id: &str,
+) -> Option<ResumeSessionSeed> {
+    let clean = conversation_id.trim();
+    if !is_safe_conversation_id(clean) {
+        return None;
+    }
+    let sid = find_matching_session_id_by_conversation(runtime_dir, clean, Some(workspace), true)?;
+    let (dir, value) = find_session(runtime_dir, Some(&sid)).ok()??;
+    build_resume_seed_from_session(runtime_dir, &dir, &value, &sid).ok()
 }
 
 #[cfg(feature = "desktop-daemon")]

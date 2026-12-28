@@ -319,7 +319,12 @@ pub(super) async fn print_exit_summary(
     project: &Path,
     shadow: &Path,
     telemetry: Option<&ExitTelemetryContext>,
+    conversation_id: Option<&str>,
 ) -> usize {
+    let sid = session_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("-");
     let egress_snap = persist_egress_usage(telemetry, session_dir).await;
     let print_egress = |snap: &UsageSnapshot| {
         eprint!(
@@ -348,12 +353,20 @@ pub(super) async fn print_exit_summary(
             if let Some(ref snap) = egress_snap {
                 print_egress(snap);
             }
+            eprintln!("  session: {sid}");
+            if let Some(cid) = conversation_id.filter(|s| !s.trim().is_empty()) {
+                eprintln!("  conversation: {cid}");
+            }
             0
         }
         Ok(changes) if changes.is_empty() => {
             eprintln!("\nAgent exited. No shadow changes.");
             if let Some(ref snap) = egress_snap {
                 print_egress(snap);
+            }
+            eprintln!("  session: {sid}");
+            if let Some(cid) = conversation_id.filter(|s| !s.trim().is_empty()) {
+                eprintln!("  conversation: {cid}");
             }
             0
         }
@@ -375,10 +388,14 @@ pub(super) async fn print_exit_summary(
             if let Some(ref snap) = egress_snap {
                 print_egress(snap);
             }
-            eprintln!("  session: {}", session_dir.display());
-            eprintln!("  aegis-os diff      inspect");
-            eprintln!("  aegis-os commit    land (approval required)");
-            eprintln!("  aegis-os discard   drop this shadow");
+            eprintln!("  session: {sid}  ({})", session_dir.display());
+            if let Some(cid) = conversation_id.filter(|s| !s.trim().is_empty()) {
+                eprintln!("  conversation: {cid}");
+            }
+            eprintln!("  aegis-os diff                 inspect");
+            eprintln!("  aegis-os commit               land (approval required)");
+            eprintln!("  aegis-os run --resume {sid}   continue in this shadow");
+            eprintln!("  aegis-os discard              drop this shadow");
             changes.len()
         }
     };

@@ -301,6 +301,9 @@ pub(crate) enum Commands {
         /// Start the agent in the background and detach immediately (`aegis-os attach <id>` to connect)
         #[arg(long, default_value_t = false)]
         detach: bool,
+        /// Resume from an existing stopped Aegis session ID (`ses_...`) or native agent conversation ID
+        #[arg(long = "resume", value_name = "SESSION_OR_CONVERSATION_ID")]
+        resume_session: Option<String>,
         /// Return exit code 10 (instead of 0) when the agent exits cleanly with pending shadow changes
         #[arg(long, default_value_t = false)]
         exit_code_on_changes: bool,
@@ -317,7 +320,11 @@ pub(crate) enum Commands {
         #[arg(long)]
         model: Option<String>,
         /// Agent command and arguments, after `--`
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            required_unless_present = "resume_session"
+        )]
         cmd: Vec<String>,
     },
 

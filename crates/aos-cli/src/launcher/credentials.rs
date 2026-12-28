@@ -1199,7 +1199,30 @@ pub(crate) fn restore_or_seed_agy_oauth_cache(
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn is_safe_conversation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+pub(crate) fn detect_agent_kind(command: &[String]) -> Option<&'static str> {
+    if is_agy_command(command) {
+        Some("agy")
+    } else if is_claude_command(command) {
+        Some("claude")
+    } else if is_opencode_command(command) {
+        Some("opencode")
+    } else if is_codex_command(command) {
+        Some("codex")
+    } else if is_hermes_command(command) {
+        Some("hermes")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn extract_agy_conversation_id(command: &[String]) -> Option<String> {
     if !is_agy_command(command) {
         return None;
@@ -1219,12 +1242,7 @@ pub(crate) fn extract_agy_conversation_id(command: &[String]) -> Option<String> 
             None
         };
         if let Some(id) = raw_id {
-            if !id.is_empty()
-                && id.len() <= 128
-                && id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            {
+            if is_safe_conversation_id(id) {
                 return Some(id.to_string());
             }
             return None;
@@ -1234,7 +1252,313 @@ pub(crate) fn extract_agy_conversation_id(command: &[String]) -> Option<String> 
     None
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn extract_flag_conversation_id(
+    command: &[String],
+    eq_prefixes: &[&str],
+    separate_flags: &[&str],
+    allow_resume_subcommand: bool,
+) -> Option<String> {
+    let mut i = 1;
+    while i < command.len() {
+        let arg = &command[i];
+        if arg == "--" {
+            break;
+        }
+        if allow_resume_subcommand && i == 1 && arg == "resume" {
+            for next in &command[2..] {
+                if next == "--" {
+                    break;
+                }
+                if next.starts_with('-') {
+                    continue;
+                }
+                return is_safe_conversation_id(next).then(|| next.to_string());
+            }
+            return None;
+        }
+        for prefix in eq_prefixes {
+            if let Some(val) = arg.strip_prefix(prefix) {
+                return is_safe_conversation_id(val).then(|| val.to_string());
+            }
+        }
+        if separate_flags.contains(&arg.as_str()) {
+            let next = command.get(i + 1).map(String::as_str);
+            return next
+                .filter(|v| !v.starts_with('-') && is_safe_conversation_id(v))
+                .map(str::to_string);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn extract_native_conversation_id(command: &[String]) -> Option<String> {
+    match detect_agent_kind(command)? {
+        "agy" => extract_agy_conversation_id(command),
+        "claude" => extract_flag_conversation_id(
+            command,
+            &["--resume=", "--session-id="],
+            &["--resume", "-r", "--session-id"],
+            false,
+        ),
+        "opencode" => extract_flag_conversation_id(
+            command,
+            &["--session="],
+            &["--session", "-s"],
+            false,
+        ),
+        "codex" => extract_flag_conversation_id(command, &[], &[], true),
+        "hermes" => extract_flag_conversation_id(
+            command,
+            &["--resume="],
+            &["--resume", "-r"],
+            true,
+        ),
+        _ => None,
+    }
+}
+
+pub(crate) fn build_resume_command(
+    saved_command: &[String],
+    conversation_id: Option<&str>,
+) -> Vec<String> {
+    if saved_command.is_empty() {
+        return Vec::new();
+    }
+    let Some(id) = conversation_id.filter(|s| is_safe_conversation_id(s)) else {
+        return saved_command.to_vec();
+    };
+    if extract_native_conversation_id(saved_command).is_some() {
+        return saved_command.to_vec();
+    }
+    let bin = saved_command[0].clone();
+    match detect_agent_kind(saved_command) {
+        Some("agy") => vec![bin, format!("--conversation={id}")],
+        Some("claude") => vec![bin, "--resume".to_string(), id.to_string()],
+        Some("opencode") => vec![bin, "--session".to_string(), id.to_string()],
+        Some("codex") => vec![bin, "resume".to_string(), id.to_string()],
+        Some("hermes") => vec![bin, "--resume".to_string(), id.to_string()],
+        _ => saved_command.to_vec(),
+    }
+}
+
+fn is_uuid_36(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn cutoff_system_time(started_at_ms: i64) -> Option<std::time::SystemTime> {
+    if started_at_ms <= 0 {
+        return None;
+    }
+    let adj_ms = started_at_ms.saturating_sub(1000).max(0) as u64;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(adj_ms))
+}
+
+fn consider_candidate(
+    best: &mut Option<(std::time::SystemTime, String)>,
+    mtime: std::time::SystemTime,
+    cutoff: Option<std::time::SystemTime>,
+    id: String,
+) {
+    if let Some(c) = cutoff {
+        if mtime < c {
+            return;
+        }
+    }
+    if best.as_ref().is_none_or(|(best_mtime, _)| mtime > *best_mtime) {
+        *best = Some((mtime, id));
+    }
+}
+
+fn scan_files_recursive_for_ext(
+    dir: &Path,
+    ext: &str,
+    max_depth: usize,
+    cutoff: Option<std::time::SystemTime>,
+    best: &mut Option<(std::time::SystemTime, String)>,
+    extract_id: fn(&str) -> Option<String>,
+) {
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            scan_files_recursive_for_ext(&path, ext, max_depth - 1, cutoff, best, extract_id);
+        } else if meta.file_type().is_file() {
+            let Some(stem) = name_str.strip_suffix(ext) else {
+                continue;
+            };
+            let Some(id) = extract_id(stem) else {
+                continue;
+            };
+            if let Ok(mtime) = meta.modified() {
+                consider_candidate(best, mtime, cutoff, id);
+            }
+        }
+    }
+}
+
+fn stem_if_safe(stem: &str) -> Option<String> {
+    is_safe_conversation_id(stem).then(|| stem.to_string())
+}
+
+fn extract_codex_id_from_stem(stem: &str) -> Option<String> {
+    if stem.len() >= 36 {
+        let tail = &stem[stem.len() - 36..];
+        if is_uuid_36(tail) {
+            return Some(tail.to_string());
+        }
+    }
+    stem_if_safe(stem)
+}
+
+pub(crate) fn detect_session_conversation_id(
+    orig_command: &[String],
+    agent_home: &Path,
+    host_home: &Path,
+    started_at_ms: i64,
+) -> Option<String> {
+    if let Some(explicit) = extract_native_conversation_id(orig_command) {
+        return Some(explicit);
+    }
+    let kind = detect_agent_kind(orig_command)?;
+    let cutoff = cutoff_system_time(started_at_ms);
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    let roots = [agent_home, host_home];
+
+    match kind {
+        "agy" => {
+            for root in roots {
+                if let Some(conv_dir) =
+                    resolve_symlink_free_dir(root, Path::new(".gemini/antigravity-cli/conversations"))
+                {
+                    if let Ok(entries) = std::fs::read_dir(&conv_dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                                continue;
+                            };
+                            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                                continue;
+                            }
+                            let name = entry.file_name();
+                            let name_str = name.to_string_lossy();
+                            let stem = name_str
+                                .strip_suffix(".db")
+                                .or_else(|| name_str.strip_suffix(".pb"));
+                            if let Some(id) = stem.filter(|s| is_safe_conversation_id(s)) {
+                                if let Ok(mtime) = meta.modified() {
+                                    consider_candidate(&mut best, mtime, cutoff, id.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(brain_dir) =
+                    resolve_symlink_free_dir(root, Path::new(".gemini/antigravity-cli/brain"))
+                {
+                    if let Ok(entries) = std::fs::read_dir(&brain_dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                                continue;
+                            };
+                            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                                continue;
+                            }
+                            let name = entry.file_name();
+                            let name_str = name.to_string_lossy();
+                            if !is_safe_conversation_id(&name_str) {
+                                continue;
+                            }
+                            let mtime = conversation_candidate_mtime(&path);
+                            consider_candidate(&mut best, mtime, cutoff, name_str.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        "claude" => {
+            for root in roots {
+                if let Some(projects_dir) =
+                    resolve_symlink_free_dir(root, Path::new(".claude/projects"))
+                {
+                    scan_files_recursive_for_ext(
+                        &projects_dir,
+                        ".jsonl",
+                        2,
+                        cutoff,
+                        &mut best,
+                        stem_if_safe,
+                    );
+                }
+            }
+        }
+        "opencode" => {
+            for root in roots {
+                if let Some(session_dir) =
+                    resolve_symlink_free_dir(root, Path::new(".local/share/opencode/storage/session"))
+                {
+                    scan_files_recursive_for_ext(
+                        &session_dir,
+                        ".json",
+                        2,
+                        cutoff,
+                        &mut best,
+                        stem_if_safe,
+                    );
+                }
+            }
+        }
+        "codex" => {
+            for root in roots {
+                if let Some(sessions_dir) =
+                    resolve_symlink_free_dir(root, Path::new(".codex/sessions"))
+                {
+                    scan_files_recursive_for_ext(
+                        &sessions_dir,
+                        ".jsonl",
+                        4,
+                        cutoff,
+                        &mut best,
+                        extract_codex_id_from_stem,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    best.map(|(_, id)| id)
+}
+
 pub(super) fn resolve_symlink_free_dir(root: &Path, rel: &Path) -> Option<PathBuf> {
     let root_meta = std::fs::symlink_metadata(root).ok()?;
     if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
@@ -1254,7 +1578,6 @@ pub(super) fn resolve_symlink_free_dir(root: &Path, rel: &Path) -> Option<PathBu
     Some(cur)
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn conversation_candidate_mtime(dir: &Path) -> std::time::SystemTime {
     if let Some(logs_dir) = resolve_symlink_free_dir(dir, Path::new(".system_generated/logs")) {
         let transcript = logs_dir.join("transcript.jsonl");
@@ -1477,6 +1800,164 @@ pub(crate) fn stage_agy_conversation_for_resume(
         if let Err(err) = copy_conversation_tree_no_symlink(&src, &dst, &mut remaining) {
             eprintln!(
                 "aos run: warning: failed staging agy conversation `{conv_id}` from {}: {err}",
+                src.display()
+            );
+            let _ = std::fs::remove_dir_all(&dst);
+        }
+    }
+}
+
+/// Stage a requested `claude --resume <id>` transcript into the session `agent_home`
+/// on macOS Seatbelt without copying unrelated project histories.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn stage_claude_conversation_for_resume(
+    runtime_dir: &Path,
+    host_home: &Path,
+    agent_home: &Path,
+    command: &[String],
+) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if !is_claude_command(command) {
+        return;
+    }
+    let Some(conv_id) = extract_native_conversation_id(command) else {
+        return;
+    };
+    let target_name = format!("{conv_id}.jsonl");
+    if !agent_home_chain_has_no_symlink(agent_home, &[".claude", "projects"]) {
+        return;
+    }
+    let mut project_roots: Vec<PathBuf> = sorted_agy_session_dirs(runtime_dir)
+        .into_iter()
+        .filter_map(|dir| resolve_symlink_free_dir(&dir, Path::new("agent_home/.claude/projects")))
+        .collect();
+    if let Some(host_projects) = resolve_symlink_free_dir(host_home, Path::new(".claude/projects")) {
+        project_roots.push(host_projects);
+    }
+
+    let mut best: Option<(std::time::SystemTime, std::ffi::OsString, PathBuf)> = None;
+    for root in project_roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let slug_dir = entry.path();
+            let Ok(dir_meta) = std::fs::symlink_metadata(&slug_dir) else {
+                continue;
+            };
+            if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+                continue;
+            }
+            let cand = slug_dir.join(&target_name);
+            let Ok(meta) = std::fs::symlink_metadata(&cand) else {
+                continue;
+            };
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_file()
+                || meta.len() > MAX_CONVERSATION_FILE_BYTES
+            {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(best_mtime, _, _)| mtime > *best_mtime) {
+                best = Some((mtime, entry.file_name(), cand));
+            }
+        }
+    }
+
+    let Some((_, slug, src_file)) = best else {
+        return;
+    };
+    let slug_str = slug.to_string_lossy();
+    if !agent_home_chain_has_no_symlink(agent_home, &[".claude", "projects", &slug_str]) {
+        return;
+    }
+    let dst_dir = agent_home.join(".claude/projects").join(&slug);
+    let dst_file = dst_dir.join(&target_name);
+    if dst_file.symlink_metadata().is_ok() {
+        return;
+    }
+    if std::fs::create_dir_all(&dst_dir).is_err() {
+        return;
+    }
+    let tmp_file = dst_dir.join(format!(
+        ".{target_name}.tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let copy_res = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&src_file)
+        .and_then(|mut src_f| {
+            let mut dst_f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_file)?;
+            dst_f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            std::io::copy(&mut src_f, &mut dst_f)?;
+            dst_f.sync_all()
+        });
+    if copy_res.is_ok() {
+        if std::fs::rename(&tmp_file, &dst_file).is_err() {
+            let _ = std::fs::remove_file(&tmp_file);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_file);
+    }
+}
+
+/// Stage OpenCode's `.local/share/opencode/storage` directory into the session `agent_home`
+/// on macOS Seatbelt so `opencode --session <id>` works without copying `auth.json` or `opencode.db`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn stage_opencode_conversation_for_resume(
+    runtime_dir: &Path,
+    host_home: &Path,
+    agent_home: &Path,
+    command: &[String],
+) {
+    if !is_opencode_command(command) {
+        return;
+    }
+    if extract_native_conversation_id(command).is_none() {
+        return;
+    }
+    if !agent_home_chain_has_no_symlink(
+        agent_home,
+        &[".local", "share", "opencode", "storage"],
+    ) {
+        return;
+    }
+    let dst = agent_home.join(".local/share/opencode/storage");
+    if dst.symlink_metadata().is_ok() {
+        return;
+    }
+    let mut candidates: Vec<PathBuf> = sorted_agy_session_dirs(runtime_dir)
+        .into_iter()
+        .filter_map(|dir| {
+            resolve_symlink_free_dir(&dir, Path::new("agent_home/.local/share/opencode/storage"))
+        })
+        .collect();
+    if let Some(host_storage) =
+        resolve_symlink_free_dir(host_home, Path::new(".local/share/opencode/storage"))
+    {
+        candidates.push(host_storage);
+    }
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for cand in candidates {
+        let mtime = std::fs::symlink_metadata(&cand)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(best_mtime, _)| mtime > *best_mtime) {
+            best = Some((mtime, cand));
+        }
+    }
+    if let Some((_, src)) = best {
+        let mut remaining = MAX_CONVERSATION_TOTAL_BYTES;
+        if let Err(err) = copy_conversation_tree_no_symlink(&src, &dst, &mut remaining) {
+            eprintln!(
+                "aos run: warning: failed staging opencode storage from {}: {err}",
                 src.display()
             );
             let _ = std::fs::remove_dir_all(&dst);

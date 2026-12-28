@@ -674,6 +674,30 @@ pub async fn serve_unified_stdio(
     auto_agent_client: Option<String>,
 ) -> anyhow::Result<()> {
     let kernel = std::sync::Arc::new(AegisRuntimeKernel::new(&runtime_dir).await?);
+    let rt_for_collab = runtime_dir.clone();
+    kernel
+        .set_collab_spawn_handler(std::sync::Arc::new(move |req| {
+            let rt = rt_for_collab.clone();
+            Box::pin(async move {
+                let out = crate::collab::spawn_collab_session(
+                    &rt,
+                    &req.caller,
+                    &req.target_workspace,
+                    &req.task,
+                    req.subject.as_deref(),
+                    req.target_org.as_deref(),
+                    req.target_agent.as_deref(),
+                    None,
+                    &req.allow_host_ports,
+                    req.detach,
+                    false,
+                    &req.command,
+                )
+                .await?;
+                Ok(serde_json::to_value(out)?)
+            })
+        }))
+        .await;
     let startup_bin_mtime = current_installed_aegis_max_mtime(None);
     let session_key = auto_agent_client
         .as_ref()
@@ -743,6 +767,37 @@ pub async fn serve_unified_stdio(
                 identity.org_id =
                     aos_core::session::resolve_auto_org_id(&runtime_dir, &active_workspace);
             }
+            if session_switched_ws.is_none() {
+                if let (Some(client), Some(key)) = (auto_agent_client.as_ref(), session_key.as_ref())
+                {
+                    identity.agent_id = aos_core::session::resolve_agent_id_for_key_and_workspace(
+                        &runtime_dir,
+                        client,
+                        key,
+                        &active_workspace,
+                    );
+                }
+            }
+            if resolve_active_cloud_binding(&runtime_dir, &active_workspace).is_none() {
+                let peer_pid = session_key.map(|k| k.pid).unwrap_or_else(std::process::id);
+                let peer_start = session_key
+                    .map(|k| k.start_time)
+                    .or_else(|| aos_core::session::proc_info(peer_pid).map(|p| p.start_time));
+                let _ = kernel
+                    .ipc
+                    .register_peer(&identity, vec!["*".to_string()])
+                    .await;
+                let _ = kernel
+                    .ipc
+                    .update_peer_metadata(
+                        &identity,
+                        auto_agent_client.clone(),
+                        Some(peer_pid),
+                        peer_start,
+                        Some(active_workspace.display().to_string()),
+                    )
+                    .await;
+            }
             let response = json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -797,9 +852,15 @@ pub async fn serve_unified_stdio(
             identity.org_id =
                 aos_core::session::resolve_auto_org_id(&runtime_dir, &active_workspace);
         }
-        if let (Some(client), Some(key)) = (auto_agent_client.as_ref(), session_key.as_ref()) {
-            identity.agent_id =
-                aos_core::session::resolve_agent_id_for_key(&runtime_dir, client, key);
+        if session_switched_ws.is_none() {
+            if let (Some(client), Some(key)) = (auto_agent_client.as_ref(), session_key.as_ref()) {
+                identity.agent_id = aos_core::session::resolve_agent_id_for_key_and_workspace(
+                    &runtime_dir,
+                    client,
+                    key,
+                    &active_workspace,
+                );
+            }
         }
 
         let tool_name = req
@@ -1183,13 +1244,17 @@ pub async fn serve_unified_stdio(
                 stdout.flush().await?;
                 continue;
             }
+            let peer_pid = session_key.map(|k| k.pid).unwrap_or_else(std::process::id);
+            let peer_start = session_key
+                .map(|k| k.start_time)
+                .or_else(|| aos_core::session::proc_info(peer_pid).map(|p| p.start_time));
             let _ = kernel
                 .ipc
                 .update_peer_metadata(
                     &identity,
                     auto_agent_client.clone(),
-                    session_key.map(|k| k.pid),
-                    session_key.map(|k| k.start_time),
+                    Some(peer_pid),
+                    peer_start,
                     Some(active_workspace.display().to_string()),
                 )
                 .await;

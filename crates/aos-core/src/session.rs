@@ -477,6 +477,28 @@ pub fn resolve_session_agent_id(runtime_dir: &Path, client: &str) -> Option<Stri
     Some(resolve_agent_id_for_key(runtime_dir, client, &key))
 }
 
+/// Workspace-scoped resolver taking an explicit `SessionKey`. Preserves an existing hook binding
+/// only when it targets the same canonical workspace; otherwise derives a distinct ID per repo so
+/// concurrent sessions under the same terminal/IDE process never overwrite each other's IPC slot.
+pub fn resolve_agent_id_for_key_and_workspace(
+    runtime_dir: &Path,
+    client: &str,
+    key: &SessionKey,
+    workspace: &Path,
+) -> String {
+    let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    if let Some(binding) = read_binding(&by_key_path(runtime_dir, key)) {
+        if let Some(ref bound_ws) = binding.workspace_root {
+            let bound_canon =
+                std::fs::canonicalize(Path::new(bound_ws)).unwrap_or_else(|_| PathBuf::from(bound_ws));
+            if bound_canon == ws_canon {
+                return binding.agent_id;
+            }
+        }
+    }
+    derive_workspace_agent_id(client, key, &ws_canon)
+}
+
 /// Workspace-scoped variant of [`resolve_session_agent_id`]. Preserves an existing hook binding
 /// only when it targets the same canonical workspace; otherwise derives a distinct ID per repo so
 /// concurrent sessions under the same terminal/IDE process never overwrite each other's IPC slot.
@@ -486,17 +508,12 @@ pub fn resolve_session_agent_id_for_workspace(
     workspace: &Path,
 ) -> Option<String> {
     let key = client_session_key()?;
-    let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    if let Some(binding) = read_binding(&by_key_path(runtime_dir, &key)) {
-        if let Some(ref bound_ws) = binding.workspace_root {
-            let bound_canon =
-                std::fs::canonicalize(Path::new(bound_ws)).unwrap_or_else(|_| PathBuf::from(bound_ws));
-            if bound_canon == ws_canon {
-                return Some(binding.agent_id);
-            }
-        }
-    }
-    Some(derive_workspace_agent_id(client, &key, &ws_canon))
+    Some(resolve_agent_id_for_key_and_workspace(
+        runtime_dir,
+        client,
+        &key,
+        workspace,
+    ))
 }
 
 /// Hook side: bind `conversation_id` <-> session key <-> agent id. A resumed conversation (new client
@@ -598,11 +615,21 @@ pub fn bind_workspace_for_key(
         .and_then(|c| read_binding(&by_conversation_path(runtime_dir, c)));
     let existing_for_key = read_binding(&by_key_path(runtime_dir, key));
 
+    let ws_canon =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let matching_existing = existing_for_key.as_ref().filter(|b| {
+        switched
+            || b.workspace_root.as_deref().is_none_or(|bound_ws| {
+                let bound_canon = std::fs::canonicalize(Path::new(bound_ws))
+                    .unwrap_or_else(|_| PathBuf::from(bound_ws));
+                bound_canon == ws_canon
+            })
+    });
     let agent_id = previous_for_conversation
         .as_ref()
         .map(|b| b.agent_id.clone())
-        .or_else(|| existing_for_key.as_ref().map(|b| b.agent_id.clone()))
-        .unwrap_or_else(|| derive_agent_id(client, key));
+        .or_else(|| matching_existing.map(|b| b.agent_id.clone()))
+        .unwrap_or_else(|| derive_workspace_agent_id(client, key, &ws_canon));
 
     let effective_client = if client.is_empty() || client == "auto" {
         existing_for_key
@@ -1328,5 +1355,45 @@ mod tests {
         assert!(id_b.contains("aegis-team"), "unexpected id_b: {id_b}");
         assert_ne!(id_a, id_b);
         assert_eq!(id_a, id_a_again);
+    }
+
+    #[test]
+    fn resolve_agent_id_for_key_and_workspace_separates_repos_under_same_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let ws_a = tmp.path().join("aegis-os");
+        let ws_b = tmp.path().join("aegis-team");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let key = SessionKey {
+            pid: 5150,
+            start_time: 123456,
+        };
+        let id_a = resolve_agent_id_for_key_and_workspace(&rt, "agy", &key, &ws_a);
+        let id_b = resolve_agent_id_for_key_and_workspace(&rt, "agy", &key, &ws_b);
+        assert!(id_a.contains("agy-aegis-os-"), "unexpected id_a: {id_a}");
+        assert!(id_b.contains("agy-aegis-team-"), "unexpected id_b: {id_b}");
+        assert_ne!(id_a, id_b);
+
+        // When a hook binding exists for repo A under that key, repo A keeps the bound ID
+        // while repo B still resolves to its own workspace-scoped ID.
+        let bound_a = bind_workspace_for_key(
+            &rt,
+            "agy",
+            &key,
+            Some("conv-a"),
+            &ws_a,
+            None,
+            false,
+        );
+        assert_eq!(
+            resolve_agent_id_for_key_and_workspace(&rt, "agy", &key, &ws_a),
+            bound_a
+        );
+        let id_b_after = resolve_agent_id_for_key_and_workspace(&rt, "agy", &key, &ws_b);
+        assert!(id_b_after.contains("agy-aegis-team-"), "unexpected id_b_after: {id_b_after}");
+        assert_ne!(id_b_after, bound_a);
     }
 }

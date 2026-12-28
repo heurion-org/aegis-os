@@ -748,6 +748,7 @@ async fn main() -> anyhow::Result<()> {
             share,
             local_only,
             detach,
+            resume_session,
             exit_code_on_changes,
             internal_detached_host,
             internal_session_id,
@@ -810,41 +811,126 @@ async fn main() -> anyhow::Result<()> {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             });
-            let (run_workspace, run_identity, workspace_override) =
-                match launcher::resolve_interactive_run_workspace(
-                    &workspace,
-                    &runtime_dir,
-                    &enforcement,
-                    detach,
-                    internal_detached_host,
-                    &cmd,
-                )? {
-                    launcher::InteractiveWorkspaceChoice::Cancelled => {
-                        std::process::exit(130);
-                    }
-                    launcher::InteractiveWorkspaceChoice::UseCurrent(_) => {
-                        (workspace.clone(), identity.clone(), None)
-                    }
-                    launcher::InteractiveWorkspaceChoice::Selected(selected) => {
-                        let (re_identity, re_org_info) = resolve_identity_with_org_info(
-                            &cli.org,
-                            &cli.agent,
-                            &cli.client,
-                            &cli.role,
-                            &selected,
-                            &runtime_dir,
-                        );
-                        if let Some(ref info) = re_org_info {
-                            if let Some(ref untrusted_path) = info.untrusted_project_toml {
-                                eprintln!(
-                                    "aegis-os: ignoring untrusted {} (set `trust_project_org = true` in {} or `AOS_TRUST_PROJECT_ORG=1` to use repo org_id)",
-                                    untrusted_path.display(),
-                                    info.host_config_path.display()
-                                );
-                            }
+            let (run_workspace, run_identity, workspace_override, seed_from_cow_base, effective_cmd) =
+                if let Some(ref sid) = resume_session {
+                    let seed = launcher::resolve_resume_session(&runtime_dir, sid)?;
+                    if cli.workspace != Path::new(".") {
+                        let req_ws = std::fs::canonicalize(&workspace)
+                            .unwrap_or_else(|_| workspace.clone());
+                        let seed_ws = std::fs::canonicalize(&seed.workspace)
+                            .unwrap_or_else(|_| seed.workspace.clone());
+                        if req_ws != seed_ws {
+                            anyhow::bail!(
+                                "aegis-os run --resume: session '{}' belongs to workspace '{}', not '{}'",
+                                seed.session_id,
+                                seed.workspace.display(),
+                                workspace.display()
+                            );
                         }
-                        (selected.clone(), re_identity, Some(selected))
                     }
+                    let effective_cmd = if cmd.is_empty() {
+                        let built = launcher::build_resume_command(
+                            &seed.saved_command,
+                            seed.conversation_id.as_deref(),
+                        );
+                        if built.is_empty() {
+                            anyhow::bail!(
+                                "aegis-os run --resume: session '{}' has no recorded command; pass one after `--` (e.g. `aegis-os run --resume {} -- claude`)",
+                                seed.session_id,
+                                seed.session_id
+                            );
+                        }
+                        built
+                    } else {
+                        cmd.clone()
+                    };
+                    let (re_identity, re_org_info) = resolve_identity_with_org_info(
+                        &cli.org,
+                        &cli.agent,
+                        &cli.client,
+                        &cli.role,
+                        &seed.workspace,
+                        &runtime_dir,
+                    );
+                    if let Some(ref info) = re_org_info {
+                        if let Some(ref untrusted_path) = info.untrusted_project_toml {
+                            eprintln!(
+                                "aegis-os: ignoring untrusted {} (set `trust_project_org = true` in {} or `AOS_TRUST_PROJECT_ORG=1` to use repo org_id)",
+                                untrusted_path.display(),
+                                info.host_config_path.display()
+                            );
+                        }
+                    }
+                    if !internal_detached_host {
+                        eprintln!(
+                            "Aegis · resuming CoW shadow from {} ({})",
+                            seed.session_id,
+                            seed.workspace.display()
+                        );
+                    }
+                    (
+                        seed.workspace.clone(),
+                        re_identity,
+                        Some(seed.workspace),
+                        Some(seed.cow_base_dir),
+                        effective_cmd,
+                    )
+                } else {
+                    let (rw, ri, wo) = match launcher::resolve_interactive_run_workspace(
+                        &workspace,
+                        &runtime_dir,
+                        &enforcement,
+                        detach,
+                        internal_detached_host,
+                        &cmd,
+                    )? {
+                        launcher::InteractiveWorkspaceChoice::Cancelled => {
+                            std::process::exit(130);
+                        }
+                        launcher::InteractiveWorkspaceChoice::UseCurrent(_) => {
+                            (workspace.clone(), identity.clone(), None)
+                        }
+                        launcher::InteractiveWorkspaceChoice::Selected(selected) => {
+                            let (re_identity, re_org_info) = resolve_identity_with_org_info(
+                                &cli.org,
+                                &cli.agent,
+                                &cli.client,
+                                &cli.role,
+                                &selected,
+                                &runtime_dir,
+                            );
+                            if let Some(ref info) = re_org_info {
+                                if let Some(ref untrusted_path) = info.untrusted_project_toml {
+                                    eprintln!(
+                                        "aegis-os: ignoring untrusted {} (set `trust_project_org = true` in {} or `AOS_TRUST_PROJECT_ORG=1` to use repo org_id)",
+                                        untrusted_path.display(),
+                                        info.host_config_path.display()
+                                    );
+                                }
+                            }
+                            (selected.clone(), re_identity, Some(selected))
+                        }
+                    };
+                    let auto_seed = launcher::extract_native_conversation_id(&cmd).and_then(
+                        |conv_id| {
+                            launcher::find_auto_resume_session_by_conversation(
+                                &runtime_dir,
+                                &rw,
+                                &conv_id,
+                            )
+                            .map(|seed| (conv_id, seed))
+                        },
+                    );
+                    let seed_cow = auto_seed.map(|(conv_id, seed)| {
+                        if !internal_detached_host {
+                            eprintln!(
+                                "Aegis · auto-resuming CoW shadow from {} (matched conversation {})",
+                                seed.session_id, conv_id
+                            );
+                        }
+                        seed.cow_base_dir
+                    });
+                    (rw, ri, wo, seed_cow, cmd.clone())
                 };
             let mut merged_allow_host_ports = allow_host_ports;
             if let Ok(raw) = std::env::var("AOS_ALLOW_HOST_PORTS") {
@@ -873,7 +959,7 @@ async fn main() -> anyhow::Result<()> {
                 registry_allow,
                 allow_install_scripts,
                 allow_host_ports: validated_allow_host_ports,
-                seed_from_cow_base: None,
+                seed_from_cow_base,
                 isolated: isolated || enforcement.eq_ignore_ascii_case("isolated"),
                 vcpus,
                 mem_mb,
@@ -896,7 +982,7 @@ async fn main() -> anyhow::Result<()> {
                 &mode,
                 &profile,
                 &enforcement,
-                &cmd,
+                &effective_cmd,
                 &egress_opts,
             )
             .await?;

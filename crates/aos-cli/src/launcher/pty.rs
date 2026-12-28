@@ -50,13 +50,32 @@ pub(super) struct CommandExitContext<'a> {
 
 pub(super) async fn finalize_command_exit(code: i32, ctx: &CommandExitContext<'_>) -> i32 {
     sync_credentials(ctx.agent_home, ctx.host_home, ctx.orig_command);
-    let pending = print_exit_summary(ctx.session_dir, ctx.host_project, ctx.shadow, ctx.telemetry).await;
+    let started_at_ms = read_session_created_at_ms(ctx.session_dir);
+    let detected_conv = detect_session_conversation_id(
+        ctx.orig_command,
+        ctx.agent_home,
+        ctx.host_home,
+        started_at_ms,
+    );
+    let pending = print_exit_summary(
+        ctx.session_dir,
+        ctx.host_project,
+        ctx.shadow,
+        ctx.telemetry,
+        detected_conv.as_deref(),
+    )
+    .await;
     let effective = if code == 0 && pending > 0 && ctx.exit_code_on_changes {
         10
     } else {
         code
     };
-    update_session_state(ctx.session_dir, "exited", Some(effective));
+    update_session_state_with_conversation(
+        ctx.session_dir,
+        "exited",
+        Some(effective),
+        detected_conv.as_deref(),
+    );
     effective
 }
 
