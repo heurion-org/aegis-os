@@ -33,6 +33,8 @@ use tokio::sync::Semaphore;
 pub const BRIDGE_TOKEN_ENV: &str = "AOS_BRIDGE_TOKEN";
 /// Environment variable carrying the host->sandbox preview bridge token into the shim.
 pub const PREVIEW_TOKEN_ENV: &str = "AOS_PREVIEW_TOKEN";
+/// Environment variable carrying the sandbox->host explicit port-forward bridge token into the shim.
+pub const HOST_PORT_TOKEN_ENV: &str = "AOS_HOST_PORT_TOKEN";
 /// Token length in bytes (a UUIDv4 in simple hex form).
 pub const TOKEN_LEN: usize = 32;
 /// Conservative limit for `sockaddr_un.sun_path` (108 on Linux, 104 on macOS).
@@ -352,6 +354,20 @@ pub async fn run_shim_with_previews(
     previews: &[(u16, std::path::PathBuf)],
     cmd: &[String],
 ) -> anyhow::Result<i32> {
+    run_shim_with_bridges(listen, sock, previews, &[], cmd).await
+}
+
+/// Sandbox side: extends [`run_shim_with_previews`] with explicit outward sandbox->host loopback
+/// port forwards (`HOST_PORT_TOKEN_ENV`). Each `(port, fwd_sock)` listens strictly on
+/// `127.0.0.1:<port>` inside the sandbox network namespace and relays authenticated traffic to the
+/// host-side bridge socket bound strictly to that single host port.
+pub async fn run_shim_with_bridges(
+    listen: Option<&str>,
+    sock: Option<&Path>,
+    previews: &[(u16, std::path::PathBuf)],
+    host_forwards: &[(u16, std::path::PathBuf)],
+    cmd: &[String],
+) -> anyhow::Result<i32> {
     let bridge_token = if listen.is_some() && sock.is_some() {
         Some(
             std::env::var(BRIDGE_TOKEN_ENV)
@@ -364,6 +380,14 @@ pub async fn run_shim_with_previews(
         Some(
             std::env::var(PREVIEW_TOKEN_ENV)
                 .with_context(|| format!("egress-shim: {PREVIEW_TOKEN_ENV} is not set"))?,
+        )
+    } else {
+        None
+    };
+    let host_port_token = if !host_forwards.is_empty() {
+        Some(
+            std::env::var(HOST_PORT_TOKEN_ENV)
+                .with_context(|| format!("egress-shim: {HOST_PORT_TOKEN_ENV} is not set"))?,
         )
     } else {
         None
@@ -427,6 +451,47 @@ pub async fn run_shim_with_previews(
         }
     }
 
+    if let Some(host_port_token) = host_port_token {
+        if host_port_token.len() != TOKEN_LEN {
+            bail!("egress-shim: malformed host-port token");
+        }
+        for (port, fwd_sock) in host_forwards {
+            let listener = TcpListener::bind(("127.0.0.1", *port))
+                .await
+                .with_context(|| format!("egress-shim: binding host-port 127.0.0.1:{port}"))?;
+            let sock = fwd_sock.clone();
+            let relay_token = host_port_token.clone();
+            let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_BRIDGE_CONNS));
+            relays.push(tokio::spawn(async move {
+                loop {
+                    let Ok(permit) = sem.clone().acquire_owned().await else {
+                        break;
+                    };
+                    let (mut tcp, _) = match listener.accept().await {
+                        Ok(v) => v,
+                        Err(err) => {
+                            drop(permit);
+                            if should_continue_after_accept_error(&err).await {
+                                continue;
+                            }
+                            break;
+                        }
+                    };
+                    let sock = sock.clone();
+                    let token = relay_token.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Ok(mut unix) = UnixStream::connect(&sock).await {
+                            if unix.write_all(token.as_bytes()).await.is_ok() {
+                                let _ = copy_bidirectional(&mut tcp, &mut unix).await;
+                            }
+                        }
+                    });
+                }
+            }));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     // SAFETY: `prctl(PR_SET_DUMPABLE, 0, ...)` is a process-scoped syscall with integer arguments.
     unsafe {
@@ -438,6 +503,7 @@ pub async fn run_shim_with_previews(
         .args(args)
         .env_remove(BRIDGE_TOKEN_ENV)
         .env_remove(PREVIEW_TOKEN_ENV)
+        .env_remove(HOST_PORT_TOKEN_ENV)
         .status()
         .await;
     for relay in relays {
@@ -646,5 +712,51 @@ mod tests {
         std::env::remove_var(BRIDGE_TOKEN_ENV);
         std::env::remove_var(PREVIEW_TOKEN_ENV);
         assert_eq!(code, 0);
+    }
+
+    #[tokio::test]
+    async fn host_port_forward_relays_tcp_with_token_and_rejects_bad_token() {
+        let host_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_port = host_listener.local_addr().unwrap().port();
+        let echo = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = host_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = stream.read(&mut buf).await {
+                        if n > 0 {
+                            let _ = stream.write_all(&buf[..n]).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hp.s");
+        let token = new_token();
+        let bridge = spawn_host_bridge(&sock, format!("127.0.0.1:{host_port}"), token.clone())
+            .expect("spawn_host_bridge");
+
+        // Wrong 32-byte token must be rejected without reaching the host echo server.
+        let mut bad = UnixStream::connect(&sock).await.unwrap();
+        bad.write_all(b"00000000000000000000000000000000").await.unwrap();
+        bad.write_all(b"ping-aegis-team").await.unwrap();
+        let mut bad_buf = [0u8; 16];
+        let bad_n = bad.read(&mut bad_buf).await.unwrap_or(0);
+        assert_eq!(bad_n, 0, "wrong token must not relay traffic");
+
+        // Valid 32-byte token round-trips payload cleanly.
+        let mut good = UnixStream::connect(&sock).await.unwrap();
+        good.write_all(token.as_bytes()).await.unwrap();
+        good.write_all(b"ping-aegis-team").await.unwrap();
+        let mut good_buf = [0u8; 15];
+        good.read_exact(&mut good_buf).await.unwrap();
+        assert_eq!(&good_buf, b"ping-aegis-team");
+
+        bridge.abort();
+        echo.abort();
     }
 }

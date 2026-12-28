@@ -74,6 +74,9 @@ pub(crate) enum CollabAction {
         /// Optional contract/spec file to attach (SHA-256 + content up to 64 KiB)
         #[arg(long)]
         artifact: Option<PathBuf>,
+        /// Explicitly allow outbound connections from the spawned sibling sandbox to specific host 127.0.0.1 port(s)
+        #[arg(long = "allow-host-port", value_delimiter = ',')]
+        allow_host_ports: Vec<u16>,
         /// Spawn the sibling session detached in the background
         #[arg(long, default_value_t = false)]
         detach: bool,
@@ -465,6 +468,7 @@ pub(crate) async fn spawn_collab_session(
     org_override: Option<&str>,
     agent_override: Option<&str>,
     artifact: Option<&Path>,
+    allow_host_ports: &[u16],
     detach: bool,
     dry_run: bool,
     command: &[String],
@@ -570,6 +574,9 @@ pub(crate) async fn spawn_collab_session(
     ]);
     if detach {
         cmd.arg("--detach");
+    }
+    for &port in allow_host_ports {
+        cmd.arg("--allow-host-port").arg(port.to_string());
     }
     cmd.arg("--");
     cmd.args(command);
@@ -841,6 +848,7 @@ pub(crate) async fn handle_collab_command(
             org,
             agent,
             artifact,
+            allow_host_ports,
             detach,
             dry_run,
             json,
@@ -855,6 +863,7 @@ pub(crate) async fn handle_collab_command(
                 org.as_deref(),
                 agent.as_deref(),
                 artifact.as_deref(),
+                &allow_host_ports,
                 detach,
                 dry_run,
                 &command,
@@ -1063,6 +1072,7 @@ mod tests {
             Some("aegis-team"),
             Some("srv-1"),
             Some(&spec_file),
+            &[],
             false,
             true,
             &["claude".to_string()],

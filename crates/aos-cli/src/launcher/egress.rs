@@ -249,6 +249,24 @@ impl Drop for PreviewGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) struct HostPortGuard {
+    pub(super) handles: Vec<tokio::task::JoinHandle<()>>,
+    pub(super) sockets: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HostPortGuard {
+    fn drop(&mut self) {
+        for handle in self.handles.drain(..) {
+            handle.abort();
+        }
+        for sock in self.sockets.drain(..) {
+            let _ = std::fs::remove_file(sock);
+        }
+    }
+}
+
 pub(super) const BOUNDARY_SECRET_SPECS: &[(&str, &str, &str, &[&str])] = &[
     (
         "ANTHROPIC_API_KEY",

@@ -85,6 +85,18 @@
     }
 
     #[test]
+    fn validate_allow_host_ports_dedups_and_enforces_limits() {
+        assert_eq!(
+            validate_allow_host_ports(&[8080, 3000, 8080], &[9090]).unwrap(),
+            vec![8080, 3000]
+        );
+        assert!(validate_allow_host_ports(&[0], &[]).is_err());
+        assert!(validate_allow_host_ports(&[9090], &[9090]).is_err());
+        assert!(validate_allow_host_ports(&[1, 2, 3, 4, 5, 6, 7, 8], &[]).is_ok());
+        assert!(validate_allow_host_ports(&[1, 2, 3, 4, 5, 6, 7, 8, 9], &[]).is_err());
+    }
+
+    #[test]
     fn workspace_guards_reject_home_and_runtime_overlap() {
         assert!(validate_workspace_roots(
             Path::new("/home/user"),

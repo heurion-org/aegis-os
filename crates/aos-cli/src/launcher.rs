@@ -279,6 +279,7 @@ pub(crate) struct RunEgressOptions {
     pub registry_mode: aos_egress::RegistryMode,
     pub registry_allow: Vec<String>,
     pub allow_install_scripts: bool,
+    pub allow_host_ports: Vec<u16>,
     pub seed_from_cow_base: Option<PathBuf>,
     pub isolated: bool,
     pub vcpus: u32,
@@ -294,6 +295,32 @@ pub(crate) struct RunEgressOptions {
     pub via_from_env: bool,
     pub model: Option<String>,
     pub workspace_override: Option<PathBuf>,
+}
+
+/// Validates explicit `--allow-host-port` entries: rejects port `0`, deduplicates preserving
+/// order, caps at 8 ports, and rejects collisions with internal `forbidden_ports`.
+pub(crate) fn validate_allow_host_ports(
+    ports: &[u16],
+    forbidden_ports: &[u16],
+) -> anyhow::Result<Vec<u16>> {
+    let mut out = Vec::new();
+    for &port in ports {
+        if port == 0 {
+            bail!("aos run: --allow-host-port 0 is invalid");
+        }
+        if forbidden_ports.contains(&port) {
+            bail!(
+                "aos run: --allow-host-port {port} collides with an internal Aegis proxy/broker port"
+            );
+        }
+        if !out.contains(&port) {
+            out.push(port);
+        }
+    }
+    if out.len() > 8 {
+        bail!("aos run: at most 8 --allow-host-port entries are allowed");
+    }
+    Ok(out)
 }
 
 pub(super) fn resolve_optional_claude_bridge(
@@ -2209,13 +2236,56 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
         });
     let _egress_guard = egress_guard;
 
-    let exclude_preview_ports: Vec<u16> = proxy
+    let mut exclude_preview_ports: Vec<u16> = proxy
         .as_deref()
         .and_then(|s| s.rsplit(':').next())
         .and_then(|p| p.trim_end_matches('/').parse::<u16>().ok())
         .into_iter()
         .collect();
+    let allowed_host_ports =
+        validate_allow_host_ports(&egress_opts.allow_host_ports, &exclude_preview_ports)?;
+    for &port in &allowed_host_ports {
+        if !exclude_preview_ports.contains(&port) {
+            exclude_preview_ports.push(port);
+        }
+    }
     let dev_loopback_ports = aos_sandbox::allocate_loopback_ports(2, &exclude_preview_ports);
+    let (host_port_guard, host_port_token, host_port_flags) = if egress_enabled
+        && !allowed_host_ports.is_empty()
+    {
+        let fallback_egress = prepared.session_dir.join("egress");
+        let host_egress_dir = _egress_guard
+            .as_ref()
+            .map(|g| g.egress_dir.as_path())
+            .unwrap_or(&fallback_egress);
+        aos_core::security::create_private_dir_0700(host_egress_dir)?;
+        let hptoken = aos_sandbox::bridge::new_token();
+        let mut handles = Vec::new();
+        let mut sockets = Vec::new();
+        let mut flags = Vec::new();
+        for &port in &allowed_host_ports {
+            let host_sock = host_egress_dir.join(format!("hp{port}.s"));
+            let sandbox_sock = format!("/run/aegis/egress/hp{port}.s");
+            let h = aos_sandbox::bridge::spawn_host_bridge(
+                &host_sock,
+                format!("127.0.0.1:{port}"),
+                hptoken.clone(),
+            )
+            .with_context(|| format!("spawning host-port bridge for 127.0.0.1:{port}"))?;
+            handles.push(h);
+            sockets.push(host_sock);
+            flags.push("--host-port".to_string());
+            flags.push(format!("{port}:{sandbox_sock}"));
+        }
+        (
+            Some(HostPortGuard { handles, sockets }),
+            Some(hptoken),
+            flags,
+        )
+    } else {
+        (None, None, Vec::new())
+    };
+    let _host_port_guard = host_port_guard;
     let (preview_guard, preview_token, preview_dir_host, preview_flags) = if egress_enabled
         && !dev_loopback_ports.is_empty()
     {
@@ -2262,6 +2332,11 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
     if !preview_flags.is_empty() {
         if let Some(sep_pos) = command.iter().position(|a| a == "--") {
             command.splice(sep_pos..sep_pos, preview_flags);
+        }
+    }
+    if !host_port_flags.is_empty() {
+        if let Some(sep_pos) = command.iter().position(|a| a == "--") {
+            command.splice(sep_pos..sep_pos, host_port_flags);
         }
     }
 
@@ -2435,6 +2510,16 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
     if let Some(ref bridge) = prepared.claude_bridge {
         eprintln!("{}", format_claude_bridge_banner_line(bridge));
     }
+    if !allowed_host_ports.is_empty() {
+        let csv = allowed_host_ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        eprintln!(
+            "  host-ports: 127.0.0.1:{csv} (port-pinned bridge; all other host ports denied)"
+        );
+    }
     if let Some((reg_mode, _)) = staged_reg {
         eprintln!(
             "{}",
@@ -2475,6 +2560,20 @@ async fn run_linux_bwrap_inner(req: &RunRequest<'_>) -> anyhow::Result<i32> {
             aos_sandbox::bridge::PREVIEW_TOKEN_ENV.to_string(),
             ptoken.clone(),
         ));
+    }
+    if let Some(ref hptoken) = host_port_token {
+        envs.push((
+            aos_sandbox::bridge::HOST_PORT_TOKEN_ENV.to_string(),
+            hptoken.clone(),
+        ));
+    }
+    if !allowed_host_ports.is_empty() {
+        let csv = allowed_host_ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        envs.push(("AOS_ALLOWED_HOST_PORTS".to_string(), csv));
     }
     envs.push((
         "AOS_EGRESS".to_string(),
@@ -3328,6 +3427,13 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
     if let Some(addr) = broker.tcp_addr {
         excluded_loopback_ports.push(addr.port());
     }
+    let allowed_host_ports =
+        validate_allow_host_ports(&egress_opts.allow_host_ports, &excluded_loopback_ports)?;
+    for &port in &allowed_host_ports {
+        if !excluded_loopback_ports.contains(&port) {
+            excluded_loopback_ports.push(port);
+        }
+    }
     let dev_loopback_ports = aos_sandbox::allocate_loopback_ports(2, &excluded_loopback_ports);
     let mut allowed_loopback_ports = dev_loopback_ports.clone();
     for pinned_port in [hermes_pinned_port, opencode_pinned_port]
@@ -3389,6 +3495,11 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
             "(allow network-outbound (remote ip \"localhost:{pinned_port}\"))\n"
         ));
     }
+    for &port in &allowed_host_ports {
+        seatbelt.push_str(&format!(
+            "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+        ));
+    }
     seatbelt.push_str(&lifecycle::macos_agy_loopback_listen_rules(command));
     if let Some(ref exe_path) = current_exe {
         seatbelt.push_str(&format!(
@@ -3410,6 +3521,17 @@ pub(super) async fn run_macos_inner(req: &RunRequest<'_>) -> anyhow::Result<i32>
             .join(",");
         push(&mut envs, "AOS_LOOPBACK_PORTS", csv);
         push(&mut envs, "AOS_DEV_PORT", dev_loopback_ports[0].to_string());
+    }
+    if !allowed_host_ports.is_empty() {
+        let csv = allowed_host_ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        eprintln!(
+            "  host-ports: 127.0.0.1:{csv} (port-pinned bridge; all other host ports denied)"
+        );
+        push(&mut envs, "AOS_ALLOWED_HOST_PORTS", csv);
     }
     let agent_tmp = agent_home.join("tmp").display().to_string();
     push(&mut envs, "TMPDIR", agent_tmp.clone());

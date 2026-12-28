@@ -277,6 +277,9 @@ pub(crate) enum Commands {
         /// Allow npm/pnpm/yarn lifecycle install scripts (`preinstall`/`postinstall`; disabled by default)
         #[arg(long, default_value_t = false)]
         allow_install_scripts: bool,
+        /// Explicitly allow outbound connections from the sandbox to specific host 127.0.0.1 port(s) (repeatable or comma-separated, max 8; all other host ports stay denied)
+        #[arg(long = "allow-host-port", value_delimiter = ',')]
+        allow_host_ports: Vec<u16>,
         /// Run inside a dedicated hardware-virtualized zero-NIC MicroVM (`vfkit` / `cloud-hypervisor`, fail-closed)
         #[arg(long, default_value_t = false)]
         isolated: bool,
@@ -939,6 +942,9 @@ pub(crate) enum Commands {
         /// Optional host->sandbox preview relays (`<port>:<unix_sock_path>`)
         #[arg(long = "preview")]
         preview: Vec<String>,
+        /// Outward host loopback port forward (`<port>:<unix_sock>`, repeatable)
+        #[arg(long = "host-port")]
+        host_port: Vec<String>,
         /// Command (and arguments) to run once the relays are listening
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
@@ -1959,6 +1965,8 @@ mod tests {
                         "/tmp/repo-b",
                         "--task",
                         "build server",
+                        "--allow-host-port",
+                        "8080",
                         "--dry-run",
                         "--",
                         "claude",
@@ -1966,8 +1974,30 @@ mod tests {
                     .unwrap()
                     .command,
                     Commands::Collab {
-                        action: collab::CollabAction::Spawn { dry_run: true, .. }
-                    }
+                        action: collab::CollabAction::Spawn {
+                            dry_run: true,
+                            ref allow_host_ports,
+                            ..
+                        }
+                    } if allow_host_ports == &[8080]
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from([
+                        "aegis-os",
+                        "run",
+                        "--allow-host-port",
+                        "8080",
+                        "--allow-host-port",
+                        "3000",
+                        "--",
+                        "true",
+                    ])
+                    .unwrap()
+                    .command,
+                    Commands::Run {
+                        ref allow_host_ports,
+                        ..
+                    } if allow_host_ports == &[8080, 3000]
                 ));
                 assert!(matches!(
                     Cli::try_parse_from([

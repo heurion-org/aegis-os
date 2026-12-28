@@ -437,6 +437,7 @@ async fn main() -> anyhow::Result<()> {
         listen,
         unix,
         preview,
+        host_port,
         cmd,
     } = &cli.command
     {
@@ -450,10 +451,21 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("egress-shim: invalid preview port '{port_str}': {e}"))?;
             parsed_previews.push((port, PathBuf::from(sock_str)));
         }
-        let code = aos_sandbox::bridge::run_shim_with_previews(
+        let mut parsed_host_ports = Vec::with_capacity(host_port.len());
+        for spec in host_port {
+            let Some((port_str, sock_str)) = spec.split_once(':') else {
+                anyhow::bail!("egress-shim: invalid --host-port specifier '{spec}' (expected <port>:<sock>)");
+            };
+            let port: u16 = port_str
+                .parse()
+                .map_err(|e| anyhow::anyhow!("egress-shim: invalid host port '{port_str}': {e}"))?;
+            parsed_host_ports.push((port, PathBuf::from(sock_str)));
+        }
+        let code = aos_sandbox::bridge::run_shim_with_bridges(
             listen.as_deref(),
             unix.as_deref(),
             &parsed_previews,
+            &parsed_host_ports,
             cmd,
         )
         .await?;
@@ -728,6 +740,7 @@ async fn main() -> anyhow::Result<()> {
             registry_mode,
             registry_allow,
             allow_install_scripts,
+            allow_host_ports,
             isolated,
             vcpus,
             mem_mb,
@@ -833,6 +846,23 @@ async fn main() -> anyhow::Result<()> {
                         (selected.clone(), re_identity, Some(selected))
                     }
                 };
+            let mut merged_allow_host_ports = allow_host_ports;
+            if let Ok(raw) = std::env::var("AOS_ALLOW_HOST_PORTS") {
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let port: u16 = trimmed.parse().map_err(|e| {
+                        anyhow::anyhow!(
+                            "aegis-os run: invalid port '{trimmed}' in AOS_ALLOW_HOST_PORTS: {e}"
+                        )
+                    })?;
+                    merged_allow_host_ports.push(port);
+                }
+            }
+            let validated_allow_host_ports =
+                launcher::validate_allow_host_ports(&merged_allow_host_ports, &[])?;
             let egress_opts = launcher::RunEgressOptions {
                 dlp_mode,
                 dlp_config,
@@ -842,6 +872,7 @@ async fn main() -> anyhow::Result<()> {
                 registry_mode: parsed_registry_mode,
                 registry_allow,
                 allow_install_scripts,
+                allow_host_ports: validated_allow_host_ports,
                 seed_from_cow_base: None,
                 isolated: isolated || enforcement.eq_ignore_ascii_case("isolated"),
                 vcpus,
