@@ -325,6 +325,7 @@ impl AegisRuntimeKernel {
         let mut pre_pr_merge_plan: Option<GitHubPrMergePlan> = None;
         let mut pre_pkg_install_plan: Option<PkgInstallPlan> = None;
         let mut pre_host_exec_plan: Option<HostExecPlan> = None;
+        let mut pre_collab_spawn_req: Option<CollabSpawnRequest> = None;
         if tool_name == "workspace_commit" {
             let filter_paths: Option<Vec<String>> = args
                 .get("paths")
@@ -773,6 +774,121 @@ impl AegisRuntimeKernel {
             pre_commit_diffs = Some(diffs);
             pre_commit_evidence_hash = Some(plan.evidence_hash.clone());
             pre_host_exec_plan = Some(plan);
+        } else if tool_name == "collab_spawn" {
+            let raw_ws = args
+                .get("workspace")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("collab_spawn requires a non-empty 'workspace' absolute path")?;
+            let ws_path = PathBuf::from(raw_ws);
+            if !ws_path.is_absolute() {
+                bail!("collab_spawn 'workspace' must be an absolute path: '{raw_ws}'");
+            }
+            let canon_ws = std::fs::canonicalize(&ws_path)
+                .with_context(|| format!("collab_spawn failed to resolve workspace '{raw_ws}'"))?;
+            if !canon_ws.is_dir() {
+                bail!("collab_spawn workspace '{}' is not a directory", canon_ws.display());
+            }
+            if canon_ws == Path::new("/") {
+                bail!("collab_spawn refuses '/' as target workspace");
+            }
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                let home_canon = std::fs::canonicalize(&home).unwrap_or(home);
+                if canon_ws == home_canon {
+                    bail!("collab_spawn refuses exact $HOME root as target workspace");
+                }
+            }
+            let task = args
+                .get("task")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("collab_spawn requires a non-empty 'task' string")?
+                .to_string();
+            let command: Vec<String> = match args.get("command") {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(ToOwned::to_owned)
+                            .context("collab_spawn 'command' entries must be strings")
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+                Some(_) => bail!("collab_spawn 'command' must be an array of strings"),
+                None => vec!["claude".to_string()],
+            };
+            if command.is_empty() || command[0].trim().is_empty() {
+                bail!("collab_spawn 'command' must contain a non-empty executable name");
+            }
+            let mut allow_host_ports: Vec<u16> = Vec::new();
+            if let Some(items) = args.get("allow_host_ports") {
+                let arr = items
+                    .as_array()
+                    .context("collab_spawn 'allow_host_ports' must be an array of integers")?;
+                for item in arr {
+                    let raw = item
+                        .as_u64()
+                        .filter(|&p| p > 0 && p <= u16::MAX as u64)
+                        .context("collab_spawn 'allow_host_ports' entries must be in 1..=65535")?;
+                    let port = raw as u16;
+                    if !allow_host_ports.contains(&port) {
+                        allow_host_ports.push(port);
+                    }
+                }
+                if allow_host_ports.len() > 8 {
+                    bail!("collab_spawn allows at most 8 ports in 'allow_host_ports'");
+                }
+            }
+            let detach = args.get("detach").and_then(|v| v.as_bool()).unwrap_or(true);
+            let subject = args
+                .get("subject")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let target_org = args
+                .get("org")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let target_agent = args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
+            let canonical_spec = json!({
+                "workspace": canon_ws.display().to_string(),
+                "command": command,
+                "task": task,
+                "allow_host_ports": allow_host_ports,
+                "detach": detach,
+            });
+            let ev_hash = hex::encode(Sha256::digest(canonical_spec.to_string().as_bytes()));
+            target_resource = format!("collab:{}", canon_ws.display());
+            if let Some(obj) = audit_metadata.as_object_mut() {
+                obj.insert("workspace".to_string(), json!(canon_ws.display().to_string()));
+                obj.insert("command".to_string(), json!(command));
+                obj.insert("task".to_string(), json!(task));
+                obj.insert("allow_host_ports".to_string(), json!(allow_host_ports));
+                obj.insert("detach".to_string(), json!(detach));
+                obj.insert("evidence_hash".to_string(), json!(ev_hash));
+            }
+            pre_commit_evidence_hash = Some(ev_hash);
+            pre_collab_spawn_req = Some(CollabSpawnRequest {
+                caller: identity.clone(),
+                target_workspace: canon_ws,
+                command,
+                task,
+                subject,
+                target_org,
+                target_agent,
+                allow_host_ports,
+                detach,
+            });
         }
         let mut resolved_cross_org_peer: Option<(String, String)> = None;
 
@@ -2277,6 +2393,18 @@ impl AegisRuntimeKernel {
                         Err(err)
                     }
                 }
+            }
+
+            "collab_spawn" => {
+                let req = pre_collab_spawn_req
+                    .context("Missing pre-validated collab_spawn request")?;
+                let handler = self
+                    .collab_spawn_handler
+                    .read()
+                    .await
+                    .clone()
+                    .context("collab_spawn is not configured for this session broker")?;
+                handler(req).await
             }
 
             // ----------------------------------------------------------------

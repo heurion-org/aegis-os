@@ -445,6 +445,31 @@ impl SessionBroker {
             })
             .await;
 
+        let rt_for_collab = runtime_dir.to_path_buf();
+        kernel
+            .set_collab_spawn_handler(Arc::new(move |req| {
+                let rt = rt_for_collab.clone();
+                Box::pin(async move {
+                    let out = crate::collab::spawn_collab_session(
+                        &rt,
+                        &req.caller,
+                        &req.target_workspace,
+                        &req.task,
+                        req.subject.as_deref(),
+                        req.target_org.as_deref(),
+                        req.target_agent.as_deref(),
+                        None,
+                        &req.allow_host_ports,
+                        req.detach,
+                        false,
+                        &req.command,
+                    )
+                    .await?;
+                    Ok(serde_json::to_value(out)?)
+                })
+            }))
+            .await;
+
         let mcp_proxy_pool = kernel.mcp_proxy_pool.clone();
         let fallback_pseudonym_table = Arc::new(aos_egress::PseudonymSessionTable::new());
 

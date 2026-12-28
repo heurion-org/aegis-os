@@ -269,7 +269,8 @@ async fn gateway_tool_profile_slims_schema_without_breaking_annotations() {
     assert!(col_names.contains(&"github_inspect"));
     assert!(col_names.contains(&"github_mutate"));
 
-    assert_eq!(full_names.len(), 36);
+    assert_eq!(full_names.len(), 37);
+    assert!(full_names.contains(&"collab_spawn"));
     assert_eq!(GatewayToolProfile::Standard, GatewayToolProfile::Full);
     assert_eq!(GatewayToolProfile::from_str_or_env(Some("")), GatewayToolProfile::Core);
     assert_eq!(GatewayToolProfile::from_str_or_env(Some("full")), GatewayToolProfile::Full);
@@ -443,6 +444,149 @@ async fn cross_org_peer_and_task_unlock_collab_tools() {
     assert!(names.contains(&"ipc_send"), "{names:?}");
     assert!(names.contains(&"ipc_inbox"), "{names:?}");
     assert!(names.contains(&"ipc_task"), "{names:?}");
+}
+
+#[tokio::test]
+async fn collab_spawn_requires_pinned_approval_and_supports_multiple_siblings() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo_1 = temp.path().join("aegis-team");
+    let repo_2 = temp.path().join("web-admin");
+    std::fs::create_dir_all(&repo_1).unwrap();
+    std::fs::create_dir_all(&repo_2).unwrap();
+
+    let kernel = AegisRuntimeKernel::new(&temp.path().join("rt")).await.unwrap();
+    let spawn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_clone = spawn_count.clone();
+    kernel
+        .set_collab_spawn_handler(Arc::new(move |req| {
+            let count = count_clone.clone();
+            Box::pin(async move {
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                Ok(json!({
+                    "task_id": format!("tsk-{n}"),
+                    "target_org": req.target_org.unwrap_or_else(|| format!("org-{n}")),
+                    "target_agent": req.target_agent.unwrap_or_else(|| format!("sibling-{n}")),
+                    "target_workspace": req.target_workspace.display().to_string(),
+                    "detached": req.detach,
+                    "spawn_seq": n,
+                }))
+            })
+        }))
+        .await;
+
+    let caller = AgentIdentity::new("aegis-os", "lead-1", "Lead");
+    let host_proj = temp.path().join("host_proj");
+    std::fs::create_dir_all(&host_proj).unwrap();
+    let cow = CoWWorkspace::init(&host_proj, temp.path().join("cow_collab"))
+        .await
+        .unwrap();
+    let sbx_home = temp.path().join("sbx_home");
+    std::fs::create_dir_all(&sbx_home).unwrap();
+    let sandbox = NativeOsSandboxDriver
+        .create_sandbox(SandboxConfig {
+            identity: caller.clone(),
+            tier: IsolationTier::NativeOsSandbox,
+            limits: ResourceLimits::default(),
+            workspace_dir: cow.shadow_root().to_path_buf(),
+            agent_home_dir: sbx_home,
+            org_shared_ro_dir: temp.path().join("ro"),
+            org_agent_pub_dir: temp.path().join("pub"),
+            egress_proxy_addr: None,
+            host_source_dir: Some(host_proj),
+            tighten_home_read: true,
+            allowed_loopback_ports: Vec::new(),
+            isolate_loopback_only: true,
+        })
+        .await
+        .unwrap();
+    kernel
+        .attach_agent_environment(
+            &caller,
+            AgentEnvironment {
+                identity: caller.clone(),
+                workspace: Arc::new(cow),
+                sandbox,
+                registry_proxy_addr: None,
+                registry_mode: aos_egress::RegistryMode::Off,
+                registry_git_config: None,
+                registry_proxy_task: None,
+                bg_pids: tokio::sync::RwLock::new(std::collections::HashSet::new()),
+            },
+        )
+        .await;
+    // 1. Dynamic capability unlocking exposes `collab_spawn` without altering static profiles.
+    let list = kernel
+        .handle_jsonrpc_message(
+            &caller,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        )
+        .await
+        .unwrap();
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"collab_spawn"), "{names:?}");
+
+    // 2. First call for repo_1 must escalate and NOT invoke the handler yet.
+    let args_1 = json!({
+        "workspace": repo_1.display().to_string(),
+        "task": "Start Team Gateway on 8080",
+        "command": ["claude"],
+        "allow_host_ports": [8080]
+    });
+    let esc_1 = kernel
+        .call_tool(&caller, "collab_spawn", args_1.clone())
+        .await
+        .expect("first collab_spawn returns approval_required");
+    assert_eq!(esc_1["status"], "approval_required");
+    let esc_id_1 = esc_1["escalation_id"].as_str().unwrap().to_string();
+    assert_eq!(spawn_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 3. Approve esc_1 -> retry repo_1 succeeds (handler count == 1).
+    kernel
+        .policy
+        .approve_escalation(&esc_id_1, 0, "human-operator")
+        .await
+        .unwrap();
+    let res_1 = kernel
+        .call_tool(&caller, "collab_spawn", args_1)
+        .await
+        .expect("approved collab_spawn succeeds");
+    assert_eq!(res_1["spawn_seq"], 1);
+    assert_eq!(res_1["detached"], true);
+    assert_eq!(spawn_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 4. Second sibling (repo_2) MUST require its own pinned approval (one-shot enforcement).
+    let args_2 = json!({
+        "workspace": repo_2.display().to_string(),
+        "task": "Build Team Admin UI",
+        "command": ["codex"]
+    });
+    let esc_2 = kernel
+        .call_tool(&caller, "collab_spawn", args_2.clone())
+        .await
+        .expect("second collab_spawn requires fresh approval");
+    assert_eq!(esc_2["status"], "approval_required");
+    let esc_id_2 = esc_2["escalation_id"].as_str().unwrap().to_string();
+    assert_ne!(esc_id_1, esc_id_2);
+    assert_eq!(spawn_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 5. Approve esc_2 -> retry repo_2 succeeds (handler count == 2: multi-sibling orchestration).
+    kernel
+        .policy
+        .approve_escalation(&esc_id_2, 0, "human-operator")
+        .await
+        .unwrap();
+    let res_2 = kernel
+        .call_tool(&caller, "collab_spawn", args_2)
+        .await
+        .expect("second approved collab_spawn succeeds");
+    assert_eq!(res_2["spawn_seq"], 2);
+    assert_eq!(res_2["detached"], true);
+    assert_eq!(spawn_count.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 async fn raw_http(addr: std::net::SocketAddr, method: &str, path: &str, auth: Option<&str>, body: Option<Value>) -> (String, Value) {
@@ -7244,6 +7388,177 @@ async fn egress_http_request_forwards_real_http_redacts_dlp_and_preserves_legacy
         .unwrap();
     assert_eq!(unlisted["status"], "approval_required");
     assert_eq!(seen_requests.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn egress_http_request_on_demand_host_port_approval_is_port_pinned() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let l1 = bind_test_loopback_listener().await;
+    let p1 = l1.local_addr().unwrap().port();
+    let srv1 = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l1.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nok-p1")
+                    .await;
+            });
+        }
+    });
+
+    let l2 = bind_test_loopback_listener().await;
+    let p2 = l2.local_addr().unwrap().port();
+    let srv2 = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l2.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nok-p2")
+                    .await;
+            });
+        }
+    });
+
+    // Pick a distinct unused port as the simulated internal Aegis egress proxy port.
+    let proxy_probe = bind_test_loopback_listener().await;
+    let proxy_port = proxy_probe.local_addr().unwrap().port();
+    drop(proxy_probe);
+
+    let temp = tempfile::tempdir().unwrap();
+    let host_proj = temp.path().join("proj");
+    std::fs::create_dir_all(&host_proj).unwrap();
+    let kernel = AegisRuntimeKernel::new(&temp.path().join("rt")).await.unwrap();
+    // Explicitly enforce default zero-flag mode (local HTTP disabled until approved).
+    kernel.set_allow_agent_local_http(false);
+
+    let agent = AgentIdentity::new("aegis-os", "dev-1", "Coder");
+    let cow = CoWWorkspace::init(&host_proj, temp.path().join("cow"))
+        .await
+        .unwrap();
+    let sbx_home = temp.path().join("sbx_home");
+    std::fs::create_dir_all(&sbx_home).unwrap();
+    let sandbox = NativeOsSandboxDriver
+        .create_sandbox(SandboxConfig {
+            identity: agent.clone(),
+            tier: IsolationTier::NativeOsSandbox,
+            limits: ResourceLimits::default(),
+            workspace_dir: cow.shadow_root().to_path_buf(),
+            agent_home_dir: sbx_home,
+            org_shared_ro_dir: temp.path().join("ro"),
+            org_agent_pub_dir: temp.path().join("pub"),
+            egress_proxy_addr: Some(format!("127.0.0.1:{proxy_port}")),
+            host_source_dir: Some(host_proj),
+            tighten_home_read: true,
+            allowed_loopback_ports: Vec::new(),
+            isolate_loopback_only: true,
+        })
+        .await
+        .unwrap();
+    kernel
+        .attach_agent_environment(
+            &agent,
+            AgentEnvironment {
+                identity: agent.clone(),
+                workspace: Arc::new(cow),
+                sandbox,
+                registry_proxy_addr: None,
+                registry_mode: aos_egress::RegistryMode::Off,
+                registry_git_config: None,
+                registry_proxy_task: None,
+                bg_pids: tokio::sync::RwLock::new(std::collections::HashSet::new()),
+            },
+        )
+        .await;
+
+    // 1. First request to p1 escalates with port metadata.
+    let esc_p1 = kernel
+        .call_tool(
+            &agent,
+            "egress_http_request",
+            json!({ "url": format!("http://127.0.0.1:{p1}/health") }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(esc_p1["status"], "approval_required");
+    assert_eq!(esc_p1["host_port"], p1);
+    let esc_id = esc_p1["escalation_id"].as_str().unwrap().to_string();
+    assert!(esc_id.starts_with("esc-"));
+
+    // 2. Approve p1 for the session (TTL 600s) -> both /health and /v1/team/sync succeed!
+    kernel
+        .policy
+        .approve_escalation(&esc_id, 600, "human-operator")
+        .await
+        .unwrap();
+    let ok_health = kernel
+        .call_tool(
+            &agent,
+            "egress_http_request",
+            json!({ "url": format!("http://127.0.0.1:{p1}/health") }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_health["status_code"], 200);
+    assert_eq!(ok_health["body"], "ok-p1");
+
+    let ok_sync = kernel
+        .call_tool(
+            &agent,
+            "egress_http_request",
+            json!({ "url": format!("http://127.0.0.1:{p1}/v1/team/sync") }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_sync["status_code"], 200);
+    assert_eq!(ok_sync["body"], "ok-p1");
+
+    // 3. Different port p2 MUST still escalate (strict single-port pinning).
+    let esc_p2 = kernel
+        .call_tool(
+            &agent,
+            "egress_http_request",
+            json!({ "url": format!("http://127.0.0.1:{p2}/health") }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(esc_p2["status"], "approval_required");
+    assert_eq!(esc_p2["host_port"], p2);
+
+    // 4. Metadata IP remains hard-blocked (never escalates).
+    let meta_err = kernel
+        .call_tool(
+            &agent,
+            "egress_http_request",
+            json!({ "url": "http://169.254.169.254/latest/meta-data/" }),
+        )
+        .await;
+    assert!(meta_err.is_err());
+
+    // 5. Internal Aegis proxy port remains hard-blocked.
+    let proxy_err = kernel
+        .call_tool(
+            &agent,
+            "egress_http_request",
+            json!({ "url": format!("http://127.0.0.1:{proxy_port}/") }),
+        )
+        .await
+        .expect_err("internal proxy port must be refused");
+    assert!(
+        proxy_err.to_string().contains("internal Aegis proxy port"),
+        "{proxy_err}"
+    );
+
+    srv1.abort();
+    srv2.abort();
 }
 
 #[tokio::test]

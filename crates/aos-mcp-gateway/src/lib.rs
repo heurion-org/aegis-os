@@ -59,6 +59,30 @@ mod tool_schema;
 pub use error::GatewayError;
 pub use external_mcp::OperatorMcpInstallRequest;
 pub use host_exec::HostExecBrokerConfig;
+
+/// Request payload handed to the host `SessionBroker`'s cross-repo `collab_spawn` handler
+/// strictly after one-shot SHA-256-pinned human approval.
+#[derive(Debug, Clone)]
+pub struct CollabSpawnRequest {
+    pub caller: AgentIdentity,
+    pub target_workspace: PathBuf,
+    pub command: Vec<String>,
+    pub task: String,
+    pub subject: Option<String>,
+    pub target_org: Option<String>,
+    pub target_agent: Option<String>,
+    pub allow_host_ports: Vec<u16>,
+    pub detach: bool,
+}
+
+/// Host callback invoked by `AegisRuntimeKernel` when an approved `collab_spawn` call executes.
+pub type CollabSpawnHandler = Arc<
+    dyn Fn(
+            CollabSpawnRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send>>
+        + Send
+        + Sync,
+>;
 pub use http_daemon::DaemonAuth;
 pub use tool_schema::{DynamicToolCapabilities, GatewayToolProfile, HUMAN_ONLY_TOOLS, TOOL_ANNOTATIONS};
 use git::*;
@@ -186,10 +210,113 @@ pub struct AegisRuntimeKernel {
     pub(crate) allow_agent_local_http: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) active_host_exec_runs: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) host_exec_config: RwLock<Option<HostExecBrokerConfig>>,
+    pub(crate) collab_spawn_handler: RwLock<Option<CollabSpawnHandler>>,
     /// Per-(agent_id, cmd_bucket) failure streak counter for LoopThrash friction detection.
     pub(crate) friction_streaks: RwLock<HashMap<(String, String), u32>>,
 }
 
+fn identify_loopback_listener_hint(port: u16) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let port_hex = format!("{port:04X}");
+        let mut target_inode: Option<String> = None;
+        for proc_net in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            let Ok(contents) = std::fs::read_to_string(proc_net) else {
+                continue;
+            };
+            for line in contents.lines().skip(1) {
+                let mut cols = line.split_whitespace();
+                let _sl = cols.next()?;
+                let local_addr = cols.next()?;
+                let _rem_addr = cols.next()?;
+                let state = cols.next()?;
+                if state != "0A" {
+                    continue;
+                }
+                let Some((addr_hex, p_hex)) = local_addr.split_once(':') else {
+                    continue;
+                };
+                if !p_hex.eq_ignore_ascii_case(&port_hex) {
+                    continue;
+                }
+                let is_loopback_or_any = matches!(
+                    addr_hex.to_ascii_uppercase().as_str(),
+                    "0100007F"
+                        | "00000000"
+                        | "00000000000000000000000001000000"
+                        | "00000000000000000000000000000000"
+                );
+                if !is_loopback_or_any {
+                    continue;
+                }
+                // Skip tx/rx queue, tr/tm->when, retrnsmt, uid, timeout to reach inode (col 9).
+                if let Some(inode) = cols.nth(5) {
+                    if inode != "0" {
+                        target_inode = Some(inode.to_string());
+                        break;
+                    }
+                }
+            }
+            if target_inode.is_some() {
+                break;
+            }
+        }
+        let inode = target_inode?;
+        let needle = format!("socket:[{inode}]");
+        let Ok(proc_entries) = std::fs::read_dir("/proc") else {
+            return None;
+        };
+        for entry in proc_entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                if let Ok(link) = std::fs::read_link(fd.path()) {
+                    if link.to_string_lossy() == needle {
+                        if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                            let clean = comm.trim().to_string();
+                            if !clean.is_empty() {
+                                return Some(clean);
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = port;
+        None
+    }
+}
+
+fn extract_port_from_addr_or_url(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let port_str = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split_once("]:")?.1
+    } else {
+        authority.rsplit_once(':')?.1
+    };
+    port_str.parse::<u16>().ok()
+}
 
 impl AegisRuntimeKernel {
     pub async fn new(runtime_data_root: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -270,6 +397,7 @@ impl AegisRuntimeKernel {
             )),
             active_host_exec_runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             host_exec_config: RwLock::new(None),
+            collab_spawn_handler: RwLock::new(None),
             friction_streaks: RwLock::new(HashMap::new()),
         })
     }
@@ -785,12 +913,120 @@ impl AegisRuntimeKernel {
         let allow_local_http = self
             .allow_agent_local_http
             .load(std::sync::atomic::Ordering::Relaxed);
+        let mut loopback_port_approved = false;
 
         let (target_domain, path, parsed_port, parsed_is_https, execute_default) =
             if let Some(u) = raw_url {
-                let (is_https, host, port, pq) =
-                    crate::mcp_http::parse_validated_url_parts(u, allow_local_http)?;
-                (host, pq, Some(port), is_https, true)
+                match crate::mcp_http::parse_validated_url_parts(u, allow_local_http) {
+                    Ok((is_https, host, port, pq)) => (host, pq, Some(port), is_https, true),
+                    Err(strict_err) if !allow_local_http => {
+                        match crate::mcp_http::parse_validated_url_parts(u, true) {
+                            Ok((is_https, host, port, pq))
+                                if matches!(
+                                    host.to_ascii_lowercase().as_str(),
+                                    "127.0.0.1" | "localhost" | "::1"
+                                ) =>
+                            {
+                                if let Some(proxy_port) = env
+                                    .sandbox
+                                    .config()
+                                    .egress_proxy_addr
+                                    .as_deref()
+                                    .and_then(extract_port_from_addr_or_url)
+                                {
+                                    if port == proxy_port {
+                                        bail!(
+                                            "Refusing egress_host_port to internal Aegis proxy port {port}"
+                                        );
+                                    }
+                                }
+                                if let Some(mem_port) = self
+                                    .memory_url
+                                    .as_deref()
+                                    .and_then(extract_port_from_addr_or_url)
+                                {
+                                    if port == mem_port {
+                                        bail!(
+                                            "Refusing egress_host_port to internal Aegis memory server port {port}"
+                                        );
+                                    }
+                                }
+                                let port_resource = format!("127.0.0.1:{port}");
+                                let listener = identify_loopback_listener_hint(port);
+                                let canonical = serde_json::to_vec(&json!({
+                                    "host_port": port,
+                                    "method": method,
+                                    "path": pq,
+                                }))?;
+                                let evidence_hash = hex::encode(Sha256::digest(&canonical));
+                                let esc_decision = self
+                                    .authorize_and_audit(
+                                        identity,
+                                        "egress_host_port",
+                                        &identity.org_id,
+                                        &port_resource,
+                                        json!({
+                                            "host": host,
+                                            "port": port,
+                                            "listener": listener,
+                                            "method": method,
+                                            "path": pq,
+                                            "evidence_hash": evidence_hash,
+                                            "evidence": {
+                                                "host_port": port_resource,
+                                                "listener": listener,
+                                                "method": method,
+                                                "path": pq,
+                                                "evidence_hash": evidence_hash,
+                                            }
+                                        }),
+                                    )
+                                    .await?;
+                                match esc_decision {
+                                    PolicyDecision::Allow { .. } => {
+                                        loopback_port_approved = true;
+                                        (host, pq, Some(port), is_https, true)
+                                    }
+                                    PolicyDecision::Ask {
+                                        escalation_id,
+                                        reason: esc_reason,
+                                        suggested_lease_scope,
+                                    } => {
+                                        let approval_ticket = self
+                                            .paas
+                                            .issue_escalation_ticket(
+                                                &identity.org_id,
+                                                &escalation_id,
+                                                1_800_000,
+                                            )
+                                            .await;
+                                        return Ok(json!({
+                                            "status": "approval_required",
+                                            "escalation_id": escalation_id,
+                                            "approval_ticket": approval_ticket,
+                                            "reason": esc_reason,
+                                            "suggested_lease_scope": suggested_lease_scope,
+                                            "host_port": port,
+                                            "listener": listener,
+                                            "evidence_hash": evidence_hash,
+                                            "hint": Self::format_escalation_hint(
+                                                &escalation_id,
+                                                &identity.org_id
+                                            ),
+                                        }));
+                                    }
+                                    PolicyDecision::Deny { reason: deny_reason } => {
+                                        bail!(
+                                            "Policy Denied local host port 127.0.0.1:{port}: {deny_reason}"
+                                        );
+                                    }
+                                }
+                            }
+                            _ => return Err(strict_err),
+                        }
+                    }
+                    Err(strict_err) => return Err(strict_err),
+                }
             } else {
                 let dom = args
                     .get("target_domain")
@@ -838,6 +1074,9 @@ impl AegisRuntimeKernel {
             .inspect_and_inject_with_body(identity, &spec, body)
             .await?;
         let (injected_headers, injected_path, secrets_injected) = match &verdict {
+            aos_egress::EgressVerdict::RequiresEscalation { .. } if loopback_port_approved => {
+                (headers, path, Vec::new())
+            }
             aos_egress::EgressVerdict::RequiresEscalation { domain, reason } => {
                 let canonical_egress = serde_json::to_vec(&json!({
                     "domain": domain,
@@ -1012,7 +1251,7 @@ impl AegisRuntimeKernel {
             };
             (
                 format!("{scheme}://{target_domain}{port_suffix}{injected_path}"),
-                allow_local_http,
+                allow_local_http || loopback_port_approved,
             )
         };
 
@@ -1557,6 +1796,10 @@ impl AegisRuntimeKernel {
 
     pub async fn set_host_exec_config(&self, cfg: HostExecBrokerConfig) {
         *self.host_exec_config.write().await = Some(cfg);
+    }
+
+    pub async fn set_collab_spawn_handler(&self, handler: CollabSpawnHandler) {
+        *self.collab_spawn_handler.write().await = Some(handler);
     }
 
     pub fn rotate_operator_token(&self) -> String {
@@ -2702,6 +2945,7 @@ impl AegisRuntimeKernel {
         let env_collab = std::env::var("AOS_COLLAB_ACTIVE").ok().as_deref() == Some("1");
 
         let host_exec_enabled = self.host_exec_config.read().await.is_some();
+        let collab_spawn_enabled = self.collab_spawn_handler.read().await.is_some();
         let memory_enabled = self
             .memory_url
             .as_deref()
@@ -2728,6 +2972,7 @@ impl AegisRuntimeKernel {
                 || has_tasks
                 || env_collab,
             host_exec_enabled,
+            collab_spawn_enabled,
             memory_enabled,
             external_mcp_installed,
             external_mcp_hot_bridged,

@@ -31,6 +31,7 @@ pub const TOOL_ANNOTATIONS: &[(&str, bool, bool, bool, bool)] = &[
     ("proc_exec", false, true, false, true),
     ("pkg_install", false, true, false, true),
     ("host_exec", false, true, false, true),
+    ("collab_spawn", false, false, false, true),
     ("org_artifact", false, false, true, false),
     ("org_kv", false, false, false, false),
     ("ipc_list_peers", true, false, true, false),
@@ -55,6 +56,7 @@ pub const TOOL_ANNOTATIONS: &[(&str, bool, bool, bool, bool)] = &[
 pub struct DynamicToolCapabilities {
     pub collab_active: bool,
     pub host_exec_enabled: bool,
+    pub collab_spawn_enabled: bool,
     pub memory_enabled: bool,
     pub external_mcp_installed: bool,
     pub external_mcp_hot_bridged: bool,
@@ -179,6 +181,7 @@ impl GatewayToolProfile {
                 self.allows_tool(name)
                     || (caps.collab_active && COLLAB_DYNAMIC_TOOLS.contains(&name))
                     || (caps.host_exec_enabled && name == "host_exec")
+                    || (caps.collab_spawn_enabled && name == "collab_spawn")
                     || (caps.memory_enabled && name == "memory_policy_evaluate")
                     || ((caps.external_mcp_installed || caps.external_mcp_hot_bridged)
                         && matches!(
@@ -195,6 +198,7 @@ impl GatewayToolProfile {
             Self::Collab => {
                 self.allows_tool(name)
                     || (caps.host_exec_enabled && name == "host_exec")
+                    || (caps.collab_spawn_enabled && name == "collab_spawn")
                     || (caps.memory_enabled && name == "memory_policy_evaluate")
                     || ((caps.external_mcp_installed || caps.external_mcp_hot_bridged)
                         && matches!(
@@ -1173,6 +1177,50 @@ impl AegisRuntimeKernel {
                                 "description": "(`wait`) Maximum wait duration in milliseconds (default: 15000, max: 120000)."
                             }
                         }
+                    }
+                },
+                {
+                    "name": "collab_spawn",
+                    "description": "[Human-Approved Cross-Repo Orchestration] Request spawning an isolated sandboxed sibling agent in another repository with a tracked A2A task handoff. Runs detached by default so this session can coordinate multiple sibling agents concurrently. Every spawn requires a separate one-shot SHA-256-pinned human approval.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "workspace": {
+                                "type": "string",
+                                "description": "Absolute path to the target repository/workspace directory."
+                            },
+                            "task": {
+                                "type": "string",
+                                "description": "Task brief delivered to the sibling agent via A2A IPC."
+                            },
+                            "command": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Agent command to run inside the sibling sandbox (default: [\"claude\"])."
+                            },
+                            "subject": {
+                                "type": "string",
+                                "description": "Optional short task title."
+                            },
+                            "org": {
+                                "type": "string",
+                                "description": "Optional target org_id (defaults to target workspace directory name)."
+                            },
+                            "agent": {
+                                "type": "string",
+                                "description": "Optional target agent_id (auto-generated if omitted)."
+                            },
+                            "allow_host_ports": {
+                                "type": "array",
+                                "items": { "type": "integer" },
+                                "description": "Optional explicit host 127.0.0.1 ports to bridge to the sibling sandbox (max 8)."
+                            },
+                            "detach": {
+                                "type": "boolean",
+                                "description": "Run sibling detached in the background so multiple sibling agents can work concurrently (default: true)."
+                            }
+                        },
+                        "required": ["workspace", "task"]
                     }
                 },
                 {

@@ -1782,6 +1782,8 @@ impl PolicyEngine for AegisPolicyKernel {
                 | "pkg_install_scripts"
                 | "mcp_mount_server"
                 | "host_exec"
+                | "collab_spawn"
+                | "egress_host_port"
                 | "egress_unlisted_domain"
                 | "mcp_request_install"
                 | "github_pr_create"
@@ -1791,7 +1793,7 @@ impl PolicyEngine for AegisPolicyKernel {
         ) {
             let disallow_wildcard = matches!(
                 ctx.action.as_str(),
-                "egress_unlisted_domain" | "mcp_request_install"
+                "egress_unlisted_domain" | "egress_host_port" | "mcp_request_install" | "collab_spawn"
             );
             let pending_ref = pending_sensitive_check
                 .as_ref()
@@ -2454,6 +2456,8 @@ impl PolicyEngine for AegisPolicyKernel {
     async fn grant_lease(&self, mut lease: LeaseGrant) -> anyhow::Result<LeaseGrant> {
         const RESTRICTED_DIRECT_LEASE_ACTIONS: &[&str] = &[
             "host_exec",
+            "collab_spawn",
+            "egress_host_port",
             "mcp_request_install",
             "workspace_commit_sensitive",
             "workspace_git_sensitive",
@@ -2572,6 +2576,7 @@ impl PolicyEngine for AegisPolicyKernel {
         let is_high_risk_oneshot = matches!(
             target.action.as_str(),
             "mcp_request_install"
+                | "collab_spawn"
                 | "workspace_commit_sensitive"
                 | "workspace_git_sensitive"
                 | "pkg_install_scripts"
@@ -2617,6 +2622,8 @@ impl PolicyEngine for AegisPolicyKernel {
                 | "pkg_install"
                 | "pkg_install_scripts"
                 | "host_exec"
+                | "collab_spawn"
+                | "egress_host_port"
                 | "egress_unlisted_domain"
                 | "mcp_mount_server"
                 | "mcp_request_install"
