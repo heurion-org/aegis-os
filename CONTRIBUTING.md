@@ -6,7 +6,7 @@ Thank you for helping make autonomous coding agents safe by default! Whether you
 
 ### Prerequisites
 
-- **Rust** `1.80+` (`rustup update stable`)
+- **Rust** `1.89+` (MSRV). Day-to-day builds follow [`rust-toolchain.toml`](rust-toolchain.toml), currently pinned to 1.101.0 so Clippy `-D warnings` does not break on an unannounced stable bump.
 - **macOS:** Built-in `/usr/bin/sandbox-exec` (Seatbelt) + APFS for CoW `clonefile` tests
 - **Linux:** `bubblewrap` (`bwrap`), `git`, and Python 3 (for benchmark suites)
   - Note for **Ubuntu 24.04+**: `kernel.apparmor_restrict_unprivileged_userns=1` blocks unprivileged `bwrap` unless `/etc/apparmor.d/bwrap` is loaded (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
@@ -58,6 +58,6 @@ cargo build --release --bin aegis-os
 ## Pull Request Guidelines
 
 1. Keep PRs focused and include unit/integration tests for behavioral changes.
-2. Ensure `cargo test --workspace --locked` and `cargo fmt --check` pass locally before opening a PR.
+2. Ensure `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo fmt --check` pass locally before opening a PR.
 3. Never commit secrets, real `~/.ssh` / API keys, or non-deterministic local paths into fixtures or benchmarks.
 4. For security-sensitive changes (Seatbelt profiles, `bwrap` bind mounts, DLP rules, or `SessionBroker` auth), clearly describe the threat model and verify fail-closed behavior.

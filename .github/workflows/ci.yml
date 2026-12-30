@@ -21,8 +21,9 @@ jobs:
           command -v rustup >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           export PATH="$HOME/.cargo/bin:$PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
-          rustup component add clippy rustfmt
+          # rust-toolchain.toml pins 1.101.0 so Clippy -D warnings stays reproducible.
+          rustup toolchain install 1.101.0 --profile minimal --component clippy,rustfmt
+          rustup show
 
       - uses: Swatinem/rust-cache@v2
 
@@ -49,3 +50,24 @@ jobs:
         env:
           AOS_IPC_STRESS_WORKERS: "4"
         run: cargo test --workspace --locked
+
+  msrv:
+    name: msrv (1.89)
+    runs-on: ubuntu-24.04
+    env:
+      # Override rust-toolchain.toml so this job actually builds with the declared MSRV.
+      RUSTUP_TOOLCHAIN: 1.89.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MSRV toolchain
+        run: |
+          command -v rustup >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.89.0 --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace on MSRV
+        run: cargo +1.89.0 check --workspace --all-targets --locked
