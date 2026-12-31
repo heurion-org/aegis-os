@@ -188,10 +188,8 @@ fn workspace_slug(workspace: &Path) -> String {
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
-        } else if matches!(ch, '-' | '_' | '.' | ' ') {
-            if !out.is_empty() && !out.ends_with('-') {
-                out.push('-');
-            }
+        } else if matches!(ch, '-' | '_' | '.' | ' ') && !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
         }
         if out.len() >= 16 {
             break;

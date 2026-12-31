@@ -181,10 +181,8 @@ fn sanitize_slug(raw: &str, fallback: &str) -> String {
     for ch in raw.trim().chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
             out.push(ch.to_ascii_lowercase());
-        } else if ch == ' ' || ch == '.' || ch == '/' {
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
+        } else if (ch == ' ' || ch == '.' || ch == '/') && !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
         }
     }
     let clean = out.trim_matches('-').to_string();
@@ -949,6 +947,7 @@ mod tests {
     use chrono::Utc;
     use tempfile::tempdir;
 
+    #[allow(clippy::too_many_arguments)]
     fn seed_cow_session(
         runtime_dir: &Path,
         session_id: &str,

@@ -427,7 +427,7 @@ pub(crate) async fn join_team(
 enum RawSyncHttpResult {
     NotModified,
     Unauthorized(String, Option<String>),
-    Ok(TeamSyncResponse),
+    Ok(Box<TeamSyncResponse>),
 }
 
 pub(crate) async fn sync_team_binding(
@@ -455,7 +455,7 @@ pub(crate) async fn sync_team_binding(
                 let parsed = r
                     .into_json::<TeamSyncResponse>()
                     .context("decoding /v1/team/sync response JSON")?;
-                Ok(RawSyncHttpResult::Ok(parsed))
+                Ok(RawSyncHttpResult::Ok(Box::new(parsed)))
             }
             Err(ureq::Error::Status(304, _)) => Ok(RawSyncHttpResult::NotModified),
             Err(ureq::Error::Status(401, r)) => {
